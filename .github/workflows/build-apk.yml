@@ -11,6 +11,9 @@ on:
       - 'Cargo.lock'
       - '.github/workflows/build-apk.yml'
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -62,3 +65,16 @@ jobs:
           name: ios-runtime-debug-apk
           path: android-launcher/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          APK="ios-runtime-v${VERSION}-debug.apk"
+          cp android-launcher/app/build/outputs/apk/debug/app-debug.apk "$APK"
+          if gh release view "v${VERSION}" >/dev/null 2>&1; then
+            gh release upload "v${VERSION}" "$APK" --clobber
+          else
+            gh release create "v${VERSION}" "$APK" --title "iOS Runtime v${VERSION}" --notes "Debug APK built by GitHub Actions. Android 14+ ARM64. The native bridge is cross-built fresh from this commit."
+          fi
