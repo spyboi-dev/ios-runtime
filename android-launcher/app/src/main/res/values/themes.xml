@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.IosRuntime" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">#4FD8C4</item>
+        <item name="colorOnPrimary">#00382F</item>
+        <item name="colorPrimaryContainer">#00594C</item>
+        <item name="colorOnPrimaryContainer">#9FF2E1</item>
+        <item name="colorSecondary">#B8CCC6</item>
+        <item name="colorSurface">#14181A</item>
+        <item name="colorOnSurface">#E2E8E6</item>
+        <item name="colorSurfaceVariant">#2A3234</item>
+        <item name="colorOnSurfaceVariant">#BFC9C6</item>
+        <item name="android:windowBackground">#0C0F10</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+</resources>

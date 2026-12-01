@@ -56,6 +56,7 @@ const PROOF_CODE: [u8; 8] = [0x40, 0x05, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6];
 pub struct LoadedIpa {
     pub bundle_id: String,
     pub bundle_name: String,
+    pub version: String,
     /// Launch steps in order, from the IPA loader.
     pub log: Vec<String>,
 }
@@ -247,6 +248,7 @@ fn load_ipa_bytes_inner(bytes: &[u8]) -> c_int {
     state.loaded_ipa = Some(LoadedIpa {
         bundle_id: launched.bundle_id,
         bundle_name: launched.bundle_name,
+        version: launched.version,
         log: launched.log.iter().map(|s| s.to_string()).collect(),
     });
     state.demo_window = Some(window);
@@ -569,6 +571,19 @@ pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeSetupDemoWindow
     ios_runtime_setup_demo_window()
 }
 
+/// Name, version, and bundle id of the last loaded .ipa, for
+/// the launcher's app library. `None` when nothing is loaded.
+pub fn last_app_info() -> Option<(String, String, String)> {
+    let state = STATE.lock().unwrap();
+    state.loaded_ipa.as_ref().map(|loaded| {
+        (
+            loaded.bundle_name.clone(),
+            loaded.version.clone(),
+            loaded.bundle_id.clone(),
+        )
+    })
+}
+
 /// Load an .ipa from a Java byte array. Returns 0 on success,
 /// or the bridge error code from `ios_runtime_load_ipa_bytes`.
 #[no_mangle]
@@ -581,6 +596,21 @@ pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeLoadIpa<'local>
         Ok(bytes) => ios_runtime_load_ipa_bytes(bytes.as_ptr(), bytes.len()),
         Err(_) => ERR_INVALID_ARG,
     }
+}
+
+/// "name\nversion\nbundleId" of the last loaded .ipa, or an
+/// empty string when nothing is loaded.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeLastAppInfo<'local>(
+    env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+) -> jni::objects::JString<'local> {
+    let text = match last_app_info() {
+        Some((name, version, bundle_id)) => format!("{name}\n{version}\n{bundle_id}"),
+        None => String::new(),
+    };
+    env.new_string(text)
+        .unwrap_or_else(|_| jni::objects::JString::from(jni::objects::JObject::null()))
 }
 
 #[no_mangle]
@@ -942,6 +972,14 @@ mod tests {
         assert_eq!(
             ios_runtime_load_ipa_bytes(TEST_IPA.as_ptr(), TEST_IPA.len()),
             0
+        );
+        assert_eq!(
+            last_app_info(),
+            Some((
+                "TestApp".to_string(),
+                "1.0".to_string(),
+                "com.spyboy.testapp".to_string()
+            ))
         );
         assert_eq!(ios_runtime_render_frame(200, 200), 0);
         let mut out = vec![0u8; 200 * 200 * 4];

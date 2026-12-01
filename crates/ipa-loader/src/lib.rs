@@ -503,6 +503,8 @@ pub fn extract_ipa(data: &[u8], staging: &Path) -> Result<ParsedIpa, IpaError> {
 pub struct LaunchResult {
     pub bundle_id: String,
     pub bundle_name: String,
+    /// CFBundleShortVersionString, empty when the plist has none.
+    pub version: String,
     /// Launch steps in order.
     pub log: Vec<&'static str>,
     /// App delegate callbacks in order.
@@ -599,6 +601,7 @@ pub fn launch_ipa(ipa: &[u8], staging: &Path, iterations: usize) -> Result<Launc
     Ok(LaunchResult {
         bundle_id: parsed.bundle_id,
         bundle_name: parsed.bundle_name,
+        version: parsed.version,
         log,
         lifecycle,
         controller_lifecycle,

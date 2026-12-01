@@ -32,6 +32,9 @@ public class RuntimeBridge {
     /** Cancels the current touch. Never presses. */
     public native int nativeTouchCancel(float x, float y);
 
+    /** "name\nversion\nbundleId" of the last loaded IPA, or "". */
+    public native String nativeLastAppInfo();
+
     public native int nativeDemoButtonId();
 
     public native int nativeButtonTapCount(int viewId);

@@ -1,0 +1,218 @@
+package dev.spyboy.iosruntime;
+
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Properties;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+
+/**
+ * The on-device app library. Each imported IPA lives in
+ * filesDir/apps/<bundleId>/ with app.ipa, meta.properties
+ * (name, version, bundleId, addedAt) and icon.png when the
+ * IPA carries an app icon.
+ */
+public class AppLibrary {
+
+    public static class Entry {
+        public final String bundleId;
+        public final String name;
+        public final String version;
+        public final long addedAt;
+        public final File dir;
+
+        Entry(String bundleId, String name, String version, long addedAt, File dir) {
+            this.bundleId = bundleId;
+            this.name = name;
+            this.version = version;
+            this.addedAt = addedAt;
+            this.dir = dir;
+        }
+
+        public File ipaFile() {
+            return new File(dir, "app.ipa");
+        }
+
+        public File iconFile() {
+            return new File(dir, "icon.png");
+        }
+
+        public String subtitle() {
+            if (version == null || version.isEmpty()) {
+                return bundleId;
+            }
+            return "Version " + version + "  ·  " + bundleId;
+        }
+    }
+
+    private final File root;
+
+    public AppLibrary(Context context) {
+        root = new File(context.getFilesDir(), "apps");
+    }
+
+    public List<Entry> list() {
+        List<Entry> entries = new ArrayList<>();
+        File[] dirs = root.listFiles();
+        if (dirs == null) {
+            return entries;
+        }
+        for (File dir : dirs) {
+            if (!dir.isDirectory()) {
+                continue;
+            }
+            Entry entry = readEntry(dir);
+            if (entry != null && entry.ipaFile().isFile()) {
+                entries.add(entry);
+            }
+        }
+        entries.sort(Comparator.comparingLong((Entry e) -> e.addedAt).reversed());
+        return entries;
+    }
+
+    public Entry find(String bundleId) {
+        for (Entry entry : list()) {
+            if (entry.bundleId.equals(bundleId)) {
+                return entry;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Stores an IPA under its bundle id, replacing any earlier
+     * import of the same app. Extracts the largest app icon
+     * from the IPA when one is present.
+     */
+    public Entry add(byte[] ipaBytes, String name, String version, String bundleId)
+            throws IOException {
+        String safeId = bundleId.replaceAll("[^A-Za-z0-9._-]", "_");
+        if (safeId.isEmpty()) {
+            safeId = "app-" + System.currentTimeMillis();
+        }
+        File dir = new File(root, safeId);
+        if (!dir.isDirectory() && !dir.mkdirs()) {
+            throw new IOException("could not create " + dir);
+        }
+        Files.write(new File(dir, "app.ipa").toPath(), ipaBytes);
+
+        Properties meta = new Properties();
+        meta.setProperty("bundleId", bundleId);
+        meta.setProperty("name", name);
+        meta.setProperty("version", version == null ? "" : version);
+        meta.setProperty("addedAt", Long.toString(System.currentTimeMillis()));
+        try (FileOutputStream out = new FileOutputStream(new File(dir, "meta.properties"))) {
+            meta.store(out, null);
+        }
+
+        Bitmap icon = extractIcon(ipaBytes);
+        File iconFile = new File(dir, "icon.png");
+        if (icon != null) {
+            try (FileOutputStream out = new FileOutputStream(iconFile)) {
+                icon.compress(Bitmap.CompressFormat.PNG, 100, out);
+            }
+        } else if (iconFile.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            iconFile.delete();
+        }
+        return readEntry(dir);
+    }
+
+    public byte[] readIpa(Entry entry) throws IOException {
+        return Files.readAllBytes(entry.ipaFile().toPath());
+    }
+
+    public void remove(Entry entry) {
+        deleteRecursively(entry.dir);
+    }
+
+    private Entry readEntry(File dir) {
+        File metaFile = new File(dir, "meta.properties");
+        if (!metaFile.isFile()) {
+            return null;
+        }
+        Properties meta = new Properties();
+        try (InputStream in = new FileInputStream(metaFile)) {
+            meta.load(in);
+        } catch (IOException e) {
+            return null;
+        }
+        long addedAt = 0;
+        try {
+            addedAt = Long.parseLong(meta.getProperty("addedAt", "0"));
+        } catch (NumberFormatException ignored) {
+        }
+        return new Entry(
+                meta.getProperty("bundleId", dir.getName()),
+                meta.getProperty("name", dir.getName()),
+                meta.getProperty("version", ""),
+                addedAt,
+                dir);
+    }
+
+    /**
+     * Finds the largest PNG whose name looks like an app icon
+     * inside Payload/*.app/. Returns null when the IPA has no
+     * icon (the UI draws a letter tile instead).
+     */
+    private Bitmap extractIcon(byte[] ipaBytes) {
+        byte[] best = null;
+        try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(ipaBytes))) {
+            ZipEntry entry;
+            while ((entry = zip.getNextEntry()) != null) {
+                String name = entry.getName();
+                if (!name.startsWith("Payload/") || !name.contains(".app/")
+                        || !name.toLowerCase().endsWith(".png")) {
+                    continue;
+                }
+                String fileName = name.substring(name.lastIndexOf('/') + 1).toLowerCase();
+                if (!fileName.contains("icon")) {
+                    continue;
+                }
+                ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+                byte[] chunk = new byte[8192];
+                int read;
+                while ((read = zip.read(chunk)) != -1) {
+                    buffer.write(chunk, 0, read);
+                }
+                byte[] data = buffer.toByteArray();
+                if (best == null || data.length > best.length) {
+                    best = data;
+                }
+            }
+        } catch (IOException ignored) {
+            return null;
+        }
+        if (best == null) {
+            return null;
+        }
+        return BitmapFactory.decodeByteArray(best, 0, best.length);
+    }
+
+    private void deleteRecursively(File file) {
+        if (file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    deleteRecursively(child);
+                }
+            }
+        }
+        //noinspection ResultOfMethodCallIgnored
+        file.delete();
+    }
+}
