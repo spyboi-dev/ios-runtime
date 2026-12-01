@@ -8,12 +8,19 @@
 //! against, and launches a real IPA end to end: bind, map,
 //! register guest classes, run initializers, enter `main`.
 //!
-//! R1 scope: guest `main` reaches `UIApplicationMain` with the
-//! delegate class name recorded and the app-environment launch
-//! sequence run host-side. Guest delegate instantiation and guest
-//! IMP execution are R2; selectors on guest classes beyond the
-//! NSObject basics return typed unknown-selector errors that the
-//! launch report lists.
+//! R2+R3: dispatch routes messages for guest classes (and
+//! merged categories) to the guest IMPs through nested guest
+//! entry; `UIApplicationMain` instantiates the guest delegate
+//! and calls its launch methods in guest code; a guest root
+//! view controller drives loadView/viewDidLoad in guest code
+//! and its window becomes the renderable window. The state
+//! borrow is released around every guest IMP call so reentrant
+//! messages from guest code can dispatch.
+//!
+//! R4: a completed touch press on the guest window delivers
+//! each TouchUpInside target/action through dispatch, so the
+//! guest handler runs with the button as sender and its
+//! updates flow back through HLE.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -27,10 +34,10 @@ use guest_memory::RealMapping;
 use ipa_loader::parse_ipa;
 use macho_loader::{materialize_fixed, ImageLoader, MachOLoader};
 use native_executor::{build_entry_state, enter_guest};
-use objc_runtime::bridge::{BridgeError, MsgSendResult};
+use objc_runtime::bridge::{BridgeError, MsgSendArgs, MsgSendResult};
 use objc_runtime::direct::{
     kind, stub_for_symbol, BridgeCore, CFnHandler, DirectBridge, DirectDispatcher, DirectGate,
-    MsgCall,
+    GuestReturn, MsgCall,
 };
 use uikit::{DispatchArg, DispatchValue, UIKitError, UIKitRuntime};
 
@@ -80,6 +87,18 @@ pub struct RealLaunchReport {
     pub selector_census: Vec<crate::audit::CensusEntry>,
     /// Bulk-trap hits by symbol name, most-hit first.
     pub bulk_trap_hits: Vec<(String, u64)>,
+    pub bundle_name: String,
+    pub version: String,
+    /// Categories whose methods merged into their target class.
+    pub categories_merged: usize,
+    /// Guest IMP calls executed during the launch (R2).
+    pub guest_imp_calls: u64,
+    /// The guest delegate was instantiated and its launch
+    /// methods ran in guest code.
+    pub guest_delegate_instantiated: bool,
+    /// The guest app made a window key and visible with a
+    /// guest root view controller (R3).
+    pub guest_window_present: bool,
 }
 
 enum DefaultValue {
@@ -104,6 +123,13 @@ pub struct HleState {
     app_delegate_addr: u64,
     app_window_addr: u64,
     root_controller_addr: u64,
+    /// Guest view controller address to its UIKit controller
+    /// handle: the HLE half of a guest controller.
+    guest_controllers: HashMap<u64, u64>,
+    /// Guest controllers currently inside loadView/viewDidLoad.
+    guest_views_loading: HashSet<u64>,
+    /// Guest controllers whose view finished loading.
+    guest_views_loaded: HashSet<u64>,
     defaults: HashMap<String, DefaultValue>,
     cf_ids: HashMap<u64, ObjectId>,
     cstr_cache: HashMap<ObjectId, u64>,
@@ -126,6 +152,9 @@ impl HleState {
             app_delegate_addr: 0,
             app_window_addr: 0,
             root_controller_addr: 0,
+            guest_controllers: HashMap::new(),
+            guest_views_loading: HashSet::new(),
+            guest_views_loaded: HashSet::new(),
             defaults: HashMap::new(),
             cf_ids: HashMap::new(),
             cstr_cache: HashMap::new(),
@@ -577,8 +606,7 @@ impl DirectDispatcher for HleDispatcher {
         core: &mut BridgeCore,
         call: &MsgCall,
     ) -> Result<MsgSendResult, BridgeError> {
-        let mut state = self.state.borrow_mut();
-        dispatch_call(&mut state, core, call)
+        dispatch_call(&self.state, core, call)
     }
 
     fn dealloc(&mut self, _core: &mut BridgeCore, _class: &str, _handle: u64) {
@@ -588,21 +616,96 @@ impl DirectDispatcher for HleDispatcher {
     }
 }
 
+/// Dispatch one message. The state borrow is taken per chain
+/// step and released around guest IMP calls, so guest code
+/// that sends messages reenters dispatch safely. Chain order
+/// per class: guest IMP (the class's own methods and merged
+/// categories), then HLE routing; the NSObject basics run at
+/// the NSObject step so guest overrides win.
 fn dispatch_call(
-    state: &mut HleState,
+    cell: &Rc<RefCell<HleState>>,
     core: &mut BridgeCore,
     call: &MsgCall,
 ) -> Result<MsgSendResult, BridgeError> {
-    if let Some(result) = basics(state, core, call) {
-        return result;
+    // alloc and new allocate the receiver class; they are not
+    // chain-dispatched. A guest alloc/new IMP still wins.
+    if call.is_class_method && (call.selector == "alloc" || call.selector == "new") {
+        if let Some((imp, types)) = core
+            .guest_imp(&call.class, &call.selector, true)
+            .map(|m| (m.imp, m.types.clone()))
+        {
+            return call_guest_imp(core, call, imp, &types);
+        }
+        if call.selector == "alloc" {
+            return alloc_dispatch(cell, core, call);
+        }
+        // new = alloc + init through dispatch, so a guest init
+        // IMP runs.
+        let alloc_call = MsgCall {
+            class: call.class.clone(),
+            is_class_method: true,
+            object: None,
+            object_addr: call.object_addr,
+            selector: "alloc".to_string(),
+            args: call.args.clone(),
+            super_class: None,
+            stret_dest: 0,
+        };
+        let allocated = dispatch_call(cell, core, &alloc_call)?;
+        let addr = result_addr(core, &allocated);
+        if addr == 0 {
+            return Ok(MsgSendResult::Value(0));
+        }
+        let init_call = MsgCall {
+            class: call.class.clone(),
+            is_class_method: false,
+            object: object_of_result(&allocated),
+            object_addr: addr,
+            selector: "init".to_string(),
+            args: call.args.clone(),
+            super_class: None,
+            stret_dest: 0,
+        };
+        return dispatch_call(cell, core, &init_call);
     }
+
+    // Guest view-controller lifecycle: view loading and window
+    // rooting drive guest code before the chain walk.
+    if !call.is_class_method {
+        if call.selector == "loadView" && is_guest_controller(core, call) {
+            drive_guest_view_load(cell, core, call.object_addr)?;
+            return Ok(MsgSendResult::Void);
+        }
+        if call.selector == "view" && is_guest_controller(core, call) {
+            drive_guest_view_load(cell, core, call.object_addr)?;
+        }
+        if call.selector == "setRootViewController:" && call.class == "UIWindow" {
+            if let Some(result) = set_root_view_controller(cell, core, call)? {
+                return Ok(result);
+            }
+        }
+        if call.selector == "makeKeyAndVisible" && call.class == "UIWindow" {
+            return make_key_and_visible(cell, core, call);
+        }
+    }
+
     let start = call
         .super_class
         .clone()
         .unwrap_or_else(|| call.class.clone());
     let mut class = start;
     loop {
-        match try_class(state, core, &class, call) {
+        if let Some((imp, types)) = core
+            .guest_imp_in_class(&class, &call.selector, call.is_class_method)
+            .map(|m| (m.imp, m.types.clone()))
+        {
+            return call_guest_imp(core, call, imp, &types);
+        }
+        let result = {
+            let mut state = cell.borrow_mut();
+            try_class(cell, &mut state, core, &class, call)
+        };
+        match result {
             Ok(result) => return Ok(result),
             Err(BridgeError::UnknownSelector { .. }) => {
                 match core.superclass_name(&class).map(|s| s.to_string()) {
@@ -613,6 +716,305 @@ fn dispatch_call(
             Err(e) => return Err(e),
         }
     }
+}
+
+/// The guest address a dispatch result refers to.
+fn result_addr(core: &mut BridgeCore, result: &MsgSendResult) -> u64 {
+    match result {
+        MsgSendResult::Value(addr) => *addr,
+        MsgSendResult::Object { class, handle } => core.object_addr_for(class, *handle),
+        _ => 0,
+    }
+}
+
+/// The host handle a dispatch result carries, when it is a
+/// bridge object.
+fn object_of_result(result: &MsgSendResult) -> Option<u64> {
+    match result {
+        MsgSendResult::Object { handle, .. } => Some(*handle),
+        MsgSendResult::Value(addr) => Some(*addr),
+        _ => None,
+    }
+}
+
+/// Allocate an instance of the receiver class.
+fn alloc_dispatch(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    call: &MsgCall,
+) -> Result<MsgSendResult, BridgeError> {
+    if core.is_guest_class(&call.class) {
+        return Ok(MsgSendResult::Value(core.alloc_guest_object(&call.class)?));
+    }
+    let mut state = cell.borrow_mut();
+    if state.is_uikit_class(&call.class) {
+        return uikit_dispatch(&mut state, core, &call.class, call);
+    }
+    if state.is_foundation_class(&call.class) {
+        let id = foundation_alloc(&mut state, &call.class);
+        return Ok(state.object_result(core, id));
+    }
+    match call.class.as_str() {
+        "UIApplication" => Ok(state.object_result(core, foundation::ObjectId(1))),
+        "NSUserDefaults" => Ok(state.object_result(core, foundation::ObjectId(1))),
+        _ => {
+            // UIResponder and placeholder classes: a generic
+            // identity object.
+            let handle = state.next_generic_handle;
+            state.next_generic_handle += 1;
+            Ok(MsgSendResult::Object {
+                class: call.class.clone(),
+                handle,
+            })
+        }
+    }
+}
+
+/// Run a guest IMP for one message and convert its return
+/// registers by the method's type encoding.
+fn call_guest_imp(
+    core: &mut BridgeCore,
+    call: &MsgCall,
+    imp: u64,
+    types: &str,
+) -> Result<MsgSendResult, BridgeError> {
+    let sel = core.intern_selector(&call.selector);
+    let ret = core.call_guest_method(imp, call.object_addr, sel, &call.args, call.stret_dest)?;
+    Ok(convert_guest_return(core, types, &ret, call.stret_dest))
+}
+
+/// Convert a guest IMP's return registers to a dispatch
+/// result by the method type encoding's return type.
+fn convert_guest_return(
+    core: &BridgeCore,
+    types: &str,
+    ret: &GuestReturn,
+    stret_dest: u64,
+) -> MsgSendResult {
+    let return_type = types.trim_start_matches(['r', 'n', 'N', 'o', 'O', 'R', 'V']);
+    let double_at = |index: usize| -> f64 {
+        if stret_dest != 0 {
+            core.read_f64(stret_dest + (index as u64) * 8)
+                .unwrap_or(0.0)
+        } else {
+            f64::from_bits(ret.v[index] as u64)
+        }
+    };
+    match return_type.chars().next() {
+        Some('v') => MsgSendResult::Void,
+        Some('d') => MsgSendResult::Double(double_at(0)),
+        Some('f') => MsgSendResult::Double(f32::from_bits(ret.v[0] as u32) as f64),
+        Some('{') => {
+            let name: String = return_type[1..]
+                .chars()
+                .take_while(|c| *c != '=' && *c != '}')
+                .collect();
+            match name.as_str() {
+                "CGRect" | "UIEdgeInsets" => {
+                    MsgSendResult::Rect(double_at(0), double_at(1), double_at(2), double_at(3))
+                }
+                "CGPoint" => MsgSendResult::Point(double_at(0), double_at(1)),
+                "CGSize" => MsgSendResult::Size(double_at(0), double_at(1)),
+                "CGAffineTransform" => MsgSendResult::AffineTransform(
+                    double_at(0),
+                    double_at(1),
+                    double_at(2),
+                    double_at(3),
+                    double_at(4),
+                    double_at(5),
+                ),
+                "NSRange" | "_NSRange" => MsgSendResult::Pair(ret.x0, ret.x1),
+                _ if stret_dest != 0 => MsgSendResult::StructWritten,
+                _ => MsgSendResult::Value(ret.x0),
+            }
+        }
+        _ => MsgSendResult::Value(ret.x0),
+    }
+}
+
+/// The receiver is a guest object (not a bridge object).
+fn is_guest_receiver(core: &BridgeCore, call: &MsgCall) -> bool {
+    !call.is_class_method
+        && call.object_addr != 0
+        && core.lookup_object(call.object_addr).is_none()
+        && core.is_guest_class(&call.class)
+}
+
+/// The receiver is a guest UIViewController subclass instance.
+fn is_guest_controller(core: &BridgeCore, call: &MsgCall) -> bool {
+    if !is_guest_receiver(core, call) {
+        return false;
+    }
+    let mut class = Some(call.class.clone());
+    for _ in 0..64 {
+        let Some(name) = class else { return false };
+        if name == "UIViewController" {
+            return true;
+        }
+        class = core.superclass_name(&name).map(|s| s.to_string());
+    }
+    false
+}
+
+/// The UIKit controller handle hosting a guest view
+/// controller, created on first use.
+fn guest_controller_handle(cell: &Rc<RefCell<HleState>>, addr: u64) -> u64 {
+    {
+        let state = cell.borrow();
+        if let Some(handle) = state.guest_controllers.get(&addr) {
+            return *handle;
+        }
+    }
+    let mut state = cell.borrow_mut();
+    let handle = match state.uikit.dispatch_class("UIViewController", "alloc", &[]) {
+        Ok(DispatchValue::Object(handle)) => handle,
+        _ => return 0,
+    };
+    let _ = state
+        .uikit
+        .dispatch_value("UIViewController", "init", handle, &[]);
+    state.guest_controllers.insert(addr, handle);
+    handle
+}
+
+/// Drive a guest view controller's view loading: guest
+/// loadView IMP when present, a default full-screen view
+/// otherwise, then the guest viewDidLoad IMP. Reentrant view
+/// access from inside loadView/viewDidLoad returns at once
+/// (the loading set guards it).
+fn drive_guest_view_load(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    addr: u64,
+) -> Result<(), BridgeError> {
+    {
+        let state = cell.borrow();
+        if state.guest_views_loaded.contains(&addr) || state.guest_views_loading.contains(&addr) {
+            return Ok(());
+        }
+    }
+    let class = match core.resolve_receiver(addr) {
+        Ok(objc_runtime::direct::ResolvedReceiver::GuestObject { class, .. }) => class,
+        _ => return Ok(()),
+    };
+    cell.borrow_mut().guest_views_loading.insert(addr);
+    let handle = guest_controller_handle(cell, addr);
+    let empty = MsgSendArgs {
+        ints: [0; 6],
+        floats: [0; 8],
+        stack: [0; 8],
+    };
+    if let Some(method) = core.guest_imp(&class, "loadView", false) {
+        let imp = method.imp;
+        let sel = core.intern_selector("loadView");
+        core.call_guest_method(imp, addr, sel, &empty, 0)?;
+    }
+    {
+        let mut state = cell.borrow_mut();
+        let has_view = matches!(
+            state.uikit.dispatch_value("UIViewController", "view", handle, &[]),
+            Ok(DispatchValue::Object(view)) if view != 0
+        );
+        if !has_view {
+            if let Ok(DispatchValue::Object(view)) =
+                state.uikit.dispatch_class("UIView", "alloc", &[])
+            {
+                let _ = state.uikit.dispatch_value(
+                    "UIView",
+                    "initWithFrame:",
+                    view,
+                    &[DispatchArg::Rect(uikit::main_screen_bounds())],
+                );
+                let _ = state.uikit.dispatch_value(
+                    "UIViewController",
+                    "setView:",
+                    handle,
+                    &[DispatchArg::Object(view)],
+                );
+            }
+        }
+    }
+    if let Some(method) = core.guest_imp(&class, "viewDidLoad", false) {
+        let imp = method.imp;
+        let sel = core.intern_selector("viewDidLoad");
+        core.call_guest_method(imp, addr, sel, &empty, 0)?;
+    }
+    let mut state = cell.borrow_mut();
+    let _ = state
+        .uikit
+        .dispatch_value("UIViewController", "viewDidLoad", handle, &[]);
+    state.guest_views_loading.remove(&addr);
+    state.guest_views_loaded.insert(addr);
+    Ok(())
+}
+
+/// `setRootViewController:` with a guest controller: host it,
+/// load its view in guest code, and root it. Returns `None`
+/// for the ordinary bridge-object path.
+fn set_root_view_controller(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    call: &MsgCall,
+) -> Result<Option<MsgSendResult>, BridgeError> {
+    let arg = call.args.ints[0];
+    if arg == 0 || core.lookup_object(arg).is_some() {
+        return Ok(None);
+    }
+    let handle = guest_controller_handle(cell, arg);
+    if handle == 0 {
+        cell.borrow_mut().root_controller_addr = arg;
+        return Ok(Some(MsgSendResult::Void));
+    }
+    drive_guest_view_load(cell, core, arg)?;
+    let mut state = cell.borrow_mut();
+    state.root_controller_addr = arg;
+    state
+        .uikit
+        .dispatch_value(
+            "UIWindow",
+            "setRootViewController:",
+            call.object.unwrap_or(0),
+            &[DispatchArg::Object(handle)],
+        )
+        .map_err(|e| BridgeError::Dispatch(e.to_string()))?;
+    Ok(Some(MsgSendResult::Void))
+}
+
+/// `makeKeyAndVisible`: load the guest root controller's view
+/// when needed, make the window key and visible, then run the
+/// guest appearance methods.
+fn make_key_and_visible(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    call: &MsgCall,
+) -> Result<MsgSendResult, BridgeError> {
+    let root = cell.borrow().root_controller_addr;
+    if root != 0 {
+        drive_guest_view_load(cell, core, root)?;
+    }
+    let result = {
+        let mut state = cell.borrow_mut();
+        uikit_dispatch(&mut state, core, "UIWindow", call)
+    }?;
+    if root != 0 {
+        if let Ok(objc_runtime::direct::ResolvedReceiver::GuestObject { class, .. }) =
+            core.resolve_receiver(root)
+        {
+            for selector in ["viewWillAppear:", "viewDidAppear:"] {
+                if let Some(method) = core.guest_imp(&class, selector, false) {
+                    let imp = method.imp;
+                    let sel = core.intern_selector(selector);
+                    let args = MsgSendArgs {
+                        ints: [0; 6],
+                        floats: [0; 8],
+                        stack: [0; 8],
+                    };
+                    core.call_guest_method(imp, root, sel, &args, 0)?;
+                }
+            }
+        }
+    }
+    Ok(result)
 }
 
 /// Receiver-identity result for `init`-style returns.
@@ -626,16 +1028,21 @@ fn self_result(call: &MsgCall) -> MsgSendResult {
     }
 }
 
+/// The NSObject basics, run at the NSObject step of the chain
+/// walk so guest overrides of these selectors win. `alloc` and
+/// `new` never reach here: dispatch handles them before the
+/// walk.
 fn basics(
+    cell: &Rc<RefCell<HleState>>,
     state: &mut HleState,
     core: &mut BridgeCore,
     call: &MsgCall,
-) -> Option<Result<MsgSendResult, BridgeError>> {
+) -> Result<MsgSendResult, BridgeError> {
     let selector = call.selector.as_str();
     if !BASICS.contains(&selector) {
-        return None;
+        return Err(unknown_selector(&call.class, selector));
     }
-    let result = (|| -> Result<MsgSendResult, BridgeError> {
+    (|| -> Result<MsgSendResult, BridgeError> {
         match selector {
             "class" => Ok(MsgSendResult::Value(
                 core.class_object(&call.class).unwrap_or(call.object_addr),
@@ -645,92 +1052,7 @@ fn basics(
                     .and_then(|name| core.class_object(name))
                     .unwrap_or(0),
             )),
-            "alloc" => {
-                if !call.is_class_method {
-                    return Err(unknown_selector(&call.class, selector));
-                }
-                if core.is_guest_class(&call.class) {
-                    return Ok(MsgSendResult::Value(core.alloc_guest_object(&call.class)?));
-                }
-                if state.is_uikit_class(&call.class) {
-                    // UIKit routing owns alloc (dispatch_class).
-                    return Err(unknown_selector(&call.class, selector));
-                }
-                if state.is_foundation_class(&call.class) {
-                    let id = foundation_alloc(state, &call.class);
-                    return Ok(state.object_result(core, id));
-                }
-                match call.class.as_str() {
-                    "UIApplication" => Ok(MsgSendResult::Object {
-                        class: "UIApplication".into(),
-                        handle: 1,
-                    }),
-                    "NSUserDefaults" => Ok(MsgSendResult::Object {
-                        class: "NSUserDefaults".into(),
-                        handle: 1,
-                    }),
-                    "UIResponder" => {
-                        let handle = state.next_generic_handle;
-                        state.next_generic_handle += 1;
-                        Ok(MsgSendResult::Object {
-                            class: "UIResponder".into(),
-                            handle,
-                        })
-                    }
-                    // Placeholder classes allocate a generic
-                    // object: identity and init chains work,
-                    // unimplemented selectors return zero and
-                    // are counted in the census. Returning nil
-                    // here would silently drop every later
-                    // message instead of letting the app run.
-                    _ => {
-                        let handle = state.next_generic_handle;
-                        state.next_generic_handle += 1;
-                        Ok(MsgSendResult::Object {
-                            class: call.class.clone(),
-                            handle,
-                        })
-                    }
-                }
-            }
-            "new" => {
-                if !call.is_class_method {
-                    return Err(unknown_selector(&call.class, selector));
-                }
-                let alloc_call = MsgCall {
-                    class: call.class.clone(),
-                    is_class_method: true,
-                    object: None,
-                    object_addr: call.object_addr,
-                    selector: "alloc".to_string(),
-                    args: call.args.clone(),
-                    super_class: None,
-                };
-                let allocated = dispatch_call(state, core, &alloc_call)?;
-                let addr = match &allocated {
-                    MsgSendResult::Value(v) => *v,
-                    MsgSendResult::Object { class, handle } => {
-                        core.object_addr_for(class, *handle)
-                    }
-                    _ => 0,
-                };
-                if addr == 0 {
-                    return Ok(MsgSendResult::Value(0));
-                }
-                let init_call = MsgCall {
-                    class: call.class.clone(),
-                    is_class_method: false,
-                    object: match &allocated {
-                        MsgSendResult::Object { handle, .. } => Some(*handle),
-                        _ => Some(addr),
-                    },
-                    object_addr: addr,
-                    selector: "init".to_string(),
-                    args: call.args.clone(),
-                    super_class: None,
-                };
-                dispatch_call(state, core, &init_call)
-            }
+            "alloc" | "new" => Err(unknown_selector(&call.class, selector)),
             "init" => {
                 if call.is_class_method {
                     Err(unknown_selector(&call.class, selector))
@@ -812,21 +1134,13 @@ fn basics(
                         stack: [0; 8],
                     },
                     super_class: None,
+                    stret_dest: 0,
                 };
-                dispatch_call(state, core, &inner)
+                dispatch_call(cell, core, &inner)
             }
             _ => Err(unknown_selector(&call.class, selector)),
         }
-    })();
-    match result {
-        // UIKit alloc falls through to UIKit routing.
-        Err(BridgeError::UnknownSelector { .. })
-            if selector == "alloc" && state.is_uikit_class(&call.class) =>
-        {
-            None
-        }
-        other => Some(other),
-    }
+    })()
 }
 
 fn foundation_alloc(state: &mut HleState, class: &str) -> ObjectId {
@@ -892,15 +1206,11 @@ fn responds_to(state: &HleState, core: &BridgeCore, call: &MsgCall, selector: &s
     }
     let mut class = Some(call.class.clone());
     while let Some(name) = class {
-        if let Some(guest) = core.guest_class(&name) {
-            let methods = if call.is_class_method {
-                &guest.class_methods
-            } else {
-                &guest.instance_methods
-            };
-            if methods.iter().any(|(m, _)| m == selector) {
-                return true;
-            }
+        if core
+            .guest_imp_in_class(&name, selector, call.is_class_method)
+            .is_some()
+        {
+            return true;
         }
         for registry in [&state.uikit.objc, &state.foundation.objc] {
             if let Some(class_id) = registry.class_id(&name) {
@@ -947,15 +1257,23 @@ fn responds_to(state: &HleState, core: &BridgeCore, call: &MsgCall, selector: &s
 }
 
 fn try_class(
+    cell: &Rc<RefCell<HleState>>,
     state: &mut HleState,
     core: &mut BridgeCore,
     class: &str,
     call: &MsgCall,
 ) -> Result<MsgSendResult, BridgeError> {
     if core.is_guest_class(class) {
-        // Guest IMP execution is R2. The NSObject basics ran
-        // before the chain walk; everything else is reported.
+        // Guest IMPs run in the chain walk before this step;
+        // no IMP here means the walk continues to the
+        // superclass.
         return Err(unknown_selector(&call.class, &call.selector));
+    }
+    // NSObject basics run before registry routing: the UIKit
+    // registry also lists NSObject, and routing it there
+    // would shadow `class`, `init`, and the rest.
+    if class == "NSObject" {
+        return basics(cell, state, core, call);
     }
     if state.is_uikit_class(class) {
         return uikit_dispatch(state, core, class, call);
@@ -970,6 +1288,32 @@ fn try_class(
         "NSValue" => Err(unknown_selector(&call.class, &call.selector)),
         _ => Err(unknown_selector(&call.class, &call.selector)),
     }
+}
+
+/// Init-family selectors return the receiver.
+fn is_init_selector(selector: &str) -> bool {
+    selector == "init" || selector.starts_with("initWith")
+}
+
+/// The UIKit handle for a message receiver: the hosting
+/// controller handle for a guest view controller (created on
+/// first use), else the bridge object handle.
+fn resolve_uikit_handle(state: &mut HleState, core: &BridgeCore, call: &MsgCall) -> u64 {
+    if let Some(handle) = state.guest_controllers.get(&call.object_addr) {
+        return *handle;
+    }
+    if is_guest_controller(core, call) {
+        if let Ok(DispatchValue::Object(handle)) =
+            state.uikit.dispatch_class("UIViewController", "alloc", &[])
+        {
+            let _ = state
+                .uikit
+                .dispatch_value("UIViewController", "init", handle, &[]);
+            state.guest_controllers.insert(call.object_addr, handle);
+            return handle;
+        }
+    }
+    call.object.unwrap_or(0)
 }
 
 fn uikit_handle_of(core: &BridgeCore, addr: u64) -> u64 {
@@ -1074,21 +1418,11 @@ fn uikit_dispatch(
     class: &str,
     call: &MsgCall,
 ) -> Result<MsgSendResult, BridgeError> {
-    // A guest view controller as root controller: UIKit cannot
-    // host it until guest IMP dispatch lands (R2/R3). Record it
-    // and let the launch continue.
-    if call.selector == "setRootViewController:" {
-        let arg = call.args.ints[0];
-        if arg != 0 && core.lookup_object(arg).is_none() {
-            state.root_controller_addr = arg;
-            return Ok(MsgSendResult::Void);
-        }
-    }
     let args = convert_uikit_args(state, core, call);
     let result = if call.is_class_method {
         state.uikit.dispatch_class(class, &call.selector, &args)
     } else {
-        let handle = call.object.unwrap_or(0);
+        let handle = resolve_uikit_handle(state, core, call);
         state
             .uikit
             .dispatch_value(class, &call.selector, handle, &args)
@@ -1097,6 +1431,18 @@ fn uikit_dispatch(
         Ok(value) => {
             if call.selector == "makeKeyAndVisible" {
                 state.app_window_addr = call.object_addr;
+            }
+            // An init-family message on a guest object returns
+            // the guest object itself, never a bridge object:
+            // `[super init]` in a guest init must keep the
+            // guest identity or ivar writes corrupt memory.
+            if is_init_selector(&call.selector) && is_guest_receiver(core, call) {
+                return Ok(MsgSendResult::Value(call.object_addr));
+            }
+            // The root view controller keeps its guest
+            // identity when the root is a guest controller.
+            if call.selector == "rootViewController" && state.root_controller_addr != 0 {
+                return Ok(MsgSendResult::Value(state.root_controller_addr));
             }
             Ok(match value {
                 DispatchValue::Void => MsgSendResult::Void,
@@ -1380,7 +1726,14 @@ fn foundation_dispatch(
         state.foundation.send_message(class, selector, id, &args)
     };
     match result {
-        Ok(value) => Ok(foundation_result(state, core, value)),
+        Ok(value) => {
+            // An init-family message on a guest object returns
+            // the guest object itself.
+            if is_init_selector(selector) && is_guest_receiver(core, call) {
+                return Ok(MsgSendResult::Value(call.object_addr));
+            }
+            Ok(foundation_result(state, core, value))
+        }
         Err(foundation::FoundationError::NoMethod { .. })
         | Err(foundation::FoundationError::UnknownSelector(_)) => {
             Err(unknown_selector(&call.class, selector))
@@ -1615,7 +1968,7 @@ fn c_fn_for_symbol(name: &str) -> Option<u32> {
         "__Block_object_assign" => c_fn::BLOCK_OBJECT_ASSIGN,
         "__Block_object_dispose" => c_fn::BLOCK_OBJECT_DISPOSE,
         "___stack_chk_fail" => c_fn::STACK_CHK_FAIL,
-        "_Unwind_Resume" => c_fn::UNWIND_RESUME,
+        "__Unwind_Resume" | "_Unwind_Resume" => c_fn::UNWIND_RESUME,
         "___objc_personality_v0" => c_fn::OBJC_PERSONALITY_V0,
         "dyld_stub_binder" => c_fn::DYLD_STUB_BINDER,
         "_NSLog" => c_fn::NS_LOG,
@@ -1634,8 +1987,7 @@ impl CFnHandler for HleCFns {
         index: u32,
         gate: &mut DirectGate,
     ) -> Result<(), BridgeError> {
-        let mut state = self.state.borrow_mut();
-        call_c_fn(&mut state, core, index, gate)
+        call_c_fn(&self.state, core, index, gate)
     }
 }
 
@@ -1648,37 +2000,200 @@ fn run_block(core: &mut BridgeCore, block: u64) -> Result<(), BridgeError> {
     Ok(())
 }
 
+/// Call one guest delegate method when the delegate class
+/// implements it.
+fn call_delegate_method(
+    core: &mut BridgeCore,
+    class: &str,
+    delegate: u64,
+    selector: &str,
+    int_args: &[u64],
+) -> Result<(), BridgeError> {
+    let Some(method) = core.guest_imp(class, selector, false) else {
+        return Ok(());
+    };
+    let imp = method.imp;
+    let sel = core.intern_selector(selector);
+    let mut ints = [0u64; 6];
+    ints[..int_args.len()].copy_from_slice(int_args);
+    let args = MsgSendArgs {
+        ints,
+        floats: [0; 8],
+        stack: [0; 8],
+    };
+    core.call_guest_method(imp, delegate, sel, &args, 0)?;
+    Ok(())
+}
+
+/// UIApplicationMain: record the call, instantiate the guest
+/// delegate, and run its launch methods in guest code
+/// (willFinish, didFinish, then the host lifecycle, then
+/// didBecomeActive). Without a guest delegate the host launch
+/// sequence runs alone, as in R1.
+fn ui_application_main(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    gate: &mut DirectGate,
+) -> Result<(), BridgeError> {
+    let x = gate.x;
+    let argv0 = if x[1] != 0 {
+        core.read_u64(x[1])
+            .ok()
+            .and_then(|ptr| core.read_cstr(ptr).ok())
+    } else {
+        None
+    };
+    let (principal, delegate_name) = {
+        let mut state = cell.borrow_mut();
+        let principal = state.nsstring_value_of(core, x[2]);
+        let delegate = state.nsstring_value_of(core, x[3]);
+        state.main_record = Some(MainRecord {
+            argc: x[0],
+            argv0,
+            principal_class_name: principal.clone(),
+            delegate_class_name: delegate.clone(),
+        });
+        (principal, delegate)
+    };
+    let _ = principal;
+    let app_addr = core.object_addr_for("UIApplication", 1);
+    let mut launched_guest = false;
+    if let Some(name) = &delegate_name {
+        if core.is_guest_class(name) {
+            launched_guest = true;
+            let delegate = core.alloc_guest_object(name)?;
+            let delegate = if let Some(method) = core.guest_imp(name, "init", false) {
+                let imp = method.imp;
+                let sel = core.intern_selector("init");
+                let args = MsgSendArgs {
+                    ints: [0; 6],
+                    floats: [0; 8],
+                    stack: [0; 8],
+                };
+                let ret = core.call_guest_method(imp, delegate, sel, &args, 0)?;
+                if ret.x0 != 0 {
+                    ret.x0
+                } else {
+                    delegate
+                }
+            } else {
+                delegate
+            };
+            cell.borrow_mut().app_delegate_addr = delegate;
+            let options = {
+                let mut state = cell.borrow_mut();
+                let id = state.foundation.nsdictionary(&[]).unwrap_or(ObjectId(0));
+                if id.0 == 0 {
+                    0
+                } else {
+                    core.object_addr_for("NSDictionary", id.0)
+                }
+            };
+            call_delegate_method(
+                core,
+                name,
+                delegate,
+                "application:willFinishLaunchingWithOptions:",
+                &[app_addr, options],
+            )?;
+            call_delegate_method(
+                core,
+                name,
+                delegate,
+                "application:didFinishLaunchingWithOptions:",
+                &[app_addr, options],
+            )?;
+            cell.borrow_mut().app.launch();
+            call_delegate_method(
+                core,
+                name,
+                delegate,
+                "applicationDidBecomeActive:",
+                &[app_addr],
+            )?;
+        }
+    }
+    if !launched_guest {
+        cell.borrow_mut().app.launch();
+    }
+    gate.x[0] = 0;
+    Ok(())
+}
+
 fn call_c_fn(
-    state: &mut HleState,
+    cell: &Rc<RefCell<HleState>>,
     core: &mut BridgeCore,
     index: u32,
     gate: &mut DirectGate,
 ) -> Result<(), BridgeError> {
     let x = gate.x;
+    // Arms that run guest code take the state borrow only in
+    // short scopes, never across guest entry.
     match index {
         c_fn::UI_APPLICATION_MAIN => {
-            let argv0 = if x[1] != 0 {
-                core.read_u64(x[1])
-                    .ok()
-                    .and_then(|ptr| core.read_cstr(ptr).ok())
-            } else {
-                None
-            };
-            let principal = state.nsstring_value_of(core, x[2]);
-            let delegate = state.nsstring_value_of(core, x[3]);
-            state.main_record = Some(MainRecord {
-                argc: x[0],
-                argv0,
-                principal_class_name: principal,
-                delegate_class_name: delegate,
-            });
-            // R1: the app-environment launch sequence runs
-            // host-side. Instantiating the guest delegate and
-            // calling application:didFinishLaunchingWithOptions:
-            // in guest code is R2.
-            state.app.launch();
-            gate.x[0] = 0;
+            return ui_application_main(cell, core, gate);
         }
+        // GCD runs synchronously on the calling path: blocks
+        // execute before the dispatch call returns. Real queue
+        // scheduling is later work.
+        c_fn::DISPATCH_ASYNC | c_fn::DISPATCH_SYNC => {
+            run_block(core, x[1])?;
+            gate.x[0] = 0;
+            return Ok(());
+        }
+        c_fn::DISPATCH_ONCE => {
+            let predicate = core.read_u64(x[0]).unwrap_or(0);
+            if predicate != u64::MAX {
+                run_block(core, x[1])?;
+                core.write_u64(x[0], u64::MAX);
+            }
+            gate.x[0] = 0;
+            return Ok(());
+        }
+        c_fn::DISPATCH_AFTER => {
+            run_block(core, x[2])?;
+            gate.x[0] = 0;
+            return Ok(());
+        }
+        c_fn::DISPATCH_GROUP_LEAVE => {
+            let ready = {
+                let mut state = cell.borrow_mut();
+                let mut ready = Vec::new();
+                if let Some(group) = state.groups.get_mut(&x[0]) {
+                    group.count -= 1;
+                    if group.count <= 0 {
+                        ready = std::mem::take(&mut group.pending_blocks);
+                    }
+                }
+                ready
+            };
+            for block in ready {
+                run_block(core, block)?;
+            }
+            gate.x[0] = 0;
+            return Ok(());
+        }
+        c_fn::DISPATCH_GROUP_NOTIFY => {
+            let run_now = {
+                let mut state = cell.borrow_mut();
+                match state.groups.get_mut(&x[0]) {
+                    Some(group) if group.count > 0 => {
+                        group.pending_blocks.push(x[2]);
+                        false
+                    }
+                    _ => true,
+                }
+            };
+            if run_now {
+                run_block(core, x[2])?;
+            }
+            gate.x[0] = 0;
+            return Ok(());
+        }
+        _ => {}
+    }
+    let mut state = cell.borrow_mut();
+    match index {
         c_fn::NS_STRING_FROM_CLASS => {
             let name = core
                 .name_from_class_struct(x[0])
@@ -1715,25 +2230,6 @@ fn call_c_fn(
             } else {
                 core.next_random() % x[0]
             };
-        }
-        // GCD runs synchronously on the calling path in R1:
-        // blocks execute before the dispatch call returns. Real
-        // queue scheduling is later work.
-        c_fn::DISPATCH_ASYNC | c_fn::DISPATCH_SYNC => {
-            run_block(core, x[1])?;
-            gate.x[0] = 0;
-        }
-        c_fn::DISPATCH_ONCE => {
-            let predicate = core.read_u64(x[0]).unwrap_or(0);
-            if predicate != u64::MAX {
-                run_block(core, x[1])?;
-                core.write_u64(x[0], u64::MAX);
-            }
-            gate.x[0] = 0;
-        }
-        c_fn::DISPATCH_AFTER => {
-            run_block(core, x[2])?;
-            gate.x[0] = 0;
         }
         c_fn::DISPATCH_TIME => {
             gate.x[0] = x[0].wrapping_add(x[1]);
@@ -1773,32 +2269,6 @@ fn call_c_fn(
         c_fn::DISPATCH_GROUP_ENTER => {
             if let Some(group) = state.groups.get_mut(&x[0]) {
                 group.count += 1;
-            }
-            gate.x[0] = 0;
-        }
-        c_fn::DISPATCH_GROUP_LEAVE => {
-            let mut ready = Vec::new();
-            if let Some(group) = state.groups.get_mut(&x[0]) {
-                group.count -= 1;
-                if group.count <= 0 {
-                    ready = std::mem::take(&mut group.pending_blocks);
-                }
-            }
-            for block in ready {
-                run_block(core, block)?;
-            }
-            gate.x[0] = 0;
-        }
-        c_fn::DISPATCH_GROUP_NOTIFY => {
-            let run_now = match state.groups.get_mut(&x[0]) {
-                Some(group) if group.count > 0 => {
-                    group.pending_blocks.push(x[2]);
-                    false
-                }
-                _ => true,
-            };
-            if run_now {
-                run_block(core, x[2])?;
             }
             gate.x[0] = 0;
         }
@@ -1855,7 +2325,7 @@ fn call_c_fn(
             for (i, slot) in stack.iter_mut().enumerate() {
                 *slot = core.read_u64(gate.sp + (i as u64) * 8).unwrap_or(0);
             }
-            let values = parse_format_args(core, state, &fmt, &stack);
+            let values = parse_format_args(core, &mut state, &fmt, &stack);
             let line = state
                 .foundation
                 .format_string(&fmt, &values)
@@ -2074,6 +2544,12 @@ fn pre_register_classes(core: &mut BridgeCore, state: &HleState) {
 /// its guest addresses, register its classes, run its
 /// initializers, and enter `main` with the direct bridge active.
 pub fn launch_real_ipa(ipa: &[u8]) -> Result<RealLaunchReport, BridgeError> {
+    Ok(launch_real_ipa_session(ipa)?.report().clone())
+}
+
+/// Launch a real IPA and keep the guest app alive: the
+/// session renders the guest window and injects touches.
+pub fn launch_real_ipa_session(ipa: &[u8]) -> Result<RealAppSession, BridgeError> {
     let parsed = parse_ipa(ipa).map_err(|e| BridgeError::Dispatch(format!("ipa: {e}")))?;
     let image = &parsed.executable_parsed;
     let file = &parsed.executable;
@@ -2163,6 +2639,7 @@ pub fn launch_real_ipa(ipa: &[u8]) -> Result<RealLaunchReport, BridgeError> {
             .add_range(segment.guest_addr, segment.guest_addr, segment.len as u64);
     }
     bridge.core.register_guest_classes(image, slide)?;
+    let categories_merged = bridge.core.register_guest_categories(image, slide)?;
 
     let mut category_count = 0usize;
     let mut initializers: Vec<u64> = Vec::new();
@@ -2244,17 +2721,10 @@ pub fn launch_real_ipa(ipa: &[u8]) -> Result<RealLaunchReport, BridgeError> {
 
     let state_ref = state.borrow();
     let main_record = state_ref.main_record.clone();
+    // Placeholder classes the app actually referenced (bound
+    // class refs with no routing), not the whole pre-registered
+    // registry surface.
     let mut placeholder_classes: Vec<String> = state_ref.placeholders.iter().cloned().collect();
-    for name in bridge.core.class_names() {
-        if !state_ref.is_routed(&name)
-            && !bridge.core.is_guest_class(&name)
-            && !name.starts_with("__NSConcrete")
-            && name != "__NSCFConstantString"
-            && !placeholder_classes.contains(&name)
-        {
-            placeholder_classes.push(name);
-        }
-    }
     placeholder_classes.sort();
     let guest_classes: Vec<String> = bridge
         .core
@@ -2264,7 +2734,22 @@ pub fn launch_real_ipa(ipa: &[u8]) -> Result<RealLaunchReport, BridgeError> {
         .collect();
     let (selector_census, bulk_trap_hits) = crate::audit::census_from_core(&bridge.core);
     bulk_bound_symbols.sort();
-    Ok(RealLaunchReport {
+    let window_handle = if state_ref.app_window_addr != 0 {
+        bridge
+            .core
+            .lookup_object(state_ref.app_window_addr)
+            .map(|(_, handle)| handle)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let guest_window_present = window_handle != 0
+        && state_ref.root_controller_addr != 0
+        && matches!(
+            bridge.core.resolve_receiver(state_ref.root_controller_addr),
+            Ok(objc_runtime::direct::ResolvedReceiver::GuestObject { .. })
+        );
+    let report = RealLaunchReport {
         bundle_id: parsed.bundle_id.clone(),
         delegate_class_name: main_record
             .as_ref()
@@ -2297,7 +2782,384 @@ pub fn launch_real_ipa(ipa: &[u8]) -> Result<RealLaunchReport, BridgeError> {
         bulk_bound_symbols,
         selector_census,
         bulk_trap_hits,
+        bundle_name: parsed.bundle_name.clone(),
+        version: parsed.version.clone(),
+        categories_merged,
+        guest_imp_calls: bridge.core.guest_imp_calls,
+        guest_delegate_instantiated: state_ref.app_delegate_addr != 0,
+        guest_window_present,
+    };
+    drop(state_ref);
+    Ok(RealAppSession {
+        bridge,
+        state,
+        _stack: stack,
+        _image: real,
+        window_handle,
+        window_is_guest: guest_window_present,
+        touch: crate::touch::TouchInjector::new(),
+        guest_presses: 0,
+        report,
     })
+}
+
+/// Deliver every TouchUpInside action in `fired`; returns
+/// whether at least one reached a handler.
+fn deliver_fired_actions(
+    state: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    fired: &[uikit::FiredAction],
+) -> Result<bool, String> {
+    let mut delivered = false;
+    for action in fired {
+        if action.events & TOUCH_UP_INSIDE == 0 {
+            continue;
+        }
+        if deliver_fired_action(state, core, action)? {
+            delivered = true;
+        }
+    }
+    Ok(delivered)
+}
+
+/// Deliver one fired target/action: send the action selector
+/// to the target with the button as sender, through the same
+/// dispatch chain a guest send takes, so a guest target runs
+/// its guest IMP. Returns false when the target is nil
+/// (responder-chain search is not implemented),
+/// unresolvable, or does not implement the action; the miss
+/// is recorded in the bridge's unknown-dispatch census and
+/// never counts as a press.
+fn deliver_fired_action(
+    state: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    action: &uikit::FiredAction,
+) -> Result<bool, String> {
+    let target = action.target;
+    if target == 0 {
+        return Ok(false);
+    }
+    let (class, object, is_class_method) = match core.resolve_receiver(target) {
+        Ok(objc_runtime::direct::ResolvedReceiver::GuestObject { class, addr }) => {
+            (class, Some(addr), false)
+        }
+        Ok(objc_runtime::direct::ResolvedReceiver::Object { class, handle, .. }) => {
+            (class, Some(handle), false)
+        }
+        Ok(objc_runtime::direct::ResolvedReceiver::Class { name, .. }) => (name, None, true),
+        Ok(objc_runtime::direct::ResolvedReceiver::CFString { .. }) => {
+            ("NSString".to_string(), None, false)
+        }
+        Err(_) => return Ok(false),
+    };
+    let sender = core.object_addr_for("UIButton", action.button.0 as u64);
+    let call = MsgCall {
+        class,
+        is_class_method,
+        object,
+        object_addr: target,
+        selector: action.action.clone(),
+        args: MsgSendArgs {
+            ints: [sender, 0, 0, 0, 0, 0],
+            floats: [0; 8],
+            stack: [0; 8],
+        },
+        super_class: None,
+        stret_dest: 0,
+    };
+    match dispatch_call(state, core, &call) {
+        Ok(_) => Ok(true),
+        Err(BridgeError::UnknownSelector { class, selector }) => {
+            core.unknown_dispatches.push((class, selector));
+            Ok(false)
+        }
+        Err(BridgeError::UnknownClass(name)) => {
+            core.unknown_dispatches.push((name, call.selector.clone()));
+            Ok(false)
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// View-tree facts for verification: how many buttons the
+/// guest UI built, the label texts, and the subview count.
+#[derive(Debug, Clone)]
+pub struct UiStats {
+    pub buttons: usize,
+    pub label_texts: Vec<String>,
+    pub subviews: usize,
+}
+
+/// UIControlEventTouchUpInside.
+const TOUCH_UP_INSIDE: u64 = 1 << 6;
+
+/// A launched real app, kept alive for rendering and touch.
+pub struct RealAppSession {
+    bridge: DirectBridge,
+    state: Rc<RefCell<HleState>>,
+    _stack: RealMapping,
+    _image: macho_loader::RealImage,
+    window_handle: u64,
+    window_is_guest: bool,
+    touch: crate::touch::TouchInjector,
+    /// Presses whose target/action reached a handler. Only
+    /// real deliveries count; a hit-test press with no
+    /// deliverable action does not.
+    guest_presses: u64,
+    report: RealLaunchReport,
+}
+
+impl RealAppSession {
+    pub fn report(&self) -> &RealLaunchReport {
+        &self.report
+    }
+
+    /// The guest app made its own window key and visible with
+    /// a guest root view controller.
+    pub fn window_is_guest(&self) -> bool {
+        self.window_is_guest
+    }
+
+    /// The guest window's root-view size in points.
+    pub fn window_size(&self) -> (f32, f32) {
+        let state = self.state.borrow();
+        if self.window_handle == 0 {
+            return (0.0, 0.0);
+        }
+        match state.uikit.root_view(uikit::WindowId(self.window_handle as u32)) {
+            Ok(root) => match state.uikit.view(root) {
+                Ok(view) => (view.frame.width(), view.frame.height()),
+                Err(_) => (0.0, 0.0),
+            },
+            Err(_) => (0.0, 0.0),
+        }
+    }
+
+    /// Render the guest window into a width-by-height RGBA
+    /// frame, letterboxed on black at the window's aspect.
+    pub fn render_frame(&mut self, width: u32, height: u32) -> Option<(u32, u32, Vec<u8>)> {
+        if self.window_handle == 0 || width == 0 || height == 0 {
+            return None;
+        }
+        let (win_w, win_h) = self.window_size();
+        if win_w <= 0.0 || win_h <= 0.0 {
+            return None;
+        }
+        let scale = (width as f32 / win_w).min(height as f32 / win_h);
+        let render_w = ((win_w * scale).round() as u32).clamp(1, width);
+        let render_h = ((win_h * scale).round() as u32).clamp(1, height);
+        let _guard = self.bridge.activate();
+        let state = self.state.borrow();
+        let frame = state
+            .uikit
+            .render_window_to_rgba(
+                uikit::WindowId(self.window_handle as u32),
+                render_w as usize,
+                render_h as usize,
+            )
+            .ok()?;
+        let mut canvas = vec![0u8; (width * height * 4) as usize];
+        for pixel in canvas.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+        let offset_x = (width - render_w) / 2;
+        let offset_y = (height - render_h) / 2;
+        for y in 0..render_h {
+            let src = (y * render_w * 4) as usize;
+            let dst = (((offset_y + y) * width + offset_x) * 4) as usize;
+            canvas[dst..dst + (render_w * 4) as usize]
+                .copy_from_slice(&frame.rgba[src..src + (render_w * 4) as usize]);
+        }
+        Some((width, height, canvas))
+    }
+
+    /// Render the guest window to a PNG at its native aspect.
+    pub fn render_png(&mut self, width: u32, height: u32, path: &str) -> Result<(), String> {
+        let _guard = self.bridge.activate();
+        let state = self.state.borrow();
+        state
+            .uikit
+            .render_window_to_png(
+                uikit::WindowId(self.window_handle as u32),
+                width as usize,
+                height as usize,
+                std::path::Path::new(path),
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Inject one touch in 200-point square coordinates (the
+    /// launcher's frame space); the letterbox mapping converts
+    /// to window points. Returns whether the press reached a
+    /// target/action handler.
+    pub fn touch_square(
+        &mut self,
+        phase: crate::touch::TouchPhase,
+        x: f32,
+        y: f32,
+    ) -> Result<bool, String> {
+        let (win_w, win_h) = self.window_size();
+        if win_w <= 0.0 || win_h <= 0.0 {
+            return Err("no guest window".to_string());
+        }
+        let scale = (200.0 / win_w).min(200.0 / win_h);
+        let offset_x = (200.0 - win_w * scale) / 2.0;
+        let offset_y = (200.0 - win_h * scale) / 2.0;
+        let gx = (x - offset_x) / scale;
+        let gy = (y - offset_y) / scale;
+        self.touch_window(phase, gx, gy)
+    }
+
+    /// Inject one touch in window points. A completed press
+    /// delivers each TouchUpInside target/action to its
+    /// handler through dispatch, so a guest target runs its
+    /// guest IMP with the button as sender. Returns whether
+    /// at least one delivery reached a handler; only then
+    /// does the press count.
+    pub fn touch_window(
+        &mut self,
+        phase: crate::touch::TouchPhase,
+        x: f32,
+        y: f32,
+    ) -> Result<bool, String> {
+        if self.window_handle == 0 {
+            return Err("no guest window".to_string());
+        }
+        let _guard = self.bridge.activate();
+        let (pressed, fired) = {
+            let mut state = self.state.borrow_mut();
+            let pressed = self
+                .touch
+                .inject(
+                    &mut state.uikit,
+                    uikit::WindowId(self.window_handle as u32),
+                    phase,
+                    x,
+                    y,
+                )
+                .map_err(|e| e.to_string())?;
+            let fired = if pressed {
+                state.uikit.take_fired_actions()
+            } else {
+                Vec::new()
+            };
+            (pressed, fired)
+        };
+        if !pressed {
+            return Ok(false);
+        }
+        // Deliver the press's actions; a handler that presses
+        // another control fires new actions, delivered in the
+        // same touch. The round bound keeps cyclic targets
+        // from spinning.
+        let mut delivered = false;
+        let mut queue = fired;
+        for _round in 0..16 {
+            if queue.is_empty() {
+                break;
+            }
+            if deliver_fired_actions(&self.state, &mut self.bridge.core, &queue)? {
+                delivered = true;
+            }
+            queue = self.state.borrow_mut().uikit.take_fired_actions();
+        }
+        if delivered {
+            self.guest_presses += 1;
+        }
+        Ok(delivered)
+    }
+
+    /// Presses delivered to a target/action handler so far.
+    pub fn guest_presses(&self) -> u64 {
+        self.guest_presses
+    }
+
+    /// Guest IMP calls so far, live (the launch report holds
+    /// the count at launch time).
+    pub fn guest_imp_calls(&self) -> u64 {
+        self.bridge.core.guest_imp_calls
+    }
+
+    /// Message dispatches so far, live.
+    pub fn dispatch_count(&self) -> usize {
+        self.bridge.core.dispatch_log.len()
+    }
+
+    /// Selectors no class implemented, live.
+    pub fn unknown_dispatches(&self) -> Vec<(String, String)> {
+        self.bridge.core.unknown_dispatches.clone()
+    }
+
+    /// Walk the guest window's view tree for verification.
+    pub fn ui_stats(&self) -> UiStats {
+        let state = self.state.borrow();
+        let mut stats = UiStats {
+            buttons: 0,
+            label_texts: Vec::new(),
+            subviews: 0,
+        };
+        if self.window_handle == 0 {
+            return stats;
+        }
+        let Ok(root) = state.uikit.root_view(uikit::WindowId(self.window_handle as u32)) else {
+            return stats;
+        };
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let Ok(view) = state.uikit.view(id) else {
+                continue;
+            };
+            if id != root {
+                stats.subviews += 1;
+            }
+            if state.uikit.buttons.contains_key(&id) {
+                stats.buttons += 1;
+            }
+            if let Some(label) = state.uikit.labels.get(&id) {
+                stats.label_texts.push(label.text.clone());
+            }
+            stack.extend(view.subviews.iter().copied());
+        }
+        stats
+    }
+
+    /// Button rects in root-view coordinates with titles, for
+    /// pixel verification.
+    pub fn button_rects(&self) -> Vec<(f32, f32, f32, f32, String)> {
+        let state = self.state.borrow();
+        let mut rects = Vec::new();
+        if self.window_handle == 0 {
+            return rects;
+        }
+        let Ok(root) = state.uikit.root_view(uikit::WindowId(self.window_handle as u32)) else {
+            return rects;
+        };
+        let mut stack = vec![(root, 0.0f32, 0.0f32)];
+        while let Some((id, ox, oy)) = stack.pop() {
+            let Ok(view) = state.uikit.view(id) else {
+                continue;
+            };
+            let (x, y) = if id == root {
+                (0.0, 0.0)
+            } else {
+                (ox + view.frame.x(), oy + view.frame.y())
+            };
+            if let Some(button) = state.uikit.buttons.get(&id) {
+                rects.push((
+                    x,
+                    y,
+                    view.frame.width(),
+                    view.frame.height(),
+                    button.title.clone(),
+                ));
+            }
+            for sub in &view.subviews {
+                stack.push((*sub, x, y));
+            }
+        }
+        rects
+    }
 }
 
 /// Coverage classification against a scratch bridge: answers
@@ -2326,6 +3188,10 @@ impl CoverageProbe {
             pre_register_classes(&mut bridge.core, &state_ref);
         }
         Ok(Self { bridge, state })
+    }
+
+    pub fn superclass_of(&self, name: &str) -> Option<String> {
+        self.state.borrow().superclass_of(name)
     }
 
     pub fn is_uikit_class(&self, name: &str) -> bool {
@@ -2595,7 +3461,62 @@ mod tests {
                 stack: [0; 8],
             },
             super_class: None,
+            stret_dest: 0,
         }
+    }
+
+    #[test]
+    fn guest_return_converts_by_type_encoding() {
+        let (mut bridge, _state) = test_bridge();
+        let core = &mut bridge.core;
+        let ret = GuestReturn {
+            x0: 7,
+            x1: 9,
+            v: [
+                1.5f64.to_bits() as u128,
+                2.5f64.to_bits() as u128,
+                3.5f64.to_bits() as u128,
+                4.5f64.to_bits() as u128,
+                0,
+                0,
+                0,
+                0,
+            ],
+        };
+        assert!(matches!(
+            convert_guest_return(core, "v@:", &ret, 0),
+            MsgSendResult::Void
+        ));
+        assert!(matches!(
+            convert_guest_return(core, "d@:", &ret, 0),
+            MsgSendResult::Double(d) if d == 1.5
+        ));
+        assert!(matches!(
+            convert_guest_return(core, "{CGRect={CGPoint=dd}{CGSize=dd}}@:", &ret, 0),
+            MsgSendResult::Rect(a, b, c, d) if (a, b, c, d) == (1.5, 2.5, 3.5, 4.5)
+        ));
+        assert!(matches!(
+            convert_guest_return(core, "{_NSRange=QQ}@:", &ret, 0),
+            MsgSendResult::Pair(7, 9)
+        ));
+        assert!(matches!(
+            convert_guest_return(core, "@@:", &ret, 0),
+            MsgSendResult::Value(7)
+        ));
+        // Stret struct returns read back from the destination.
+        let dest = core.data_alloc(48, 8);
+        for (i, value) in [1.0, 0.0, 0.0, 2.0, 3.0, 4.0].iter().enumerate() {
+            core.write_u64(dest + (i as u64) * 8, f64::to_bits(*value));
+        }
+        assert!(matches!(
+            convert_guest_return(core, "{CGAffineTransform=dddddd}@:", &ret, dest),
+            MsgSendResult::AffineTransform(a, b, c, d, tx, ty)
+                if (a, b, c, d, tx, ty) == (1.0, 0.0, 0.0, 2.0, 3.0, 4.0)
+        ));
+        assert!(matches!(
+            convert_guest_return(core, "{Unknown=dddddddd}@:", &ret, dest),
+            MsgSendResult::StructWritten
+        ));
     }
 
     #[test]
@@ -2723,18 +3644,17 @@ mod tests {
 
     #[test]
     fn placeholder_alloc_returns_a_generic_object() {
-        let (mut bridge, state) = test_bridge();
-        let mut state = state.borrow_mut();
+        let (mut bridge, cell) = test_bridge();
         // AVPlayer is a placeholder: no routing.
-        assert!(!state.is_routed("AVPlayer"));
+        assert!(!cell.borrow().is_routed("AVPlayer"));
         let class_addr = {
-            let superclass = state.superclass_of("AVPlayer");
+            let superclass = cell.borrow().superclass_of("AVPlayer");
             bridge
                 .core
                 .register_hle_class("AVPlayer", superclass.as_deref())
         };
         let allocated = dispatch_call(
-            &mut state,
+            &cell,
             &mut bridge.core,
             &call("AVPlayer", true, None, class_addr, "alloc", [0; 6]),
         )
@@ -2747,7 +3667,7 @@ mod tests {
             other => panic!("placeholder alloc returned {other:?}"),
         };
         let inited = dispatch_call(
-            &mut state,
+            &cell,
             &mut bridge.core,
             &call("AVPlayer", false, Some(handle), addr, "init", [0; 6]),
         )
@@ -2764,13 +3684,80 @@ mod tests {
         // Unimplemented selectors are typed errors at dispatch
         // level; the bridge turns them into zero + census.
         let play = dispatch_call(
-            &mut state,
+            &cell,
             &mut bridge.core,
             &call("AVPlayer", false, Some(handle), addr, "play", [0; 6]),
         );
         assert!(
             matches!(play, Err(BridgeError::UnknownSelector { .. })),
             "play returned {play:?}"
+        );
+    }
+
+    #[test]
+    fn fired_action_delivery_reaches_the_target() {
+        let (mut bridge, cell) = test_bridge();
+        let (sender_button, target_button, target_addr) = {
+            let mut state = cell.borrow_mut();
+            let sender = state
+                .uikit
+                .create_button(coregraphics::CGRect::new(0.0, 0.0, 80.0, 30.0), "Send")
+                .unwrap();
+            let target = state
+                .uikit
+                .create_button(coregraphics::CGRect::new(0.0, 40.0, 80.0, 30.0), "Target")
+                .unwrap();
+            let addr = bridge.core.object_addr_for("UIButton", target.0 as u64);
+            (sender, target, addr)
+        };
+        let fired = |target: u64, action: &str, events: u64| uikit::FiredAction {
+            button: sender_button,
+            target,
+            action: action.to_string(),
+            events,
+        };
+        // A TouchUpInside action runs on the target.
+        let delivered = deliver_fired_actions(
+            &cell,
+            &mut bridge.core,
+            &[fired(target_addr, "press", TOUCH_UP_INSIDE)],
+        )
+        .unwrap();
+        assert!(delivered, "press delivered to the target button");
+        assert_eq!(cell.borrow().uikit.buttons[&target_button].tap_count, 1);
+        // Other control events do not deliver on a touch press.
+        let delivered = deliver_fired_actions(
+            &cell,
+            &mut bridge.core,
+            &[fired(target_addr, "press", 1 << 0)],
+        )
+        .unwrap();
+        assert!(!delivered, "touch-down event filtered out");
+        assert_eq!(cell.borrow().uikit.buttons[&target_button].tap_count, 1);
+        // Nil and unresolvable targets deliver nothing.
+        for target in [0, 0xdead_beef] {
+            let delivered = deliver_fired_actions(
+                &cell,
+                &mut bridge.core,
+                &[fired(target, "press", TOUCH_UP_INSIDE)],
+            )
+            .unwrap();
+            assert!(!delivered, "target {target:#x} delivers nothing");
+        }
+        // An action the target does not implement is a miss,
+        // recorded in the census, never a delivery.
+        let census_before = bridge.core.unknown_dispatches.len();
+        let delivered = deliver_fired_actions(
+            &cell,
+            &mut bridge.core,
+            &[fired(target_addr, "noSuchAction:", TOUCH_UP_INSIDE)],
+        )
+        .unwrap();
+        assert!(!delivered, "unknown action is not a delivery");
+        assert_eq!(bridge.core.unknown_dispatches.len(), census_before + 1);
+        assert_eq!(
+            bridge.core.unknown_dispatches.last().unwrap().1,
+            "noSuchAction:"
         );
     }
 
@@ -2815,7 +3802,7 @@ mod tests {
 
     #[test]
     fn cf_constant_string_dispatches_as_nsstring() {
-        let (mut bridge, state) = test_bridge();
+        let (mut bridge, cell) = test_bridge();
         let text = "42.5";
         let cstr = bridge.core.data_slot(text.as_bytes());
         let cf = bridge.core.data_alloc(32, 8);
@@ -2824,23 +3811,22 @@ mod tests {
         bridge.core.write_u64(cf + 16, cstr);
         bridge.core.write_u64(cf + 24, text.len() as u64);
 
-        let mut state = state.borrow_mut();
         let length = dispatch_call(
-            &mut state,
+            &cell,
             &mut bridge.core,
             &call("NSString", false, None, cf, "length", [0; 6]),
         )
         .unwrap();
         assert_eq!(length, MsgSendResult::Value(4));
         let double = dispatch_call(
-            &mut state,
+            &cell,
             &mut bridge.core,
             &call("NSString", false, None, cf, "doubleValue", [0; 6]),
         )
         .unwrap();
         assert_eq!(double, MsgSendResult::Double(42.5));
         let equal = dispatch_call(
-            &mut state,
+            &cell,
             &mut bridge.core,
             &call("NSString", false, None, cf, "isEqualToString:", [cf, 0, 0, 0, 0, 0]),
         )
@@ -2850,11 +3836,10 @@ mod tests {
 
     #[test]
     fn uikit_label_round_trip() {
-        let (mut bridge, state) = test_bridge();
-        let mut state = state.borrow_mut();
+        let (mut bridge, cell) = test_bridge();
         let label_class = bridge.core.class_object("UILabel").unwrap();
         let allocated = dispatch_call(
-            &mut state,
+            &cell,
             &mut bridge.core,
             &call("UILabel", true, None, label_class, "alloc", [0; 6]),
         )
@@ -2871,9 +3856,9 @@ mod tests {
         init.args.floats[1] = 0.0f64.to_bits() as u128;
         init.args.floats[2] = 300.0f64.to_bits() as u128;
         init.args.floats[3] = 90.0f64.to_bits() as u128;
-        dispatch_call(&mut state, &mut bridge.core, &init).unwrap();
+        dispatch_call(&cell, &mut bridge.core, &init).unwrap();
         let frame = dispatch_call(
-            &mut state,
+            &cell,
             &mut bridge.core,
             &call("UILabel", false, Some(handle), addr, "frame", [0; 6]),
         )
@@ -2887,13 +3872,13 @@ mod tests {
         bridge.core.write_u64(cf + 16, cstr);
         bridge.core.write_u64(cf + 24, text.len() as u64);
         dispatch_call(
-            &mut state,
+            &cell,
             &mut bridge.core,
             &call("UILabel", false, Some(handle), addr, "setText:", [cf, 0, 0, 0, 0, 0]),
         )
         .unwrap();
         let got = dispatch_call(
-            &mut state,
+            &cell,
             &mut bridge.core,
             &call("UILabel", false, Some(handle), addr, "text", [0; 6]),
         )
@@ -2902,7 +3887,10 @@ mod tests {
             MsgSendResult::Object { class, handle } => {
                 assert_eq!(class, "NSString");
                 assert_eq!(
-                    state.foundation.nsstring_value(ObjectId(handle)).as_deref(),
+                    cell.borrow()
+                        .foundation
+                        .nsstring_value(ObjectId(handle))
+                        .as_deref(),
                     Some("0")
                 );
             }
@@ -2912,8 +3900,7 @@ mod tests {
 
     #[test]
     fn format_string_consumes_stack_arguments() {
-        let (mut bridge, state) = test_bridge();
-        let mut state = state.borrow_mut();
+        let (mut bridge, cell) = test_bridge();
         let fmt = "%d+%f";
         let cstr = bridge.core.data_slot(fmt.as_bytes());
         let cf = bridge.core.data_alloc(32, 8);
@@ -2931,12 +3918,15 @@ mod tests {
         );
         format_call.args.stack[0] = 7;
         format_call.args.stack[1] = 2.5f64.to_bits();
-        let result = dispatch_call(&mut state, &mut bridge.core, &format_call).unwrap();
+        let result = dispatch_call(&cell, &mut bridge.core, &format_call).unwrap();
         match result {
             MsgSendResult::Object { class, handle } => {
                 assert_eq!(class, "NSString");
                 assert_eq!(
-                    state.foundation.nsstring_value(ObjectId(handle)).as_deref(),
+                    cell.borrow()
+                        .foundation
+                        .nsstring_value(ObjectId(handle))
+                        .as_deref(),
                     Some("7+2.500000")
                 );
             }
@@ -2946,8 +3936,7 @@ mod tests {
 
     #[test]
     fn nsstring_from_class_reads_the_class_struct() {
-        let (mut bridge, state) = test_bridge();
-        let mut state = state.borrow_mut();
+        let (mut bridge, cell) = test_bridge();
         let class_addr = bridge.core.class_object("UILabel").unwrap();
         let mut gate = DirectGate {
             kind: kind::C_FN,
@@ -2958,9 +3947,11 @@ mod tests {
             sp: 0,
             lr: 0,
         };
-        call_c_fn(&mut state, &mut bridge.core, c_fn::NS_STRING_FROM_CLASS, &mut gate).unwrap();
+        call_c_fn(&cell, &mut bridge.core, c_fn::NS_STRING_FROM_CLASS, &mut gate).unwrap();
         assert_eq!(
-            state.nsstring_value_of(&mut bridge.core, gate.x[0]).as_deref(),
+            cell.borrow_mut()
+                .nsstring_value_of(&mut bridge.core, gate.x[0])
+                .as_deref(),
             Some("UILabel")
         );
     }

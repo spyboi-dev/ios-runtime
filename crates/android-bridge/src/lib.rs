@@ -63,7 +63,18 @@ pub struct LoadedIpa {
     pub log: Vec<String>,
 }
 
-#[derive(Debug, Default)]
+/// A live guest app session. The session holds `Rc` state and
+/// raw mappings, so it is not `Send` on its own; every access
+/// goes through the `STATE` mutex, which serializes all use
+/// (bridge activation is a per-call thread-local), so moving
+/// the session between threads under that lock is sound.
+struct SendSession(crate::hle_dispatch::RealAppSession);
+
+// SAFETY: see the type comment. All session access happens
+// while holding the STATE mutex.
+unsafe impl Send for SendSession {}
+
+#[derive(Default)]
 struct BridgeState {
     config: Option<RuntimeConfig>,
     app: Option<GuestApplication>,
@@ -73,6 +84,14 @@ struct BridgeState {
     loaded_ipa: Option<LoadedIpa>,
     frame_sink: FrameSink,
     touch: TouchInjector,
+    /// The running guest app, when the real launch produced
+    /// its own window.
+    real_session: Option<SendSession>,
+    /// The current window is the guest app's own window.
+    window_is_guest: bool,
+    /// Why the real launch fell back to the placeholder
+    /// window; empty when the guest window is live.
+    load_failure: String,
 }
 
 static STATE: Mutex<BridgeState> = Mutex::new(BridgeState {
@@ -84,6 +103,9 @@ static STATE: Mutex<BridgeState> = Mutex::new(BridgeState {
     loaded_ipa: None,
     frame_sink: FrameSink::new(),
     touch: TouchInjector::new(),
+    real_session: None,
+    window_is_guest: false,
+    load_failure: String::new(),
 });
 
 /// Negative return codes. Positive values from `launch` are the
@@ -223,13 +245,18 @@ pub extern "C" fn ios_runtime_setup_demo_window() -> c_int {
     state.demo_window = Some(window);
     state.demo_button = Some(button);
     state.ui = Some(ui);
+    state.real_session = None;
+    state.window_is_guest = false;
+    state.load_failure.clear();
     0
 }
 
-/// Load an .ipa from its bytes: run the IPA loader's launch
-/// sequence, then build the launcher window from the loaded
-/// bundle (the label carries the bundle name) so the frame calls
-/// render the loaded app's window. Returns 0, or
+/// Load an .ipa from its bytes: run the real launch (bind,
+/// guest main, guest delegate, guest window) and keep the
+/// session so the frame calls render the app's own window.
+/// When the real launch fails or produces no guest window,
+/// fall back to the placeholder launcher window and record
+/// the reason in `load_failure`. Returns 0, or
 /// `ERR_NOT_INITIALIZED` when init has not run,
 /// `ERR_INVALID_ARG` for a null or empty buffer, or
 /// `ERR_IPA_FAILED` when the .ipa does not parse or launch.
@@ -237,10 +264,41 @@ fn load_ipa_bytes_inner(bytes: &[u8]) -> c_int {
     if STATE.lock().unwrap().config.is_none() {
         return ERR_NOT_INITIALIZED;
     }
+    let failure = match crate::hle_dispatch::launch_real_ipa_session(bytes) {
+        Ok(session) if session.window_is_guest() => {
+            let report = session.report();
+            let mut state = STATE.lock().unwrap();
+            state.loaded_ipa = Some(LoadedIpa {
+                bundle_id: report.bundle_id.clone(),
+                bundle_name: report.bundle_name.clone(),
+                version: report.version.clone(),
+                log: report.log_lines.clone(),
+            });
+            state.real_session = Some(SendSession(session));
+            state.window_is_guest = true;
+            state.load_failure.clear();
+            state.ui = None;
+            state.demo_window = None;
+            state.demo_button = None;
+            state.touch = TouchInjector::new();
+            return 0;
+        }
+        Ok(session) => {
+            let report = session.report();
+            format!(
+                "guest launch produced no window (executed {}, fatal {:?})",
+                report.executed, report.fatal
+            )
+        }
+        Err(e) => format!("real launch failed: {e}"),
+    };
     let staging = std::env::temp_dir().join("ios-runtime-launcher-staging");
     let launched = match launch_ipa(bytes, &staging, 3) {
         Ok(launched) => launched,
-        Err(_) => return ERR_IPA_FAILED,
+        Err(_) => {
+            STATE.lock().unwrap().load_failure = failure;
+            return ERR_IPA_FAILED;
+        }
     };
     let (ui, window, button) = match build_launcher_window(&launched.bundle_name) {
         Ok(v) => v,
@@ -256,6 +314,9 @@ fn load_ipa_bytes_inner(bytes: &[u8]) -> c_int {
     state.demo_window = Some(window);
     state.demo_button = Some(button);
     state.ui = Some(ui);
+    state.real_session = None;
+    state.window_is_guest = false;
+    state.load_failure = failure;
     0
 }
 
@@ -295,6 +356,18 @@ pub extern "C" fn ios_runtime_render_frame(width: u32, height: u32) -> c_int {
         return ERR_INVALID_ARG;
     }
     let mut state = STATE.lock().unwrap();
+    if let Some(session) = state.real_session.as_mut() {
+        let Some((w, h, rgba)) = session.0.render_frame(width, height) else {
+            return ERR_RENDER_FAILED;
+        };
+        state.frame_sink.deliver(Frame {
+            width: w,
+            height: h,
+            stride: w,
+            rgba,
+        });
+        return 0;
+    }
     let (ui, window) = match (&state.ui, state.demo_window) {
         (Some(ui), Some(w)) => (ui, w),
         _ => return ERR_NO_WINDOW,
@@ -377,6 +450,16 @@ pub extern "C" fn ios_runtime_frame_dimensions(width_out: *mut u32, height_out: 
 
 fn touch_event(phase: TouchPhase, x: f32, y: f32) -> c_int {
     let mut guard = STATE.lock().unwrap();
+    if let Some(session) = guard.real_session.as_mut() {
+        // The guest window hit-tests the touch and a completed
+        // press delivers to the guest handler; 1 only when a
+        // delivery reached a handler.
+        return match session.0.touch_square(phase, x, y) {
+            Ok(true) => 1,
+            Ok(false) => 0,
+            Err(_) => ERR_NO_WINDOW,
+        };
+    }
     let BridgeState {
         ui,
         touch,
@@ -514,6 +597,9 @@ pub extern "C" fn ios_runtime_shutdown() -> c_int {
     state.loaded_ipa = None;
     state.frame_sink = FrameSink::new();
     state.touch = TouchInjector::new();
+    state.real_session = None;
+    state.window_is_guest = false;
+    state.load_failure.clear();
     0
 }
 
@@ -573,6 +659,41 @@ pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeSetupDemoWindow
     ios_runtime_setup_demo_window()
 }
 
+/// Whether the current window is the loaded app's own window
+/// (true) or the runtime placeholder (false).
+pub fn window_is_guest() -> bool {
+    STATE.lock().unwrap().window_is_guest
+}
+
+/// Why the real launch fell back to the placeholder window;
+/// empty when the guest window is live.
+pub fn load_failure() -> String {
+    STATE.lock().unwrap().load_failure.clone()
+}
+
+/// 1 when the current window is the guest app's own window,
+/// 0 for the runtime placeholder.
+#[no_mangle]
+pub extern "C" fn ios_runtime_window_is_guest() -> c_int {
+    if window_is_guest() {
+        1
+    } else {
+        0
+    }
+}
+
+/// Presses delivered to a guest target/action handler, or
+/// `ERR_NO_WINDOW` when no guest app is running. Counts only
+/// deliveries that reached a handler.
+#[no_mangle]
+pub extern "C" fn ios_runtime_guest_press_count() -> c_int {
+    let state = STATE.lock().unwrap();
+    match &state.real_session {
+        Some(session) => session.0.guest_presses() as c_int,
+        None => ERR_NO_WINDOW,
+    }
+}
+
 /// Name, version, and bundle id of the last loaded .ipa, for
 /// the launcher's app library. `None` when nothing is loaded.
 pub fn last_app_info() -> Option<(String, String, String)> {
@@ -612,6 +733,37 @@ pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeLastAppInfo<'lo
         None => String::new(),
     };
     env.new_string(text)
+        .unwrap_or_else(|_| jni::objects::JString::from(jni::objects::JObject::null()))
+}
+
+/// 1 when the current window is the guest app's own window,
+/// 0 for the runtime placeholder.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeWindowIsGuest(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) -> c_int {
+    ios_runtime_window_is_guest()
+}
+
+/// Presses delivered to a guest target/action handler, or
+/// `ERR_NO_WINDOW` when no guest app is running.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeGuestPressCount(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) -> c_int {
+    ios_runtime_guest_press_count()
+}
+
+/// Why the real launch fell back to the placeholder window;
+/// empty when the guest window is live.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeLoadFailure<'local>(
+    env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+) -> jni::objects::JString<'local> {
+    env.new_string(load_failure())
         .unwrap_or_else(|_| jni::objects::JString::from(jni::objects::JObject::null()))
 }
 
@@ -974,6 +1126,17 @@ mod tests {
         assert_eq!(
             ios_runtime_load_ipa_bytes(TEST_IPA.as_ptr(), TEST_IPA.len()),
             0
+        );
+        // The test app's guest main returns without a window,
+        // so the placeholder serves and the reason is recorded.
+        assert!(!window_is_guest());
+        assert_eq!(ios_runtime_window_is_guest(), 0);
+        // No guest app runs, so no guest press count exists.
+        assert_eq!(ios_runtime_guest_press_count(), ERR_NO_WINDOW);
+        assert!(
+            load_failure().contains("no window") || load_failure().contains("real launch"),
+            "fallback reason recorded: {}",
+            load_failure()
         );
         assert_eq!(
             last_app_info(),
@@ -4243,5 +4406,62 @@ mod tests {
 
         assert_eq!(page.total + restore.restored_product_ids().len(), 42);
         assert_eq!(restored.len() + dispatched, 42);
+    }
+
+    /// Milestone 74: Mach-O round 3, IPA round 4, SwiftUI
+    /// round 12, and Swift runtime round 8 exercised
+    /// together, 21 + 21 + 21 + 21 over 2.
+    #[test]
+    fn macho_ipa_swiftui_swift_returns_42() {
+        // Mach-O: 21 function-start entries from a delta
+        // stream of 21 sixteen-byte deltas.
+        let payload = vec![0x10u8; 21];
+        let starts = macho_parser::decode_function_starts(&payload).unwrap();
+        assert_eq!(starts.len(), 21);
+        assert_eq!(starts[20], 21 * 16);
+        assert_eq!(
+            macho_parser::function_containing(&starts, 21 * 16 + 5),
+            Some(21 * 16)
+        );
+
+        // IPA: 21 URL schemes across three URL types.
+        let mut schemes_xml = String::new();
+        for group in 0..3 {
+            schemes_xml.push_str("<dict><key>CFBundleURLSchemes</key><array>");
+            for i in 0..7 {
+                schemes_xml.push_str(&format!("<string>scheme{}{}</string>", group, i));
+            }
+            schemes_xml.push_str("</array></dict>");
+        }
+        let plist = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <plist version=\"1.0\"><dict>\
+             <key>CFBundleURLTypes</key><array>{schemes_xml}</array>\
+             </dict></plist>"
+        );
+        let dict = app_environment::plist::parse_plist_dict(&plist).unwrap();
+        let types = ipa_loader::url_types(&dict);
+        assert_eq!(types.len(), 3);
+        let scheme_count: usize = types.iter().map(|t| t.schemes.len()).sum();
+        assert_eq!(scheme_count, 21);
+        assert!(ipa_loader::url_type_for_scheme(&types, "SCHEME11").is_some());
+
+        // SwiftUI: 21 typed navigation pushes.
+        let mut stack = swiftui::round3::NavigationStack4::new("Home");
+        stack.register_destination("Detail", "DetailView");
+        for id in 0..21u64 {
+            assert!(stack.push(swiftui::round3::NavDestination4::Detail { id }));
+        }
+        assert_eq!(stack.depth(), 21);
+        assert_eq!(stack.current_title(), "Detail 20");
+
+        // Swift runtime: 21 even values out of 42 through
+        // compactMap.
+        let evens = swift_runtime::async_seq::stream_of((0..42).collect::<Vec<i32>>())
+            .compact_map(|v| if v % 2 == 0 { Some(v) } else { None })
+            .count();
+        assert_eq!(evens, 21);
+
+        assert_eq!((starts.len() + scheme_count + stack.depth() + evens) / 2, 42);
     }
 }

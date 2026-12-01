@@ -258,7 +258,7 @@ impl ResultPlan {
                 registers: vec!["v0", "v1", "v2", "v3"],
                 needs_stret: false,
             },
-            MsgSendResult::AffineTransform(..) => Self {
+            MsgSendResult::AffineTransform(..) | MsgSendResult::StructWritten => Self {
                 registers: vec!["x8"],
                 needs_stret: true,
             },

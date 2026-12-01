@@ -126,6 +126,9 @@ pub fn stub_for_symbol(name: &str) -> Option<(u64, u64)> {
         "_objc_retainAutoreleasedReturnValue" => {
             (kind::RUNTIME_FN, rf::RETAIN_AUTORELEASED_RETURN_VALUE)
         }
+        "_objc_retainAutoreleaseReturnValue" => {
+            (kind::RUNTIME_FN, rf::RETAIN_AUTORELEASED_RETURN_VALUE)
+        }
         "_objc_autoreleaseReturnValue" => (kind::RUNTIME_FN, rf::AUTORELEASE_RETURN_VALUE),
         "_objc_unsafeClaimAutoreleasedReturnValue" => {
             (kind::RUNTIME_FN, rf::UNSAFE_CLAIM_AUTORELEASED_RETURN_VALUE)
@@ -305,10 +308,20 @@ pub struct ClassInfo {
     pub instance_size: u64,
 }
 
-/// A guest-defined class from `__objc_classlist`, with its method
-/// names and IMP addresses parsed from the guest method lists.
-/// R1 dispatches NSObject basics and reports the rest; the IMP
-/// addresses are what R2 will call.
+/// One guest method: selector name, type encoding, and the IMP
+/// address in guest memory. The type encoding drives return
+/// conversion after the IMP runs (double in v0, CGRect in
+/// v0-v3, NSRange in x0/x1, struct through the stret buffer).
+#[derive(Debug, Clone)]
+pub struct GuestMethod {
+    pub name: String,
+    pub types: String,
+    pub imp: u64,
+}
+
+/// A guest-defined class from `__objc_classlist`, with its
+/// methods parsed from the guest method lists. Dispatch routes
+/// messages for these classes to the guest IMPs (R2).
 #[derive(Debug, Clone)]
 pub struct GuestClass {
     pub name: String,
@@ -316,8 +329,20 @@ pub struct GuestClass {
     pub metaclass_addr: u64,
     pub superclass_name: Option<String>,
     pub instance_size: u64,
-    pub instance_methods: Vec<(String, u64)>,
-    pub class_methods: Vec<(String, u64)>,
+    pub instance_methods: Vec<GuestMethod>,
+    pub class_methods: Vec<GuestMethod>,
+}
+
+/// Merge category methods into a method list: a category
+/// method replaces an existing method with the same selector.
+fn merge_methods(list: &mut Vec<GuestMethod>, additions: Vec<GuestMethod>) {
+    for addition in additions {
+        if let Some(existing) = list.iter_mut().find(|m| m.name == addition.name) {
+            *existing = addition;
+        } else {
+            list.push(addition);
+        }
+    }
 }
 
 /// What a message receiver resolved to.
@@ -367,6 +392,12 @@ pub struct BridgeCore {
     class_by_addr: HashMap<u64, String>,
     metaclass_addrs: HashSet<u64>,
     guest_classes: HashMap<String, GuestClass>,
+    /// Category methods merged per target class name:
+    /// (instance methods, class methods). Categories on guest
+    /// classes merge into the guest class itself; categories on
+    /// HLE classes land here and win over HLE dispatch, as in
+    /// the real runtime.
+    category_methods: HashMap<String, (Vec<GuestMethod>, Vec<GuestMethod>)>,
     objects_by_addr: HashMap<u64, (String, u64)>,
     objects_by_key: HashMap<(String, u64), u64>,
     guest_object_addrs: HashSet<u64>,
@@ -399,6 +430,8 @@ pub struct BridgeCore {
     pub traps: Vec<String>,
     /// Total stub calls handled.
     pub calls: u64,
+    /// Guest IMP calls executed through dispatch (R2).
+    pub guest_imp_calls: u64,
     /// Bulk-trap slot assignments: slot index to symbol name.
     bulk_stub_names: Vec<String>,
     /// Bulk-trap hits by symbol name: the worklist for real
@@ -502,6 +535,7 @@ impl BridgeCore {
             class_by_addr: HashMap::new(),
             metaclass_addrs: HashSet::new(),
             guest_classes: HashMap::new(),
+            category_methods: HashMap::new(),
             objects_by_addr: HashMap::new(),
             objects_by_key: HashMap::new(),
             guest_object_addrs: HashSet::new(),
@@ -526,6 +560,7 @@ impl BridgeCore {
             unknown_dispatches: Vec::new(),
             traps: Vec::new(),
             calls: 0,
+            guest_imp_calls: 0,
             bulk_stub_names: Vec::new(),
             bulk_trap_hits: HashMap::new(),
             bulk_data_slots: HashMap::new(),
@@ -914,10 +949,9 @@ impl BridgeCore {
 
     /// Parse `__objc_classlist` from a materialized image and
     /// register every guest class: name, superclass, instance
-    /// size, and method names/IMPs from the guest method lists.
-    /// Returns the number of classes registered. Category and
-    /// protocol lists are counted by the caller from the image;
-    /// category methods are not merged in R1.
+    /// size, and methods from the guest method lists. Returns
+    /// the number of classes registered. Categories merge
+    /// through `register_guest_categories`.
     pub fn register_guest_classes(
         &mut self,
         image: &MachOImage,
@@ -949,44 +983,275 @@ impl BridgeCore {
             self.metaclass_addrs.insert(metaclass_addr);
             pending.push((class_addr, metaclass_addr, name, superclass_addr, instance_size));
         }
+        // Realize classes superclass-first: ivar offsets are
+        // written relative to the superclass instance size,
+        // so a guest superclass must be realized before its
+        // subclasses. Repeat passes until every class is
+        // realized; a superclass cycle falls back to the
+        // root size.
         let mut registered = 0;
-        for (class_addr, metaclass_addr, name, superclass_addr, instance_size) in pending {
-            let superclass_name = if superclass_addr == 0 {
-                None
-            } else {
-                self.class_by_addr.get(&superclass_addr).cloned()
-            };
-            let instance_methods = self.parse_method_list(class_addr)?;
-            let class_methods = self.parse_method_list(metaclass_addr)?;
-            self.classes.insert(
-                name.clone(),
-                ClassInfo {
-                    addr: class_addr,
-                    metaclass_addr,
-                    superclass: superclass_name.clone(),
-                    is_guest: true,
-                    instance_size,
-                },
-            );
-            self.guest_classes.insert(
-                name.clone(),
-                GuestClass {
-                    name,
-                    class_addr,
-                    metaclass_addr,
-                    superclass_name,
-                    instance_size,
-                    instance_methods,
-                    class_methods,
-                },
-            );
-            registered += 1;
+        let mut remaining = pending;
+        loop {
+            let mut progress = false;
+            let mut deferred = Vec::new();
+            for (class_addr, metaclass_addr, name, superclass_addr, _compiled_size) in remaining {
+                let superclass_name = if superclass_addr == 0 {
+                    None
+                } else {
+                    self.class_by_addr.get(&superclass_addr).cloned()
+                };
+                let superclass_is_guest = superclass_name
+                    .as_deref()
+                    .map(|super_name| {
+                        self.classes
+                            .get(super_name)
+                            .map(|info| info.is_guest)
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                let superclass_realized = superclass_name
+                    .as_deref()
+                    .map(|super_name| self.guest_classes.contains_key(super_name))
+                    .unwrap_or(true);
+                if superclass_is_guest && !superclass_realized {
+                    deferred.push((
+                        class_addr,
+                        metaclass_addr,
+                        name,
+                        superclass_addr,
+                        _compiled_size,
+                    ));
+                    continue;
+                }
+                let instance_size =
+                    self.realize_ivars(class_addr, superclass_name.as_deref())?;
+                let instance_methods = self.parse_method_list(class_addr)?;
+                let class_methods = self.parse_method_list(metaclass_addr)?;
+                self.classes.insert(
+                    name.clone(),
+                    ClassInfo {
+                        addr: class_addr,
+                        metaclass_addr,
+                        superclass: superclass_name.clone(),
+                        is_guest: true,
+                        instance_size,
+                    },
+                );
+                self.guest_classes.insert(
+                    name.clone(),
+                    GuestClass {
+                        name,
+                        class_addr,
+                        metaclass_addr,
+                        superclass_name,
+                        instance_size,
+                        instance_methods,
+                        class_methods,
+                    },
+                );
+                registered += 1;
+                progress = true;
+            }
+            if deferred.is_empty() {
+                break;
+            }
+            remaining = deferred;
+            if !progress {
+                // Superclass cycle: realize the rest against
+                // the root size.
+                for (class_addr, metaclass_addr, name, superclass_addr, _) in remaining {
+                    let superclass_name = if superclass_addr == 0 {
+                        None
+                    } else {
+                        self.class_by_addr.get(&superclass_addr).cloned()
+                    };
+                    let instance_size =
+                        self.realize_ivars(class_addr, superclass_name.as_deref())?;
+                    let instance_methods = self.parse_method_list(class_addr)?;
+                    let class_methods = self.parse_method_list(metaclass_addr)?;
+                    self.classes.insert(
+                        name.clone(),
+                        ClassInfo {
+                            addr: class_addr,
+                            metaclass_addr,
+                            superclass: superclass_name.clone(),
+                            is_guest: true,
+                            instance_size,
+                        },
+                    );
+                    self.guest_classes.insert(
+                        name.clone(),
+                        GuestClass {
+                            name,
+                            class_addr,
+                            metaclass_addr,
+                            superclass_name,
+                            instance_size,
+                            instance_methods,
+                            class_methods,
+                        },
+                    );
+                    registered += 1;
+                }
+                break;
+            }
         }
         Ok(registered)
     }
 
-    /// Parse one guest method list (relative or classic) into
-    /// (selector name, IMP address) pairs.
+    /// Realize one guest class's ivars: write each ivar's
+    /// final offset (superclass instance size plus the
+    /// compiler-emitted relative offset) into its offset
+    /// variable, and return the realized instance size.
+    /// Without this, synthesized accessors write through
+    /// offset 0 and corrupt the isa.
+    fn realize_ivars(
+        &mut self,
+        class_addr: u64,
+        superclass_name: Option<&str>,
+    ) -> Result<u64, BridgeError> {
+        let superclass_size = match superclass_name {
+            None => 8,
+            Some(super_name) => self
+                .classes
+                .get(super_name)
+                .map(|info| info.instance_size)
+                .filter(|size| *size >= 8)
+                .unwrap_or(8),
+        };
+        let data = self.read_u64(class_addr + 32)?;
+        let ro = data & !7;
+        let ivars = self.read_u64(ro + 48)?;
+        if ivars == 0 {
+            return Ok(superclass_size);
+        }
+        let header = self.read_u64(ivars)?;
+        let entsize = u64::from((header as u32) & !3);
+        let entsize = if entsize == 0 { 32 } else { entsize };
+        let count = (header >> 32) as u32;
+        let mut span = 0u64;
+        for i in 0..count as u64 {
+            let entry = ivars + 8 + i * entsize;
+            let offset_var = self.read_u64(entry)?;
+            let size = u64::from((self.read_u64(entry + 24)? >> 32) as u32);
+            if offset_var == 0 {
+                continue;
+            }
+            let relative = self.read_u64(offset_var)? as u32 as i32 as i64;
+            let relative = if relative < 0 { 0 } else { relative as u64 };
+            let final_offset = superclass_size + relative;
+            // Offset variables are packed int32s; write 4
+            // bytes so the neighboring variable survives.
+            self.write_bytes(offset_var, &(final_offset as u32).to_le_bytes())?;
+            span = span.max(relative + size.max(8));
+        }
+        Ok((superclass_size + span).max(8))
+    }
+
+    /// Parse `__objc_catlist` from a materialized image and
+    /// merge every category's methods into its target class.
+    /// Categories on guest classes merge into the guest class;
+    /// categories on HLE classes land in the category table and
+    /// win over HLE dispatch. A category method replaces an
+    /// existing method with the same selector, as in the real
+    /// runtime. Returns the number of categories merged.
+    pub fn register_guest_categories(
+        &mut self,
+        image: &MachOImage,
+        slide: u64,
+    ) -> Result<usize, BridgeError> {
+        let mut category_addrs: Vec<u64> = Vec::new();
+        for segment in &image.segments {
+            for section in &segment.sections {
+                if section.name == "__objc_catlist" {
+                    for i in 0..section.size / 8 {
+                        category_addrs.push(self.read_u64(section.addr + slide + i * 8)?);
+                    }
+                }
+            }
+        }
+        let mut merged = 0;
+        for category in category_addrs {
+            // category_t: name, cls, instanceMethods,
+            // classMethods, protocols, instanceProperties.
+            let cls = self.read_u64(category + 8)?;
+            if cls == 0 {
+                continue;
+            }
+            let Ok(target) = self.name_from_class_struct(cls) else {
+                continue;
+            };
+            let instance_methods = self.parse_method_list_at(self.read_u64(category + 16)?)?;
+            let class_methods = self.parse_method_list_at(self.read_u64(category + 24)?)?;
+            if let Some(guest) = self.guest_classes.get_mut(&target) {
+                merge_methods(&mut guest.instance_methods, instance_methods);
+                merge_methods(&mut guest.class_methods, class_methods);
+            } else {
+                let entry = self.category_methods.entry(target).or_default();
+                merge_methods(&mut entry.0, instance_methods);
+                merge_methods(&mut entry.1, class_methods);
+            }
+            merged += 1;
+        }
+        Ok(merged)
+    }
+
+    /// The guest IMP for (class, selector) in exactly this
+    /// class: its own methods when it is a guest class, plus
+    /// merged category methods. Superclasses are the caller's
+    /// chain walk.
+    pub fn guest_imp_in_class(
+        &self,
+        class: &str,
+        selector: &str,
+        is_class_method: bool,
+    ) -> Option<&GuestMethod> {
+        if let Some(guest) = self.guest_classes.get(class) {
+            let methods = if is_class_method {
+                &guest.class_methods
+            } else {
+                &guest.instance_methods
+            };
+            if let Some(method) = methods.iter().find(|m| m.name == selector) {
+                return Some(method);
+            }
+        }
+        if let Some((instance, class_methods)) = self.category_methods.get(class) {
+            let methods = if is_class_method {
+                class_methods
+            } else {
+                instance
+            };
+            if let Some(method) = methods.iter().find(|m| m.name == selector) {
+                return Some(method);
+            }
+        }
+        None
+    }
+
+    /// The guest IMP for (class, selector), walking the
+    /// superclass chain (guest and HLE classes alike).
+    pub fn guest_imp(
+        &self,
+        class: &str,
+        selector: &str,
+        is_class_method: bool,
+    ) -> Option<&GuestMethod> {
+        let mut current = Some(class.to_string());
+        for _ in 0..64 {
+            let name = current?;
+            if let Some(method) = self.guest_imp_in_class(&name, selector, is_class_method) {
+                return Some(method);
+            }
+            current = self
+                .guest_classes
+                .get(&name)
+                .and_then(|g| g.superclass_name.clone())
+                .or_else(|| self.superclass_name(&name).map(|s| s.to_string()));
+        }
+        None
+    }
+
     fn read_selector_name(&self, selref: u64) -> Result<String, BridgeError> {
         // Apple ld points the name offset at the selector
         // string; ld64.lld points it at the __objc_selrefs
@@ -999,34 +1264,59 @@ impl BridgeCore {
             _ => self.read_cstr(selref),
         }
     }
-    fn parse_method_list(&self, class_addr: u64) -> Result<Vec<(String, u64)>, BridgeError> {
+    fn parse_method_list(&self, class_addr: u64) -> Result<Vec<GuestMethod>, BridgeError> {
         let data = self.read_u64(class_addr + 32)?;
         let ro = data & !7;
         let methods = self.read_u64(ro + 32)?;
+        self.parse_method_list_at(methods)
+    }
+
+    /// Parse one method list (relative or classic) at `methods`
+    /// into guest methods with selector names, type encodings,
+    /// and IMP addresses.
+    fn parse_method_list_at(&self, methods: u64) -> Result<Vec<GuestMethod>, BridgeError> {
         if methods == 0 {
             return Ok(Vec::new());
         }
         let header = self.read_u64(methods)?;
         let entsize_and_flags = (header & 0xffff_ffff) as u32;
         let count = (header >> 32) as u32;
-        let relative = entsize_and_flags & 3 == 1;
+        let relative = entsize_and_flags & 1 == 1;
+        // Entry size is entsizeAndFlags with the flag bits
+        // masked out: 24 for classic lists, 12 for relative.
+        let entsize = u64::from(entsize_and_flags & !3);
+        let entsize = if entsize == 0 { 24 } else { entsize };
         let mut out = Vec::new();
         for i in 0..count as u64 {
-            let entry = methods + 8 + i * 24;
-            let (name, imp) = if relative {
-                let name_off = self.read_u64(entry)? as u32 as i32 as i64;
-                let imp_off = (self.read_u64(entry + 8)? as u32 as i32) as i64;
+            let entry = methods + 8 + i * entsize;
+            let method = if relative {
+                // Relative entries are three int32 offsets, each
+                // relative to its own field.
+                let name_off = i64::from(self.read_u64(entry)? as u32 as i32);
+                let types_off = i64::from((self.read_u64(entry + 4)? as u32) as i32);
+                let imp_off = i64::from((self.read_u64(entry + 8)? as u32) as i32);
                 let selref = (entry as i64 + name_off) as u64;
                 let name = self.read_selector_name(selref)?;
+                let types_ptr = (entry as i64 + 4 + types_off) as u64;
+                let types = self
+                    .read_cstr(types_ptr)
+                    .or_else(|_| self.read_selector_name(types_ptr))
+                    .unwrap_or_default();
                 let imp = (entry as i64 + 8 + imp_off) as u64;
-                (name, imp)
+                GuestMethod { name, types, imp }
             } else {
                 let sel = self.read_u64(entry)?;
                 let name = self.read_cstr(sel)?;
+                let types_ptr = self.read_u64(entry + 8)?;
+                let types = if types_ptr == 0 {
+                    String::new()
+                } else {
+                    self.read_cstr(types_ptr).unwrap_or_default()
+                };
                 let imp = self.read_u64(entry + 16)?;
-                (name, imp)
+                GuestMethod { name, types, imp }
             };
-            out.push((name, imp));
+            out.push(method);
         }
         Ok(out)
     }
@@ -1087,10 +1377,23 @@ impl BridgeCore {
         if isa != self.cfstring_isa {
             return None;
         }
+        let flags = self.read_u64(addr + 8).ok()?;
         let cstr = self.read_u64(addr + 16).ok()?;
         let len = self.read_u64(addr + 24).ok()? as usize;
-        let bytes = self.read_bytes(cstr, len).ok()?;
-        let value = String::from_utf8(bytes).ok()?;
+        // CFConstantString flags bit 4 (kCFStringIsUnicode):
+        // 0x7d0 stores UTF-16 code units, 0x7c8 stores bytes.
+        // `len` counts characters in both forms.
+        let value = if flags & 0x10 != 0 {
+            let bytes = self.read_bytes(cstr, len * 2).ok()?;
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            String::from_utf16(&units).ok()?
+        } else {
+            let bytes = self.read_bytes(cstr, len).ok()?;
+            String::from_utf8(bytes).ok()?
+        };
         self.cfstrings.insert(addr, value.clone());
         Some(value)
     }
@@ -1351,6 +1654,50 @@ impl BridgeCore {
         result.map_err(BridgeError::from)
     }
 
+    /// Call a guest IMP as a method: x0 = self, x1 = _cmd,
+    /// x2-x7 and v0-v7 from `args`, x8 = `stret_dest` (0 for a
+    /// non-stret send), stack arguments at the new SP. Returns
+    /// the IMP's x0, x1, and v0-v7. The bridge must be active.
+    pub fn call_guest_method(
+        &mut self,
+        imp: u64,
+        self_addr: u64,
+        sel_addr: u64,
+        args: &MsgSendArgs,
+        stret_dest: u64,
+    ) -> Result<GuestReturn, BridgeError> {
+        let stack_top = self
+            .callback_slice()
+            .ok_or_else(|| BridgeError::InvalidState("callback stack exhausted".into()))?;
+        // Stack arguments sit at the call-time SP in 8-byte
+        // slots; reserve 64 bytes for them below the slice top.
+        let sp = stack_top - 64;
+        for (i, slot) in args.stack.iter().enumerate() {
+            self.write_u64(sp + (i as u64) * 8, *slot);
+        }
+        let mut state = GuestState {
+            pc: imp,
+            sp,
+            ..Default::default()
+        };
+        state.set_x(0, self_addr);
+        state.set_x(1, sel_addr);
+        for (i, arg) in args.ints.iter().enumerate() {
+            state.set_x(2 + i, *arg);
+        }
+        state.set_x(8, stret_dest);
+        state.vregs = args.floats;
+        let result = enter_guest(&mut state);
+        self.callback_release();
+        result.map_err(BridgeError::from)?;
+        self.guest_imp_calls += 1;
+        Ok(GuestReturn {
+            x0: state.x(0),
+            x1: state.x(1),
+            v: state.vregs,
+        })
+    }
+
     /// Invoke a guest block: call its invoke pointer with the
     /// block as x0 followed by `int_args`.
     pub fn call_guest_block(
@@ -1400,6 +1747,16 @@ impl BridgeCore {
     }
 }
 
+/// Registers a guest IMP returns: x0, x1 (pair returns), and
+/// v0-v7 (double and HFA struct returns). Stret returns are
+/// already written to the destination buffer.
+#[derive(Debug, Clone, Copy)]
+pub struct GuestReturn {
+    pub x0: u64,
+    pub x1: u64,
+    pub v: [u128; 8],
+}
+
 /// One message send, resolved for the dispatcher.
 pub struct MsgCall {
     /// Receiver class name (the class itself for class methods).
@@ -1416,6 +1773,10 @@ pub struct MsgCall {
     /// Super dispatch: start lookup at this class. `None` for
     /// ordinary sends.
     pub super_class: Option<String>,
+    /// Stret destination buffer (x8) for `_objc_msgSend_stret`
+    /// sends; 0 for ordinary sends. A guest IMP writes its
+    /// struct return there directly.
+    pub stret_dest: u64,
 }
 
 /// Production message routing. Implementations route (class,
@@ -1614,7 +1975,12 @@ impl DirectBridge {
         let resolved = match self.core.resolve_receiver(receiver) {
             Ok(r) => r,
             Err(e) => {
-                self.fatal(gate, format!("msgSend {selector}: {e}"));
+                let isa = self.core.read_u64(receiver).unwrap_or(0);
+                let isa_name = self.core.class_name(isa).map(|s| s.to_string());
+                self.fatal(
+                    gate,
+                    format!("msgSend {selector}: {e} (isa {isa:#x} name {isa_name:?})"),
+                );
                 return;
             }
         };
@@ -1651,6 +2017,7 @@ impl DirectBridge {
                 stack,
             },
             super_class: super_start,
+            stret_dest: if stret { gate.x[8] } else { 0 },
         };
         let Self {
             core, dispatcher, ..
@@ -1675,6 +2042,17 @@ impl DirectBridge {
                     .dispatch_log
                     .push((class.clone(), selector.clone(), false));
                 self.core.unknown_dispatches.push((name, selector));
+                self.zero_result(gate, stret);
+            }
+            Err(BridgeError::Dispatch(message)) => {
+                // An HLE implementation exists but failed on
+                // this object or arguments. Bulk contract:
+                // record it and return zero so the guest
+                // keeps running; the census counts it.
+                self.core.dispatch_log.push((class, selector, false));
+                self.core
+                    .traps
+                    .push(format!("dispatch failed, returned zero: {message}"));
                 self.zero_result(gate, stret);
             }
             Err(e) => {
@@ -1707,6 +2085,11 @@ impl DirectBridge {
             }
             MsgSendResult::Void => {
                 gate.x[0] = 0;
+            }
+            MsgSendResult::StructWritten => {
+                // A guest IMP already wrote the struct return
+                // to the stret destination (x8).
+                gate.x[0] = dest;
             }
             MsgSendResult::Value(v) => {
                 if stret {
@@ -1786,6 +2169,7 @@ impl DirectBridge {
                 stack: [0; 8],
             },
             super_class: None,
+            stret_dest: 0,
         };
         let Self {
             core, dispatcher, ..
@@ -1844,15 +2228,12 @@ impl DirectBridge {
         let mut current = Some(class.clone());
         for _ in 0..64 {
             let Some(name) = current else { break };
-            if let Some(guest) = self.core.guest_class(&name) {
-                let methods = if is_class_method {
-                    &guest.class_methods
-                } else {
-                    &guest.instance_methods
-                };
-                if methods.iter().any(|(m, _)| m == &selector_name) {
-                    return true;
-                }
+            if self
+                .core
+                .guest_imp_in_class(&name, &selector_name, is_class_method)
+                .is_some()
+            {
+                return true;
             }
             current = self
                 .core
@@ -1872,6 +2253,7 @@ impl DirectBridge {
                 stack: [0; 8],
             },
             super_class: None,
+            stret_dest: 0,
         };
         let Self {
             core, dispatcher, ..
@@ -2234,6 +2616,20 @@ mod tests {
             ResolvedReceiver::CFString { addr } => assert_eq!(addr, cf),
             other => panic!("expected CFString, got {other:?}"),
         }
+        // The Unicode form (flags 0x7d0) stores UTF-16 code
+        // units; the length counts characters.
+        let text = "±÷×−";
+        let units: Vec<u8> = text
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        let cstr = core.data_slot(&units);
+        let cf = core.data_alloc(32, 8);
+        core.write_u64(cf, core.cfstring_isa());
+        core.write_u64(cf + 8, 0x7d0);
+        core.write_u64(cf + 16, cstr);
+        core.write_u64(cf + 24, 4);
+        assert_eq!(core.cf_string_value(cf).as_deref(), Some(text));
     }
 
     #[test]
@@ -2260,6 +2656,131 @@ mod tests {
         assert_eq!(deallocated, vec![("NSString".to_string(), 9)]);
     }
 
+    fn slot_cstr(core: &mut BridgeCore, text: &str) -> u64 {
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.push(0);
+        core.data_slot(&bytes)
+    }
+
+    #[test]
+    fn classic_method_list_parses_names_types_and_imps() {
+        let mut core = BridgeCore::new().unwrap();
+        let name1 = slot_cstr(&mut core, "answer");
+        let types1 = slot_cstr(&mut core, "i@:");
+        let name2 = slot_cstr(&mut core, "setName:");
+        let types2 = slot_cstr(&mut core, "v@:@");
+        let list = core.data_alloc(8 + 2 * 24, 8);
+        core.write_u64(list, 24 | (2u64 << 32));
+        core.write_u64(list + 8, name1);
+        core.write_u64(list + 16, types1);
+        core.write_u64(list + 24, 0x1111);
+        core.write_u64(list + 32, name2);
+        core.write_u64(list + 40, types2);
+        core.write_u64(list + 48, 0x2222);
+        let methods = core.parse_method_list_at(list).unwrap();
+        assert_eq!(methods.len(), 2);
+        assert_eq!(methods[0].name, "answer");
+        assert_eq!(methods[0].types, "i@:");
+        assert_eq!(methods[0].imp, 0x1111);
+        assert_eq!(methods[1].name, "setName:");
+        assert_eq!(methods[1].types, "v@:@");
+        assert_eq!(methods[1].imp, 0x2222);
+    }
+
+    #[test]
+    fn relative_method_list_parses_with_entry_stride() {
+        let mut core = BridgeCore::new().unwrap();
+        let list = core.data_alloc(8 + 2 * 12, 8);
+        let name1 = slot_cstr(&mut core, "viewDidLoad");
+        let types1 = slot_cstr(&mut core, "v@:");
+        let name2 = slot_cstr(&mut core, "bounds");
+        let types2 = slot_cstr(&mut core, "{CGRect={CGPoint=dd}{CGSize=dd}}@:");
+        core.write_u64(list, 13 | (2u64 << 32));
+        let write_entry = |core: &mut BridgeCore, entry: u64, name: u64, types: u64, imp: u64| {
+            let name_off = (name as i64 - entry as i64) as i32;
+            let types_off = (types as i64 - (entry as i64 + 4)) as i32;
+            let imp_off = (imp as i64 - (entry as i64 + 8)) as i32;
+            core.write_bytes(entry, &name_off.to_le_bytes()).unwrap();
+            core.write_bytes(entry + 4, &types_off.to_le_bytes()).unwrap();
+            core.write_bytes(entry + 8, &imp_off.to_le_bytes()).unwrap();
+        };
+        // Relative offsets are int32, so IMPs sit near the
+        // list, as in a real image.
+        let imp1 = list + 0x1000;
+        let imp2 = list + 0x2000;
+        write_entry(&mut core, list + 8, name1, types1, imp1);
+        write_entry(&mut core, list + 20, name2, types2, imp2);
+        let methods = core.parse_method_list_at(list).unwrap();
+        assert_eq!(methods.len(), 2);
+        assert_eq!(methods[0].name, "viewDidLoad");
+        assert_eq!(methods[0].types, "v@:");
+        assert_eq!(methods[0].imp, imp1);
+        assert_eq!(methods[1].name, "bounds");
+        assert_eq!(methods[1].types, "{CGRect={CGPoint=dd}{CGSize=dd}}@:");
+        assert_eq!(methods[1].imp, imp2);
+    }
+
+    #[test]
+    fn category_merge_replaces_and_imp_lookup_walks_chain() {
+        let mut core = BridgeCore::new().unwrap();
+        core.register_hle_class("Thing", Some("NSObject"));
+        core.guest_classes.insert(
+            "Thing".to_string(),
+            GuestClass {
+                name: "Thing".to_string(),
+                class_addr: 0,
+                metaclass_addr: 0,
+                superclass_name: Some("NSObject".to_string()),
+                instance_size: 16,
+                instance_methods: vec![GuestMethod {
+                    name: "answer".to_string(),
+                    types: "i@:".to_string(),
+                    imp: 1,
+                }],
+                class_methods: Vec::new(),
+            },
+        );
+        // Category on the guest class replaces `answer` and
+        // adds `extra`.
+        let guest = core.guest_classes.get_mut("Thing").unwrap();
+        merge_methods(
+            &mut guest.instance_methods,
+            vec![
+                GuestMethod {
+                    name: "answer".to_string(),
+                    types: "i@:".to_string(),
+                    imp: 2,
+                },
+                GuestMethod {
+                    name: "extra".to_string(),
+                    types: "v@:".to_string(),
+                    imp: 3,
+                },
+            ],
+        );
+        // Category on the HLE superclass.
+        core.category_methods.insert(
+            "NSObject".to_string(),
+            (
+                vec![GuestMethod {
+                    name: "description".to_string(),
+                    types: "@@:".to_string(),
+                    imp: 4,
+                }],
+                Vec::new(),
+            ),
+        );
+        assert_eq!(core.guest_imp("Thing", "answer", false).unwrap().imp, 2);
+        assert_eq!(core.guest_imp("Thing", "extra", false).unwrap().imp, 3);
+        assert_eq!(
+            core.guest_imp("Thing", "description", false).unwrap().imp,
+            4,
+            "category on the HLE superclass is found through the chain"
+        );
+        assert!(core.guest_imp_in_class("Thing", "description", false).is_none());
+        assert!(core.guest_imp("Thing", "missing", false).is_none());
+    }
+
     #[test]
     fn runtime_symbols_map_to_stubs() {
         for name in [
@@ -2270,6 +2791,7 @@ mod tests {
             "_objc_autorelease",
             "_objc_retainAutorelease",
             "_objc_retainAutoreleasedReturnValue",
+            "_objc_retainAutoreleaseReturnValue",
             "_objc_autoreleaseReturnValue",
             "_objc_unsafeClaimAutoreleasedReturnValue",
             "_objc_storeStrong",

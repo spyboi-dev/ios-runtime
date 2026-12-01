@@ -545,6 +545,8 @@ pub struct UIWindow {
     pub root_view_controller: Option<ControllerId>,
     pub visible: bool,
     pub level: f32,
+    /// The window's frame, set by `initWithFrame:`.
+    pub frame: CGRect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -5184,6 +5186,31 @@ impl UIKitRuntime {
                 root_view_controller: None,
                 visible: false,
                 level: 0.0,
+                frame: CGRect::new(0.0, 0.0, 0.0, 0.0),
+            },
+        );
+        // A window is a view: give it a backing view under
+        // the same id so UIView dispatch (background color,
+        // hidden, alpha, subviews) works on windows. Ids
+        // come from one counter, so ViewId(id.0) is free.
+        let frame = CGRect::new(0.0, 0.0, 0.0, 0.0);
+        let layer = CALayer::new(LayerId(id.0), "UIWindow", frame);
+        self.views.insert(
+            ViewId(id.0),
+            UIView {
+                id: ViewId(id.0),
+                class_name: "UIWindow".to_string(),
+                frame,
+                background_color: None,
+                hidden: false,
+                alpha: 1.0,
+                tag: 0,
+                subviews: Vec::new(),
+                superview: None,
+                layer,
+                user_interaction_enabled: true,
+                border_width: 0.0,
+                border_color: None,
             },
         );
         id
@@ -5946,18 +5973,47 @@ impl UIKitRuntime {
             "init" => Ok(DispatchValue::Object(object)),
             "initWithFrame:" => {
                 let frame = Self::rect_arg(args, selector)?;
+                // A window has no view entry; its frame lives
+                // on the window itself.
+                if let Some(window) = self.windows.get_mut(&WindowId(object as u32)) {
+                    window.frame = frame;
+                    if let Some(view) = self.views.get_mut(&ViewId(object as u32)) {
+                        view.set_frame(frame);
+                    }
+                    return Ok(DispatchValue::Object(object));
+                }
                 let id = self.init_with_frame(view, frame)?;
                 Ok(DispatchValue::Object(id.0 as u64))
             }
             "setFrame:" => {
                 let frame = Self::rect_arg(args, selector)?;
+                if let Some(window) = self.windows.get_mut(&WindowId(object as u32)) {
+                    window.frame = frame;
+                    if let Some(view) = self.views.get_mut(&ViewId(object as u32)) {
+                        view.set_frame(frame);
+                    }
+                    return Ok(DispatchValue::Void);
+                }
                 self.view_mut(view)?.set_frame(frame);
                 Ok(DispatchValue::Void)
             }
-            "frame" => Ok(DispatchValue::Rect(self.view(view)?.frame)),
+            "frame" => {
+                if let Some(window) = self.windows.get(&WindowId(object as u32)) {
+                    Ok(DispatchValue::Rect(window.frame))
+                } else {
+                    Ok(DispatchValue::Rect(self.view(view)?.frame))
+                }
+            }
             "bounds" => {
                 if class_name == "UIScreen" && object == MAIN_SCREEN_HANDLE {
                     Ok(DispatchValue::Rect(main_screen_bounds()))
+                } else if let Some(window) = self.windows.get(&WindowId(object as u32)) {
+                    Ok(DispatchValue::Rect(CGRect::new(
+                        0.0,
+                        0.0,
+                        window.frame.width(),
+                        window.frame.height(),
+                    )))
                 } else {
                     Ok(DispatchValue::Rect(self.view(view)?.bounds()))
                 }
@@ -6534,25 +6590,7 @@ impl UIKitRuntime {
                 });
                 Ok(DispatchValue::Void)
             }
-            "press" => {
-                let (tap_count, targets) = {
-                    let button = self
-                        .buttons
-                        .get_mut(&view)
-                        .ok_or(UIKitError::UnknownView(view.0))?;
-                    button.press();
-                    (button.tap_count, button.targets.clone())
-                };
-                for t in targets {
-                    self.fired_actions.push(FiredAction {
-                        button: view,
-                        target: t.target,
-                        action: t.action,
-                        events: t.events,
-                    });
-                }
-                Ok(DispatchValue::Int(tap_count as u64))
-            }
+            "press" => Ok(DispatchValue::Int(self.press_button(view)? as u64)),
             "reloadData" => {
                 if self.collections.contains_key(&view) {
                     let collection = self.collections.get_mut(&view).unwrap();
@@ -7248,7 +7286,11 @@ impl UIKitRuntime {
         Ok(())
     }
 
-    /// Render a view tree into a PNG file. Returns the pixel size.
+    /// Render a view tree into a PNG file. Returns the pixel
+    /// size. The view's point space scales to fill the output,
+    /// matching `render_window_to_rgba`, so a window rendered
+    /// at 2x fills the PNG instead of sitting 1:1 in the
+    /// top-left.
     pub fn render_view_to_png(
         &self,
         id: ViewId,
@@ -7256,9 +7298,17 @@ impl UIKitRuntime {
         height: usize,
         path: &std::path::Path,
     ) -> Result<(usize, usize), UIKitError> {
+        let frame = self.view(id)?.frame;
         let mut ctx = CGContext::new(width, height)
             .map_err(|e| UIKitError::RenderError(e.to_string()))?;
         ctx.clear(CGColor::white());
+        if frame.width() > 0.0 && frame.height() > 0.0 {
+            ctx.scale_ctm(
+                width as f32 / frame.width(),
+                height as f32 / frame.height(),
+            );
+            ctx.translate_ctm(-frame.x(), -frame.y());
+        }
         self.draw_hierarchy(id, &mut ctx)?;
         std::fs::write(path, ctx.to_png_bytes())
             .map_err(|e| UIKitError::RenderError(e.to_string()))?;
@@ -7374,14 +7424,34 @@ impl UIKitRuntime {
     }
 
     /// Press a button view and return its tap count. A disabled
-    /// button does not count the press.
+    /// button does not count the press. A counted press records
+    /// one fired action per registered target, for the caller
+    /// to deliver to the target's action method.
     pub fn press_button(&mut self, id: ViewId) -> Result<u32, UIKitError> {
-        let button = self
-            .buttons
-            .get_mut(&id)
-            .ok_or(UIKitError::UnknownView(id.0))?;
-        button.press();
-        Ok(button.tap_count)
+        let (counted, tap_count, targets) = {
+            let button = self
+                .buttons
+                .get_mut(&id)
+                .ok_or(UIKitError::UnknownView(id.0))?;
+            let before = button.tap_count;
+            button.press();
+            (
+                button.tap_count != before,
+                button.tap_count,
+                button.targets.clone(),
+            )
+        };
+        if counted {
+            for t in targets {
+                self.fired_actions.push(FiredAction {
+                    button: id,
+                    target: t.target,
+                    action: t.action,
+                    events: t.events,
+                });
+            }
+        }
+        Ok(tap_count)
     }
 
     /// Animate a view's layer opacity from `from` to `to`.
@@ -7993,6 +8063,38 @@ mod tests {
     }
 
     #[test]
+    fn press_button_records_fired_actions() {
+        let mut rt = UIKitRuntime::new();
+        let button = rt
+            .create_button(CGRect::new(10.0, 50.0, 80.0, 30.0), "Tap")
+            .unwrap();
+        rt.dispatch_value(
+            "UIButton",
+            "addTarget:action:forControlEvents:",
+            button.0 as u64,
+            &[
+                DispatchArg::Object(4242),
+                DispatchArg::Text("buttonPressed:".to_string()),
+                DispatchArg::Int(64),
+            ],
+        )
+        .unwrap();
+        assert_eq!(rt.press_button(button).unwrap(), 1);
+        let fired = rt.take_fired_actions();
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].button, button);
+        assert_eq!(fired[0].target, 4242);
+        assert_eq!(fired[0].action, "buttonPressed:");
+        assert_eq!(fired[0].events, 64);
+        // Drained: a second take is empty, and a disabled press
+        // fires nothing.
+        assert!(rt.take_fired_actions().is_empty());
+        rt.buttons.get_mut(&button).unwrap().enabled = false;
+        assert_eq!(rt.press_button(button).unwrap(), 1);
+        assert!(rt.take_fired_actions().is_empty());
+    }
+
+    #[test]
     fn render_window_to_rgba_matches_png_pixels() {
         let mut rt = UIKitRuntime::new();
         let root = rt.create_view("UIView", frame()).unwrap();
@@ -8042,6 +8144,36 @@ mod tests {
         assert_eq!(frame.pixel(320, 75), Some([255, 0, 0, 255]));
         assert_eq!(frame.pixel(340, 75), Some([255, 255, 255, 255]));
         assert_eq!(frame.pixel(590, 590), Some([255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn render_window_to_png_scales_root_background_to_fill_output() {
+        let mut rt = UIKitRuntime::new();
+        let root = rt.create_view("UIView", frame()).unwrap();
+        rt.view_mut(root).unwrap().background_color = Some(CGColor::red());
+        let label = rt
+            .create_label(CGRect::new(10.0, 10.0, 100.0, 30.0), "Hello", 17.0)
+            .unwrap();
+        rt.view_mut(label).unwrap().background_color = Some(CGColor::white());
+        rt.add_subview(root, label).unwrap();
+        let vc = rt.create_controller("MainViewController");
+        rt.controllers.get_mut(&vc).unwrap().load_view(root);
+        let window = rt.create_window();
+        rt.make_key_and_visible(window, vc).unwrap();
+        // The 200x200 window rendered at 600x600 scales 3x: the
+        // root background fills the whole PNG, including the
+        // bottom-right corner the unscaled render left white.
+        let path = std::env::temp_dir().join("ios-runtime-render-scale-test.png");
+        let (w, h) = rt.render_window_to_png(window, 600, 600, &path).unwrap();
+        assert_eq!((w, h), (600, 600));
+        let bytes = std::fs::read(&path).unwrap();
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert_eq!(decoded.get_pixel(590, 590), image::Rgba([255, 0, 0, 255]));
+        assert_eq!(decoded.get_pixel(590, 10), image::Rgba([255, 0, 0, 255]));
+        // The white label background sits at its scaled rect.
+        assert_eq!(decoded.get_pixel(320, 75), image::Rgba([255, 255, 255, 255]));
+        assert_eq!(decoded.get_pixel(340, 75), image::Rgba([255, 0, 0, 255]));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -8299,6 +8431,29 @@ mod tests {
         assert_eq!(
             rt.controllers[&ControllerId(controller_id as u32)].memory_warnings,
             1
+        );
+    }
+
+    #[test]
+    fn window_init_with_frame_sets_window_frame() {
+        let mut rt = UIKitRuntime::new();
+        let window = rt.dispatch_class("UIWindow", "alloc", &[]).unwrap();
+        let window_id = match window {
+            DispatchValue::Object(h) => h,
+            other => panic!("unexpected {other:?}"),
+        };
+        let frame = CGRect::new(0.0, 0.0, 390.0, 844.0);
+        let inited = rt
+            .dispatch_value("UIWindow", "initWithFrame:", window_id, &[DispatchArg::Rect(frame)])
+            .unwrap();
+        assert_eq!(inited, DispatchValue::Object(window_id));
+        assert_eq!(
+            rt.dispatch_value("UIWindow", "frame", window_id, &[]).unwrap(),
+            DispatchValue::Rect(frame)
+        );
+        assert_eq!(
+            rt.dispatch_value("UIWindow", "bounds", window_id, &[]).unwrap(),
+            DispatchValue::Rect(frame)
         );
     }
 

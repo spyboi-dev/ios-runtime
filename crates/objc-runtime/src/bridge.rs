@@ -242,6 +242,10 @@ pub enum MsgSendResult {
     /// `_objc_msgSend_stret`; returning it from a normal msgSend
     /// is an error.
     AffineTransform(f64, f64, f64, f64, f64, f64),
+    /// A struct return a guest IMP already wrote to the stret
+    /// destination buffer. Direct bridge only; the sentinel
+    /// bridge never produces it.
+    StructWritten,
     /// Void: returns 0.
     Void,
 }
@@ -855,6 +859,9 @@ impl MsgSendBridge {
             )),
             MsgSendResult::AffineTransform(..) => Err(BridgeError::Dispatch(
                 "CGAffineTransform only returns through _objc_msgSend_stret".to_string(),
+            )),
+            MsgSendResult::StructWritten => Err(BridgeError::Dispatch(
+                "struct-written results only exist on the direct bridge".to_string(),
             )),
             MsgSendResult::Object { class, handle } => {
                 let addr = self.object_addr_for(&class, handle)?;

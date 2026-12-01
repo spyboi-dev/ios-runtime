@@ -618,11 +618,16 @@ guest_trampoline:
     add x19, x19, #:lo12:__ios_runtime_host_sp
     ldr x19, [x19]
     mov sp, x19
-    // Save the guest v0-v3 (HFA return) into GuestState. The state
-    // pointer is in the frame at offset 112; x9 is caller-saved.
+    // Save the guest x1 (pair return) and v0-v7 (double and HFA
+    // returns) into GuestState. The state pointer is in the frame
+    // at offset 112; x9 is caller-saved. x1 and the v registers
+    // are untouched since the guest returned.
     ldr x9, [sp, #112]
+    str x1, [x9, #8]
     stp q0, q1, [x9, #272]
     stp q2, q3, [x9, #304]
+    stp q4, q5, [x9, #336]
+    stp q6, q7, [x9, #368]
     // Restore the host registers.
     ldr x18, [sp, #96]
     ldp x29, x30, [sp, #80]

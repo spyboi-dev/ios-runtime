@@ -80,6 +80,7 @@ public class MainActivity extends AppCompatActivity {
     private ImageView frameView;
     private TextView runnerTitle;
     private TextView tapChip;
+    private TextView placeholderCaption;
 
     /** True only after an IPA loaded successfully. */
     private volatile boolean ipaLoaded;
@@ -384,21 +385,21 @@ public class MainActivity extends AppCompatActivity {
         topParams.gravity = Gravity.TOP;
         screen.addView(topBar, topParams);
 
-        // Honest caption: until the real launch path lands, the
-        // window in the frame is built by the runtime from the
-        // app's bundle name, not by the app itself.
-        TextView caption = new TextView(this);
-        caption.setText("Runtime placeholder window. This app's own UI is not running yet.");
-        caption.setTextSize(13);
-        caption.setTextColor(0xFF9AA5A1);
-        caption.setGravity(Gravity.CENTER);
+        // Honest caption, shown only while the frame holds the
+        // runtime placeholder window. It hides when the guest
+        // app's own window is live.
+        placeholderCaption = new TextView(this);
+        placeholderCaption.setText("Runtime placeholder window. This app's own UI is not running yet.");
+        placeholderCaption.setTextSize(13);
+        placeholderCaption.setTextColor(0xFF9AA5A1);
+        placeholderCaption.setGravity(Gravity.CENTER);
         FrameLayout.LayoutParams captionParams = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         captionParams.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
         captionParams.bottomMargin = dp(72);
         captionParams.leftMargin = dp(24);
         captionParams.rightMargin = dp(24);
-        screen.addView(caption, captionParams);
+        screen.addView(placeholderCaption, captionParams);
 
         tapChip = new TextView(this);
         tapChip.setTextSize(14);
@@ -506,9 +507,19 @@ public class MainActivity extends AppCompatActivity {
         ipaLoaded = true;
         String[] info = parseAppInfo(bridge.nativeLastAppInfo());
         String name = info[0].isEmpty() ? fallbackName : info[0];
-        runOnUiThread(() -> showRunner(name));
+        boolean guestWindow = bridge.nativeWindowIsGuest() != 0;
+        String failure = bridge.nativeLoadFailure();
+        runOnUiThread(() -> {
+            showRunner(name);
+            placeholderCaption.setVisibility(guestWindow ? View.GONE : View.VISIBLE);
+        });
         renderAndShow();
-        setStatus(name + " is loaded. The frame shows a runtime placeholder window; the app's own UI is not running yet.");
+        if (guestWindow) {
+            setStatus(name + " is running. Its own UI is live.");
+        } else {
+            setStatus(name + " is loaded. The frame shows a runtime placeholder window. "
+                    + (failure == null || failure.isEmpty() ? "" : failure));
+        }
     }
 
     private String[] parseAppInfo(String raw) {
@@ -568,8 +579,13 @@ public class MainActivity extends AppCompatActivity {
                     int pressed = bridge.nativeTouchUp(x, y);
                     renderAndShow();
                     if (pressed == 1) {
-                        int buttonId = bridge.nativeDemoButtonId();
-                        int taps = buttonId >= 0 ? bridge.nativeButtonTapCount(buttonId) : -1;
+                        int taps;
+                        if (bridge.nativeWindowIsGuest() != 0) {
+                            taps = bridge.nativeGuestPressCount();
+                        } else {
+                            int buttonId = bridge.nativeDemoButtonId();
+                            taps = buttonId >= 0 ? bridge.nativeButtonTapCount(buttonId) : -1;
+                        }
                         runOnUiThread(() -> {
                             tapChip.setText("Button pressed  ·  Tap count: " + taps);
                             tapChip.setVisibility(View.VISIBLE);

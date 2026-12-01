@@ -35,7 +35,16 @@ public class RuntimeBridge {
     /** "name\nversion\nbundleId" of the last loaded IPA, or "". */
     public native String nativeLastAppInfo();
 
+    /** 1 when the current window is the guest app's own window. */
+    public native int nativeWindowIsGuest();
+
+    /** Why the real launch fell back to the placeholder window. */
+    public native String nativeLoadFailure();
+
     public native int nativeDemoButtonId();
 
     public native int nativeButtonTapCount(int viewId);
+
+    /** Presses delivered to a guest handler; negative when no guest app runs. */
+    public native int nativeGuestPressCount();
 }
