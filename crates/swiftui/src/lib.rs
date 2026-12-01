@@ -11,6 +11,8 @@
 //! Re-rendering rebuilds the UIKit tree from the current body, so a
 //! state change shows up after `update`.
 
+pub mod round2;
+
 use combine::{AnyPublisher, PassthroughSubject, Published};
 use coregraphics::{CGColor, CGPoint, CGRect, CGSize};
 use std::cell::RefCell;

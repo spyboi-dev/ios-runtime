@@ -37,6 +37,7 @@ pub mod networkextension;
 pub mod nw;
 pub mod path;
 pub mod round2;
+pub mod round3;
 pub mod stream;
 
 pub use round2::{

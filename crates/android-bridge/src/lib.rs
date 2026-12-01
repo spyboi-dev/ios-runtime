@@ -3548,4 +3548,92 @@ mod tests {
         assert_eq!(shapes + presented.len(), 42);
         assert_eq!(ended_total + stats.runs as usize, 42);
     }
+
+    #[test]
+    fn networking_webkit_swiftui_combine_returns_42() {
+        use combine::round3::{window3, ReplaySubject3};
+        use coregraphics::{CGPoint, CGSize};
+        use networking::round3::{QueryBuilder3, RequestLog3};
+        use networking::{HttpMethod, MockTransport, UrlRequest, UrlResponse};
+        use std::sync::{Arc, Mutex};
+        use swiftui::round2::{Alignment3, StackLayout3};
+        use swiftui::{SwiftUIRuntime, ViewNode};
+        use webkit::round3::PageLoadTracker3;
+
+        // 1. Networking sends 21 requests, each answered "ok".
+        let mut transport = MockTransport::new();
+        let mut urls = Vec::new();
+        for i in 1..=21 {
+            let mut query = QueryBuilder3::new();
+            query.add("page", &i.to_string());
+            let url = query.append_to("https://example.com/items");
+            transport = transport.with_response(
+                HttpMethod::Get,
+                &url,
+                UrlResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: b"ok".to_vec(),
+                },
+            );
+            urls.push(url);
+        }
+        let mut log = RequestLog3::new(transport);
+        for url in &urls {
+            let response = log.send(&UrlRequest::get(url).unwrap()).unwrap();
+            assert_eq!(response.status, 200);
+        }
+        assert_eq!(log.total_requests(), 21);
+        assert_eq!(log.count_by_class(2), 21);
+        assert_eq!(log.total_bytes(), 42);
+
+        // 2. WebKit loads 21 pages with numbered titles.
+        let mut tracker = PageLoadTracker3::new();
+        for i in 1..=21 {
+            let html =
+                format!("<html><head><title>Page {i}</title></head><body>{i}</body></html>");
+            tracker.load_page(&format!("https://example.com/page{i}"), &html);
+        }
+        assert_eq!(tracker.load_count(), 21);
+        assert_eq!(tracker.titles()[0], "Page 1");
+        assert_eq!(tracker.titles()[20], "Page 21");
+
+        // 3. SwiftUI renders 21 views, laid out by the stack
+        // layout into 21 frames.
+        let children: Vec<CGSize> = (0..21)
+            .map(|_| CGSize {
+                width: 50.0,
+                height: 10.0,
+            })
+            .collect();
+        let layout = StackLayout3::vertical(2.0, Alignment3::Leading);
+        let frames = layout.arrange(&children, CGPoint { x: 0.0, y: 0.0 });
+        assert_eq!(frames.len(), 21);
+        assert_eq!(frames[20].origin.y, 240.0);
+        let mut runtime = SwiftUIRuntime::new();
+        for i in 1..=21 {
+            runtime.render(&ViewNode::text(&format!("Row {i}"))).unwrap();
+        }
+        assert_eq!(runtime.render_count(), 21);
+
+        // 4. Combine publishes 21 values of 2 through a replay
+        // subject into one window summing to 42.
+        let subject = ReplaySubject3::<i32>::new(21);
+        let windows: Arc<Mutex<Vec<Vec<i32>>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_windows = windows.clone();
+        let _keep = window3(subject.publisher(), 21).sink(move |window| {
+            sink_windows.lock().unwrap().push(window);
+        });
+        for _ in 0..21 {
+            subject.send(2);
+        }
+        let windows = windows.lock().unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].len(), 21);
+        let published_sum: i32 = windows[0].iter().sum();
+        assert_eq!(published_sum, 42);
+
+        assert_eq!(log.total_requests() + tracker.load_count(), 42);
+        assert_eq!(frames.len() + windows[0].len(), 42);
+    }
 }

@@ -17,6 +17,7 @@ pub mod frames;
 pub mod messages;
 pub mod pdf;
 pub mod round2;
+pub mod round3;
 pub mod schemes;
 
 use javascriptcore::{JSError, JSValue, JsMessageQueue};
