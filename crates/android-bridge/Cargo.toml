@@ -49,6 +49,7 @@ small-frameworks = { path = "../small-frameworks" }
 native-executor = { path = "../native-executor" }
 dyld-compat = { path = "../dyld-compat" }
 macho-parser = { path = "../macho-parser" }
+macho-loader = { path = "../macho-loader" }
 
 # Only used by run_proof, which is compiled on AArch64 only.
 # Gating them keeps the host build warning-free.
