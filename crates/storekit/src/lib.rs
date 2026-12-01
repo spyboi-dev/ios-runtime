@@ -9,6 +9,7 @@
 
 pub mod review;
 pub mod round2;
+pub mod round3;
 
 pub use review::{
     AppClipOverlayConfiguration, SKOverlay, SKOverlayPosition, SKReceiptRefreshRequest,
@@ -18,6 +19,10 @@ pub use round2::{
     OverlayConfiguration, OverlayDismissal, ParsedReceipt, SKMutablePayment,
     SKPaymentDiscount, SKProductDiscount, SKProductSubscriptionPeriod, SKSubscriptionProduct,
     SubscriptionPeriodUnit, TransactionHistory, TransactionObserver, VersionedReviewPrompts,
+};
+pub use round3::{
+    entitlement_summary, format_price, LocalizedPrice, ReceiptFields, ReceiptInApp,
+    RestoreSession, RestoreState, SubscriptionLedger, SubscriptionStatus,
 };
 
 use std::collections::HashMap;

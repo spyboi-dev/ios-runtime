@@ -4066,4 +4066,182 @@ mod tests {
         assert_eq!(clusters[0].count + session.page_count(), 42);
         assert_eq!(handler.handled.len() + plan.entry_count(), 42);
     }
+
+    #[test]
+    fn spotlight_storekit_scenes_syscalls_returns_42() {
+        use app_environment::round3::{
+            archive_sessions, decode_restoration_archive, encode_restoration_archive,
+            restore_sessions,
+        };
+        use app_environment::scenes::{SceneManager, SceneRole};
+        use darwin_kernel::files::GuestFdTable;
+        use darwin_kernel::round4::{
+            BatchArgs, ProcessFileBatch, SYS_FDATASYNC, SYS_GETENTROPY, SYS_GETRLIMIT,
+            SYS_GETSID, SYS_ISSETUGID, SYS_LISTXATTR, SYS_MLOCK, SYS_MUNLOCK, SYS_PATHCONF,
+            SYS_POSIX_SPAWN, SYS_PREADV, SYS_PWRITE, SYS_PWRITEV, SYS_STATFS, SYS_SYNC,
+            SYS_WAITID,
+        };
+        use spotlight_icloud::round4::ranked_search;
+        use spotlight_icloud::{CSSearchableIndex, CSSearchableItem};
+        use std::collections::HashMap;
+        use storekit::{MockCatalog, RestoreSession, SKPayment, SKPaymentQueue, SKProduct};
+
+        // 1. Spotlight indexes 21 items; ranked search finds
+        // all 21 and pages through them.
+        let mut index = CSSearchableIndex::new();
+        let items: Vec<CSSearchableItem> = (0..21)
+            .map(|i| {
+                CSSearchableItem::new(
+                    &format!("doc-{i:02}"),
+                    &format!("Runtime note {i}"),
+                    "shared runtime body",
+                )
+            })
+            .collect();
+        index.index_items(items);
+        let page = ranked_search(&index, "runtime", 0, 10).unwrap();
+        assert_eq!(page.total, 21);
+        assert_eq!(page.hits.len(), 10);
+        let last = ranked_search(&index, "runtime", 20, 10).unwrap();
+        assert_eq!(last.hits.len(), 1);
+        assert!(!last.has_next());
+
+        // 2. StoreKit restores 21 transactions: buy 21
+        // products, finish them, restore, finish the restores.
+        let mut catalog = MockCatalog::new();
+        for i in 0..21 {
+            catalog.add(SKProduct::new(
+                &format!("product-{i}"),
+                "Product",
+                "desc",
+                0.99,
+                "en_US",
+            ));
+        }
+        let mut queue = SKPaymentQueue::new(true);
+        for i in 0..21 {
+            let tx = queue
+                .add_payment(SKPayment::new(&format!("product-{i}")), &catalog)
+                .unwrap();
+            queue.finish_transaction(tx).unwrap();
+        }
+        let mut restore = RestoreSession::new();
+        assert_eq!(restore.begin(&mut queue, None).unwrap(), 21);
+        assert_eq!(restore.finish_all(&mut queue).unwrap(), 21);
+
+        // 3. App environment archives and restores 21 scene
+        // sessions through the versioned archive format.
+        let mut manager = SceneManager::new();
+        let mut info = HashMap::new();
+        for i in 0..21 {
+            let id = manager.create_session(SceneRole::WindowApplication, "Default");
+            manager
+                .set_restoration_identifier(&id, &format!("scene-{i:02}"))
+                .unwrap();
+            info.insert(id, vec![("index".to_string(), i.to_string())]);
+        }
+        let archived = archive_sessions(&manager, &info);
+        assert_eq!(archived.len(), 21);
+        let encoded = encode_restoration_archive(&archived);
+        let decoded = decode_restoration_archive(&encoded).unwrap();
+        assert_eq!(decoded.len(), 21);
+        let mut fresh = SceneManager::new();
+        let restored = restore_sessions(&mut fresh, &decoded);
+        assert_eq!(restored.len(), 21);
+        assert_eq!(fresh.sessions.len(), 21);
+
+        // 4. Darwin dispatches 21 batch syscalls by number.
+        let mut table = GuestFdTable::new();
+        table.add_file("/data.txt", b"0123456789");
+        let fd = table.open("/data.txt", darwin_kernel::files::O_RDWR).unwrap();
+        let mut batch = ProcessFileBatch::new();
+        let fd_args = BatchArgs {
+            fd,
+            ..BatchArgs::default()
+        };
+        let mut dispatched = 0usize;
+        for number in [
+            SYS_SYNC,
+            SYS_GETSID,
+            SYS_ISSETUGID,
+            SYS_STATFS,
+            SYS_GETRLIMIT,
+        ] {
+            batch
+                .dispatch(&mut table, number, &BatchArgs::default())
+                .unwrap();
+            dispatched += 1;
+        }
+        for number in [SYS_FDATASYNC, SYS_PATHCONF] {
+            batch.dispatch(&mut table, number, &fd_args).unwrap();
+            dispatched += 1;
+        }
+        let pwrite = BatchArgs {
+            fd,
+            bytes: b"AB".to_vec(),
+            offset: 3,
+            ..BatchArgs::default()
+        };
+        batch.dispatch(&mut table, SYS_PWRITE, &pwrite).unwrap();
+        dispatched += 1;
+        let pwritev = BatchArgs {
+            fd,
+            chunks: vec![b"x".to_vec()],
+            offset: 0,
+            ..BatchArgs::default()
+        };
+        batch.dispatch(&mut table, SYS_PWRITEV, &pwritev).unwrap();
+        dispatched += 1;
+        let preadv = BatchArgs {
+            fd,
+            lens: vec![2],
+            offset: 1,
+            ..BatchArgs::default()
+        };
+        batch.dispatch(&mut table, SYS_PREADV, &preadv).unwrap();
+        dispatched += 1;
+        let lock = BatchArgs {
+            value: 4096,
+            value2: 4096,
+            ..BatchArgs::default()
+        };
+        batch.dispatch(&mut table, SYS_MLOCK, &lock).unwrap();
+        batch.dispatch(&mut table, SYS_MUNLOCK, &lock).unwrap();
+        dispatched += 2;
+        let spawn = BatchArgs {
+            path: "/bin/tool".to_string(),
+            ..BatchArgs::default()
+        };
+        let pid = batch.dispatch(&mut table, SYS_POSIX_SPAWN, &spawn).unwrap();
+        dispatched += 1;
+        let wait = BatchArgs {
+            value: pid as u64,
+            ..BatchArgs::default()
+        };
+        batch.dispatch(&mut table, SYS_WAITID, &wait).unwrap();
+        dispatched += 1;
+        let entropy = BatchArgs {
+            value: 16,
+            ..BatchArgs::default()
+        };
+        batch.dispatch(&mut table, SYS_GETENTROPY, &entropy).unwrap();
+        dispatched += 1;
+        let list = BatchArgs {
+            path: "/data.txt".to_string(),
+            ..BatchArgs::default()
+        };
+        batch.dispatch(&mut table, SYS_LISTXATTR, &list).unwrap();
+        dispatched += 1;
+        for _ in 0..5 {
+            batch
+                .dispatch(&mut table, SYS_SYNC, &BatchArgs::default())
+                .unwrap();
+            dispatched += 1;
+        }
+        assert_eq!(dispatched, 21);
+        assert_eq!(batch.call_log.len(), 21);
+
+        assert_eq!(page.total + restore.restored_product_ids().len(), 42);
+        assert_eq!(restored.len() + dispatched, 42);
+    }
 }

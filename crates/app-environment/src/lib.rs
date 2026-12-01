@@ -13,6 +13,7 @@ pub mod menus;
 pub mod plist;
 pub mod push;
 pub mod round2;
+pub mod round3;
 pub mod scenes;
 pub mod shortcuts;
 pub mod windows;

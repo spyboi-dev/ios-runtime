@@ -24,6 +24,7 @@ pub mod notifyd;
 pub mod os_log;
 pub mod round2;
 pub mod round3;
+pub mod round4;
 pub mod sandbox;
 pub mod securityd;
 pub mod sources;

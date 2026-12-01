@@ -12,6 +12,7 @@
 pub mod groups;
 pub mod keyvalue;
 pub mod round3;
+pub mod round4;
 pub mod search;
 
 pub use groups::{AppGroupContainer, GroupError};
@@ -20,5 +21,10 @@ pub use round3::{
     is_valid_kvs_key, CSIndexExtension, CSSearchQuery, CSSearchableItemAttributeSet,
     GroupDefaults, GroupFilePresenter, KVSChange, KVSChangeLog, KVSChangeReason,
     KVS_MAX_KEY_LEN,
+};
+pub use round4::{
+    merge_snapshots, ranked_search, score_item, CSUserActivity, ConflictStrategy,
+    CoordinationError, GroupFileCoordinator, KvsSnapshot, RankedHit, ResolvedConflict,
+    SearchPage, UserActivityCenter, VersionedValue,
 };
 pub use search::{CSSearchableIndex, CSSearchableItem, SearchError};

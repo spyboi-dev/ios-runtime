@@ -73,6 +73,24 @@
 //! setsid 147, getpgid 151, setprivexec 152, pread 153. The
 //! table stays sorted by number; a test asserts that.
 //!
+//!
+//! Milestone 73 adds the process/file batch, every number read
+//! live from the same master file: chflags 34, fchflags 35,
+//! sync 36, sigsuspend 111, getrusage 117, gethostuuid 142,
+//! pwrite 154, statfs 157, fstatfs 158, waitid 173, fdatasync
+//! 187, lstat 190, pathconf 191, fpathconf 192, getrlimit 194,
+//! setrlimit 195, mlock 203, munlock 204, getxattr 234,
+//! fgetxattr 235, setxattr 236, fsetxattr 237, removexattr
+//! 238, fremovexattr 239, listxattr 240, flistxattr 241,
+//! posix_spawn 244, getsid 310, issetugid 327, renameat 465,
+//! faccessat 466, fchmodat 467, fchownat 468, linkat 471,
+//! unlinkat 472, readlinkat 473, symlinkat 474, mkdirat 475,
+//! getentropy 500, preadv 540, pwritev 541, freadlink 551.
+//! Dispatch for the batch lives in `round4`. Mach notification
+//! numbers there come from `osfmk/mach/notify.h` in the same
+//! release (MACH_NOTIFY_FIRST is octal 0100, so dead-name is
+//! 72), and message dispositions from `osfmk/mach/message.h`.
+//!
 //! Guest dispatch mirrors the objc_msgSend bridge (Milestone 18):
 //! guest code calls a small stub with the syscall number in x16
 //! and arguments in x0-x5, as a real `svc #0x80` would. The stub
@@ -122,6 +140,9 @@ pub static SYSCALL_TABLE: &[(u32, &str)] = &[
     (31, "getpeername"),
     (32, "getsockname"),
     (33, "access"),
+    (34, "chflags"),
+    (35, "fchflags"),
+    (36, "sync"),
     (37, "kill"),
     (39, "getppid"),
     (41, "dup"),
@@ -167,7 +188,9 @@ pub static SYSCALL_TABLE: &[(u32, &str)] = &[
     (104, "bind"),
     (105, "setsockopt"),
     (106, "listen"),
+    (111, "sigsuspend"),
     (116, "gettimeofday"),
+    (117, "getrusage"),
     (118, "getsockopt"),
     (120, "readv"),
     (121, "writev"),
@@ -187,19 +210,43 @@ pub static SYSCALL_TABLE: &[(u32, &str)] = &[
     (138, "utimes"),
     (139, "futimes"),
     (140, "adjtime"),
+    (142, "gethostuuid"),
     (147, "setsid"),
     (151, "getpgid"),
     (152, "setprivexec"),
     (153, "pread"),
+    (154, "pwrite"),
+    (157, "statfs"),
+    (158, "fstatfs"),
+    (173, "waitid"),
+    (187, "fdatasync"),
     (188, "stat"),
     (189, "fstat"),
+    (190, "lstat"),
+    (191, "pathconf"),
+    (192, "fpathconf"),
+    (194, "getrlimit"),
+    (195, "setrlimit"),
     (197, "mmap"),
     (199, "lseek"),
     (200, "truncate"),
     (201, "ftruncate"),
     (202, "sysctl"),
+    (203, "mlock"),
+    (204, "munlock"),
     (230, "poll"),
+    (234, "getxattr"),
+    (235, "fgetxattr"),
+    (236, "setxattr"),
+    (237, "fsetxattr"),
+    (238, "removexattr"),
+    (239, "fremovexattr"),
+    (240, "listxattr"),
+    (241, "flistxattr"),
+    (244, "posix_spawn"),
     (274, "sysctlbyname"),
+    (310, "getsid"),
+    (327, "issetugid"),
     (328, "__pthread_kill"),
     (329, "__pthread_sigmask"),
     (344, "getdirentries64"),
@@ -212,8 +259,21 @@ pub static SYSCALL_TABLE: &[(u32, &str)] = &[
     (372, "thread_selfid"),
     (394, "pselect"),
     (463, "openat"),
+    (465, "renameat"),
+    (466, "faccessat"),
+    (467, "fchmodat"),
+    (468, "fchownat"),
     (469, "fstatat"),
+    (471, "linkat"),
+    (472, "unlinkat"),
+    (473, "readlinkat"),
+    (474, "symlinkat"),
+    (475, "mkdirat"),
     (478, "bsdthread_ctl"),
+    (500, "getentropy"),
+    (540, "preadv"),
+    (541, "pwritev"),
+    (551, "freadlink"),
 ];
 
 /// Name of a BSD syscall number, or None when the number is not
@@ -760,9 +820,10 @@ mod tests {
         assert_eq!(syscall_name(369), Some("kevent64"));
         assert_eq!(syscall_name(394), Some("pselect"));
         // 87 is the old gethostname and 117 is getrusage in the
-        // master file, not poll and select.
+        // master file, not poll and select. The Milestone 73
+        // batch records 117 as getrusage.
         assert_eq!(syscall_name(87), None);
-        assert_eq!(syscall_name(117), None);
+        assert_eq!(syscall_name(117), Some("getrusage"));
         // The old slots are not the live calls: 38 is
         // sys_crossarch_trap, and 62, 129, 130, 19 are enosys.
         assert_eq!(syscall_name(38), None);
@@ -802,6 +863,21 @@ mod tests {
         assert_eq!(syscall_name(136), Some("mkdir"));
         assert_eq!(syscall_name(137), Some("rmdir"));
         assert_eq!(syscall_name(153), Some("pread"));
+        // Milestone 73: the process/file batch, checked against
+        // the same master file.
+        assert_eq!(syscall_name(34), Some("chflags"));
+        assert_eq!(syscall_name(36), Some("sync"));
+        assert_eq!(syscall_name(154), Some("pwrite"));
+        assert_eq!(syscall_name(157), Some("statfs"));
+        assert_eq!(syscall_name(190), Some("lstat"));
+        assert_eq!(syscall_name(194), Some("getrlimit"));
+        assert_eq!(syscall_name(234), Some("getxattr"));
+        assert_eq!(syscall_name(244), Some("posix_spawn"));
+        assert_eq!(syscall_name(310), Some("getsid"));
+        assert_eq!(syscall_name(465), Some("renameat"));
+        assert_eq!(syscall_name(500), Some("getentropy"));
+        assert_eq!(syscall_name(540), Some("preadv"));
+        assert_eq!(syscall_name(551), Some("freadlink"));
         assert_eq!(syscall_name(9999), None);
         // The table is sorted by number, as in the master file.
         let numbers: Vec<u32> =
