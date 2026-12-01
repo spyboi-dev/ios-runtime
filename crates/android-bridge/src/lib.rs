@@ -421,6 +421,14 @@ pub extern "C" fn ios_runtime_touch_up(x: f32, y: f32) -> c_int {
     touch_event(TouchPhase::Up, x, y)
 }
 
+/// Touch cancelled at window coordinates `(x, y)`. Never
+/// presses. Returns 0, or `ERR_NO_WINDOW` when no demo window
+/// exists.
+#[no_mangle]
+pub extern "C" fn ios_runtime_touch_cancel(x: f32, y: f32) -> c_int {
+    touch_event(TouchPhase::Cancel, x, y)
+}
+
 /// The demo button's view id, or `ERR_NO_WINDOW` when no demo
 /// window exists.
 #[no_mangle]
@@ -619,6 +627,16 @@ pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeTouchUp(
 }
 
 #[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeTouchCancel(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    x: f32,
+    y: f32,
+) -> c_int {
+    ios_runtime_touch_cancel(x, y)
+}
+
+#[no_mangle]
 pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeDemoButtonId(
     _env: *mut std::ffi::c_void,
     _class: *mut std::ffi::c_void,
@@ -800,7 +818,10 @@ mod tests {
     #[test]
     fn touch_tap_presses_demo_button() {
         let _guard = TEST_LOCK.lock().unwrap();
+        // No window (nothing loaded): every touch phase is inert.
         assert_eq!(ios_runtime_touch_down(50.0, 65.0), ERR_NO_WINDOW);
+        assert_eq!(ios_runtime_touch_up(50.0, 65.0), ERR_NO_WINDOW);
+        assert_eq!(ios_runtime_touch_cancel(50.0, 65.0), ERR_NO_WINDOW);
         render_demo_frame();
         let button = ios_runtime_demo_button_id();
         assert!(button > 0);
@@ -816,6 +837,18 @@ mod tests {
         // Down on the button, up outside: no press.
         assert_eq!(ios_runtime_touch_down(50.0, 65.0), 0);
         assert_eq!(ios_runtime_touch_up(150.0, 150.0), 0);
+        assert_eq!(ios_runtime_button_tap_count(button as u32), 1);
+        // Down outside, up on the button: no press.
+        assert_eq!(ios_runtime_touch_down(150.0, 150.0), 0);
+        assert_eq!(ios_runtime_touch_up(50.0, 65.0), 0);
+        assert_eq!(ios_runtime_button_tap_count(button as u32), 1);
+        // A tap on the label above the button: no press.
+        assert_eq!(ios_runtime_touch_down(50.0, 25.0), 0);
+        assert_eq!(ios_runtime_touch_up(50.0, 25.0), 0);
+        assert_eq!(ios_runtime_button_tap_count(button as u32), 1);
+        // Cancel on the button: no press.
+        assert_eq!(ios_runtime_touch_down(50.0, 65.0), 0);
+        assert_eq!(ios_runtime_touch_cancel(50.0, 65.0), 0);
         assert_eq!(ios_runtime_button_tap_count(button as u32), 1);
         assert_eq!(ios_runtime_button_tap_count(999), ERR_NO_WINDOW);
         assert_eq!(ios_runtime_shutdown(), 0);

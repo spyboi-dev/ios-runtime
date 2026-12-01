@@ -15,6 +15,7 @@ pub enum TouchPhase {
     Down,
     Move,
     Up,
+    Cancel,
 }
 
 #[derive(Debug, Default)]
@@ -55,6 +56,12 @@ impl TouchInjector {
             TouchPhase::Move => {
                 if let Some(view) = self.down_view {
                     ui.touches_moved(view)?;
+                }
+                Ok(false)
+            }
+            TouchPhase::Cancel => {
+                if let Some(view) = self.down_view.take() {
+                    ui.touches_cancelled(view)?;
                 }
                 Ok(false)
             }
@@ -152,6 +159,56 @@ mod tests {
             .inject(&mut ui, window, TouchPhase::Up, 150.0, 150.0)
             .unwrap());
         assert_eq!(ui.buttons[&button].tap_count, 0);
+    }
+
+    #[test]
+    fn tap_on_label_presses_nothing() {
+        // The label sits at (10,10,100,30) above the button in
+        // the launcher window; a tap there must not press.
+        let (mut ui, window, button) = setup();
+        let label = ui
+            .create_label(CGRect::new(10.0, 10.0, 100.0, 30.0), "TestApp", 17.0)
+            .unwrap();
+        let root = ui.root_view(window).unwrap();
+        ui.add_subview(root, label).unwrap();
+        let mut touch = TouchInjector::new();
+        touch
+            .inject(&mut ui, window, TouchPhase::Down, 50.0, 25.0)
+            .unwrap();
+        assert!(!touch
+            .inject(&mut ui, window, TouchPhase::Up, 50.0, 25.0)
+            .unwrap());
+        assert_eq!(ui.buttons[&button].tap_count, 0);
+    }
+
+    #[test]
+    fn down_outside_up_inside_presses_nothing() {
+        let (mut ui, window, button) = setup();
+        let mut touch = TouchInjector::new();
+        touch
+            .inject(&mut ui, window, TouchPhase::Down, 150.0, 150.0)
+            .unwrap();
+        assert!(!touch
+            .inject(&mut ui, window, TouchPhase::Up, 50.0, 65.0)
+            .unwrap());
+        assert_eq!(ui.buttons[&button].tap_count, 0);
+    }
+
+    #[test]
+    fn cancel_presses_nothing() {
+        let (mut ui, window, button) = setup();
+        let mut touch = TouchInjector::new();
+        touch
+            .inject(&mut ui, window, TouchPhase::Down, 50.0, 65.0)
+            .unwrap();
+        assert!(!touch
+            .inject(&mut ui, window, TouchPhase::Cancel, 50.0, 65.0)
+            .unwrap());
+        assert_eq!(ui.buttons[&button].tap_count, 0);
+        assert_eq!(
+            ui.touch_log.last().map(String::as_str),
+            Some(format!("touchesCancelled:view {}", button.0).as_str())
+        );
     }
 
     #[test]

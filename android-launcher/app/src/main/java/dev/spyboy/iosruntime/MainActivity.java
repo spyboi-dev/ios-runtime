@@ -31,11 +31,13 @@ import java.util.concurrent.Executors;
  * on a worker thread. When a test-app.ipa sits in the app's files
  * directory it is loaded through the bridge and its window is
  * rendered into the image view; otherwise the built-in guest
- * proof program runs, returns 42, and the demo window is shown.
+ * proof program runs and returns 42, and no window is shown.
  * The Import IPA button opens the system file picker, copies the
  * chosen IPA into the app's internal files directory as
- * test-app.ipa, and loads it from that copied file. Touches on
- * the rendered frame are forwarded to the runtime window.
+ * test-app.ipa, and loads it from that copied file. While an IPA
+ * is loaded, touches on the rendered frame are forwarded to the
+ * runtime window and hit-tested against its view tree; with no
+ * IPA loaded the frame ignores touches.
  */
 public class MainActivity extends Activity {
     private static final int PICK_IPA = 1;
@@ -48,6 +50,9 @@ public class MainActivity extends Activity {
 
     private TextView statusView;
     private ImageView frameView;
+    /** True only after an IPA loaded successfully. Touches are
+     * forwarded to the runtime only while an app is loaded. */
+    private volatile boolean ipaLoaded;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -66,7 +71,16 @@ public class MainActivity extends Activity {
             startActivityForResult(intent, PICK_IPA);
         });
 
-        frameView = new ImageView(this);
+        // Square frame view: the runtime window is square, and a
+        // square view keeps the touch mapping exact (view pixels
+        // map linearly to window points on both axes).
+        frameView = new ImageView(this) {
+            @Override
+            protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+                int width = MeasureSpec.getSize(widthMeasureSpec);
+                setMeasuredDimension(width, width);
+            }
+        };
         frameView.setScaleType(ImageView.ScaleType.FIT_XY);
         frameView.setOnTouchListener(this::onFrameTouch);
 
@@ -171,13 +185,9 @@ public class MainActivity extends Activity {
         }
         int result = bridge.nativeLaunch();
         if (result == 42) {
-            int setup = bridge.nativeSetupDemoWindow();
-            if (setup == 0) {
-                renderAndShow();
-                show(appTitle() + "\nGuest proof program returned 42.\nDemo window below. Tap Import IPA to load an app.");
-            } else {
-                show(appTitle() + "\nGuest proof program returned 42.\nDemo window failed, code: " + setup);
-            }
+            // No IPA loaded: no window is created and frame
+            // touches do nothing until an app is imported.
+            show(appTitle() + "\nGuest proof program returned 42.\nNo IPA loaded. Tap Import IPA to load an app.");
         } else {
             show("launch failed, code: " + result);
         }
@@ -189,8 +199,9 @@ public class MainActivity extends Activity {
             show("IPA load failed, code: " + loaded);
             return;
         }
+        ipaLoaded = true;
         renderAndShow();
-        show(appTitle() + "\nIPA loaded. Its window is below; tap the button in the frame.");
+        show(appTitle() + "\nIPA loaded. Tap the button in the frame; taps elsewhere do nothing.");
     }
 
     /** Render the runtime window and display the pulled frame. */
@@ -220,6 +231,10 @@ public class MainActivity extends Activity {
     }
 
     private boolean onFrameTouch(android.view.View view, MotionEvent event) {
+        // No app loaded: the frame is inert.
+        if (!ipaLoaded) {
+            return false;
+        }
         int width = view.getWidth();
         int height = view.getHeight();
         if (width <= 0 || height <= 0) {
@@ -235,16 +250,18 @@ public class MainActivity extends Activity {
                 worker.execute(() -> bridge.nativeTouchMove(x, y));
                 return true;
             case MotionEvent.ACTION_UP:
-            case MotionEvent.ACTION_CANCEL:
                 worker.execute(() -> {
                     int pressed = bridge.nativeTouchUp(x, y);
                     renderAndShow();
                     if (pressed == 1) {
                         int buttonId = bridge.nativeDemoButtonId();
                         int taps = buttonId >= 0 ? bridge.nativeButtonTapCount(buttonId) : -1;
-                        show(appTitle() + "\nButton tapped. Tap count: " + taps);
+                        show(appTitle() + "\nButton pressed. Tap count: " + taps);
                     }
                 });
+                return true;
+            case MotionEvent.ACTION_CANCEL:
+                worker.execute(() -> bridge.nativeTouchCancel(x, y));
                 return true;
             default:
                 return false;

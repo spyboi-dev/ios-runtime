@@ -125,13 +125,13 @@ impl TouchSequenceValidator {
                     }
                     down = true;
                 }
-                TouchPhase::Move | TouchPhase::Up => {
+                TouchPhase::Move | TouchPhase::Up | TouchPhase::Cancel => {
                     if !down {
                         return Err(BridgeError::TouchSequence(format!(
                             "{phase:?} at index {i} with no touch down"
                         )));
                     }
-                    if *phase == TouchPhase::Up {
+                    if *phase == TouchPhase::Up || *phase == TouchPhase::Cancel {
                         down = false;
                     }
                 }
@@ -160,6 +160,9 @@ impl TouchSequenceValidator {
                     if down && !moved {
                         taps += 1;
                     }
+                    down = false;
+                }
+                TouchPhase::Cancel => {
                     down = false;
                 }
             }

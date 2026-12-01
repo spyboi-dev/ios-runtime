@@ -29,6 +29,9 @@ public class RuntimeBridge {
     /** Returns 1 when the lift pressed a button, 0 otherwise. */
     public native int nativeTouchUp(float x, float y);
 
+    /** Cancels the current touch. Never presses. */
+    public native int nativeTouchCancel(float x, float y);
+
     public native int nativeDemoButtonId();
 
     public native int nativeButtonTapCount(int viewId);

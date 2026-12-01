@@ -5786,6 +5786,16 @@ impl UIKitRuntime {
         Ok(())
     }
 
+    /// A touch cancelled by the system (scroll takeover,
+    /// interruption). The view gets no press from it.
+    pub fn touches_cancelled(&mut self, id: ViewId) -> Result<(), UIKitError> {
+        if !self.views.contains_key(&id) {
+            return Err(UIKitError::UnknownView(id.0));
+        }
+        self.touch_log.push(format!("touchesCancelled:view {}", id.0));
+        Ok(())
+    }
+
     /// Look a method up on a class, walking the superclass chain
     /// like the Objective-C runtime does: a UILabel answers
     /// UIView methods, every class answers NSObject's alloc/init.
