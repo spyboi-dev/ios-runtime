@@ -292,6 +292,14 @@ impl DefaultsSuite {
     pub fn len(&self) -> usize {
         self.values.len()
     }
+
+    /// The explicitly set keys, sorted. Registered defaults are
+    /// not listed; they are fallbacks, not stored values.
+    pub fn keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.values.keys().cloned().collect();
+        keys.sort();
+        keys
+    }
 }
 
 // ------------------------------------------------------------ file attributes

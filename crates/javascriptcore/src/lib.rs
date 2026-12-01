@@ -19,6 +19,7 @@ use std::fmt;
 use std::rc::Rc;
 
 pub mod round2;
+pub mod round3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum JSValue {

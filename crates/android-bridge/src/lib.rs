@@ -3636,4 +3636,135 @@ mod tests {
         assert_eq!(log.total_requests() + tracker.load_count(), 42);
         assert_eq!(frames.len() + windows[0].len(), 42);
     }
+
+    #[test]
+    fn persistence_javascriptcore_services_photos_returns_42() {
+        use javascriptcore::round3::ScriptCache3;
+        use javascriptcore::{JSContext, JSValue};
+        use persistence::round3::{FetchPager3, SortDescriptor3, sort_objects3};
+        use persistence::{
+            Attribute, AttributeType, Entity, FetchRequest, ManagedObjectContext,
+            ManagedObjectModel, Value,
+        };
+        use photos::requests::PHAssetChangeRequest;
+        use photos::round3::{BatchChange3, LibraryStats3};
+        use photos::{PHPhotoLibrary, UIImage};
+        use std::collections::HashMap;
+        use system_services::round3::{LocationFilter3, LocationSample3, TrackRecorder3};
+        use system_services::{Location, LocationManager};
+
+        // 1. Persistence stores 21 objects, each answering 2.
+        let model = ManagedObjectModel {
+            entities: vec![Entity {
+                name: "Note".to_string(),
+                attributes: vec![
+                    Attribute {
+                        name: "title".to_string(),
+                        ty: AttributeType::String,
+                        optional: false,
+                    },
+                    Attribute {
+                        name: "answer".to_string(),
+                        ty: AttributeType::Integer,
+                        optional: false,
+                    },
+                ],
+                relationships: vec![],
+            }],
+        };
+        let mut ctx = ManagedObjectContext::new(model);
+        for i in 1..=21 {
+            let mut values = HashMap::new();
+            values.insert("title".to_string(), Value::String(format!("note-{i}")));
+            values.insert("answer".to_string(), Value::Integer(2));
+            ctx.insert("Note", values).unwrap();
+        }
+        assert_eq!(ctx.count("Note"), 21);
+        let request = FetchRequest {
+            entity: "Note".to_string(),
+            predicate: None,
+            filter: None,
+            limit: None,
+        };
+        let page = FetchPager3::page(&ctx, &request, 0, 21).unwrap();
+        assert_eq!(page.total, 21);
+        assert_eq!(page.object_ids.len(), 21);
+        let mut stored = ctx.fetch(&request).unwrap();
+        sort_objects3(&mut stored, &[SortDescriptor3::ascending("title")]);
+        let stored_sum: i64 = stored
+            .iter()
+            .map(|o| match o.get("answer") {
+                Some(Value::Integer(n)) => *n,
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(stored_sum, 42);
+
+        // 2. JavaScriptCore evaluates 21 scripts, each
+        // returning 2, summing to 42.
+        let mut js = JSContext::new();
+        let mut cache = ScriptCache3::new();
+        cache.register("two", "1 + 1");
+        let mut script_sum = 0.0;
+        for _ in 0..21 {
+            match cache.evaluate(&mut js, "two").unwrap() {
+                JSValue::Number(n) => script_sum += n,
+                other => panic!("expected a number, got {other:?}"),
+            }
+        }
+        assert_eq!(cache.evaluation_count("two"), 21);
+        assert_eq!(script_sum, 42.0);
+
+        // 3. System services delivers 21 location updates,
+        // filtered and recorded into a track.
+        let mut manager = LocationManager::new();
+        manager.request_when_in_use_authorization();
+        manager.start_updating_location().unwrap();
+        for i in 0..21 {
+            manager
+                .deliver_location(Location {
+                    latitude: 37.3349 + i as f64 * 0.001,
+                    longitude: -122.0090,
+                    altitude: 0.0,
+                    timestamp: i as f64,
+                })
+                .unwrap();
+        }
+        assert_eq!(manager.locations().len(), 21);
+        let filter = LocationFilter3::new(50.0);
+        let samples: Vec<LocationSample3> = manager
+            .locations()
+            .iter()
+            .map(|location| LocationSample3::new(*location, 10.0, 1.0))
+            .collect();
+        let accepted = filter.filter(&samples);
+        assert_eq!(accepted.len(), 21);
+        let mut track = TrackRecorder3::new();
+        for sample in accepted {
+            track.record(sample);
+        }
+        assert_eq!(track.sample_count(), 21);
+        assert!(track.total_distance_m() > 2_000.0);
+
+        // 4. Photos processes 21 operations: 21 saves and a
+        // batch of 21 favorite changes.
+        let mut library = PHPhotoLibrary::new();
+        library.request_authorization();
+        let mut batch = BatchChange3::new();
+        for _ in 0..21 {
+            let id = library
+                .save_image(UIImage::solid(2, 2, [255, 0, 0, 255]))
+                .unwrap();
+            batch.add(PHAssetChangeRequest::new(id).set_favorite(true));
+        }
+        let report = batch.perform(&mut library);
+        assert_eq!(report.succeeded, 21);
+        assert!(report.failures.is_empty());
+        let stats = LibraryStats3::compute(&library).unwrap();
+        assert_eq!(stats.total, 21);
+        assert_eq!(stats.favorites, 21);
+
+        assert_eq!(ctx.count("Note") + manager.locations().len(), 42);
+        assert_eq!(cache.total_evaluations() + report.succeeded, 42);
+    }
 }

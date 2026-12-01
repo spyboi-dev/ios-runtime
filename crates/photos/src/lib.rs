@@ -15,6 +15,7 @@ pub mod fetch;
 pub mod observers;
 pub mod requests;
 pub mod round2;
+pub mod round3;
 pub mod shared;
 
 pub use fetch::{

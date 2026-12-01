@@ -18,6 +18,7 @@ pub mod nfc2;
 pub mod nfc3;
 pub mod regions;
 pub mod round2;
+pub mod round3;
 pub mod significant;
 pub mod visits;
 
