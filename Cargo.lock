@@ -57,6 +57,7 @@ dependencies = [
  "javascriptcore",
  "jni",
  "libc",
+ "macho-loader",
  "macho-parser",
  "media-frameworks",
  "media-player",

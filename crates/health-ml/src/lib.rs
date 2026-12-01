@@ -11,12 +11,17 @@
 
 pub mod coreml;
 pub mod round2;
+pub mod round3;
 pub mod types;
 pub mod workouts;
 
 pub use round2::{
     daily_statistics, AuthorizationManager, DailyStatistics, HKCategorySample, HKCorrelation,
     SampleSummary, SeriesStatistics, StoreAudit, WorkoutRoute, WorkoutSummary,
+};
+pub use round3::{
+    GoalTracker3, HealthExport3, ModelEnsemble3, PlanRunner3, PlanSegment3, PredictionLog3,
+    SampleWindow3, WorkoutPlan3,
 };
 pub use types::{
     HKAuthorizationStatus, HKCategoryType, HKCorrelationType, HKDocumentType, HKObjectType,

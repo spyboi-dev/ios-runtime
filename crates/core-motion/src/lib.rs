@@ -13,11 +13,17 @@
 
 pub mod pedometer;
 pub mod round2;
+pub mod round3;
 pub mod sensors;
 
 pub use round2::{
     ActivityLog, AttitudeSmoother, MotionRecorder, ShakeDetector, StepHistory,
     tilt_from_acceleration,
+};
+
+pub use round3::{
+    ActivityClassifier3, AttitudeTracker3, FusedReading3, MotionSession3, SensorFusion3,
+    SessionSegment3,
 };
 
 pub use sensors::{

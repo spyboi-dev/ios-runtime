@@ -16,12 +16,16 @@
 pub mod avkit;
 pub mod coreimage;
 pub mod round2;
+pub mod round3;
 
 pub use avkit::{AVPictureInPictureController, AVPlayerViewController, VideoGravity};
 pub use coreimage::{CIContext, CIImage, CIFilter};
 pub use round2::{
     crop_image, FilterChain, FilterPreset, ImageHistogram, PiPSession, PiPSessionTracker,
     PlayerViewPresenter,
+};
+pub use round3::{
+    FilterStack3, ImageBatch3, PiPCorner3, PiPWindow3, PlayerControls3, StackEntry3,
 };
 
 use std::fmt;

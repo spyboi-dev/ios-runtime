@@ -12,6 +12,7 @@
 
 pub mod query;
 pub mod round2;
+pub mod round3;
 
 pub use query::{
     MPMediaEntity, MPMediaItemArtwork, MPMediaItemCollection, MPMediaPlaylist, MPMediaQuery,
@@ -21,6 +22,9 @@ pub use query::{
 pub use round2::{
     LibraryStats, NowPlayingSnapshot, QueryBuilder, RemoteCommandLog, SmartPlaylistBuilder,
     VolumeController,
+};
+pub use round3::{
+    ArtworkCache3, LibraryIndex3, PlaybackSession3, RemoteRouter3, RoutedCommand3,
 };
 
 use std::fmt;

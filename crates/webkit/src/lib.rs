@@ -1812,12 +1812,20 @@ mod integration {
             &[("answer".to_string(), "ok".to_string())]
         );
 
-        // 4. CoreText breaks the sentence into three lines at
-        // width 70 (size 10: glyph 6, space 3; "hello world " is
-        // 66, "this is a " is 51, "test" would take it to 75).
-        let fs = CTFramesetter::new(CTFont::test_font(10.0));
+        // 4. CoreText breaks the sentence into three lines. The
+        // width comes from the font itself: it fits "hello
+        // world " and "this is a " but neither with the next
+        // word appended.
+        let font = CTFont::test_font(10.0);
+        let width = font
+            .measure_text("hello world ")
+            .max(font.measure_text("this is a "))
+            + 0.5;
+        assert!(font.measure_text("hello world this ") > width);
+        assert!(font.measure_text("this is a test") > width);
+        let fs = CTFramesetter::new(font);
         let lines = fs
-            .create_frame("hello world this is a test", 70.0)
+            .create_frame("hello world this is a test", width)
             .unwrap();
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].text, "hello world ");
