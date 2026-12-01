@@ -384,6 +384,22 @@ public class MainActivity extends AppCompatActivity {
         topParams.gravity = Gravity.TOP;
         screen.addView(topBar, topParams);
 
+        // Honest caption: until the real launch path lands, the
+        // window in the frame is built by the runtime from the
+        // app's bundle name, not by the app itself.
+        TextView caption = new TextView(this);
+        caption.setText("Runtime placeholder window. This app's own UI is not running yet.");
+        caption.setTextSize(13);
+        caption.setTextColor(0xFF9AA5A1);
+        caption.setGravity(Gravity.CENTER);
+        FrameLayout.LayoutParams captionParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        captionParams.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        captionParams.bottomMargin = dp(72);
+        captionParams.leftMargin = dp(24);
+        captionParams.rightMargin = dp(24);
+        screen.addView(caption, captionParams);
+
         tapChip = new TextView(this);
         tapChip.setTextSize(14);
         tapChip.setTextColor(Color.WHITE);
@@ -492,7 +508,7 @@ public class MainActivity extends AppCompatActivity {
         String name = info[0].isEmpty() ? fallbackName : info[0];
         runOnUiThread(() -> showRunner(name));
         renderAndShow();
-        setStatus(name + " is loaded. Tap the button in the frame; taps elsewhere do nothing.");
+        setStatus(name + " is loaded. The frame shows a runtime placeholder window; the app's own UI is not running yet.");
     }
 
     private String[] parseAppInfo(String raw) {
