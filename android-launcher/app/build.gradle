@@ -10,16 +10,40 @@ android {
         applicationId 'dev.spyboy.iosruntime'
         minSdk 34
         targetSdk 36
-        versionCode 3
+        versionCode 4
         versionName '0.68.0'
         ndk {
             abiFilters 'arm64-v8a'
         }
     }
 
+    signingConfigs {
+        // One stable keystore for every CI build, so each new APK
+        // installs as an update over the previous one. The keystore
+        // and passwords come from CI secrets; without them (local
+        // builds) the default debug key is used.
+        stable {
+            def ksPath = System.getenv('KEYSTORE_PATH')
+            if (ksPath) {
+                storeFile file(ksPath)
+                storePassword System.getenv('KEYSTORE_PASSWORD')
+                keyAlias System.getenv('KEY_ALIAS') ?: 'iosruntime'
+                keyPassword System.getenv('KEY_PASSWORD')
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            if (System.getenv('KEYSTORE_PATH')) {
+                signingConfig signingConfigs.stable
+            }
+        }
         release {
             minifyEnabled false
+            if (System.getenv('KEYSTORE_PATH')) {
+                signingConfig signingConfigs.stable
+            }
         }
     }
 
