@@ -32,7 +32,10 @@ public class MainActivity extends Activity {
                 show("init failed: " + init);
                 return;
             }
-            File ipa = new File(getFilesDir(), "test-app.ipa");
+            File ipa = new File(getExternalFilesDir(null), "test-app.ipa");
+            if (!ipa.exists()) {
+                ipa = new File(getFilesDir(), "test-app.ipa");
+            }
             if (ipa.exists()) {
                 try {
                     byte[] bytes = Files.readAllBytes(ipa.toPath());
@@ -51,7 +54,7 @@ public class MainActivity extends Activity {
             }
             int result = bridge.nativeLaunch();
             if (result == 42) {
-                show("iOS Runtime 0.24.0\nGuest proof program returned 42.\nNo IPA in files yet.");
+                show("iOS Runtime 0.24.0\nGuest proof program returned 42.\nNo IPA yet. Put test-app.ipa in Android/data/dev.spyboy.iosruntime/files/ and reopen the app.");
             } else {
                 show("launch failed, code: " + result);
             }
