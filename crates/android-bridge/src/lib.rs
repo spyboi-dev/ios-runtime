@@ -923,9 +923,18 @@ mod tests {
             let i = (y * 800 + x * 4) as usize;
             [out[i], out[i + 1], out[i + 2], out[i + 3]]
         };
-        // The label carries the bundle name on a red background;
-        // a corner stays white.
-        assert_eq!(at(60, 25), [255, 0, 0, 255]);
+        // The label carries the bundle name on a red background
+        // with dark glyph ink; a corner stays white.
+        let red_in_label = (10..110)
+            .flat_map(|x| (10..40).map(move |y| (x, y)))
+            .filter(|&(x, y)| at(x, y) == [255, 0, 0, 255])
+            .count();
+        let dark_in_label = (10..110)
+            .flat_map(|x| (10..40).map(move |y| (x, y)))
+            .filter(|&(x, y)| at(x, y)[0] < 128)
+            .count();
+        assert!(red_in_label > 200, "label background paints, got {red_in_label}");
+        assert!(dark_in_label > 30, "label glyphs paint, got {dark_in_label}");
         assert_eq!(at(190, 190), [255, 255, 255, 255]);
         assert_eq!(ios_runtime_shutdown(), 0);
     }
@@ -1024,8 +1033,21 @@ mod tests {
             160_000
         );
         assert_eq!((w, h), (200, 200));
-        let i = (25 * 800 + 60 * 4) as usize;
-        assert_eq!(&out[i..i + 4], &[255, 0, 0, 255]);
+        // The label paints red with dark glyph ink.
+        let at = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 800 + x * 4) as usize;
+            [out[i], out[i + 1], out[i + 2], out[i + 3]]
+        };
+        let red_in_label = (10..110)
+            .flat_map(|x| (10..40).map(move |y| (x, y)))
+            .filter(|&(x, y)| at(x, y) == [255, 0, 0, 255])
+            .count();
+        let dark_in_label = (10..110)
+            .flat_map(|x| (10..40).map(move |y| (x, y)))
+            .filter(|&(x, y)| at(x, y)[0] < 128)
+            .count();
+        assert!(red_in_label > 200, "label background paints, got {red_in_label}");
+        assert!(dark_in_label > 30, "label glyphs paint, got {dark_in_label}");
 
         assert_eq!(results.len() + copied.len(), 42);
         let _ = std::fs::remove_dir_all(&root);
@@ -1036,7 +1058,7 @@ mod tests {
     /// end. ARM64 only: the trampoline is compiled out on x86_64.
     /// Loads the test .ipa, runs its main through loader + dyld +
     /// bridge, renders a frame through the launcher path and
-    /// checks the label-center pixel is red, then proves the
+    /// checks the label paints red with glyph ink, then proves the
     /// SwiftUI cover and the audio player on top of it.
     #[cfg(target_arch = "aarch64")]
     #[test]
@@ -1072,8 +1094,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         // 2. Launcher path: load the .ipa, render a frame, pull
-        // it, and check the label-center pixel is red. The label
-        // sits at (10, 10, 100, 30), so its center is (60, 25).
+        // it, and check the label paints: red background with
+        // dark glyph ink inside (10, 10, 100, 30).
         assert_eq!(ios_runtime_shutdown(), 0);
         assert_eq!(ios_runtime_init(), 0);
         assert_eq!(
@@ -1093,7 +1115,16 @@ mod tests {
             let i = (y * 800 + x * 4) as usize;
             [out[i], out[i + 1], out[i + 2], out[i + 3]]
         };
-        assert_eq!(at(60, 25), [255, 0, 0, 255]);
+        let red_in_label = (10..110)
+            .flat_map(|x| (10..40).map(move |y| (x, y)))
+            .filter(|&(x, y)| at(x, y) == [255, 0, 0, 255])
+            .count();
+        let dark_in_label = (10..110)
+            .flat_map(|x| (10..40).map(move |y| (x, y)))
+            .filter(|&(x, y)| at(x, y)[0] < 128)
+            .count();
+        assert!(red_in_label > 200, "label background paints, got {red_in_label}");
+        assert!(dark_in_label > 30, "label glyphs paint, got {dark_in_label}");
         assert_eq!(at(190, 190), [255, 255, 255, 255]);
         assert_eq!(ios_runtime_shutdown(), 0);
 
@@ -3766,5 +3797,118 @@ mod tests {
 
         assert_eq!(ctx.count("Note") + manager.locations().len(), 42);
         assert_eq!(cache.total_evaluations() + report.succeeded, 42);
+    }
+
+    #[test]
+    fn health_motion_media_returns_42() {
+        use core_motion::round3::{AttitudeTracker3, MotionSession3, SensorFusion3};
+        use core_motion::CMDeviceMotion;
+        use health_ml::round3::{GoalTracker3, SampleWindow3};
+        use health_ml::{HKHealthStore, HKQuantitySample, HKQuantityType};
+        use media_frameworks::round3::{FilterStack3, ImageBatch3, PlayerControls3};
+        use media_frameworks::{CIImage, CIFilter};
+        use media_player::round3::PlaybackSession3;
+        use media_player::{MPMediaItem, MPMusicPlayerController};
+
+        // 1. HealthKit records 21 samples of 2 steps each; the
+        // window sum and the day total both read 42.
+        let mut store = HKHealthStore::new();
+        store.request_authorization(&[HKQuantityType::StepCount]);
+        let mut window = SampleWindow3::new(HKQuantityType::StepCount, 86_400);
+        for i in 0..21 {
+            let sample = HKQuantitySample::new(
+                HKQuantityType::StepCount,
+                2.0,
+                "count",
+                i * 60,
+                i * 60 + 60,
+            )
+            .unwrap();
+            store.save_sample(sample.clone()).unwrap();
+            window.add(sample).unwrap();
+        }
+        assert_eq!(window.count(), 21);
+        assert_eq!(window.sum(), 42.0);
+        let goal = GoalTracker3::new(HKQuantityType::StepCount, 42.0);
+        assert_eq!(goal.day_total(&store, 0).unwrap(), 42.0);
+        assert!(goal.day_met(&store, 0).unwrap());
+
+        // 2. CoreMotion delivers 21 fused updates; the attitude
+        // tracker integrates 21 gyro samples of 2 rad/s over
+        // 0.05 s to 2.1 rad of yaw, and the session records 21
+        // device-motion samples.
+        let mut fusion = SensorFusion3::new(0.5);
+        fusion.start().unwrap();
+        let mut tracker = AttitudeTracker3::new();
+        let mut session = MotionSession3::new();
+        for i in 0..21 {
+            fusion.advance(0.05);
+            let reading = fusion
+                .push((0.0, 0.0, -1.0), (0.0, 0.0, 2.0), (25.0, 0.0, -40.0))
+                .unwrap();
+            assert_eq!(reading.heading_degrees, 0.0);
+            tracker.push((0.0, 0.0, 2.0), 0.05);
+            session.record(CMDeviceMotion {
+                attitude: tracker.attitude(),
+                rotation_rate: (0.0, 0.0, 2.0),
+                gravity: (0.0, 0.0, -1.0),
+                user_acceleration: (0.0, 0.0, 0.0),
+                magnetic_field: (25.0, 0.0, -40.0),
+                timestamp: i as f64 * 0.05,
+            });
+        }
+        assert_eq!(fusion.reading_count(), 21);
+        assert_eq!(tracker.sample_count(), 21);
+        assert!((tracker.totals().2 - 2.1).abs() < 1e-9);
+        assert_eq!(session.sample_count(), 21);
+
+        // 3. MediaPlayer queues 21 items of 2 s and plays the
+        // whole queue: 21 completions, 42 seconds listened.
+        let queue: Vec<MPMediaItem> = (1..=21)
+            .map(|i| MPMediaItem::new(i, &format!("Song {i}"), "Artist", 2.0))
+            .collect();
+        let mut playback =
+            PlaybackSession3::new(MPMusicPlayerController::application_music_player());
+        playback.set_queue(queue);
+        assert_eq!(playback.player().queue().len(), 21);
+        playback.play().unwrap();
+        playback.advance(42.0);
+        assert_eq!(playback.completions(), 21);
+        assert_eq!(playback.listened_secs(), 42.0);
+        assert_eq!(playback.history().len(), 21);
+
+        // 4. MediaFrameworks processes 21 frames through a
+        // filter stack, and the player controls seek to 42 s.
+        let mut stack = FilterStack3::new();
+        stack.push("invert", CIFilter::ColorInvert);
+        let frame = CIImage::from_rgba(2, 2, vec![10, 20, 30, 255].repeat(4)).unwrap();
+        let frames: Vec<CIImage> = (0..21).map(|_| frame.clone()).collect();
+        let processed = stack.apply_batch(&frames);
+        assert_eq!(processed.len(), 21);
+        assert!(processed.iter().all(|r| r.is_ok()));
+        assert_eq!(
+            processed[0].as_ref().unwrap().pixel(0, 0),
+            Some([245, 235, 225, 255])
+        );
+        let sheet = ImageBatch3::contact_sheet(
+            &processed
+                .iter()
+                .map(|r| r.as_ref().unwrap().clone())
+                .collect::<Vec<_>>(),
+            7,
+            2,
+            2,
+        )
+        .unwrap();
+        assert_eq!((sheet.width(), sheet.height()), (14, 6));
+        let mut controls = PlayerControls3::new(3.0);
+        controls.set_player(avfoundation::AVPlayer::new(avfoundation::AVPlayerItem::new(
+            avfoundation::AVAsset::new(84.0, vec![]),
+        )));
+        controls.seek_to_fraction(0.5).unwrap();
+        assert_eq!(controls.current_time(), 42.0);
+
+        assert_eq!(window.count() + fusion.reading_count(), 42);
+        assert_eq!(playback.completions() + processed.len(), 42);
     }
 }

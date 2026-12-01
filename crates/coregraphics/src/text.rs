@@ -214,24 +214,39 @@ mod tests {
 
     #[test]
     fn breaks_on_word_boundaries() {
-        // Size 10: glyph 6, space 3. "hello " is 5*6 + 3 = 33.
+        // Width fits "hello " plus half of "world", so the
+        // second word wraps. Widths come from the font itself.
+        let f = font();
+        let w_hello = f.measure_text("hello ");
+        let w_world = f.measure_text("world");
         let fs = CTFramesetter::new(font());
-        let lines = fs.create_frame("hello world", 40.0).unwrap();
+        let lines = fs
+            .create_frame("hello world", w_hello + w_world / 2.0)
+            .unwrap();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].text, "hello ");
-        assert_eq!(lines[0].width, 33.0);
+        assert_eq!(lines[0].width, w_hello);
         assert_eq!(lines[1].text, "world");
-        assert_eq!(lines[1].width, 30.0);
+        assert_eq!(lines[1].width, w_world);
         assert_eq!(lines[0].range, (0, 6));
         assert_eq!(lines[1].range, (6, 11));
     }
 
     #[test]
-    fn sentence_breaks_into_three_lines_at_width_70() {
-        // "hello world " is 66; "this is a " is 51, and "test" (24)
-        // would take it to 75, past 70.
+    fn sentence_breaks_into_three_lines() {
+        // Width fits "hello world " and "this is a " but neither
+        // with the next word appended.
+        let f = font();
+        let width = f
+            .measure_text("hello world ")
+            .max(f.measure_text("this is a "))
+            + 0.5;
+        assert!(f.measure_text("hello world this ") > width);
+        assert!(f.measure_text("this is a test") > width);
         let fs = CTFramesetter::new(font());
-        let lines = fs.create_frame("hello world this is a test", 70.0).unwrap();
+        let lines = fs
+            .create_frame("hello world this is a test", width)
+            .unwrap();
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].text, "hello world ");
         assert_eq!(lines[1].text, "this is a ");
@@ -240,22 +255,32 @@ mod tests {
 
     #[test]
     fn one_line_when_it_fits() {
+        let f = font();
+        let width = f.measure_text("hello world");
         let fs = CTFramesetter::new(font());
-        let lines = fs.create_frame("hello world", 63.0).unwrap();
+        let lines = fs.create_frame("hello world", width).unwrap();
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "hello world");
-        assert_eq!(lines[0].width, 63.0);
+        assert_eq!(lines[0].width, width);
     }
 
     #[test]
     fn long_word_splits_by_character() {
+        // Width fits "abc" plus a sliver, so the word splits
+        // into greedy per-character lines.
+        let f = font();
+        let width = f.measure_text("abc") + 0.1;
         let fs = CTFramesetter::new(font());
-        let lines = fs.create_frame("abcdefghij", 20.0).unwrap();
-        assert_eq!(lines.len(), 4);
+        let lines = fs.create_frame("abcdefghij", width).unwrap();
         assert_eq!(lines[0].text, "abc");
-        assert_eq!(lines[1].text, "def");
-        assert_eq!(lines[2].text, "ghi");
-        assert_eq!(lines[3].text, "j");
+        // Every line fits the width, and the lines reassemble
+        // the original word.
+        for line in &lines {
+            assert!(line.width <= width + 0.001, "line {:?} overflows", line.text);
+        }
+        let joined: String = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(joined, "abcdefghij");
+        assert!(lines.len() >= 3);
     }
 
     #[test]

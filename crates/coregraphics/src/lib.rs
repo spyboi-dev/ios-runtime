@@ -956,20 +956,47 @@ impl CGContext {
     /// filled block: width 70% of the advance, height the cap
     /// height, sitting on the baseline. `origin` is the top-left
     /// of the line box. Deterministic, so tests can assert pixels.
+    /// Draw text with real glyph shapes from the embedded font.
+    /// `origin` is the top-left of the text line in user space;
+    /// the baseline sits one ascent below it. Glyphs rasterize
+    /// at the size the current transform implies, so scaled
+    /// contexts get sharp text, and coverage blends over the
+    /// existing pixels.
     pub fn draw_text(&mut self, text: &str, origin: CGPoint, font: &CGFont, color: CGColor) {
         let baseline = origin.y + font.ascent();
-        let top = baseline - font.cap_height();
-        let mut x = origin.x;
+        let sx = (self.ctm.a * self.ctm.a + self.ctm.b * self.ctm.b).sqrt();
+        let sy = (self.ctm.c * self.ctm.c + self.ctm.d * self.ctm.d).sqrt();
+        let sx = if sx > 0.0 { sx } else { 1.0 };
+        let sy = if sy > 0.0 { sy } else { 1.0 };
+        let px = font.size * sx;
+        let mut pen_x = origin.x;
         for ch in text.chars() {
-            let adv = font.advance(ch);
-            if ch != ' ' {
-                let glyph = CGRect::new(x, top, adv * 0.7, font.cap_height());
-                let old = self.fill_color;
-                self.fill_color = color;
-                self.fill_rect(glyph);
-                self.fill_color = old;
+            let (metrics, coverage) = font.rasterize(ch, px);
+            if metrics.width > 0 && metrics.height > 0 {
+                // Glyph top-left in user space, then through the
+                // transform into device pixels.
+                let gx = pen_x + metrics.xmin as f32 / sx;
+                let gy = baseline - (metrics.ymin + metrics.height as i32) as f32 / sy;
+                let dev = self.ctm.apply(CGPoint::new(gx, gy));
+                let x0 = dev.x.round() as i32;
+                let y0 = dev.y.round() as i32;
+                for row in 0..metrics.height {
+                    for col in 0..metrics.width {
+                        let cov = coverage[row * metrics.width + col];
+                        if cov == 0 {
+                            continue;
+                        }
+                        let dx = x0 + col as i32;
+                        let dy = y0 + row as i32;
+                        if dx < 0 || dy < 0 {
+                            continue;
+                        }
+                        let alpha = color.a * (cov as f32 / 255.0);
+                        self.set_pixel(dx as usize, dy as usize, color.with_alpha(alpha));
+                    }
+                }
             }
-            x += adv;
+            pen_x += metrics.advance_width / sx;
         }
     }
 
@@ -1209,11 +1236,21 @@ impl CGGradient {
     }
 }
 
-/// A test font with fixed metrics. This is not a real font file: the
-/// advance and metrics are fixed proportions of the point size, so
-/// layout code has deterministic numbers to work with. `from_bytes`
-/// loads a mock font: the bytes start with the `TFNT` magic, then
-/// a big-endian u16 units-per-em and a big-endian u16 glyph count.
+/// The embedded font every CGFont rasterizes with: DejaVu Sans,
+/// parsed once. Glyph shapes and advances are the real font's;
+/// the CGFont name is recorded only. `from_bytes` still parses
+/// the mock `TFNT` header (magic, big-endian u16 units-per-em,
+/// big-endian u16 glyph count) for the mock-font API surface.
+const DEJAVU_SANS: &[u8] = include_bytes!("../fonts/DejaVuSans.ttf");
+
+fn embedded_font() -> &'static fontdue::Font {
+    static FONT: std::sync::OnceLock<fontdue::Font> = std::sync::OnceLock::new();
+    FONT.get_or_init(|| {
+        fontdue::Font::from_bytes(DEJAVU_SANS, fontdue::FontSettings::default())
+            .expect("embedded DejaVu Sans parses")
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct CGFont {
     pub name: String,
@@ -1274,31 +1311,48 @@ impl CGFont {
     }
 
     pub fn ascent(&self) -> f32 {
-        0.8 * self.size
+        embedded_font()
+            .horizontal_line_metrics(self.size)
+            .map(|m| m.ascent)
+            .unwrap_or(0.8 * self.size)
     }
 
     pub fn descent(&self) -> f32 {
-        0.2 * self.size
+        embedded_font()
+            .horizontal_line_metrics(self.size)
+            .map(|m| -m.descent)
+            .unwrap_or(0.2 * self.size)
     }
 
     pub fn cap_height(&self) -> f32 {
-        0.7 * self.size
+        let height = embedded_font().metrics('H', self.size).height as f32;
+        if height > 0.0 {
+            height
+        } else {
+            0.7 * self.size
+        }
     }
 
     pub fn line_height(&self) -> f32 {
-        self.size
+        embedded_font()
+            .horizontal_line_metrics(self.size)
+            .map(|m| m.new_line_size)
+            .unwrap_or(self.size)
     }
 
     pub fn advance(&self, ch: char) -> f32 {
-        if ch == ' ' {
-            0.3 * self.size
-        } else {
-            0.6 * self.size
-        }
+        embedded_font().metrics(ch, self.size).advance_width
     }
 
     pub fn measure_text(&self, text: &str) -> f32 {
         text.chars().map(|c| self.advance(c)).sum()
+    }
+
+    /// Rasterize one glyph at `px` pixels per em. Returns the
+    /// glyph metrics and a coverage bitmap, row-major, top row
+    /// first, one byte per pixel.
+    pub fn rasterize(&self, ch: char, px: f32) -> (fontdue::Metrics, Vec<u8>) {
+        embedded_font().rasterize(ch, px.max(1.0))
     }
 }
 
@@ -1385,13 +1439,20 @@ mod tests {
     }
 
     #[test]
-    fn test_font_metrics_are_proportional() {
+    fn test_font_metrics_come_from_embedded_font() {
         let font = CGFont::test_font(20.0);
-        assert_eq!(font.ascent(), 16.0);
-        assert_eq!(font.descent(), 4.0);
-        assert_eq!(font.cap_height(), 14.0);
-        assert_eq!(font.measure_text("ab"), 24.0);
-        assert_eq!(font.measure_text("a b"), 30.0);
+        assert!(font.ascent() > font.descent());
+        assert!(font.descent() > 0.0);
+        assert!(font.cap_height() < font.ascent());
+        assert!(font.cap_height() > font.size * 0.5);
+        assert!(font.line_height() > font.size);
+        // Real advances: wider letters measure wider, a space
+        // adds width, and metrics scale with the point size.
+        assert!(font.measure_text("ab") > font.measure_text("a"));
+        assert!(font.measure_text("W") > font.measure_text("i"));
+        assert!(font.measure_text("a b") > font.measure_text("ab"));
+        assert!(font.advance(' ') < font.advance('m'));
+        assert!(CGFont::test_font(20.0).ascent() > CGFont::test_font(10.0).ascent());
     }
 
     #[test]
@@ -1401,24 +1462,55 @@ mod tests {
     }
 
     #[test]
-    fn draw_text_paints_glyph_blocks() {
-        let mut ctx = CGContext::new(60, 30).unwrap();
+    fn draw_text_paints_real_glyphs() {
+        // A real "H" has two stems with a white counter between
+        // them; a solid block glyph could not produce the gap.
+        let mut ctx = CGContext::new(80, 50).unwrap();
         ctx.clear(CGColor::white());
-        let font = CGFont::test_font(17.0);
-        ctx.draw_text("Hi", CGPoint::new(10.0, 5.0), &font, CGColor::black());
-        // First glyph: x 10..17.1, y 6.7..18.6. Second: x 20.2..27.3.
-        assert_eq!(ctx.pixel(12, 10), Some([0, 0, 0, 255]));
-        assert_eq!(ctx.pixel(24, 10), Some([0, 0, 0, 255]));
-        // Gap between glyphs and below the glyphs stays white.
-        assert_eq!(ctx.pixel(19, 10), Some([255, 255, 255, 255]));
-        assert_eq!(ctx.pixel(12, 25), Some([255, 255, 255, 255]));
-        // A space advances the cursor without painting.
-        let mut ctx2 = CGContext::new(60, 30).unwrap();
+        let font = CGFont::test_font(34.0);
+        ctx.draw_text("H", CGPoint::new(10.0, 5.0), &font, CGColor::black());
+        // Column ink over the glyph's top rows only: the H
+        // crossbar fills the counter at mid-height, so a
+        // full-height column scan would miss the gap.
+        let top_row = (0..50)
+            .find(|&y| (0..80).any(|x| ctx.pixel(x, y).map(|p| p[0] < 128).unwrap_or(false)))
+            .expect("glyph paints some row");
+        let dark_in_column = |ctx: &CGContext, x: usize| {
+            (top_row..top_row + 5)
+                .any(|y| ctx.pixel(x, y).map(|p| p[0] < 128).unwrap_or(false))
+        };
+        let first_dark = (0..80).find(|&x| dark_in_column(&ctx, x));
+        let gap = first_dark.and_then(|f| ((f + 1)..80).find(|&x| !dark_in_column(&ctx, x)));
+        let second_dark = gap.and_then(|g| ((g + 1)..80).find(|&x| dark_in_column(&ctx, x)));
+        assert!(first_dark.is_some(), "left stem paints");
+        assert!(gap.is_some(), "counter stays white");
+        assert!(second_dark.is_some(), "right stem paints");
+        let dark_total = (0..80)
+            .flat_map(|x| (0..50).map(move |y| (x, y)))
+            .filter(|&(x, y)| ctx.pixel(x, y).map(|p| p[0] < 128).unwrap_or(false))
+            .count();
+        assert!(dark_total > 50, "glyph has real ink, got {dark_total}");
+        // Far from the text the canvas stays white.
+        assert_eq!(ctx.pixel(75, 45), Some([255, 255, 255, 255]));
+
+        // A space advances the cursor without painting: "H H"
+        // paints two separated clusters.
+        let mut ctx2 = CGContext::new(120, 50).unwrap();
         ctx2.clear(CGColor::white());
         ctx2.draw_text("H H", CGPoint::new(10.0, 5.0), &font, CGColor::black());
-        assert_eq!(ctx2.pixel(12, 10), Some([0, 0, 0, 255]));
-        assert_eq!(ctx2.pixel(19, 10), Some([255, 255, 255, 255]));
-        assert_eq!(ctx2.pixel(28, 10), Some([0, 0, 0, 255]));
+        let clusters = {
+            let mut count = 0;
+            let mut in_cluster = false;
+            for x in 0..120 {
+                let dark = dark_in_column(&ctx2, x);
+                if dark && !in_cluster {
+                    count += 1;
+                }
+                in_cluster = dark;
+            }
+            count
+        };
+        assert!(clusters >= 3, "two H glyphs with stems, got {clusters} clusters");
     }
 
     #[test]

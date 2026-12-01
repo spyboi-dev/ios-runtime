@@ -9,7 +9,7 @@ ios-runtime is a compatibility runtime written in Rust. It loads ARM64 Mach-O ex
 ## Status
 
 - The guest proof program runs natively on a real Android device and returns 42.
-- The runtime loads the project's test IPA end to end (loader, dyld, ObjC bridge, frame render) in the test suite.
+- The project's test IPA loads through the launcher on a real Android phone: its window renders full-frame and its button counts taps (21 taps recorded on 2026-12-01).
 - The full test suite passes on the host and under qemu-aarch64. Per-version counts are in [docs/CHANGELOG.md](docs/CHANGELOG.md).
 
 ## Get the APK
@@ -23,7 +23,7 @@ Install it, open the app, tap **Import IPA**, and pick an IPA file. The app save
 - Mach-O 64 parsing and loading, dyld export trie, chained fixups (including arm64e), lazy binding, interposition, dyld shared cache parsing
 - Objective-C runtime with a guest-to-host `objc_msgSend` bridge, blocks, categories, KVO, associated objects
 - Swift runtime: generics, concurrency, actors, strings, regex
-- Foundation, UIKit, SwiftUI, Combine, CoreGraphics, CoreAnimation
+- Foundation, UIKit, SwiftUI, Combine, CoreGraphics with real glyph text rendering, CoreAnimation
 - Metal: CPU rasterizer, MSL subset compiled to SPIR-V, compute dispatch
 - AVFoundation, Photos, HealthKit, CoreMotion, CoreML, StoreKit, WebKit with JavaScriptCore (Boa)
 - Networking: HTTP/1.1, HTTP/2, WebSocket, TLS (rustls)

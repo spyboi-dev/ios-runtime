@@ -7,3 +7,4 @@ description = "CoreGraphics-compatible drawing into an in-memory RGBA context"
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
+fontdue = "0.9"

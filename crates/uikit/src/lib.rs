@@ -7441,7 +7441,9 @@ mod tests {
         let mut rt = UIKitRuntime::new();
         let label = rt.create_label(CGRect::new(0.0, 0.0, 100.0, 30.0), "Hello", 17.0).unwrap();
         assert_eq!(rt.labels[&label].text, "Hello");
-        assert!((rt.labels[&label].text_width() - 51.0).abs() < 0.01);
+        let measured = rt.labels[&label].font.measure_text("Hello");
+        assert!((rt.labels[&label].text_width() - measured).abs() < 0.01);
+        assert!(measured > 30.0 && measured < 60.0);
         let button = rt.create_button(CGRect::new(0.0, 40.0, 80.0, 30.0), "Tap").unwrap();
         rt.buttons.get_mut(&button).unwrap().press();
         rt.buttons.get_mut(&button).unwrap().press();
@@ -8362,10 +8364,22 @@ mod tests {
         rt.draw_hierarchy(root, &mut ctx).unwrap();
         // Label center is red: the text glyphs end before x=60.
         assert_eq!(ctx.pixel(60, 25), Some([255, 0, 0, 255]));
-        // A glyph block inside "Hello" is the label text color.
-        assert_eq!(ctx.pixel(15, 22), Some([0, 0, 0, 255]));
-        // Button title is blue, centered in the button.
-        assert_eq!(ctx.pixel(45, 60), Some([0, 0, 255, 255]));
+        // Real glyphs paint dark ink inside the label.
+        let dark_in_label = (10..110)
+            .flat_map(|x| (10..40).map(move |y| (x, y)))
+            .filter(|&(x, y)| ctx.pixel(x, y).map(|p| p[0] < 128).unwrap_or(false))
+            .count();
+        assert!(dark_in_label > 30, "label glyphs paint, got {dark_in_label}");
+        // The button title paints blue ink inside the button.
+        let blue_in_button = (10..90)
+            .flat_map(|x| (50..80).map(move |y| (x, y)))
+            .filter(|&(x, y)| {
+                ctx.pixel(x, y)
+                    .map(|p| p[2] > 128 && p[0] < 128)
+                    .unwrap_or(false)
+            })
+            .count();
+        assert!(blue_in_button > 20, "button title paints, got {blue_in_button}");
         // Outside the views the root stays white.
         assert_eq!(ctx.pixel(190, 190), Some([255, 255, 255, 255]));
 
@@ -8412,7 +8426,12 @@ mod tests {
         assert_eq!(decoded.width(), 200);
         assert_eq!(decoded.height(), 200);
         assert_eq!(decoded.get_pixel(60, 25), image::Rgba([255, 0, 0, 255]));
-        assert_eq!(decoded.get_pixel(15, 22), image::Rgba([0, 0, 0, 255]));
+        // Real glyphs paint dark ink inside the label.
+        let dark_in_label = (10..110)
+            .flat_map(|x| (10..40).map(move |y| (x, y)))
+            .filter(|&(x, y)| decoded.get_pixel(x, y).0[0] < 128)
+            .count();
+        assert!(dark_in_label > 30, "label glyphs paint, got {dark_in_label}");
         assert_eq!(decoded.get_pixel(190, 190), image::Rgba([255, 255, 255, 255]));
         assert!(rt
             .render_window_to_png(WindowId(999), 200, 200, &path)
