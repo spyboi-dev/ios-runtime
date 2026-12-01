@@ -13,6 +13,7 @@ use std::fmt;
 pub mod activity;
 pub mod round2;
 pub mod round3;
+pub mod round4;
 
 pub use activity::{
     ActionSheetButton, ActionSheetButtonStyle, DragSessionState, DropSessionState, UIActionSheet,

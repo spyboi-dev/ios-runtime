@@ -37,6 +37,8 @@
 //! synthetic cache the tests build is assembled from the runtime's
 //! own dylib fixtures, not copied from a real Apple cache.
 
+pub mod round2;
+
 use dyld_compat::{lookup_export, DyldError};
 use macho_parser::{MachOError, MachOImage, MachOParser, Parser};
 use std::fmt;

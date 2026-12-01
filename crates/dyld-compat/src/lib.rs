@@ -38,6 +38,7 @@ pub mod arm64e;
 pub mod closure;
 pub mod interpose;
 pub mod round2;
+pub mod round3;
 
 use arm64e::{Arm64eFixup, PtrauthInfo, PtrauthPolicy};
 pub use interpose::{InsertLibraries, InterposeTable, Interposition};

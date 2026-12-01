@@ -13,6 +13,7 @@ pub mod pattern;
 pub mod pdf;
 pub mod pdf_context;
 pub mod round3;
+pub mod round4;
 pub mod shading;
 pub mod text;
 

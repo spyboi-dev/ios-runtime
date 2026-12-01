@@ -27,6 +27,7 @@ pub mod pasteboard;
 pub mod regex;
 pub mod round2;
 pub mod round3;
+pub mod round4;
 pub mod runloop;
 pub mod system;
 pub mod undo;

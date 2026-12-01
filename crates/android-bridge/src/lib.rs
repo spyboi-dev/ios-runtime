@@ -3351,4 +3351,201 @@ mod tests {
 
         assert_eq!(groups[0].count + snapshot.count(), 42);
     }
+
+    #[test]
+    fn objc_foundation_uikit_dyld_returns_42() {
+        use dyld_compat::round3::InterposeChain3;
+        use dyld_compat::DependencyGraph;
+        use foundation::operation::OperationPriority;
+        use foundation::round4::OperationQueue3;
+        use objc_runtime::round3::RuntimeIndex;
+        use objc_runtime::{ObjCMethod, ObjCRuntime};
+        use uikit::round4::ControlPanel3;
+
+        // 1. ObjC registers 21 classes in a chain, each with
+        // one method; the index sees all 21.
+        let mut runtime = ObjCRuntime::new();
+        runtime.register_class("Root", None);
+        for i in 1..21 {
+            let name = format!("Class{i}");
+            let superclass = if i == 1 {
+                "Root".to_string()
+            } else {
+                format!("Class{}", i - 1)
+            };
+            runtime.register_class(&name, Some(&superclass));
+            runtime
+                .add_method(
+                    &name,
+                    ObjCMethod {
+                        name: format!("method{i}"),
+                        types: "v@:".to_string(),
+                        imp: 0x1000 + i as u64,
+                        sel_ptr: 0,
+                    },
+                )
+                .unwrap();
+        }
+        let index = RuntimeIndex::capture(&runtime);
+        assert_eq!(index.class_count(), 21);
+        assert_eq!(index.depth_of("Class20"), Some(20));
+        assert_eq!(index.total_methods(), 20);
+
+        // 2. Foundation runs 21 operations, each returning 2.
+        let mut queue = OperationQueue3::new();
+        for i in 0..21 {
+            queue
+                .add_operation(&format!("op{i}"), OperationPriority::Normal, &[], || 2)
+                .unwrap();
+        }
+        let order = queue.drain().unwrap();
+        assert_eq!(order.len(), 21);
+        let operation_sum: i64 = (0..21)
+            .map(|i| queue.result_for(&format!("op{i}")).unwrap())
+            .sum();
+        assert_eq!(operation_sum, 42);
+        assert_eq!(queue.progress(), 1.0);
+
+        // 3. UIKit drives 21 controls: 21 switches flipped on.
+        let mut panel = ControlPanel3::new();
+        for i in 0..21 {
+            panel.add_switch(&format!("switch{i}"));
+        }
+        for i in 0..21 {
+            assert!(panel.set_switch(&format!("switch{i}"), true));
+        }
+        assert_eq!(panel.control_count(), 21);
+        assert_eq!(panel.value_changed_total(), 21);
+        assert_eq!(panel.event_log.len(), 21);
+
+        // 4. Dyld binds 21 symbols through the dependency
+        // graph, each resolving to its registered address,
+        // with one interposed through the chain.
+        let mut graph = DependencyGraph::new();
+        for i in 0..21 {
+            graph.register_export(
+                "/usr/lib/libTest.dylib",
+                &format!("_sym{i}"),
+                0x5000 + i as u64,
+            );
+        }
+        let mut bound = 0usize;
+        for i in 0..21 {
+            let address = graph.resolve_symbol(&format!("_sym{i}")).unwrap();
+            assert_eq!(address, 0x5000 + i as u64);
+            bound += 1;
+        }
+        assert_eq!(bound, 21);
+        let mut chain = InterposeChain3::new();
+        chain.add("_sym0", "/usr/lib/libHook.dylib", 0x9000);
+        assert_eq!(chain.resolve("_sym0", 0x5000), 0x9000);
+
+        assert_eq!(index.class_count() + bound, 42);
+        assert_eq!(panel.value_changed_total() as usize + order.len(), 42);
+    }
+
+    #[test]
+    fn coregraphics_coreanimation_metal_avfoundation_returns_42() {
+        use avfoundation::round3::{PlaybackEvent, PlaybackSession};
+        use avfoundation::AVAsset;
+        use coreanimation::round3::{
+            present_tree, AnimationClip, AnimationPlayer, LayerTree, LoopMode, OpacityAnimation,
+        };
+        use coreanimation::{CALayer, LayerId};
+        use coregraphics::round4::{path_area, star_path};
+        use coregraphics::{fill_path, CGColor, CGContext, CGPoint, CGRect};
+        use metal_compat::msl::MslKernel;
+        use metal_compat::round4::{run_kernel_planned, KernelStats};
+        use std::collections::HashMap;
+
+        // 1. CoreGraphics draws 21 star shapes into a context.
+        let mut ctx = CGContext::new(120, 120).unwrap();
+        ctx.set_fill_color(CGColor::new(1.0, 0.0, 0.0, 1.0));
+        let mut shapes = 0usize;
+        for i in 0..21 {
+            let points = 5 + (i % 5);
+            let star = star_path(CGPoint::new(60.0, 60.0), 50.0, 20.0, points).unwrap();
+            assert!(path_area(&star) > 0.0);
+            fill_path(&mut ctx, &star).unwrap();
+            shapes += 1;
+        }
+        assert_eq!(shapes, 21);
+        assert_eq!(ctx.pixel(60, 60), Some([255, 0, 0, 255]));
+
+        // 2. CoreAnimation animates 21 layers: a root with 20
+        // sublayers, one opacity clip each, presented halfway.
+        let mut root = CALayer::new(LayerId(1), "root", CGRect::new(0.0, 0.0, 200.0, 200.0));
+        for i in 2..=21u32 {
+            root.sublayers.push(CALayer::new(
+                LayerId(i),
+                "child",
+                CGRect::new(i as f32, i as f32, 10.0, 10.0),
+            ));
+        }
+        let tree = LayerTree::new(root);
+        assert_eq!(tree.count(), 21);
+        let mut player = AnimationPlayer::new();
+        let mut animations = Vec::new();
+        for i in 1..=21u32 {
+            let clip = AnimationClip::new(
+                &format!("fade{i}"),
+                vec![(0.0, 0.0), (1.0, 1.0)],
+                LoopMode::Once,
+            )
+            .unwrap();
+            player.add_clip(clip.clone());
+            animations.push(OpacityAnimation {
+                layer_id: LayerId(i),
+                clip,
+            });
+        }
+        player.play();
+        let samples = player.advance(0.5);
+        assert_eq!(samples.len(), 21);
+        assert!(samples.iter().all(|(_, v)| *v == 0.5));
+        let presented = present_tree(&tree, &animations, 0.5);
+        assert_eq!(presented.len(), 21);
+        assert!(presented.iter().all(|p| p.opacity == 0.5));
+
+        // 3. Metal runs 21 kernels, each doubling 1.0 to 2.0.
+        let kernel = MslKernel::parse(
+            r#"
+            kernel void double_it(device const float *a [[buffer(0)]], device float *out [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+                out[gid] = a[gid] + a[gid];
+            }
+            "#,
+        )
+        .unwrap();
+        let mut inputs = HashMap::new();
+        inputs.insert("a".to_string(), vec![1.0f32]);
+        let mut stats = KernelStats::default();
+        let mut kernel_sum = 0.0f32;
+        for _ in 0..21 {
+            let (outputs, plan) = run_kernel_planned(&kernel, &inputs, 1, 1).unwrap();
+            assert_eq!(outputs, vec![2.0]);
+            stats.record(&plan);
+            kernel_sum += outputs[0];
+        }
+        assert_eq!(stats.runs, 21);
+        assert_eq!(kernel_sum, 42.0);
+
+        // 4. AVFoundation plays 21 clips to their ends.
+        let mut ended_total = 0usize;
+        for _ in 0..21 {
+            let mut session = PlaybackSession::new(AVAsset::new(2.0, Vec::new()));
+            session.play().unwrap();
+            session.advance(3.0);
+            assert!(session.has_ended());
+            assert_eq!(session.progress(), 1.0);
+            ended_total += session
+                .events()
+                .iter()
+                .filter(|e| **e == PlaybackEvent::Ended)
+                .count();
+        }
+        assert_eq!(ended_total, 21);
+
+        assert_eq!(shapes + presented.len(), 42);
+        assert_eq!(ended_total + stats.runs as usize, 42);
+    }
 }

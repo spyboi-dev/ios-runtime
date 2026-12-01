@@ -14,6 +14,7 @@ pub mod msl;
 pub mod rasterizer;
 pub mod round2;
 pub mod round3;
+pub mod round4;
 pub mod spirv;
 pub mod states;
 #[cfg(target_arch = "x86_64")]

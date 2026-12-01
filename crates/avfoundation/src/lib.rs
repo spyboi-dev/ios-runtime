@@ -16,6 +16,7 @@ pub mod export;
 pub mod queue;
 pub mod recorder;
 pub mod round2;
+pub mod round3;
 pub mod route_picker;
 pub mod speech;
 pub mod video;
