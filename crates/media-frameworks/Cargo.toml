@@ -1,0 +1,10 @@
+[package]
+name = "media-frameworks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AVKit playback controllers and CoreImage CPU filters"
+
+[dependencies]
+avfoundation = { path = "../avfoundation" }
+coregraphics = { path = "../coregraphics" }

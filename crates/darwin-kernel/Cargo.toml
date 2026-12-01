@@ -1,0 +1,17 @@
+[package]
+name = "darwin-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Darwin process, syscall and Mach compatibility surface"
+
+[dependencies]
+guest-memory = { path = "../guest-memory" }
+libc = "0.2"
+macho-parser = { path = "../macho-parser" }
+native-executor = { path = "../native-executor" }
+persistence = { path = "../persistence" }
+
+[dev-dependencies]
+test-fixtures = { path = "../test-fixtures" }
+foundation = { path = "../foundation" }

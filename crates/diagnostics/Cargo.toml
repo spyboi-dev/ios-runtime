@@ -1,0 +1,6 @@
+[package]
+name = "diagnostics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Traces, crash reports and API coverage records"

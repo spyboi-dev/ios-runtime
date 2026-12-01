@@ -1,0 +1,9 @@
+[package]
+name = "avfoundation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AVFoundation-compatible audio session, players, assets, and capture session backed by real Rust state (no audio output on this VM)"
+
+[dev-dependencies]
+foundation = { path = "../foundation" }

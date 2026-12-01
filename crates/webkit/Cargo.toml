@@ -1,0 +1,20 @@
+[package]
+name = "webkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WKWebView-compatible web view: navigation, history, delegate callbacks; JavaScript via the Boa-backed JSContext"
+
+[dependencies]
+networking = { path = "../networking" }
+javascriptcore = { path = "../javascriptcore" }
+
+[dev-dependencies]
+uikit = { path = "../uikit" }
+coregraphics = { path = "../coregraphics" }
+metal-compat = { path = "../metal-compat" }
+native-executor = { path = "../native-executor" }
+guest-memory = { path = "../guest-memory" }
+objc-runtime = { path = "../objc-runtime" }
+system-services = { path = "../system-services" }
+rustls = "0.23"

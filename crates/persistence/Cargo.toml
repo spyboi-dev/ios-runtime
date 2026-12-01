@@ -1,0 +1,16 @@
+[package]
+name = "persistence"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CoreData-compatible in-memory store with plist persistence, file-backed Keychain, and NSFileManager helpers"
+
+[dependencies]
+app-environment = { path = "../app-environment" }
+ring = "0.17"
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[dev-dependencies]
+networking = { path = "../networking" }
+native-executor = { path = "../native-executor" }
+guest-memory = { path = "../guest-memory" }

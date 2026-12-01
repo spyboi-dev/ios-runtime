@@ -1,0 +1,9 @@
+[package]
+name = "photos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Photos-compatible photo library, assets, images, and image picker"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }

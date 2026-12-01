@@ -1,0 +1,8 @@
+[package]
+name = "core-motion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CoreMotion: CMMotionManager accelerometer/gyro/magnetometer/device motion and CMAltimeter"
+
+[dependencies]

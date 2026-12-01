@@ -1,0 +1,18 @@
+[package]
+name = "javascriptcore"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "JavaScriptCore-compatible JS engine backed by Boa: JSContext, JSValue, JSContextGroup, exceptions"
+
+[dependencies]
+# `jsvalue-enum`: the default nan-boxed JsValue needs pointers
+# to fit in 48 bits, which fails under qemu-aarch64 (guest heap
+# addresses sit high) and on some Android address layouts. The
+# enum representation is slower but works on every platform.
+boa_engine = { version = "0.22", default-features = false, features = ["jsvalue-enum"] }
+
+[dev-dependencies]
+persistence = { path = "../persistence" }
+guest-memory = { path = "../guest-memory" }
+native-executor = { path = "../native-executor" }

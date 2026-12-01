@@ -1,0 +1,13 @@
+[package]
+name = "swift-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Swift type metadata, protocol conformance, witness tables, and existential containers"
+
+[dev-dependencies]
+test-fixtures = { path = "../test-fixtures" }
+uikit = { path = "../uikit" }
+networking = { path = "../networking" }
+coregraphics = { path = "../coregraphics" }
+app-environment = { path = "../app-environment" }

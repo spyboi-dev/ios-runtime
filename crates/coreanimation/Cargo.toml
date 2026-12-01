@@ -1,0 +1,10 @@
+[package]
+name = "coreanimation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CoreAnimation-compatible layers, transactions, and basic animations"
+
+[dependencies]
+coregraphics = { path = "../coregraphics" }
+metal-compat = { path = "../metal-compat" }

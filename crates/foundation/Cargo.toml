@@ -1,0 +1,12 @@
+[package]
+name = "foundation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Foundation-compatible collections, strings, dates, and URLs backed by the Objective-C runtime"
+
+[dependencies]
+objc-runtime = { path = "../objc-runtime" }
+
+[dev-dependencies]
+test-fixtures = { path = "../test-fixtures" }

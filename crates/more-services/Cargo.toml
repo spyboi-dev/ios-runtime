@@ -1,0 +1,12 @@
+[package]
+name = "more-services"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SiriKit, CallKit, HomeKit, and CarPlay (mock services over in-memory state)"
+
+[dependencies]
+
+[dev-dependencies]
+uikit = { path = "../uikit" }
+coregraphics = { path = "../coregraphics" }

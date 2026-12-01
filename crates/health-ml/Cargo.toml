@@ -1,0 +1,8 @@
+[package]
+name = "health-ml"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HealthKit samples and workouts, and CoreML linear model prediction"
+
+[dependencies]

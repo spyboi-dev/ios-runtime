@@ -1,0 +1,20 @@
+[package]
+name = "swiftui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SwiftUI-compatible declarative view tree rendered into the UIKit view hierarchy"
+
+[dependencies]
+combine = { path = "../combine" }
+coregraphics = { path = "../coregraphics" }
+uikit = { path = "../uikit" }
+
+[dev-dependencies]
+guest-memory = { path = "../guest-memory" }
+health-ml = { path = "../health-ml" }
+native-executor = { path = "../native-executor" }
+persistence = { path = "../persistence" }
+darwin-kernel = { path = "../darwin-kernel" }
+test-fixtures = { path = "../test-fixtures" }
+javascriptcore = { path = "../javascriptcore" }

@@ -1,0 +1,12 @@
+[package]
+name = "more-frameworks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MapKit, EventKit, Contacts, SpriteKit, SceneKit, GameCenter, and CloudKit"
+
+[dependencies]
+
+[dev-dependencies]
+guest-memory = { path = "../guest-memory" }
+native-executor = { path = "../native-executor" }

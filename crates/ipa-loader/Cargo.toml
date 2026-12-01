@@ -1,0 +1,20 @@
+[package]
+name = "ipa-loader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "IPA parsing, framework resolution, and app launch flow"
+
+[dependencies]
+macho-parser = { path = "../macho-parser" }
+macho-loader = { path = "../macho-loader" }
+dyld-compat = { path = "../dyld-compat" }
+guest-memory = { path = "../guest-memory" }
+native-executor = { path = "../native-executor" }
+app-environment = { path = "../app-environment" }
+uikit = { path = "../uikit" }
+coregraphics = { path = "../coregraphics" }
+flate2 = "1"
+
+[dev-dependencies]
+storekit = { path = "../storekit" }

@@ -1,0 +1,6 @@
+[package]
+name = "macho-parser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bounds-checked parser for 64-bit Mach-O binaries"

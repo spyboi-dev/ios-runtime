@@ -1,0 +1,8 @@
+[package]
+name = "system-services"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "UNUserNotificationCenter, CLLocationManager, and UIDevice battery state"
+
+[dependencies]

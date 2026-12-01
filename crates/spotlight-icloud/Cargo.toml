@@ -1,0 +1,8 @@
+[package]
+name = "spotlight-icloud"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CoreSpotlight search, iCloud key-value storage (mock sync), and app group containers"
+
+[dependencies]

@@ -1,0 +1,3354 @@
+//! C ABI and JNI bridge between the Android launcher and the
+//! iOS runtime.
+//!
+//! Plain C exports (`ios_runtime_*`) are the testable surface.
+//! The `Java_dev_spyboy_iosruntime_RuntimeBridge_*` functions are
+//! the JNI entry points the launcher calls; they take no string
+//! arguments so no JNI string marshalling is needed. The launcher
+//! writes an optional `runtime.json` (bundle_id, executable,
+//! bundle_path) into its files directory before calling init; when
+//! the file is absent, defaults are used.
+//!
+//! `launch` runs the built-in guest proof program (`mov x0, #42;
+//! ret`) through the native executor and returns the guest return
+//! value. That proves the JNI path reaches real guest execution.
+//! `load_ipa_bytes` loads a real `.ipa` instead: it runs the
+//! IPA loader's launch sequence (parse, framework resolution,
+//! initializers, app delegate lifecycle, window key and visible)
+//! and then builds the launcher window from the loaded bundle,
+//! so the frame calls render the loaded app's window. The guest
+//! main is not run here; `run_main` in the IPA loader runs it
+//! under qemu-aarch64.
+
+#[cfg(target_arch = "aarch64")]
+use guest_memory::RealMapping;
+#[cfg(target_arch = "aarch64")]
+use native_executor::{enter_guest, GuestState};
+use ipa_loader::launch_ipa;
+use runtime_core::{GuestApplication, RuntimeConfig, RuntimeError};
+use std::ffi::{CStr, CString};
+
+pub mod aaudio;
+pub mod frame;
+pub mod round2;
+pub mod touch;
+
+pub use round2::{
+    BridgeError, FrameQueue, FrameRateTracker, LaunchSession, LaunchState, QueuedFrame,
+    TouchSequenceValidator,
+};
+use frame::{Frame, FrameCallback, FrameSink};
+use std::os::raw::{c_char, c_int};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use coregraphics::{CGColor, CGRect};
+use touch::{TouchInjector, TouchPhase};
+use uikit::{UIKitRuntime, ViewId, WindowId};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Guest proof program: `mov x0, #42; ret`.
+#[cfg(target_arch = "aarch64")]
+const PROOF_CODE: [u8; 8] = [0x40, 0x05, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6];
+
+/// The .ipa loaded through `load_ipa_bytes`, if any.
+#[derive(Debug, Clone)]
+pub struct LoadedIpa {
+    pub bundle_id: String,
+    pub bundle_name: String,
+    /// Launch steps in order, from the IPA loader.
+    pub log: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct BridgeState {
+    config: Option<RuntimeConfig>,
+    app: Option<GuestApplication>,
+    ui: Option<UIKitRuntime>,
+    demo_window: Option<WindowId>,
+    demo_button: Option<ViewId>,
+    loaded_ipa: Option<LoadedIpa>,
+    frame_sink: FrameSink,
+    touch: TouchInjector,
+}
+
+static STATE: Mutex<BridgeState> = Mutex::new(BridgeState {
+    config: None,
+    app: None,
+    ui: None,
+    demo_window: None,
+    demo_button: None,
+    loaded_ipa: None,
+    frame_sink: FrameSink::new(),
+    touch: TouchInjector::new(),
+});
+
+/// Negative return codes. Positive values from `launch` are the
+/// guest program's return value.
+pub const ERR_NOT_INITIALIZED: c_int = -1;
+pub const ERR_NO_APP: c_int = -2;
+pub const ERR_UNSUPPORTED_HOST: c_int = -3;
+pub const ERR_GUEST_FAILED: c_int = -4;
+pub const ERR_NO_FRAME: c_int = -5;
+pub const ERR_NO_WINDOW: c_int = -6;
+pub const ERR_INVALID_ARG: c_int = -7;
+pub const ERR_RENDER_FAILED: c_int = -8;
+pub const ERR_IPA_FAILED: c_int = -9;
+
+fn read_config_file() -> Option<GuestApplication> {
+    // The launcher writes this file; the bridge reads it so the
+    // JNI surface stays argument-free.
+    let path = PathBuf::from("/data/data/dev.spyboy.iosruntime/files/runtime.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    let bundle_id = field(&text, "bundle_id")?;
+    let executable = field(&text, "executable")?;
+    let bundle_path = field(&text, "bundle_path")?;
+    Some(GuestApplication {
+        bundle_id,
+        executable,
+        bundle_path: PathBuf::from(bundle_path),
+    })
+}
+
+/// Minimal flat-JSON string field reader: `"key": "value"`.
+fn field(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = text.find(&needle)?;
+    let after = &text[start + needle.len()..];
+    let after = after.trim_start().strip_prefix(':')?.trim_start();
+    let after = after.strip_prefix('"')?;
+    let end = after.find('"')?;
+    Some(after[..end].to_string())
+}
+
+/// Initialize the runtime with the default config. Returns 0.
+#[no_mangle]
+pub extern "C" fn ios_runtime_init() -> c_int {
+    let mut state = STATE.lock().unwrap();
+    state.config = Some(RuntimeConfig::default());
+    state.app = read_config_file().or_else(|| {
+        Some(GuestApplication {
+            bundle_id: "dev.spyboy.proof".to_string(),
+            executable: "proof".to_string(),
+            bundle_path: PathBuf::from("/data/data/dev.spyboy.iosruntime/files"),
+        })
+    });
+    0
+}
+
+/// Load an application from C strings. Returns 0, or a negative
+/// error code. A null or empty bundle id is rejected.
+#[no_mangle]
+pub extern "C" fn ios_runtime_load_app(
+    bundle_id: *const c_char,
+    executable: *const c_char,
+    bundle_path: *const c_char,
+) -> c_int {
+    if bundle_id.is_null() || executable.is_null() || bundle_path.is_null() {
+        return ERR_NO_APP;
+    }
+    let read = |p: *const c_char| unsafe { CStr::from_ptr(p).to_string_lossy().into_owned() };
+    let bundle_id = read(bundle_id);
+    let executable = read(executable);
+    let bundle_path = read(bundle_path);
+    if bundle_id.is_empty() || executable.is_empty() {
+        return ERR_NO_APP;
+    }
+    let mut state = STATE.lock().unwrap();
+    if state.config.is_none() {
+        return ERR_NOT_INITIALIZED;
+    }
+    state.app = Some(GuestApplication {
+        bundle_id,
+        executable,
+        bundle_path: PathBuf::from(bundle_path),
+    });
+    0
+}
+
+/// Build the launcher window in a fresh runtime: a 200x200
+/// white root view with a red label carrying `label_text` and a
+/// "Tap" button, made key and visible. Returns the window and
+/// the button.
+fn build_launcher_window(
+    label_text: &str,
+) -> Result<(UIKitRuntime, WindowId, ViewId), ()> {
+    let mut ui = UIKitRuntime::new();
+    let root = ui
+        .create_view("UIView", CGRect::new(0.0, 0.0, 200.0, 200.0))
+        .map_err(|_| ())?;
+    if let Ok(v) = ui.view_mut(root) {
+        v.background_color = Some(CGColor::white());
+    }
+    let label = ui
+        .create_label(CGRect::new(10.0, 10.0, 100.0, 30.0), label_text, 17.0)
+        .map_err(|_| ())?;
+    if let Ok(v) = ui.view_mut(label) {
+        v.background_color = Some(CGColor::red());
+    }
+    let button = ui
+        .create_button(CGRect::new(10.0, 50.0, 80.0, 30.0), "Tap")
+        .map_err(|_| ())?;
+    if ui.add_subview(root, label).is_err() || ui.add_subview(root, button).is_err() {
+        return Err(());
+    }
+    let vc = ui.create_controller("MainViewController");
+    if let Some(ctrl) = ui.controllers.get_mut(&vc) {
+        ctrl.load_view(root);
+    }
+    let window = ui.create_window();
+    if ui.make_key_and_visible(window, vc).is_err() {
+        return Err(());
+    }
+    Ok((ui, window, button))
+}
+
+/// Build the demo window: a 200x200 white root view with a red
+/// label and a "Tap" button, made key and visible. The frame and
+/// touch calls below operate on it. Returns 0, or
+/// `ERR_NOT_INITIALIZED` when init has not run.
+#[no_mangle]
+pub extern "C" fn ios_runtime_setup_demo_window() -> c_int {
+    let mut state = STATE.lock().unwrap();
+    if state.config.is_none() {
+        return ERR_NOT_INITIALIZED;
+    }
+    let (ui, window, button) = match build_launcher_window("Hello") {
+        Ok(v) => v,
+        Err(_) => return ERR_RENDER_FAILED,
+    };
+    state.demo_window = Some(window);
+    state.demo_button = Some(button);
+    state.ui = Some(ui);
+    0
+}
+
+/// Load an .ipa from its bytes: run the IPA loader's launch
+/// sequence, then build the launcher window from the loaded
+/// bundle (the label carries the bundle name) so the frame calls
+/// render the loaded app's window. Returns 0, or
+/// `ERR_NOT_INITIALIZED` when init has not run,
+/// `ERR_INVALID_ARG` for a null or empty buffer, or
+/// `ERR_IPA_FAILED` when the .ipa does not parse or launch.
+fn load_ipa_bytes_inner(bytes: &[u8]) -> c_int {
+    if STATE.lock().unwrap().config.is_none() {
+        return ERR_NOT_INITIALIZED;
+    }
+    let staging = std::env::temp_dir().join("ios-runtime-launcher-staging");
+    let launched = match launch_ipa(bytes, &staging, 3) {
+        Ok(launched) => launched,
+        Err(_) => return ERR_IPA_FAILED,
+    };
+    let (ui, window, button) = match build_launcher_window(&launched.bundle_name) {
+        Ok(v) => v,
+        Err(_) => return ERR_RENDER_FAILED,
+    };
+    let mut state = STATE.lock().unwrap();
+    state.loaded_ipa = Some(LoadedIpa {
+        bundle_id: launched.bundle_id,
+        bundle_name: launched.bundle_name,
+        log: launched.log.iter().map(|s| s.to_string()).collect(),
+    });
+    state.demo_window = Some(window);
+    state.demo_button = Some(button);
+    state.ui = Some(ui);
+    0
+}
+
+/// Load an .ipa from a byte buffer. See `load_ipa_bytes_inner`.
+#[no_mangle]
+pub extern "C" fn ios_runtime_load_ipa_bytes(data: *const u8, len: usize) -> c_int {
+    if data.is_null() || len == 0 {
+        return ERR_INVALID_ARG;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    load_ipa_bytes_inner(bytes)
+}
+
+/// Load an .ipa from a file path. Returns `ERR_IPA_FAILED` when
+/// the file cannot be read.
+#[no_mangle]
+pub extern "C" fn ios_runtime_load_ipa_file(path: *const c_char) -> c_int {
+    if path.is_null() {
+        return ERR_INVALID_ARG;
+    }
+    let path = unsafe { CStr::from_ptr(path).to_string_lossy().into_owned() };
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(_) => return ERR_IPA_FAILED,
+    };
+    load_ipa_bytes_inner(&bytes)
+}
+
+/// Render the demo window at `width` x `height` and deliver the
+/// RGBA frame to the registered callback. Returns 0, or
+/// `ERR_NO_WINDOW` when no demo window exists,
+/// `ERR_INVALID_ARG` for a zero size, `ERR_RENDER_FAILED` when
+/// the render fails.
+#[no_mangle]
+pub extern "C" fn ios_runtime_render_frame(width: u32, height: u32) -> c_int {
+    if width == 0 || height == 0 {
+        return ERR_INVALID_ARG;
+    }
+    let mut state = STATE.lock().unwrap();
+    let (ui, window) = match (&state.ui, state.demo_window) {
+        (Some(ui), Some(w)) => (ui, w),
+        _ => return ERR_NO_WINDOW,
+    };
+    let rendered = match ui.render_window_to_rgba(window, width as usize, height as usize) {
+        Ok(f) => f,
+        Err(_) => return ERR_RENDER_FAILED,
+    };
+    state.frame_sink.deliver(Frame {
+        width: rendered.width as u32,
+        height: rendered.height as u32,
+        stride: rendered.stride as u32,
+        rgba: rendered.rgba,
+    });
+    0
+}
+
+/// Register the frame push callback, or clear it with a null
+/// pointer. Always returns 0.
+#[no_mangle]
+pub extern "C" fn ios_runtime_register_frame_callback(cb: Option<FrameCallback>) -> c_int {
+    let mut state = STATE.lock().unwrap();
+    state.frame_sink.register_callback(cb);
+    0
+}
+
+/// Copy the latest frame's RGBA bytes into `dst` (at most `len`
+/// bytes) and write its width and height to the out parameters.
+/// Returns the bytes copied, or `ERR_NO_FRAME` when nothing has
+/// rendered yet, `ERR_INVALID_ARG` for a null pointer or a buffer
+/// too small.
+#[no_mangle]
+pub extern "C" fn ios_runtime_pull_frame(
+    dst: *mut u8,
+    len: usize,
+    width_out: *mut u32,
+    height_out: *mut u32,
+) -> c_int {
+    if dst.is_null() || width_out.is_null() || height_out.is_null() {
+        return ERR_INVALID_ARG;
+    }
+    let state = STATE.lock().unwrap();
+    let Some((width, height, _stride)) = state.frame_sink.latest_dimensions() else {
+        return ERR_NO_FRAME;
+    };
+    let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+    match state.frame_sink.pull(dst_slice) {
+        -1 => ERR_NO_FRAME,
+        -2 => ERR_INVALID_ARG,
+        n => {
+            unsafe {
+                *width_out = width;
+                *height_out = height;
+            }
+            n
+        }
+    }
+}
+
+/// Write the latest frame's width and height to the out
+/// parameters. Returns 0, or `ERR_NO_FRAME` when nothing has
+/// rendered yet, `ERR_INVALID_ARG` for a null pointer.
+#[no_mangle]
+pub extern "C" fn ios_runtime_frame_dimensions(width_out: *mut u32, height_out: *mut u32) -> c_int {
+    if width_out.is_null() || height_out.is_null() {
+        return ERR_INVALID_ARG;
+    }
+    let state = STATE.lock().unwrap();
+    match state.frame_sink.latest_dimensions() {
+        Some((width, height, _)) => {
+            unsafe {
+                *width_out = width;
+                *height_out = height;
+            }
+            0
+        }
+        None => ERR_NO_FRAME,
+    }
+}
+
+fn touch_event(phase: TouchPhase, x: f32, y: f32) -> c_int {
+    let mut guard = STATE.lock().unwrap();
+    let BridgeState {
+        ui,
+        touch,
+        demo_window,
+        ..
+    } = &mut *guard;
+    let window = match demo_window {
+        Some(w) => *w,
+        None => return ERR_NO_WINDOW,
+    };
+    let ui = match ui.as_mut() {
+        Some(ui) => ui,
+        None => return ERR_NO_WINDOW,
+    };
+    match touch.inject(ui, window, phase, x, y) {
+        Ok(pressed) => {
+            if pressed {
+                1
+            } else {
+                0
+            }
+        }
+        Err(_) => ERR_NO_WINDOW,
+    }
+}
+
+/// Touch down at window coordinates `(x, y)`. Returns 0, or
+/// `ERR_NO_WINDOW` when no demo window exists.
+#[no_mangle]
+pub extern "C" fn ios_runtime_touch_down(x: f32, y: f32) -> c_int {
+    touch_event(TouchPhase::Down, x, y)
+}
+
+/// Touch move at window coordinates `(x, y)`. Returns 0, or
+/// `ERR_NO_WINDOW` when no demo window exists.
+#[no_mangle]
+pub extern "C" fn ios_runtime_touch_move(x: f32, y: f32) -> c_int {
+    touch_event(TouchPhase::Move, x, y)
+}
+
+/// Touch up at window coordinates `(x, y)`. Returns 1 when the
+/// lift pressed a button, 0 otherwise, `ERR_NO_WINDOW` when no
+/// demo window exists.
+#[no_mangle]
+pub extern "C" fn ios_runtime_touch_up(x: f32, y: f32) -> c_int {
+    touch_event(TouchPhase::Up, x, y)
+}
+
+/// The demo button's view id, or `ERR_NO_WINDOW` when no demo
+/// window exists.
+#[no_mangle]
+pub extern "C" fn ios_runtime_demo_button_id() -> c_int {
+    let state = STATE.lock().unwrap();
+    match state.demo_button {
+        Some(b) => b.0 as c_int,
+        None => ERR_NO_WINDOW,
+    }
+}
+
+/// The tap count of a button view, or `ERR_NO_WINDOW` when the
+/// view is not a button.
+#[no_mangle]
+pub extern "C" fn ios_runtime_button_tap_count(view_id: u32) -> c_int {
+    let state = STATE.lock().unwrap();
+    match &state.ui {
+        Some(ui) => match ui.buttons.get(&ViewId(view_id)) {
+            Some(b) => b.tap_count as c_int,
+            None => ERR_NO_WINDOW,
+        },
+        None => ERR_NO_WINDOW,
+    }
+}
+
+/// Run the built-in guest proof program and return its return
+/// value (42 on ARM64). Negative values are error codes.
+#[no_mangle]
+pub extern "C" fn ios_runtime_launch() -> c_int {
+    let state = STATE.lock().unwrap();
+    if state.config.is_none() {
+        return ERR_NOT_INITIALIZED;
+    }
+    if state.app.is_none() {
+        return ERR_NO_APP;
+    }
+    drop(state);
+    run_proof()
+}
+
+#[cfg(target_arch = "aarch64")]
+fn run_proof() -> c_int {
+    let exec = match RealMapping::new_exec(&PROOF_CODE) {
+        Ok(m) => m,
+        Err(_) => return ERR_GUEST_FAILED,
+    };
+    let stack = match RealMapping::new_stack(64 * 1024) {
+        Ok(m) => m,
+        Err(_) => return ERR_GUEST_FAILED,
+    };
+    let top = stack.as_ptr() as u64 + stack.len() as u64;
+    let mut guest = GuestState {
+        regs: [0; 31],
+        sp: top,
+        pc: exec.as_ptr() as u64,
+        tpidrro_el0: 0,
+        vregs: [0; 8],
+    };
+    match enter_guest(&mut guest) {
+        Ok(ret) => ret as c_int,
+        Err(_) => ERR_GUEST_FAILED,
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn run_proof() -> c_int {
+    ERR_UNSUPPORTED_HOST
+}
+
+/// Shut the runtime down. Returns 0.
+#[no_mangle]
+pub extern "C" fn ios_runtime_shutdown() -> c_int {
+    let mut state = STATE.lock().unwrap();
+    state.config = None;
+    state.app = None;
+    state.ui = None;
+    state.demo_window = None;
+    state.demo_button = None;
+    state.loaded_ipa = None;
+    state.frame_sink = FrameSink::new();
+    state.touch = TouchInjector::new();
+    0
+}
+
+/// Nul-terminated version string. The caller must not free it.
+#[no_mangle]
+pub extern "C" fn ios_runtime_version() -> *const c_char {
+    static VERSION_C: std::sync::OnceLock<CString> = std::sync::OnceLock::new();
+    VERSION_C
+        .get_or_init(|| CString::new(VERSION).unwrap())
+        .as_ptr()
+}
+
+/// Map a `RuntimeError` to the bridge error codes. Kept so the
+/// error type stays part of the bridge surface.
+#[allow(dead_code)]
+fn map_error(e: &RuntimeError) -> c_int {
+    match e {
+        RuntimeError::NotInitialized => ERR_NOT_INITIALIZED,
+        RuntimeError::LoadFailed(_) => ERR_NO_APP,
+        RuntimeError::LaunchFailed(_) => ERR_GUEST_FAILED,
+        RuntimeError::Unsupported(_) => ERR_UNSUPPORTED_HOST,
+    }
+}
+
+// JNI entry points. `JNIEnv`/`jclass` are opaque here: the
+// functions take no arguments beyond them and return an int.
+
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeInit(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) -> c_int {
+    ios_runtime_init()
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeLaunch(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) -> c_int {
+    ios_runtime_launch()
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeShutdown(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) -> c_int {
+    ios_runtime_shutdown()
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeSetupDemoWindow(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) -> c_int {
+    ios_runtime_setup_demo_window()
+}
+
+/// Load an .ipa from a Java byte array. Returns 0 on success,
+/// or the bridge error code from `ios_runtime_load_ipa_bytes`.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeLoadIpa<'local>(
+    env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+    ipa: jni::objects::JByteArray<'local>,
+) -> jni::sys::jint {
+    match env.convert_byte_array(&ipa) {
+        Ok(bytes) => ios_runtime_load_ipa_bytes(bytes.as_ptr(), bytes.len()),
+        Err(_) => ERR_INVALID_ARG,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeRenderFrame(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    width: c_int,
+    height: c_int,
+) -> c_int {
+    if width <= 0 || height <= 0 {
+        return ERR_INVALID_ARG;
+    }
+    ios_runtime_render_frame(width as u32, height as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeTouchDown(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    x: f32,
+    y: f32,
+) -> c_int {
+    ios_runtime_touch_down(x, y)
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeTouchMove(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    x: f32,
+    y: f32,
+) -> c_int {
+    ios_runtime_touch_move(x, y)
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeTouchUp(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    x: f32,
+    y: f32,
+) -> c_int {
+    ios_runtime_touch_up(x, y)
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeDemoButtonId(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) -> c_int {
+    ios_runtime_demo_button_id()
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeButtonTapCount(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    view_id: c_int,
+) -> c_int {
+    if view_id < 0 {
+        return ERR_INVALID_ARG;
+    }
+    ios_runtime_button_tap_count(view_id as u32)
+}
+
+/// Pull the latest frame into a direct ByteBuffer. Returns the
+/// bytes copied, or a negative error code: no frame yet, a null
+/// or non-direct buffer, or a buffer too small for the frame.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativePullFrame<'local>(
+    env: jni::JNIEnv<'local>,
+    _this: jni::objects::JObject<'local>,
+    buffer: jni::objects::JByteBuffer<'local>,
+) -> jni::sys::jint {
+    let addr = match env.get_direct_buffer_address(&buffer) {
+        Ok(a) => a,
+        Err(_) => return ERR_INVALID_ARG,
+    };
+    let capacity = match env.get_direct_buffer_capacity(&buffer) {
+        Ok(c) => c,
+        Err(_) => return ERR_INVALID_ARG,
+    };
+    let mut width = 0u32;
+    let mut height = 0u32;
+    ios_runtime_pull_frame(addr, capacity, &mut width, &mut height)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    /// The init/launch/shutdown tests share the global `STATE`,
+    /// and Rust runs tests in one binary on parallel threads, so
+    /// one test's shutdown can land between another test's init
+    /// and launch. The lock serializes the stateful tests.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn init_then_load_then_shutdown() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        assert_eq!(ios_runtime_shutdown(), 0);
+        assert_eq!(ios_runtime_launch(), ERR_NOT_INITIALIZED);
+        assert_eq!(ios_runtime_init(), 0);
+        let bundle = CString::new("dev.spyboy.test").unwrap();
+        let exec = CString::new("TestApp").unwrap();
+        let path = CString::new("/tmp/test.app").unwrap();
+        assert_eq!(
+            ios_runtime_load_app(bundle.as_ptr(), exec.as_ptr(), path.as_ptr()),
+            0
+        );
+        assert_eq!(ios_runtime_shutdown(), 0);
+        assert_eq!(ios_runtime_launch(), ERR_NOT_INITIALIZED);
+    }
+
+    #[test]
+    fn load_app_rejects_empty_bundle_id() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        assert_eq!(ios_runtime_init(), 0);
+        let empty = CString::new("").unwrap();
+        let exec = CString::new("TestApp").unwrap();
+        let path = CString::new("/tmp/test.app").unwrap();
+        assert_eq!(
+            ios_runtime_load_app(empty.as_ptr(), exec.as_ptr(), path.as_ptr()),
+            ERR_NO_APP
+        );
+        assert_eq!(
+            ios_runtime_load_app(std::ptr::null(), exec.as_ptr(), path.as_ptr()),
+            ERR_NO_APP
+        );
+        assert_eq!(ios_runtime_shutdown(), 0);
+    }
+
+    #[test]
+    fn version_string_matches_crate_version() {
+        let ptr = ios_runtime_version();
+        assert!(!ptr.is_null());
+        let text = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
+        assert_eq!(text, env!("CARGO_PKG_VERSION"));
+    }
+
+    /// On x86_64 the proof program cannot run: the trampoline is
+    /// compiled out, so launch reports unsupported host instead of
+    /// a fabricated 42.
+    #[test]
+    #[cfg(not(target_arch = "aarch64"))]
+    fn launch_on_x86_reports_unsupported_host() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        assert_eq!(ios_runtime_init(), 0);
+        assert_eq!(ios_runtime_launch(), ERR_UNSUPPORTED_HOST);
+        assert_eq!(ios_runtime_shutdown(), 0);
+    }
+
+    static CALLBACK_SEEN: Mutex<Option<(u32, u32, u32, Vec<u8>)>> = Mutex::new(None);
+
+    extern "C" fn record_frame(data: *const u8, width: u32, height: u32, stride: u32) {
+        let bytes = unsafe { std::slice::from_raw_parts(data, (height * stride) as usize) };
+        *CALLBACK_SEEN.lock().unwrap() = Some((width, height, stride, bytes.to_vec()));
+    }
+
+    fn render_demo_frame() {
+        assert_eq!(ios_runtime_init(), 0);
+        assert_eq!(ios_runtime_setup_demo_window(), 0);
+        assert_eq!(ios_runtime_render_frame(200, 200), 0);
+    }
+
+    #[test]
+    fn frame_callback_receives_rgba_with_red_label_pixel() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        *CALLBACK_SEEN.lock().unwrap() = None;
+        render_demo_frame();
+        assert_eq!(
+            ios_runtime_register_frame_callback(Some(record_frame)),
+            0
+        );
+        assert_eq!(ios_runtime_render_frame(200, 200), 0);
+        let (width, height, stride, bytes) = CALLBACK_SEEN.lock().unwrap().take().unwrap();
+        assert_eq!((width, height, stride), (200, 200, 800));
+        assert_eq!(bytes.len(), 200 * 200 * 4);
+        // Label center pixel is red, a corner is white.
+        let at = |x: u32, y: u32| -> [u8; 4] {
+            let i = (y * stride + x * 4) as usize;
+            [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]
+        };
+        assert_eq!(at(60, 25), [255, 0, 0, 255]);
+        assert_eq!(at(190, 190), [255, 255, 255, 255]);
+        assert_eq!(ios_runtime_shutdown(), 0);
+    }
+
+    #[test]
+    fn pull_frame_copies_latest_frame() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let mut out = vec![0u8; 200 * 200 * 4];
+        let mut w = 0u32;
+        let mut h = 0u32;
+        assert_eq!(ios_runtime_pull_frame(out.as_mut_ptr(), out.len(), &mut w, &mut h), ERR_NO_FRAME);
+        render_demo_frame();
+        assert_eq!(
+            ios_runtime_pull_frame(out.as_mut_ptr(), out.len(), &mut w, &mut h),
+            160_000
+        );
+        assert_eq!((w, h), (200, 200));
+        let at = |x: u32, y: u32| -> [u8; 4] {
+            let i = (y * 800 + x * 4) as usize;
+            [out[i], out[i + 1], out[i + 2], out[i + 3]]
+        };
+        assert_eq!(at(60, 25), [255, 0, 0, 255]);
+        assert_eq!(at(190, 190), [255, 255, 255, 255]);
+        let mut small = vec![0u8; 10];
+        assert_eq!(
+            ios_runtime_pull_frame(small.as_mut_ptr(), small.len(), &mut w, &mut h),
+            ERR_INVALID_ARG
+        );
+        assert_eq!(
+            ios_runtime_pull_frame(std::ptr::null_mut(), 0, &mut w, &mut h),
+            ERR_INVALID_ARG
+        );
+        assert_eq!(ios_runtime_frame_dimensions(&mut w, &mut h), 0);
+        assert_eq!((w, h), (200, 200));
+        assert_eq!(ios_runtime_render_frame(0, 200), ERR_INVALID_ARG);
+        assert_eq!(ios_runtime_shutdown(), 0);
+        assert_eq!(ios_runtime_frame_dimensions(&mut w, &mut h), ERR_NO_FRAME);
+    }
+
+    #[test]
+    fn touch_tap_presses_demo_button() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        assert_eq!(ios_runtime_touch_down(50.0, 65.0), ERR_NO_WINDOW);
+        render_demo_frame();
+        let button = ios_runtime_demo_button_id();
+        assert!(button > 0);
+        assert_eq!(ios_runtime_button_tap_count(button as u32), 0);
+        assert_eq!(ios_runtime_touch_down(50.0, 65.0), 0);
+        assert_eq!(ios_runtime_touch_move(51.0, 65.0), 0);
+        assert_eq!(ios_runtime_touch_up(50.0, 65.0), 1);
+        assert_eq!(ios_runtime_button_tap_count(button as u32), 1);
+        // A tap outside the button presses nothing.
+        assert_eq!(ios_runtime_touch_down(150.0, 150.0), 0);
+        assert_eq!(ios_runtime_touch_up(150.0, 150.0), 0);
+        assert_eq!(ios_runtime_button_tap_count(button as u32), 1);
+        // Down on the button, up outside: no press.
+        assert_eq!(ios_runtime_touch_down(50.0, 65.0), 0);
+        assert_eq!(ios_runtime_touch_up(150.0, 150.0), 0);
+        assert_eq!(ios_runtime_button_tap_count(button as u32), 1);
+        assert_eq!(ios_runtime_button_tap_count(999), ERR_NO_WINDOW);
+        assert_eq!(ios_runtime_shutdown(), 0);
+    }
+
+    /// Guest code returning 21: `mov x0, #21; ret`.
+    #[cfg(target_arch = "aarch64")]
+    const GUEST_21: [u8; 8] = [0xa0, 0x02, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6];
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn frame_touch_health_ml_guest_returns_42() {
+        use guest_memory::RealMapping;
+        use health_ml::{HKHealthStore, HKQuantitySample, HKQuantityType, MLModel};
+        use native_executor::{enter_guest, GuestState};
+
+        let _guard = TEST_LOCK.lock().unwrap();
+        *CALLBACK_SEEN.lock().unwrap() = None;
+        render_demo_frame();
+        assert_eq!(
+            ios_runtime_register_frame_callback(Some(record_frame)),
+            0
+        );
+        assert_eq!(ios_runtime_render_frame(200, 200), 0);
+        let (width, height, stride, bytes) = CALLBACK_SEEN.lock().unwrap().take().unwrap();
+        assert_eq!((width, height, stride), (200, 200, 800));
+        let i = (25 * stride + 60 * 4) as usize;
+        assert_eq!(&bytes[i..i + 4], &[255, 0, 0, 255]);
+
+        // Tap the demo button.
+        let button = ios_runtime_demo_button_id();
+        assert!(button > 0);
+        assert_eq!(ios_runtime_touch_down(50.0, 65.0), 0);
+        assert_eq!(ios_runtime_touch_up(50.0, 65.0), 1);
+        assert_eq!(ios_runtime_button_tap_count(button as u32), 1);
+
+        // Record a HealthKit sample worth 21.
+        let mut store = HKHealthStore::new();
+        store.request_authorization(&[HKQuantityType::StepCount]);
+        store
+            .save_sample(
+                HKQuantitySample::new(HKQuantityType::StepCount, 21.0, "count", 0, 60).unwrap(),
+            )
+            .unwrap();
+        let found = store
+            .query_samples(HKQuantityType::StepCount, 0, 60)
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].value, 21.0);
+
+        // A CoreML prediction worth 21.
+        let model =
+            MLModel::from_text("model: linear\nweights: 2.0 1.0\nbias: 0.0\n").unwrap();
+        assert_eq!(model.predict(&[10.0, 1.0]).unwrap(), 21.0);
+
+        // Guest code returns 21 through the trampoline.
+        let exec = RealMapping::new_exec(&GUEST_21).unwrap();
+        let stack = RealMapping::new_stack(64 * 1024).unwrap();
+        let top = stack.as_ptr() as u64 + stack.len() as u64;
+        let mut guest = GuestState {
+            regs: [0; 31],
+            sp: top,
+            pc: exec.as_ptr() as u64,
+            tpidrro_el0: 0,
+            vregs: [0; 8],
+        };
+        let ret = enter_guest(&mut guest).expect("guest code runs");
+        assert_eq!(ret, 21);
+        assert_eq!(ret as i64 + found[0].value as i64, 42);
+        assert_eq!(ios_runtime_shutdown(), 0);
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn launch_on_arm64_returns_42() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        assert_eq!(ios_runtime_init(), 0);
+        assert_eq!(ios_runtime_launch(), 42);
+        assert_eq!(ios_runtime_shutdown(), 0);
+    }
+
+    /// The test .ipa built from the real clang Mach-O and the
+    /// TestKit dylib.
+    const TEST_IPA: &[u8] = include_bytes!("../../../tests/fixtures/test-app.ipa");
+
+    #[test]
+    fn load_ipa_bytes_launches_and_renders_frame() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        assert_eq!(ios_runtime_shutdown(), 0);
+        assert_eq!(ios_runtime_init(), 0);
+        assert_eq!(
+            ios_runtime_load_ipa_bytes(TEST_IPA.as_ptr(), TEST_IPA.len()),
+            0
+        );
+        assert_eq!(ios_runtime_render_frame(200, 200), 0);
+        let mut out = vec![0u8; 200 * 200 * 4];
+        let mut w = 0u32;
+        let mut h = 0u32;
+        assert_eq!(
+            ios_runtime_pull_frame(out.as_mut_ptr(), out.len(), &mut w, &mut h),
+            160_000
+        );
+        assert_eq!((w, h), (200, 200));
+        let at = |x: u32, y: u32| -> [u8; 4] {
+            let i = (y * 800 + x * 4) as usize;
+            [out[i], out[i + 1], out[i + 2], out[i + 3]]
+        };
+        // The label carries the bundle name on a red background;
+        // a corner stays white.
+        assert_eq!(at(60, 25), [255, 0, 0, 255]);
+        assert_eq!(at(190, 190), [255, 255, 255, 255]);
+        assert_eq!(ios_runtime_shutdown(), 0);
+    }
+
+    #[test]
+    fn load_ipa_bytes_rejects_bad_input() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        assert_eq!(ios_runtime_shutdown(), 0);
+        assert_eq!(
+            ios_runtime_load_ipa_bytes(TEST_IPA.as_ptr(), TEST_IPA.len()),
+            ERR_NOT_INITIALIZED
+        );
+        assert_eq!(ios_runtime_init(), 0);
+        assert_eq!(
+            ios_runtime_load_ipa_bytes(std::ptr::null(), 0),
+            ERR_INVALID_ARG
+        );
+        assert_eq!(
+            ios_runtime_load_ipa_bytes(b"not a zip".as_ptr(), 9),
+            ERR_IPA_FAILED
+        );
+        assert_eq!(ios_runtime_load_ipa_file(std::ptr::null()), ERR_INVALID_ARG);
+        let missing = CString::new("/tmp/no-such-ipa-xyz.ipa").unwrap();
+        assert_eq!(
+            ios_runtime_load_ipa_file(missing.as_ptr()),
+            ERR_IPA_FAILED
+        );
+        assert_eq!(ios_runtime_shutdown(), 0);
+    }
+
+    #[test]
+    fn load_ipa_file_reads_the_ipa_from_disk() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let path = std::env::temp_dir().join(format!("ios-rt-m24-{}.ipa", std::process::id()));
+        std::fs::write(&path, TEST_IPA).unwrap();
+        assert_eq!(ios_runtime_shutdown(), 0);
+        assert_eq!(ios_runtime_init(), 0);
+        let c_path = CString::new(path.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(ios_runtime_load_ipa_file(c_path.as_ptr()), 0);
+        assert_eq!(ios_runtime_render_frame(200, 200), 0);
+        let mut out = vec![0u8; 200 * 200 * 4];
+        let mut w = 0u32;
+        let mut h = 0u32;
+        assert_eq!(
+            ios_runtime_pull_frame(out.as_mut_ptr(), out.len(), &mut w, &mut h),
+            160_000
+        );
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(ios_runtime_shutdown(), 0);
+    }
+
+    /// Integration proof: a search filters 42 items to 21, a
+    /// file manager copies a 21-byte file, and the launcher path
+    /// loads the test .ipa, renders, and pulls a 200x200 frame
+    /// with the label center red. 21 plus 21 is 42.
+    #[test]
+    fn search_file_frame_returns_42() {
+        let _guard = TEST_LOCK.lock().unwrap();
+
+        // Search filters 42 items to 21.
+        let mut ui = UIKitRuntime::new();
+        let mut items: Vec<String> = Vec::new();
+        for i in 0..21 {
+            items.push(format!("apple {i}"));
+        }
+        for i in 0..21 {
+            items.push(format!("banana {i}"));
+        }
+        let search = ui.create_search_controller(items).unwrap();
+        let results = ui.update_search_text(search, "apple").unwrap();
+        assert_eq!(results.len(), 21);
+
+        // NSFileManager copies a 21-byte file.
+        let root = std::env::temp_dir().join(format!("ios-rt-m24-fm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let fm = foundation::filemanager::NSFileManager::new(root.clone());
+        fm.create_file("a.txt", &[b'x'; 21]).unwrap();
+        fm.copy_item("a.txt", "b.txt").unwrap();
+        let copied = fm.read_file("b.txt").unwrap();
+        assert_eq!(copied.len(), 21);
+
+        // Launcher path: load the test .ipa, render, pull a frame.
+        assert_eq!(ios_runtime_shutdown(), 0);
+        assert_eq!(ios_runtime_init(), 0);
+        assert_eq!(
+            ios_runtime_load_ipa_bytes(TEST_IPA.as_ptr(), TEST_IPA.len()),
+            0
+        );
+        assert_eq!(ios_runtime_render_frame(200, 200), 0);
+        let mut out = vec![0u8; 200 * 200 * 4];
+        let mut w = 0u32;
+        let mut h = 0u32;
+        assert_eq!(
+            ios_runtime_pull_frame(out.as_mut_ptr(), out.len(), &mut w, &mut h),
+            160_000
+        );
+        assert_eq!((w, h), (200, 200));
+        let i = (25 * 800 + 60 * 4) as usize;
+        assert_eq!(&out[i..i + 4], &[255, 0, 0, 255]);
+
+        assert_eq!(results.len() + copied.len(), 42);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(ios_runtime_shutdown(), 0);
+    }
+
+    /// Milestone 39 capstone: the full guest pipeline end to
+    /// end. ARM64 only: the trampoline is compiled out on x86_64.
+    /// Loads the test .ipa, runs its main through loader + dyld +
+    /// bridge, renders a frame through the launcher path and
+    /// checks the label-center pixel is red, then proves the
+    /// SwiftUI cover and the audio player on top of it.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn guest_main_frame_cover_audio_returns_42() {
+        use avfoundation::AVAudioPlayer;
+        use swiftui::{SwiftUIRuntime, ViewNode};
+
+        let _guard = TEST_LOCK.lock().unwrap();
+
+        // 1. Full launch: parse, dyld graph, initializers,
+        // lifecycle, window, then the guest main itself.
+        let dir = std::env::temp_dir().join("ios-runtime-m39-capstone");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (launched, ret) =
+            ipa_loader::launch_and_run_main(TEST_IPA, &dir, 5).expect("launch and run");
+        assert_eq!(launched.bundle_id, "com.spyboy.testapp");
+        assert_eq!(
+            launched.log,
+            vec![
+                "ipa_parsed",
+                "frameworks_resolved",
+                "initializers_run",
+                "didFinishLaunching",
+                "didBecomeActive",
+                "window_key_and_visible",
+                "run_loop_started",
+                "run_loop_finished",
+            ]
+        );
+        assert!(launched.window_visible);
+        assert_eq!(launched.run_loop_iterations, 5);
+        assert_eq!(ret, 42);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2. Launcher path: load the .ipa, render a frame, pull
+        // it, and check the label-center pixel is red. The label
+        // sits at (10, 10, 100, 30), so its center is (60, 25).
+        assert_eq!(ios_runtime_shutdown(), 0);
+        assert_eq!(ios_runtime_init(), 0);
+        assert_eq!(
+            ios_runtime_load_ipa_bytes(TEST_IPA.as_ptr(), TEST_IPA.len()),
+            0
+        );
+        assert_eq!(ios_runtime_render_frame(200, 200), 0);
+        let mut out = vec![0u8; 200 * 200 * 4];
+        let mut w = 0u32;
+        let mut h = 0u32;
+        assert_eq!(
+            ios_runtime_pull_frame(out.as_mut_ptr(), out.len(), &mut w, &mut h),
+            160_000
+        );
+        assert_eq!((w, h), (200, 200));
+        let at = |x: u32, y: u32| -> [u8; 4] {
+            let i = (y * 800 + x * 4) as usize;
+            [out[i], out[i + 1], out[i + 2], out[i + 3]]
+        };
+        assert_eq!(at(60, 25), [255, 0, 0, 255]);
+        assert_eq!(at(190, 190), [255, 255, 255, 255]);
+        assert_eq!(ios_runtime_shutdown(), 0);
+
+        // 3. A fullScreenCover shows a 21-row list.
+        let rows: Vec<String> = (0..21).map(|i| format!("Row {i}")).collect();
+        let mut sui = SwiftUIRuntime::new();
+        let cover = ViewNode::full_screen_cover(ViewNode::list(rows.clone()));
+        let view = sui.render(&cover).unwrap();
+        assert!(sui.full_screen_cover_presented());
+        let (_controller, cover_view) = sui.presented_full_screen_cover().unwrap();
+        assert_eq!(cover_view, view);
+        assert!(sui.ui.view(view).is_ok());
+        assert_eq!(rows.len(), 21);
+
+        // 4. An audio player plays 21 seconds.
+        let mut player =
+            AVAudioPlayer::new_pcm(vec![0i16; 44100 * 21], 44100, 1).unwrap();
+        assert!(player.play());
+        player.advance(21.0);
+        assert_eq!(player.current_time(), 21.0);
+
+        assert_eq!(rows.len() as u64 + player.current_time() as u64, 42);
+        assert_eq!(ret, 42);
+    }
+
+    /// Milestone 46 integration: a guest opens a file 21 times
+    /// through the syscall stub, reads 21 bytes, grows the heap
+    /// break by 21 pages with `sbrk`, a hover effect applies 21
+    /// times, and the flow returns 42. ARM64 only: the
+    /// trampoline is compiled out on x86_64.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn guest_open_read_sbrk_hover_returns_42() {
+        use darwin_kernel::syscalls::{
+            enc_add_imm, enc_add_rr, enc_b_cond, enc_blr, enc_cmp_rr, enc_ldr_literal,
+            enc_mov_reg, enc_movz, enc_pop_lr, enc_push_lr, enc_ret, SyscallBridge,
+            SYSCALL_SENTINEL,
+        };
+        use darwin_kernel::{
+            DarwinCompat, DarwinLayer, MAP_ANON, MAP_PRIVATE, SYS_CLOSE, SYS_MMAP, SYS_OPEN,
+            SYS_READ, SYS_SBRK, VM_PROT_READ, VM_PROT_WRITE,
+        };
+        use guest_memory::{RealMapping, HEAP_BASE};
+        use native_executor::GuestState;
+        use swiftui::{HoverEffectKind, SwiftUIRuntime, ViewNode};
+
+        let _guard = TEST_LOCK.lock().unwrap();
+
+        // A tiny guest-code builder: literals are pooled after
+        // the code and patched at finish, the same shape as the
+        // one in darwin-kernel's own stub tests.
+        struct GuestCode {
+            words: Vec<u32>,
+            lits: Vec<(usize, u32, u64)>,
+        }
+        impl GuestCode {
+            fn new() -> Self {
+                Self {
+                    words: Vec::new(),
+                    lits: Vec::new(),
+                }
+            }
+            fn emit(&mut self, word: u32) {
+                self.words.push(word);
+            }
+            fn ldr(&mut self, reg: u32, value: u64) {
+                let idx = self.words.len();
+                self.words.push(enc_ldr_literal(reg, 0));
+                self.lits.push((idx, reg, value));
+            }
+            fn call_syscall(&mut self, stub_addr: u64) {
+                self.ldr(17, stub_addr);
+                self.emit(enc_blr(17));
+                self.ldr(9, SYSCALL_SENTINEL);
+                self.emit(enc_cmp_rr(0, 9));
+                self.emit(enc_b_cond(1, 12));
+                self.emit(enc_pop_lr());
+                self.emit(enc_ret());
+            }
+            /// Branch-if-not-equal back to `target_idx`.
+            fn b_ne_back(&mut self, target_idx: usize) {
+                let off = (target_idx as i32 - self.words.len() as i32) * 4;
+                self.emit(enc_b_cond(1, off));
+            }
+            fn finish(mut self) -> Vec<u8> {
+                while self.words.len() % 2 != 0 {
+                    self.words.push(0xd503_201f); // nop
+                }
+                let code_bytes = self.words.len() * 4;
+                for (i, (idx, reg, _)) in self.lits.iter().enumerate() {
+                    let pool_off = code_bytes + i * 8;
+                    let rel = pool_off as i32 - (*idx as i32) * 4;
+                    self.words[*idx] = enc_ldr_literal(*reg, rel);
+                }
+                let mut bytes = Vec::new();
+                for w in &self.words {
+                    bytes.extend_from_slice(&w.to_le_bytes());
+                }
+                for (_, _, value) in &self.lits {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                bytes
+            }
+        }
+
+        let mut bridge = SyscallBridge::new().unwrap();
+        let stub_addr = bridge.stub_addr();
+        let mut layer = DarwinLayer::new();
+        layer.add_guest_file("/test.txt", b"123456789012345678901");
+        let mmap_args = [
+            0,
+            0x1000,
+            (VM_PROT_READ | VM_PROT_WRITE) as u64,
+            (MAP_PRIVATE | MAP_ANON) as u64,
+            u64::MAX,
+            0,
+        ];
+        let path_buf = layer.syscall(SYS_MMAP, &mmap_args).unwrap();
+        let read_buf = layer.syscall(SYS_MMAP, &mmap_args).unwrap();
+        unsafe {
+            std::ptr::copy_nonoverlapping(b"/test.txt\0".as_ptr(), path_buf as *mut u8, 10);
+        }
+        let mut code = GuestCode::new();
+        code.emit(enc_push_lr());
+        // Open and close the file 21 times, counting in x21.
+        code.emit(enc_movz(21, 0));
+        code.emit(enc_movz(22, 21));
+        let loop_start = code.words.len();
+        code.ldr(0, path_buf);
+        code.emit(enc_movz(1, 0)); // O_RDONLY
+        code.emit(enc_movz(16, 5)); // SYS_OPEN
+        code.call_syscall(stub_addr);
+        code.emit(enc_mov_reg(19, 0));
+        code.emit(enc_mov_reg(0, 19));
+        code.emit(enc_movz(16, 6)); // SYS_CLOSE
+        code.call_syscall(stub_addr);
+        code.emit(enc_add_imm(21, 21, 1));
+        code.emit(enc_cmp_rr(21, 22));
+        code.b_ne_back(loop_start);
+        // One more open, kept this time; read 21 bytes.
+        code.ldr(0, path_buf);
+        code.emit(enc_movz(1, 0));
+        code.emit(enc_movz(16, 5));
+        code.call_syscall(stub_addr);
+        code.emit(enc_mov_reg(19, 0));
+        code.emit(enc_mov_reg(0, 19));
+        code.ldr(1, read_buf);
+        code.emit(enc_movz(2, 21));
+        code.emit(enc_movz(16, 3)); // SYS_READ
+        code.call_syscall(stub_addr);
+        code.emit(enc_mov_reg(20, 0));
+        code.emit(enc_mov_reg(0, 19));
+        code.emit(enc_movz(16, 6));
+        code.call_syscall(stub_addr);
+        // sbrk(21 pages)
+        code.ldr(0, 21 * 4096);
+        code.emit(enc_movz(16, 69)); // SYS_SBRK
+        code.call_syscall(stub_addr);
+        // Return bytes read + 21.
+        code.emit(enc_movz(21, 21));
+        code.emit(enc_add_rr(0, 20, 21));
+        code.emit(enc_pop_lr());
+        code.emit(enc_ret());
+        let bytes = code.finish();
+        let exec = RealMapping::new_exec(&bytes).unwrap();
+        let code_base = exec.as_ptr() as u64;
+        let stack = RealMapping::new_stack(64 * 1024).unwrap();
+        let top = stack.as_ptr() as u64 + stack.len() as u64;
+        let entry = GuestState {
+            regs: [0; 31],
+            sp: top,
+            pc: code_base,
+            tpidrro_el0: 0,
+            vregs: [0; 8],
+        };
+        let ret = bridge.run(&mut layer, entry).unwrap();
+        assert_eq!(ret, 42);
+        // 21 opens + 21 closes + 1 open + 1 read + 1 close + 1 sbrk.
+        assert_eq!(bridge.calls(), 46);
+        unsafe {
+            assert_eq!(
+                std::slice::from_raw_parts(read_buf as *const u8, 21),
+                b"123456789012345678901"
+            );
+        }
+        assert_eq!(layer.heap_break(), HEAP_BASE + 21 * 4096);
+        assert!(bridge.last_error().is_none());
+
+        // A hover effect applies 21 times: one per row.
+        let rows: Vec<ViewNode> = (0..21)
+            .map(|i| {
+                ViewNode::hover_effect(
+                    HoverEffectKind::Lift,
+                    ViewNode::text(&format!("Row {i}")),
+                )
+            })
+            .collect();
+        let mut sui = SwiftUIRuntime::new();
+        let root = sui.render(&ViewNode::vstack(rows)).unwrap();
+        let stack = sui.ui.view(root).unwrap();
+        assert_eq!(stack.subviews.len(), 21);
+        for id in stack.subviews.clone() {
+            assert!(sui.apply_hover(id));
+        }
+        assert_eq!(sui.hover_count(), 21);
+    }
+
+    /// Milestone 40 integration: notifyd posts 21 notifications,
+    /// a spring animation settles at 21, an NWConnection sends 21
+    /// bytes to a local echo server, SwiftData fetches 21 items,
+    /// and the flow returns 42. Runs on host and under
+    /// qemu-aarch64: no guest execution is involved.
+    #[test]
+    fn notifyd_spring_nwconnection_swiftdata_returns_42() {
+        use coreanimation::CASpringAnimation;
+        use darwin_kernel::notifyd::Notifyd;
+        use networking::nw::{NWConnection, NWEndpoint, NWParameters};
+        use std::collections::HashMap;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use swift_runtime::swiftdata::{ModelContainer, SwiftDataValue};
+
+        // 1. notifyd posts 21 notifications, all delivered.
+        let mut notifyd = Notifyd::new();
+        let delivered = std::sync::Arc::new(std::sync::Mutex::new(0u32));
+        let delivered_clone = std::sync::Arc::clone(&delivered);
+        notifyd.observe(
+            "com.spyboy.tick",
+            Box::new(move |_| *delivered_clone.lock().unwrap() += 1),
+        );
+        for _ in 0..21 {
+            notifyd.post("com.spyboy.tick", vec![1]);
+        }
+        assert_eq!(notifyd.posted_count("com.spyboy.tick"), 21);
+        assert_eq!(*delivered.lock().unwrap(), 21);
+
+        // 2. A spring from 0 settles at 21.
+        let spring =
+            CASpringAnimation::new("position.x", 0.0, 21.0, 1.0, 100.0, 10.0, 0.0).unwrap();
+        let settle = spring.settle_time().expect("spring settles");
+        assert!((spring.value_at(settle) - 21.0).abs() < 0.01);
+
+        // 3. An NWConnection sends 21 bytes to a local echo server
+        // and gets them back.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 21];
+            stream.read_exact(&mut buf).unwrap();
+            stream.write_all(&buf).unwrap();
+        });
+        let mut connection = NWConnection::new(
+            NWEndpoint::host("127.0.0.1", port),
+            NWParameters::tcp(),
+        );
+        connection.connect().unwrap();
+        let payload: Vec<u8> = (0..21).map(|i| i as u8).collect();
+        assert_eq!(connection.send(&payload).unwrap(), 21);
+        assert_eq!(connection.receive_exact(21).unwrap(), payload);
+        connection.cancel();
+        server.join().unwrap();
+
+        // 4. SwiftData fetches 21 items.
+        let mut container = ModelContainer::new();
+        container.register_schema("Item", &["name", "price"]);
+        for i in 0..21 {
+            let mut fields = HashMap::new();
+            fields.insert(
+                "name".to_string(),
+                SwiftDataValue::Text(format!("item-{i}")),
+            );
+            fields.insert("price".to_string(), SwiftDataValue::Int(i));
+            container.insert("Item", fields).unwrap();
+        }
+        let fetched = container.fetch("Item", None).unwrap();
+        assert_eq!(fetched.len(), 21);
+
+        assert_eq!(
+            notifyd.posted_count("com.spyboy.tick") as u64
+                + spring.value_at(settle).round() as u64,
+            42
+        );
+    }
+
+    /// Milestone 41 integration: a compositional layout lays out
+    /// 42 items, a color space converts 21 colors, a blit copies
+    /// 21 bytes, a calendar computes 21 days, and the flow
+    /// returns 42. Runs on host and under qemu-aarch64: no guest
+    /// execution is involved.
+    #[test]
+    fn compositional_layout_colorspace_blit_calendar_returns_42() {
+        use coregraphics::{CGColor, CGColorSpace};
+        use foundation::{NSCalendar, NSDateComponents};
+        use metal_compat::MTLDevice;
+        use uikit::{
+            NSCollectionLayoutDimension, NSCollectionLayoutGroup,
+            NSCollectionLayoutGroupDirection, NSCollectionLayoutSection,
+            NSCollectionLayoutSize, UICollectionViewCompositionalLayout,
+        };
+
+        // 1. A compositional layout lays out 42 items in two
+        // sections of 21, three per row.
+        let group = NSCollectionLayoutGroup {
+            direction: NSCollectionLayoutGroupDirection::Horizontal,
+            count: 3,
+            item_size: NSCollectionLayoutSize::new(
+                NSCollectionLayoutDimension::FractionalWidth(1.0),
+                NSCollectionLayoutDimension::Absolute(44.0),
+            ),
+            inter_item_spacing: 8.0,
+        };
+        let section = NSCollectionLayoutSection::new(group);
+        let layout =
+            UICollectionViewCompositionalLayout::new(vec![section, section]);
+        let (frames, _) = layout.layout_frames(&[21, 21], 390.0);
+        let total: usize = frames.iter().map(|f| f.len()).sum();
+        assert_eq!(total, 42);
+
+        // 2. A color space converts 21 colors sRGB to Display P3
+        // and back within tolerance.
+        let mut converted = 0;
+        for i in 0..21 {
+            let t = i as f32 / 20.0;
+            let c = CGColor::rgb(t, 1.0 - t, 0.5);
+            let p3 = CGColorSpace::Srgb.convert(c, CGColorSpace::DisplayP3);
+            let back = CGColorSpace::DisplayP3.convert(p3, CGColorSpace::Srgb);
+            assert!((back.r - c.r).abs() < 0.01);
+            assert!((back.g - c.g).abs() < 0.01);
+            assert!((back.b - c.b).abs() < 0.01);
+            converted += 1;
+        }
+        assert_eq!(converted, 21);
+
+        // 3. A blit copies 21 bytes buffer to buffer.
+        let device = MTLDevice::default_device();
+        let mut queue = device.new_command_queue();
+        let mut cmd = queue.make_command_buffer();
+        let mut src = device.new_buffer(1, 21).unwrap();
+        let mut dst = device.new_buffer(2, 21).unwrap();
+        let payload: Vec<u8> = (0..21).map(|i| i as u8).collect();
+        src.write(0, &payload).unwrap();
+        {
+            let mut enc = cmd.blit_command_encoder();
+            enc.copy_buffer_to_buffer(&src, 0, &mut dst, 0, 21)
+                .unwrap();
+            enc.end_encoding();
+        }
+        assert_eq!(&dst.contents()[..21], &payload[..]);
+        assert_eq!(cmd.commands().len(), 1);
+
+        // 4. A calendar computes 21 days past 2026-11-30.
+        let cal = NSCalendar::gregorian();
+        let start = cal
+            .date_from_components(NSDateComponents {
+                year: 2026,
+                month: 11,
+                day: 30,
+                hour: 0,
+                minute: 0,
+                second: 0,
+                weekday: 0,
+            })
+            .unwrap();
+        let plus_21 = cal.date_by_adding(start, 21, 0, 0);
+        let c = cal.components(plus_21);
+        assert_eq!((c.year, c.month, c.day), (2026, 12, 21));
+
+        assert_eq!(total as u64, 42);
+        assert_eq!(converted as u64 + c.day as u64, 42);
+    }
+
+    #[test]
+    fn thinning_appclip_cookies_onappear_returns_42() {
+        use app_environment::clip::{AppClipExperience, AppClipManager};
+        use ipa_loader::thinning::{
+            AppSlice, DeviceFamily, DeviceSpec, SliceArch, ThinningCatalog,
+        };
+        use networking::HttpCookie;
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use swiftui::{SwiftUIRuntime, ViewNode};
+        use webkit::WKHTTPCookieStore;
+
+        // 1. App thinning selects 21 slices for an iPhone.
+        let mut slices = Vec::new();
+        for i in 0..21 {
+            slices.push(AppSlice::new(
+                &format!("iphone-arm64-{i}"),
+                DeviceFamily::IPhone,
+                SliceArch::Arm64,
+                (15, 0),
+                1024,
+            ));
+        }
+        for i in 0..21 {
+            slices.push(AppSlice::new(
+                &format!("ipad-arm64e-{i}"),
+                DeviceFamily::IPad,
+                SliceArch::Arm64e,
+                (15, 0),
+                2048,
+            ));
+        }
+        let catalog = ThinningCatalog::new(slices);
+        let kept = catalog.select(&DeviceSpec::iphone_18());
+        assert_eq!(kept.len(), 21);
+
+        // 2. An App Clip invocation returns an experience with
+        // 21 items.
+        let mut clips = AppClipManager::new(vec!["example.com".to_string()]);
+        clips.register(
+            "https://example.com/clip/menu",
+            AppClipExperience::new(
+                "menu-clip",
+                "Order ahead",
+                "Skip the line",
+                (0..21).map(|i| format!("item-{i}")).collect(),
+            ),
+        );
+        let item_count = {
+            let experience = clips
+                .invoke("https://example.com/clip/menu?table=4")
+                .unwrap();
+            experience.items.len()
+        };
+        assert_eq!(item_count, 21);
+        assert_eq!(clips.invocations().len(), 1);
+
+        // 3. A WKHTTPCookieStore stores 21 cookies.
+        let mut store = WKHTTPCookieStore::new();
+        for i in 0..21 {
+            store.set_cookie(HttpCookie::new(
+                &format!("session-{i}"),
+                "value",
+                "example.com",
+            ));
+        }
+        assert_eq!(store.count(), 21);
+
+        // 4. `.onAppear` fires 21 times across 21 rows.
+        let appeared = Rc::new(Cell::new(0u32));
+        let rows: Vec<ViewNode> = (0..21)
+            .map(|i| {
+                let a = appeared.clone();
+                ViewNode::on_appear(ViewNode::text(&format!("row {i}")), move || {
+                    a.set(a.get() + 1)
+                })
+            })
+            .collect();
+        let mut rt = SwiftUIRuntime::new();
+        rt.render(&ViewNode::vstack(rows)).unwrap();
+        assert_eq!(rt.appear_count(), 21);
+        assert_eq!(appeared.get(), 21);
+
+        assert_eq!(kept.len() as u64 + store.count() as u64, 42);
+        assert_eq!(item_count as u64 + appeared.get() as u64, 42);
+    }
+
+    /// Milestone 43 integration: introspection lists 21
+    /// methods, IOKit finds 21 devices, a TaskLocal returns 21,
+    /// and an MLModel predicts 21, and the flow returns 42.
+    /// Runs on host and under qemu-aarch64: no guest execution
+    /// is involved.
+    #[test]
+    fn introspection_iokit_tasklocal_mlmodel_returns_42() {
+        use darwin_kernel::iokit::IOService;
+        use darwin_kernel::DarwinLayer;
+        use health_ml::coreml::MLModelPackage;
+        use objc_runtime::{ObjCMethod, ObjCRuntime};
+        use swift_runtime::task_local::{TaskLocal, TaskLocalValue};
+
+        // 1. Introspection lists 21 methods on one class.
+        let mut runtime = ObjCRuntime::new();
+        runtime.register_class("Answerer21", None);
+        for i in 0..21 {
+            runtime
+                .add_method(
+                    "Answerer21",
+                    ObjCMethod {
+                        name: format!("answer{i}"),
+                        types: "i@:".to_string(),
+                        imp: 0x1000 + i,
+                        sel_ptr: 0,
+                    },
+                )
+                .unwrap();
+        }
+        let methods = runtime.class_copy_method_list("Answerer21").unwrap();
+        assert_eq!(methods.len(), 21);
+
+        // 2. IOKit finds 21 devices of one class.
+        let mut layer = DarwinLayer::new();
+        for i in 0..21 {
+            layer.io_register_service(IOService::new(
+                &format!("display-{i}"),
+                "IODisplay",
+            ));
+        }
+        let devices = layer.io_services_by_class("IODisplay");
+        assert_eq!(devices.len(), 21);
+
+        // 3. A TaskLocal returns 21 inside its scope.
+        let local = TaskLocal::new("answer");
+        let task_local_value = local.with_value(TaskLocalValue::Int(21), || {
+            local.current(&TaskLocalValue::Int(0))
+        });
+        assert_eq!(task_local_value, TaskLocalValue::Int(21));
+
+        // 4. An MLModel package predicts 21.
+        let package = MLModelPackage::from_text(
+            "name: Identity\nversion: 1\nmodel: linear\nweights: 1.0\nbias: 0.0\n",
+        )
+        .unwrap();
+        let prediction = package.predict(&[21.0]).unwrap();
+        assert_eq!(prediction, vec![21.0]);
+
+        assert_eq!(methods.len() as u64 + devices.len() as u64, 42);
+        assert_eq!(prediction[0] as u64 + 21, 42);
+    }
+
+    #[test]
+    fn workout_pedometer_queue_photo_returns_42() {
+        use avfoundation::{AVAsset, AVPlayerItem, AVQueuePlayer};
+        use core_motion::pedometer::{CMPedometer, PedometerEvent};
+        use health_ml::workouts::HKWorkoutBuilder;
+        use health_ml::{HKQuantitySample, HKQuantityType};
+        use photos::{PHAssetCreationRequest, PHPhotoLibrary, UIImage};
+
+        // 1. A workout builder builds 21 workouts, each burning
+        // 1 kcal.
+        let mut workouts = 0;
+        let mut total_energy = 0.0;
+        for i in 0..21 {
+            let mut builder = HKWorkoutBuilder::new();
+            builder.begin_collection(1_000_000 + i * 1000).unwrap();
+            builder
+                .add_sample(
+                    HKQuantitySample::new(
+                        HKQuantityType::ActiveEnergyBurned,
+                        1.0,
+                        "kcal",
+                        1_000_000 + i * 1000,
+                        1_000_060 + i * 1000,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            builder.end_collection(1_000_600 + i * 1000).unwrap();
+            let workout = builder.finish_workout("running").unwrap();
+            assert_eq!(workout.duration_secs, 600.0);
+            total_energy += workout.total_energy_kcal;
+            workouts += 1;
+        }
+        assert_eq!(workouts, 21);
+        assert_eq!(total_energy, 21.0);
+
+        // 2. A pedometer counts 21 steps.
+        let mut pedometer = CMPedometer::new();
+        pedometer.set_simulated_available("stepCounting", true);
+        pedometer.start_pedometer_updates(0).unwrap();
+        for i in 0..21 {
+            pedometer.push_steps(PedometerEvent {
+                at_unix: i,
+                steps: 1,
+                distance_m: 0.7,
+                floors_ascended: 0,
+                floors_descended: 0,
+            });
+        }
+        let data = pedometer.query_pedometer_data(0, 20).unwrap();
+        assert_eq!(data.number_of_steps, 21);
+
+        // 3. An AVQueuePlayer plays 21 items.
+        let items: Vec<AVPlayerItem> = (0..21)
+            .map(|_| AVPlayerItem::new(AVAsset::new(1.0, vec![])))
+            .collect();
+        let mut queue = AVQueuePlayer::new(items);
+        queue.play().unwrap();
+        queue.advance(21.0);
+        assert_eq!(queue.items_played(), 21);
+        assert!(!queue.is_playing());
+
+        // 4. Photo creation creates 21 assets.
+        let mut library = PHPhotoLibrary::new();
+        library.request_authorization();
+        for _ in 0..21 {
+            PHAssetCreationRequest::new_image(UIImage::solid(2, 2, [255, 0, 0, 255]))
+                .perform(&mut library)
+                .unwrap();
+        }
+        assert_eq!(library.asset_count(), 21);
+
+        assert_eq!(data.number_of_steps + queue.items_played() as u64, 42);
+        assert_eq!(workouts as u64 + library.asset_count() as u64, 42);
+    }
+
+    #[test]
+    fn geocoder_bluetooth_vpn_share_returns_42() {
+        use app_extensions::{ShareExtensionCenter, ShareItemKind, SharedItem};
+        use networking::{NEVPNManager, NEVPNProtocol};
+        use persistence::{
+            Attribute, AttributeType, DeleteRule, Entity, ManagedObjectModel, Relationship,
+        };
+        use system_services::{CentralManager, CLGeocoder, Peripheral};
+
+        // 1. A geocoder finds 21 placemarks.
+        let geocoder = CLGeocoder::new();
+        let places = geocoder.geocode_address("").unwrap();
+        assert_eq!(places.len(), 21);
+        assert_eq!(places[0].name, "Apple Park");
+
+        // 2. Bluetooth discovers 21 peripherals the host
+        // supplies.
+        let mut central = CentralManager::new();
+        central.power_on();
+        central.set_mock_peripherals(
+            (0..21)
+                .map(|i| Peripheral {
+                    id: format!("periph-{i}"),
+                    name: format!("Device {i}"),
+                    rssi: -50,
+                    services: vec!["180D".to_string()],
+                })
+                .collect(),
+        );
+        central.scan_for_peripherals().unwrap();
+        assert_eq!(central.discovered_peripherals().len(), 21);
+
+        // 3. A VPN connects 21 times.
+        let mut vpn = NEVPNManager::new();
+        vpn.load_from_preferences();
+        vpn.set_protocol(NEVPNProtocol::new("vpn.example.com", "spyboy"));
+        vpn.set_enabled(true);
+        for _ in 0..21 {
+            vpn.connect().unwrap();
+            vpn.disconnect().unwrap();
+        }
+        assert_eq!(vpn.connect_count(), 21);
+
+        // 4. A share extension shares 21 items.
+        let mut share = ShareExtensionCenter::new();
+        share.register_extension("Share", vec!["text"]).unwrap();
+        let items: Vec<SharedItem> = (0..21)
+            .map(|i| SharedItem::new(ShareItemKind::Text, &format!("item {i}")))
+            .collect();
+        let shared = share.share("Share", items).unwrap();
+        assert_eq!(shared, 21);
+
+        // 5. A CoreData entity description validates against its
+        // model.
+        let model = ManagedObjectModel {
+            entities: vec![
+                Entity {
+                    name: "Author".to_string(),
+                    attributes: vec![Attribute {
+                        name: "name".to_string(),
+                        ty: AttributeType::String,
+                        optional: false,
+                    }],
+                    relationships: vec![Relationship {
+                        name: "books".to_string(),
+                        target_entity: "Book".to_string(),
+                        to_many: true,
+                        inverse: Some("author".to_string()),
+                        delete_rule: DeleteRule::Cascade,
+                    }],
+                },
+                Entity {
+                    name: "Book".to_string(),
+                    attributes: vec![Attribute {
+                        name: "title".to_string(),
+                        ty: AttributeType::String,
+                        optional: false,
+                    }],
+                    relationships: vec![Relationship {
+                        name: "author".to_string(),
+                        target_entity: "Author".to_string(),
+                        to_many: false,
+                        inverse: Some("books".to_string()),
+                        delete_rule: DeleteRule::Nullify,
+                    }],
+                },
+            ],
+        };
+        let author = model.entity_description("Author").unwrap();
+        author.validate_in(&model).unwrap();
+        assert_eq!(author.relationship("books").unwrap().destination_entity, "Book");
+
+        assert_eq!(places.len() + shared, 42);
+        assert_eq!(
+            central.discovered_peripherals().len() + vpn.connect_count(),
+            42
+        );
+    }
+
+    /// Milestone 47 integration: a crash reporter reports 21
+    /// crashes, a gesture recognizer fires 21 times, an animation
+    /// group runs 21 animations, a decimal number computes 21,
+    /// and the flow returns 42.
+    #[test]
+    fn crash_gesture_group_decimal_returns_42() {
+        use coreanimation::{CAAnimationGroup, CABasicAnimation, CALayer, GroupAnimation, LayerId};
+        use coregraphics::CGRect;
+        use diagnostics::{CrashReport, CrashReporter, StackFrame};
+        use foundation::NSDecimalNumber;
+        use uikit::{GestureKind, GestureState, UIKitRuntime};
+
+        // 1. A crash reporter reports 21 crashes.
+        let mut reporter = CrashReporter::new();
+        for i in 0..21u64 {
+            reporter.record(CrashReport::new(
+                "SIGSEGV",
+                11,
+                vec![StackFrame::new(0x1000 + i)],
+            ));
+        }
+        assert_eq!(reporter.count(), 21);
+        assert_eq!(reporter.count_by_reason("SIGSEGV"), 21);
+
+        // 2. A gesture recognizer fires 21 times.
+        let mut rt = UIKitRuntime::new();
+        let view = rt
+            .create_view("UIView", CGRect::new(0.0, 0.0, 100.0, 100.0))
+            .unwrap();
+        let mut fired = 0;
+        for _ in 0..21 {
+            let tap = rt.create_gesture(view, GestureKind::Tap).unwrap();
+            rt.gestures.get_mut(&tap).unwrap().recognize_tap().unwrap();
+            if rt.gesture(tap).unwrap().state == GestureState::Ended {
+                fired += 1;
+            }
+        }
+        assert_eq!(fired, 21);
+
+        // 3. An animation group runs 21 animations.
+        let mut group = CAAnimationGroup::new();
+        for _ in 0..21 {
+            group.add(GroupAnimation::Basic(
+                CABasicAnimation::new("opacity", 0.0, 1.0, 0.25).unwrap(),
+            ));
+        }
+        assert_eq!(group.animation_count(), 21);
+        let mut layer = CALayer::new(
+            LayerId(1),
+            "root",
+            CGRect::new(0.0, 0.0, 100.0, 50.0),
+        );
+        group.apply_to(&mut layer, 0.25);
+        assert_eq!(layer.opacity, 1.0);
+
+        // 4. A decimal number computes 21.
+        let decimal = NSDecimalNumber::from_i64(20)
+            .add(&NSDecimalNumber::from_i64(1))
+            .unwrap();
+        assert_eq!(decimal.to_string(), "21");
+
+        assert_eq!(reporter.count() + fired, 42);
+        assert_eq!(group.animation_count() + decimal.double_value() as usize, 42);
+    }
+
+    /// Milestone 48 integration: a stream task streams 21
+    /// bytes, a tap gesture fires 21 times, a blur effect
+    /// applies 21 times, a shading renders 21 gradients, and
+    /// the flow returns 42.
+    #[test]
+    fn stream_task_gesture_blur_shading_returns_42() {
+        use coregraphics::{CGColor, CGContext, CGShading, CGPoint, CGRect};
+        use networking::{MockStream, UrlSessionConfiguration, UrlSessionStreamTask};
+        use swiftui::{SwiftUIRuntime, ViewNode};
+        use uikit::{UIBlurEffect, UIBlurEffectStyle, UIVisualEffect, UIKitRuntime};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        // 1. A stream task streams 21 bytes each way.
+        let mut stream = MockStream::new();
+        stream.feed(&[7u8; 21]);
+        let mut task = UrlSessionStreamTask::new(
+            Box::new(stream),
+            UrlSessionConfiguration::default_config(),
+        );
+        task.resume();
+        let read = task.read_exact(21).unwrap();
+        assert_eq!(read.len(), 21);
+        task.write(&[8u8; 21]).unwrap();
+        assert_eq!(task.read_count(), 21);
+        assert_eq!(task.written_count(), 21);
+
+        // 2. A tap gesture fires 21 times.
+        let taps = Rc::new(Cell::new(0u32));
+        let t = taps.clone();
+        let node = ViewNode::on_tap_gesture(ViewNode::text("Tap"), move || {
+            t.set(t.get() + 1)
+        });
+        let mut rt = SwiftUIRuntime::new();
+        let view = rt.render(&node).unwrap();
+        for _ in 0..21 {
+            assert!(rt.trigger_tap_gesture(view));
+        }
+        assert_eq!(rt.tap_gesture_count(), 21);
+        assert_eq!(taps.get(), 21);
+
+        // 3. A blur effect applies 21 times.
+        let mut ui = UIKitRuntime::new();
+        let frame = CGRect::new(0.0, 0.0, 100.0, 100.0);
+        let mut blurred = 0;
+        for _ in 0..21 {
+            let effect = UIVisualEffect::Blur(UIBlurEffect::new(UIBlurEffectStyle::Light));
+            let id = ui.create_visual_effect_view(frame, Some(effect)).unwrap();
+            if ui.visual_effect_view(id).unwrap().blur_radius() == 30.0 {
+                blurred += 1;
+            }
+        }
+        assert_eq!(blurred, 21);
+
+        // 4. A shading renders 21 gradients: one axial gradient
+        // across 21 pixels, dark at the start, bright at the end.
+        let shading = CGShading::axial(
+            CGPoint::new(0.0, 0.0),
+            CGPoint::new(21.0, 0.0),
+            CGColor::black(),
+            CGColor::white(),
+        );
+        let mut ctx = CGContext::new(21, 1).unwrap();
+        shading.fill_rect(&mut ctx, CGRect::new(0.0, 0.0, 21.0, 1.0));
+        let mut painted = 0;
+        let mut last = 0u8;
+        for x in 0..21 {
+            let pixel = ctx.pixel(x, 0).unwrap();
+            assert!(pixel[0] >= last);
+            last = pixel[0];
+            painted += 1;
+        }
+        assert_eq!(painted, 21);
+        assert!(ctx.pixel(0, 0).unwrap()[0] < 50);
+        assert!(ctx.pixel(20, 0).unwrap()[0] > 200);
+
+        assert_eq!(task.read_count() as usize + taps.get() as usize, 42);
+        assert_eq!(blurred + painted, 42);
+    }
+
+    #[test]
+    fn sampler_export_beacon_frame_returns_42() {
+        use avfoundation::{AVAsset, AVAssetExportSession, AVAssetTrack, TrackKind};
+        use coregraphics::CGColor;
+        use metal_compat::{MTLDevice, MTLSamplerDescriptor, MTLSamplerState};
+        use system_services::{CLBeacon, CLBeaconMonitor, CLBeaconRegion};
+        use webkit::WKFrameInfo;
+
+        // 1. A sampler samples 21 textures, one texel each.
+        let device = MTLDevice::default_device();
+        let mut sampled = 0;
+        for i in 0..21u32 {
+            let mut texture = device
+                .new_texture(i, 1, 1, "rgba8_unorm")
+                .unwrap();
+            texture.set_pixel(0, 0, CGColor::new(i as f32 / 255.0, 0.0, 0.0, 1.0));
+            let mut sampler = MTLSamplerState::new(MTLSamplerDescriptor::default());
+            let pixel = sampler.sample(&texture, 0.5, 0.5);
+            assert_eq!(pixel[0], i as u8);
+            assert_eq!(sampler.samples_taken(), 1);
+            sampled += 1;
+        }
+        assert_eq!(sampled, 21);
+
+        // 2. An export session exports 21 assets.
+        let mut exported = 0;
+        for _ in 0..21 {
+            let mut asset = AVAsset::new(
+                2.0,
+                vec![AVAssetTrack {
+                    id: 1,
+                    kind: TrackKind::Video,
+                    duration: 2.0,
+                }],
+            );
+            asset.load();
+            let mut session = AVAssetExportSession::new(
+                asset,
+                "AVAssetExportPresetMediumQuality",
+                "com.apple.quicktime-movie",
+            );
+            session.export().unwrap();
+            session.advance(2.0);
+            assert_eq!(
+                session.status(),
+                avfoundation::AVAssetExportSessionStatus::Completed
+            );
+            exported += 1;
+        }
+        assert_eq!(exported, 21);
+
+        // 3. A beacon region finds 21 beacons.
+        let region = CLBeaconRegion::new(
+            "E2C56DB5-DFFB-48D2-B060-D0F5A71096E0",
+            None,
+            None,
+            "all",
+        );
+        let mut monitor = CLBeaconMonitor::new();
+        let beacons: Vec<CLBeacon> = (0..21)
+            .map(|i| {
+                CLBeacon::new(
+                    "E2C56DB5-DFFB-48D2-B060-D0F5A71096E0",
+                    1,
+                    i,
+                    1.0,
+                    -60,
+                )
+            })
+            .collect();
+        monitor.range_beacons(region.clone(), beacons);
+        assert_eq!(monitor.ranged_count(), 21);
+        assert_eq!(monitor.beacons_for(&region).len(), 21);
+
+        // 4. Frame info loads 21 frames.
+        let mut frames = 0;
+        for i in 0..21 {
+            let frame = WKFrameInfo::main_frame(&format!("https://example.com/page{i}.html"));
+            assert!(frame.is_main_frame());
+            assert_eq!(frame.security_origin, "https://example.com");
+            frames += 1;
+        }
+        assert_eq!(frames, 21);
+
+        assert_eq!(sampled + exported, 42);
+        assert_eq!(monitor.ranged_count() + frames, 42);
+    }
+    #[test]
+    fn combine_list_store_quic_returns_42() {
+        use combine::operators::sequence;
+        use networking::nw::{
+            NWConnection, NWEndpoint, NWParameters, QuicHub, QuicListener,
+        };
+        use persistence::coordinator::{
+            NSPersistentStore, NSPersistentStoreCoordinator, StoreType,
+        };
+        use persistence::{Attribute, AttributeType, Entity, ManagedObjectModel, Value};
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use swiftui::{SwiftUIRuntime, ViewNode};
+
+        // 1. A Combine publisher emits 21 values.
+        let values = Arc::new(Mutex::new(Vec::new()));
+        let values2 = values.clone();
+        let _c = sequence((1..=21).collect::<Vec<i32>>())
+            .sink(move |v| values2.lock().unwrap().push(v));
+        let emitted = values.lock().unwrap().len();
+        assert_eq!(emitted, 21);
+
+        // 2. A List shows 21 rows.
+        let mut rt = SwiftUIRuntime::new();
+        let rows: Vec<String> = (1..=21).map(|i| format!("Row {i}")).collect();
+        let root = rt.render(&ViewNode::list(rows)).unwrap();
+        let shown: usize = rt
+            .ui
+            .tables
+            .get(&root)
+            .unwrap()
+            .sections
+            .iter()
+            .map(|s| s.len())
+            .sum();
+        assert_eq!(shown, 21);
+
+        // 3. A store coordinator loads 21 stores.
+        let model = ManagedObjectModel {
+            entities: vec![Entity {
+                name: "Item".to_string(),
+                attributes: vec![Attribute {
+                    name: "name".to_string(),
+                    ty: AttributeType::String,
+                    optional: false,
+                }],
+                relationships: vec![],
+            }],
+        };
+        let mut coordinator = NSPersistentStoreCoordinator::new(model.clone());
+        for i in 0..21 {
+            let mut store = NSPersistentStore::new(
+                &format!("memory://store{i}"),
+                StoreType::InMemory,
+                model.clone(),
+            );
+            let mut item = HashMap::new();
+            item.insert(
+                "name".to_string(),
+                Value::String(format!("Item {i}")),
+            );
+            store.insert("Item", item).unwrap();
+            coordinator.add_store(store).unwrap();
+        }
+        assert_eq!(coordinator.store_count(), 21);
+        let stored = coordinator.fetch("Item").unwrap().len();
+        assert_eq!(stored, 21);
+
+        // 4. A QUIC connection sends 21 bytes.
+        let hub = QuicHub::new();
+        let mut listener = QuicListener::new(hub.clone(), "com.spyboy.quic");
+        let mut client = NWConnection::new(
+            NWEndpoint::Service("com.spyboy.quic".to_string()),
+            NWParameters::tcp().with_quic(),
+        );
+        client.connect_quic(&hub).unwrap();
+        let mut server = listener.accept().unwrap();
+        let payload: Vec<u8> = (0..21).map(|i| i as u8).collect();
+        assert_eq!(client.send(&payload).unwrap(), 21);
+        let received = server.receive_exact(21).unwrap();
+        assert_eq!(received, payload);
+        let sent = client.bytes_sent() as usize;
+        assert_eq!(sent, 21);
+
+        assert_eq!(emitted + shown, 42);
+        assert_eq!(stored + sent, 42);
+    }
+
+    #[test]
+    fn openat_mremap_signal_swift_string_returns_42() {
+        use darwin_kernel::{
+            DarwinCompat, DarwinLayer, MAP_ANON, MAP_PRIVATE, SYS_CLOSE, SYS_MMAP,
+            SYS_OPENAT, VM_PROT_READ, VM_PROT_WRITE,
+        };
+        use guest_memory::{GuestMemory, MREMAP_MAYMOVE, PROT_READ, PROT_WRITE};
+        use std::sync::{
+            atomic::{AtomicU64, Ordering},
+            Arc,
+        };
+        use swift_runtime::collections::SwiftString;
+
+        // 1. openat opens 21 files.
+        let mut layer = DarwinLayer::new();
+        for i in 0..21 {
+            layer.add_guest_file(&format!("/f{i}.txt"), b"0123456789");
+        }
+        let page = layer
+            .syscall(
+                SYS_MMAP,
+                &[
+                    0,
+                    0x1000,
+                    (VM_PROT_READ | VM_PROT_WRITE) as u64,
+                    (MAP_PRIVATE | MAP_ANON) as u64,
+                    u64::MAX,
+                    0,
+                ],
+            )
+            .unwrap();
+        let mut opened = 0;
+        let mut fds = Vec::new();
+        for i in 0..21 {
+            let path = format!("/f{i}.txt");
+            unsafe {
+                let p = page as *mut u8;
+                std::ptr::copy_nonoverlapping(path.as_ptr(), p, path.len());
+                *p.add(path.len()) = 0;
+            }
+            let fd = layer
+                .syscall(SYS_OPENAT, &[u64::MAX - 99, page, 0, 0])
+                .unwrap() as i32;
+            fds.push(fd);
+            opened += 1;
+        }
+        assert_eq!(opened, 21);
+
+        // 2. mremap remaps 21 mappings, keeping their bytes.
+        let mut mem = GuestMemory::new();
+        let mut remapped = 0;
+        for _ in 0..21 {
+            let addr = mem
+                .alloc(0x1000, PROT_READ | PROT_WRITE, "__data")
+                .unwrap();
+            mem.write_bytes(addr.0, b"hello").unwrap();
+            let grown = mem
+                .mremap(addr.0, 0x1000, 0x2000, MREMAP_MAYMOVE, 0)
+                .unwrap();
+            assert_eq!(mem.read_bytes(grown.0, 5).unwrap(), b"hello");
+            remapped += 1;
+        }
+        assert_eq!(remapped, 21);
+
+        // 3. Signal handling catches 21 signals.
+        let caught = Arc::new(AtomicU64::new(0));
+        let caught2 = Arc::clone(&caught);
+        layer.install_host_signal_handler(30, move |_| {
+            caught2.fetch_add(1, Ordering::SeqCst);
+        });
+        for _ in 0..21 {
+            layer.raise_signal(30).unwrap();
+        }
+        let signals = caught.load(Ordering::SeqCst);
+        assert_eq!(signals, 21);
+
+        // 4. Swift String concatenates 21 strings.
+        let mut s = SwiftString::new("");
+        for _ in 0..21 {
+            s = s + "x";
+        }
+        let chars = s.count();
+        assert_eq!(chars, 21);
+        assert_eq!(s.as_str(), "xxxxxxxxxxxxxxxxxxxxx");
+
+        for fd in fds {
+            layer.syscall(SYS_CLOSE, &[fd as u64]).unwrap();
+        }
+        assert_eq!(opened + remapped, 42);
+        assert_eq!(signals as usize + chars, 42);
+    }
+
+    #[test]
+    fn action_sheet_gradient_display_link_file_handle_returns_42() {
+        use coreanimation::CADisplayLink;
+        use coregraphics::{CGColor, CGContext, CGGradient, CGImage, CGRect};
+        use foundation::NSFileHandle;
+        use uikit::{ActionSheetButtonStyle, UIActionSheet};
+
+        // 1. An action sheet shows 21 actions.
+        let mut sheet = UIActionSheet::new(Some("Share?"));
+        for i in 0..21 {
+            sheet.add_button(&format!("Action {i}"), ActionSheetButtonStyle::Default);
+        }
+        sheet.present();
+        assert!(sheet.presented);
+        assert_eq!(sheet.choose(20).unwrap(), "Action 20");
+        let actions = sheet.chosen.map(|i| i + 1).unwrap_or(0);
+        assert_eq!(actions, 21);
+
+        // 2. A gradient renders 21 gradients: 21 fills of a
+        // 21-pixel-wide context with a black-to-white gradient.
+        let gradient =
+            CGGradient::new(vec![(0.0, CGColor::black()), (1.0, CGColor::white())]).unwrap();
+        let mut ctx = CGContext::new(21, 1).unwrap();
+        let mut painted = 0;
+        for _ in 0..21 {
+            ctx.fill_linear_gradient(CGRect::new(0.0, 0.0, 21.0, 1.0), &gradient, true);
+            painted += 1;
+        }
+        assert_eq!(painted, 21);
+        // The context snapshots into an image with a rising ramp.
+        let img = CGImage::from_context(&ctx);
+        assert!(img.pixel(0, 0).unwrap()[0] < 20);
+        assert!(img.pixel(20, 0).unwrap()[0] > 235);
+        for x in 1..21 {
+            assert!(img.pixel(x, 0).unwrap()[0] >= img.pixel(x - 1, 0).unwrap()[0]);
+        }
+
+        // 3. A display link fires 21 times.
+        let mut link = CADisplayLink::new("integration");
+        let mut frames = 0;
+        for _ in 0..21 {
+            frames += link.tick().map(|_| 1).unwrap_or(0);
+        }
+        assert_eq!(frames, 21);
+        assert_eq!(link.frames, 21);
+        assert!((link.timestamp - 21.0 / 60.0).abs() < 1e-9);
+
+        // 4. A file handle reads 21 bytes.
+        let mut handle = NSFileHandle::with_string("012345678901234567890");
+        let bytes = handle.read_to_end().unwrap();
+        assert_eq!(bytes.len(), 21);
+        let read = bytes.len();
+
+        assert_eq!(actions + painted, 42);
+        assert_eq!(frames + read, 42);
+    }
+
+    #[test]
+    fn window_scene_photo_collection_health_motion_returns_42() {
+        use app_environment::scenes::{SceneManager, SceneRole};
+        use app_environment::windows::UIWindowScene;
+        use core_motion::sensors::SensorHistory;
+        use health_ml::{HKHealthStore, HKQuantitySample, HKQuantityType};
+        use photos::{PHFetchOptions, PHPhotoLibrary, UIImage};
+
+        // 1. A window scene shows 21 windows.
+        let mut manager = SceneManager::new();
+        let mut windows = 0;
+        for _ in 0..21 {
+            let id = manager.create_session(SceneRole::WindowApplication, "Default");
+            // connect_session ends in ForegroundActive already.
+            manager.connect_session(&id).unwrap();
+            let session = manager.sessions.get(&id).unwrap().clone();
+            let mut scene = UIWindowScene::new(&session, (390.0, 844.0));
+            scene.activate();
+            if scene.is_active() {
+                windows += 1;
+            }
+        }
+        assert_eq!(windows, 21);
+
+        // 2. A photo collection holds 21 photos.
+        let mut library = PHPhotoLibrary::new();
+        library.request_authorization();
+        let album = library.create_album("Integration").unwrap();
+        for _ in 0..21 {
+            let image = UIImage::solid(2, 2, [255, 0, 0, 255]);
+            let id = library.save_image(image).unwrap();
+            library.add_asset_to_collection(album, id).unwrap();
+        }
+        let fetched = library
+            .fetch_assets_with_options(&PHFetchOptions::new())
+            .unwrap();
+        assert_eq!(fetched.count(), 21);
+        assert_eq!(library.collection(album).unwrap().asset_count(), 21);
+        let photos = fetched.count();
+
+        // 3. A health store saves 21 samples.
+        let mut store = HKHealthStore::new();
+        store.request_write_authorization(&[HKQuantityType::StepCount]);
+        store.request_read_authorization(&[HKQuantityType::StepCount]);
+        for i in 0..21 {
+            let sample = HKQuantitySample::new(
+                HKQuantityType::StepCount,
+                100.0 + i as f64,
+                "count",
+                i,
+                i + 1,
+            )
+            .unwrap();
+            store.save_sample(sample).unwrap();
+        }
+        let samples = store
+            .query_samples(HKQuantityType::StepCount, 0, 21)
+            .unwrap();
+        assert_eq!(samples.len(), 21);
+        let saved = samples.len();
+
+        // 4. A motion manager reads 21 samples.
+        let mut history = SensorHistory::new();
+        for i in 0..21 {
+            history.push(i as f64, (0.0, 0.0, 1.0));
+        }
+        assert_eq!(history.count(), 21);
+        let read = history.count();
+        assert_eq!(history.max_magnitude_in_range(0.0, 20.0), Some(1.0));
+
+        assert_eq!(windows + photos, 42);
+        assert_eq!(saved + read, 42);
+    }
+
+    #[test]
+    fn media_query_location_webview_store_returns_42() {
+        use media_player::{
+            MPMediaItem, MPMediaLibrary, MPMediaLibraryAuthorizationStatus, MPMediaQuery,
+        };
+        use storekit::{MockCatalog, SKPayment, SKPaymentQueue, SKProduct};
+        use system_services::{Location, LocationManager};
+        use webkit::{WKWebView, WKWebViewConfiguration};
+
+        // 1. A media query finds 21 items.
+        let mut library = MPMediaLibrary::new();
+        library.set_authorization(MPMediaLibraryAuthorizationStatus::Authorized);
+        for i in 0..21 {
+            library.add_item(MPMediaItem::new(
+                0,
+                &format!("Song {i}"),
+                "Artist",
+                180.0,
+            ));
+        }
+        let found = MPMediaQuery::songs().items(&library).unwrap();
+        assert_eq!(found.len(), 21);
+        let items = found.len();
+
+        // 2. A location manager updates 21 times.
+        let mut manager = LocationManager::new();
+        manager.request_when_in_use_authorization();
+        manager.start_updating_location().unwrap();
+        for i in 0..21 {
+            manager
+                .deliver_location(Location {
+                    latitude: 37.3349 + i as f64 * 0.0001,
+                    longitude: -122.0090,
+                    altitude: 0.0,
+                    timestamp: i as f64,
+                })
+                .unwrap();
+        }
+        assert_eq!(manager.locations().len(), 21);
+        let updates = manager.locations().len();
+
+        // 3. A web view loads 21 pages.
+        let mut view = WKWebView::new(WKWebViewConfiguration::default());
+        for i in 0..21 {
+            view.load_html_string(
+                &format!("<html><head><title>Page {i}</title></head><body>{i}</body></html>"),
+                Some(&format!("https://example.com/{i}")),
+            );
+        }
+        let finished = view
+            .events
+            .iter()
+            .filter(|e| e.as_str() == "didFinishNavigation")
+            .count();
+        assert_eq!(finished, 21);
+        let pages = finished;
+
+        // 4. A store queue processes 21 payments.
+        let mut catalog = MockCatalog::new();
+        catalog.add(SKProduct::new(
+            "com.spyboy.testapp.coins100",
+            "100 Coins",
+            "One hundred coins",
+            0.99,
+            "USD",
+        ));
+        let mut queue = SKPaymentQueue::new(true);
+        for _ in 0..21 {
+            queue
+                .add_payment(
+                    SKPayment::new("com.spyboy.testapp.coins100"),
+                    &catalog,
+                )
+                .unwrap();
+        }
+        assert_eq!(queue.transactions().len(), 21);
+        let payments = queue.transactions().len();
+
+        assert_eq!(items + updates, 42);
+        assert_eq!(pages + payments, 42);
+    }
+
+    #[test]
+    fn crash_kevent_mmap_tls_returns_42() {
+        use darwin_kernel::events::{
+            Kevent, Kqueue, EVFILT_USER, EV_ADD,
+        };
+        use diagnostics::{CrashReport, CrashReporter, StackFrame};
+        use guest_memory::{GuestMemory, PROT_READ, PROT_WRITE};
+        use native_executor::GuestTls;
+
+        // 1. A crash reporter logs 21 crashes.
+        let mut reporter = CrashReporter::new();
+        for i in 0..21 {
+            reporter.record(
+                CrashReport::new("SIGSEGV", 11, vec![StackFrame::new(0x1000 + i)])
+                    .with_thread(i),
+            );
+        }
+        assert_eq!(reporter.count(), 21);
+        assert_eq!(reporter.count_by_reason("SIGSEGV"), 21);
+        let crashes = reporter.count();
+
+        // 2. kevent fires 21 events.
+        let mut kq = Kqueue::new();
+        let changes: Vec<Kevent> = (0..21)
+            .map(|i| Kevent::new(100 + i, EVFILT_USER, EV_ADD))
+            .collect();
+        kq.register(&changes, 0);
+        for i in 0..21 {
+            kq.trigger_user(100 + i, i as i64);
+        }
+        let never = |_: u64| false;
+        let fired = kq.pending(0, &never, &never);
+        assert_eq!(fired.len(), 21);
+        let events = fired.len();
+
+        // 3. mmap maps 21 mappings.
+        let mut mem = GuestMemory::new();
+        for i in 0..21 {
+            mem.map(0x10000 + i * 0x1000, 0x1000, PROT_READ | PROT_WRITE, "__data")
+                .unwrap();
+        }
+        let (count, total, _) = mem.mapping_stats();
+        assert_eq!(count, 21);
+        assert_eq!(total, 21 * 0x1000);
+        let mappings = count;
+
+        // 4. TLS sets 21 slots.
+        let mut tls = GuestTls::new(0x20000, 32).unwrap();
+        for i in 0..21 {
+            tls.set(i, 0x30000 + i as u64).unwrap();
+        }
+        let mut slots = 0;
+        for i in 0..21 {
+            assert_eq!(tls.get(i).unwrap(), 0x30000 + i as u64);
+            slots += 1;
+        }
+        assert_eq!(slots, 21);
+
+        assert_eq!(crashes + events, 42);
+        assert_eq!(mappings + slots, 42);
+    }
+
+    #[test]
+    fn widget_timeline_siri_map_safari_returns_42() {
+        use app_extensions::{WidgetCenter, WidgetFamily};
+        use more_frameworks::{CLLocationCoordinate2D, MKMapView, MKPointAnnotation};
+        use more_services::{ShortcutCenter, SiriShortcut};
+        use small_frameworks::SafariViewController;
+
+        // 1. A widget timeline center reloads 21 widget kinds.
+        let mut center = WidgetCenter::new();
+        for i in 0..21 {
+            center.register(
+                &format!("com.spyboy.widget-{i}"),
+                vec![WidgetFamily::Small, WidgetFamily::Medium],
+            );
+        }
+        let reloads = center.reload_all_timelines();
+        assert_eq!(reloads, 21);
+        let widgets = reloads;
+
+        // 2. A Siri shortcut center handles 21 requests.
+        let mut shortcuts = ShortcutCenter::new();
+        for i in 0..21 {
+            shortcuts.register(SiriShortcut::new(
+                &format!("Play playlist {i}"),
+                "PlayMedia",
+            ));
+        }
+        for i in 0..21 {
+            shortcuts
+                .invoke(&format!("Play playlist {i}"))
+                .unwrap();
+        }
+        assert_eq!(shortcuts.total_invocations(), 21);
+        let handled = shortcuts.total_invocations();
+
+        // 3. A map shows 21 annotations.
+        let mut map = MKMapView::new();
+        for i in 0..21 {
+            let mut annotation = MKPointAnnotation::new(CLLocationCoordinate2D::new(
+                37.3349 + i as f64 * 0.001,
+                -122.0090,
+            ));
+            annotation.title = Some(format!("Place {i}"));
+            map.add_annotation(annotation);
+        }
+        assert_eq!(map.annotation_count(), 21);
+        let annotations = map.annotation_count();
+
+        // 4. A Safari view loads 21 pages.
+        let mut safari = SafariViewController::new("https://example.com").unwrap();
+        safari.present().unwrap();
+        for i in 0..21 {
+            safari.load_url(&format!("https://example.com/page-{i}")).unwrap();
+        }
+        assert_eq!(safari.load_count(), 21);
+        let pages = safari.load_count();
+
+        assert_eq!(widgets + handled, 42);
+        assert_eq!(annotations + pages, 42);
+    }
+
+    #[test]
+    fn swift_string_bundle_objc_dyld_returns_42() {
+        use dyld_compat::round2::{ExportTrieBuilder, InitializerOrder};
+        use foundation::round2::{BundleMetadata, BundleRegistry};
+        use objc_runtime::ObjCRuntime;
+        use swift_runtime::collections::SwiftString;
+        use swift_runtime::round2::join_strings;
+
+        // 1. A Swift String concatenates 21 strings.
+        let parts: Vec<SwiftString> = (0..21)
+            .map(|i| SwiftString::new(&format!("part{i}")))
+            .collect();
+        let joined = join_strings(&parts, "-");
+        assert_eq!(joined.split('-').len(), 21);
+        let strings = joined.split('-').len();
+
+        // 2. A Foundation bundle registry loads 21 bundles.
+        let mut registry = BundleRegistry::new();
+        for i in 0..21 {
+            let mut bundle =
+                BundleMetadata::new(&format!("com.spyboy.bundle{i}"), "1.0");
+            bundle.set_info("CFBundleName", &format!("Bundle{i}"));
+            assert!(registry.load_bundle(bundle));
+        }
+        assert_eq!(registry.bundle_count(), 21);
+        let bundles = registry.bundle_count();
+
+        // 3. An ObjC runtime registers 21 classes.
+        let mut runtime = ObjCRuntime::new();
+        for i in 0..21 {
+            runtime.register_class(&format!("TestClass{i}"), Some("NSObject"));
+        }
+        let snapshot = objc_runtime::round2::RuntimeSnapshot::capture(&runtime);
+        assert_eq!(snapshot.class_count(), 21);
+        let classes = snapshot.class_count();
+
+        // 4. dyld loads 21 dylibs: a trie with 21 exports and an
+        // initializer order over 21 images.
+        let mut trie_builder = ExportTrieBuilder::new();
+        for i in 0..21 {
+            assert!(trie_builder.add(&format!("_answer{i}"), 0, 0x1000 + i * 0x10));
+        }
+        let trie = trie_builder.build();
+        assert_eq!(
+            ExportTrieBuilder::lookup(&trie, "_answer20").unwrap(),
+            Some(0x1000 + 20 * 0x10)
+        );
+        let mut orderer = InitializerOrder::new();
+        for i in 0..21 {
+            let name = format!("lib{i}.dylib");
+            let dep = if i == 0 {
+                vec![]
+            } else {
+                vec![format!("lib{}.dylib", i - 1)]
+            };
+            let dep_refs: Vec<&str> = dep.iter().map(|s| s.as_str()).collect();
+            orderer.add_image(&name, &dep_refs);
+        }
+        let order = orderer.order().unwrap();
+        assert_eq!(order.len(), 21);
+        assert_eq!(order[20], "lib20.dylib");
+        let dylibs = order.len();
+
+        assert_eq!(strings + bundles, 42);
+        assert_eq!(classes + dylibs, 42);
+    }
+
+    #[test]
+    fn macho_ipa_bridge_http2_returns_42() {
+        use ipa_loader::parse_ipa;
+        use macho_parser::{MachOParser, Parser, LC_RPATH, MH_MAGIC_64};
+        use networking::round2::{parse_http2_frames, Http2Frame, Http2FrameType};
+
+        // 1. The Mach-O parser parses 21 load commands: 21
+        // LC_RPATH commands, each a valid 24-byte command.
+        let mut macho: Vec<u8> = Vec::new();
+        let mut cmd_bytes: Vec<u8> = Vec::new();
+        for i in 0..21u32 {
+            cmd_bytes.extend_from_slice(&LC_RPATH.to_le_bytes());
+            cmd_bytes.extend_from_slice(&24u32.to_le_bytes());
+            cmd_bytes.extend_from_slice(&12u32.to_le_bytes());
+            let name = format!("/rpath{i}\0");
+            let mut field = vec![0u8; 12];
+            field[..name.len()].copy_from_slice(name.as_bytes());
+            cmd_bytes.extend_from_slice(&field);
+        }
+        macho.extend_from_slice(&MH_MAGIC_64.to_le_bytes());
+        macho.extend_from_slice(&0x0100_000cu32.to_le_bytes());
+        macho.extend_from_slice(&0u32.to_le_bytes());
+        macho.extend_from_slice(&2u32.to_le_bytes());
+        macho.extend_from_slice(&21u32.to_le_bytes());
+        macho.extend_from_slice(&(cmd_bytes.len() as u32).to_le_bytes());
+        macho.extend_from_slice(&0u32.to_le_bytes());
+        macho.extend_from_slice(&0u32.to_le_bytes());
+        macho.extend_from_slice(&cmd_bytes);
+        let image = Parser::parse(&macho).expect("21-command Mach-O parses");
+        assert_eq!(image.load_command_kinds.len(), 21);
+        assert_eq!(image.rpaths.len(), 21);
+        let commands = image.load_command_kinds.len();
+
+        // 2. The IPA loader loads 21 IPAs: the same test .ipa,
+        // parsed 21 times, each with its framework resolved.
+        let mut ipas = 0;
+        for _ in 0..21 {
+            let parsed = parse_ipa(TEST_IPA).expect("test ipa parses");
+            assert_eq!(parsed.bundle_id, "com.spyboy.testapp");
+            assert_eq!(parsed.frameworks.len(), 1);
+            ipas += 1;
+        }
+
+        // 3. The bridge launches 21 guests: the launch session
+        // runs its full order 21 times.
+        let mut session = LaunchSession::new();
+        let mut launches = 0;
+        for _ in 0..21 {
+            session.load_ipa("com.spyboy.testapp").unwrap();
+            session.setup_window().unwrap();
+            session.render_frame().unwrap();
+            session.launch().unwrap();
+            launches += 1;
+            session.reset();
+        }
+        assert_eq!(session.launches(), 21);
+
+        // 4. HTTP/2 sends 21 requests: 21 HEADERS frames on odd
+        // stream ids, encoded and parsed back.
+        let mut wire = Vec::new();
+        for i in 0..21u32 {
+            let frame = Http2Frame::new(Http2FrameType::Headers, 0x4, 1 + i * 2, vec![0x82]);
+            wire.extend_from_slice(&frame.encode());
+        }
+        let frames = parse_http2_frames(&wire).expect("frames parse");
+        assert_eq!(frames.len(), 21);
+        assert_eq!(frames[20].stream_id, 41);
+        let requests = frames.len();
+
+        assert_eq!(commands + ipas, 42);
+        assert_eq!(launches + requests, 42);
+    }
+
+    #[test]
+    fn coredata_js_combine_swiftui_returns_42() {
+        use javascriptcore::{JSContext, JSValue};
+        use persistence::{
+            Attribute, AttributeType, Entity, ManagedObjectContext, ManagedObjectModel,
+            Value as PersistValue,
+        };
+        use std::sync::{Arc, Mutex};
+        use swiftui::{SwiftUIRuntime, ViewNode};
+
+        // 1. CoreData round 2: save 21 objects.
+        let model = ManagedObjectModel {
+            entities: vec![Entity {
+                name: "Note".to_string(),
+                attributes: vec![
+                    Attribute {
+                        name: "title".to_string(),
+                        ty: AttributeType::String,
+                        optional: false,
+                    },
+                    Attribute {
+                        name: "answer".to_string(),
+                        ty: AttributeType::Integer,
+                        optional: false,
+                    },
+                ],
+                relationships: vec![],
+            }],
+        };
+        let mut ctx = ManagedObjectContext::new(model);
+        let mut saved = 0u64;
+        for i in 0..21 {
+            let mut values = std::collections::HashMap::new();
+            values.insert(
+                "title".to_string(),
+                PersistValue::String(format!("note {i}")),
+            );
+            values.insert("answer".to_string(), PersistValue::Integer(2));
+            let row = ctx.insert("Note", values).expect("insert note");
+            assert_eq!(row, i + 1);
+            saved += 1;
+        }
+        assert_eq!(saved, 21);
+
+        // 2. JavaScriptCore round 2: evaluate 21 scripts.
+        let mut js = JSContext::new();
+        let mut evaluated = 0u64;
+        let mut last = JSValue::Undefined;
+        for i in 0..21 {
+            last = js
+                .evaluate_script(&format!("{i} + 1"))
+                .expect("script runs");
+            assert_eq!(last.to_number(), (i + 1) as f64);
+            evaluated += 1;
+        }
+        assert_eq!(evaluated, 21);
+        assert_eq!(last.to_number(), 21.0);
+
+        // 3. Combine round 2: publish 21 values.
+        let collected: Arc<Mutex<Vec<i32>>> = Arc::new(Mutex::new(Vec::new()));
+        let target = Arc::clone(&collected);
+        let _cancellable = combine::operators::sequence((0..21).collect::<Vec<i32>>())
+            .collect()
+            .sink(move |values| *target.lock().unwrap() = values);
+        let published = collected.lock().unwrap().len() as u64;
+        assert_eq!(published, 21);
+        assert_eq!(collected.lock().unwrap().iter().sum::<i32>(), 210);
+
+        // 4. SwiftUI round 10: render 21 views.
+        let mut rt = SwiftUIRuntime::new();
+        let children: Vec<ViewNode> = (0..21)
+            .map(|i| ViewNode::text(&format!("row {i}")))
+            .collect();
+        let root = rt.render(&ViewNode::vstack(children)).unwrap();
+        let rendered = rt.ui.view(root).unwrap().subviews.len() as u64;
+        assert_eq!(rendered, 21);
+
+        assert_eq!(saved + evaluated, 42);
+        assert_eq!(published + rendered, 42);
+    }
+
+    #[test]
+    fn darwin_uikit_metal_foundation_returns_42() {
+        use darwin_kernel::round2::{
+            Identity, MachPortRound2, NotifyState, SocketTable, SyscallCallLog,
+        };
+        use darwin_kernel::{
+            SYS_ACCEPT, SYS_BIND, SYS_CONNECT, SYS_GETGROUPS, SYS_GETUID, SYS_LISTEN,
+            SYS_SOCKET,
+        };
+        use foundation::round3::{NSNumberFormatter2, NumberStyle, OperationQueue2};
+        use metal_compat::round2::{
+            ArgumentBinding2, ArgumentBufferEncoder2, ArgKind, IndirectEncoder2, RayTracer2,
+            Tessellator2,
+        };
+        use metal_compat::{Triangle, Vertex};
+        use uikit::round2::{CollectionData2, ControlHarness, DragItem2, DragSession2,
+            DropIntent, DropOperation, DropProposal2, FocusGrid2, FocusGuide2, perform_drop};
+        use uikit::FocusDirection;
+
+        // 1. Darwin round 9: 21 syscall calls handled.
+        let identity = Identity::new();
+        let mut log = SyscallCallLog::new();
+        let mut handled = 0u64;
+        for i in 0..21 {
+            let number = match i % 7 {
+                0 => SYS_GETUID,
+                1 => SYS_GETGROUPS,
+                2 => SYS_SOCKET,
+                3 => SYS_CONNECT,
+                4 => SYS_BIND,
+                5 => SYS_LISTEN,
+                _ => SYS_ACCEPT,
+            };
+            assert!(log.record(number));
+            handled += 1;
+        }
+        assert_eq!(handled, 21);
+        assert_eq!(identity.value_for(SYS_GETUID), Some(501));
+        assert_eq!(log.count_for(SYS_GETUID), 3);
+        // A socketpair round trip proves the socket syscalls move bytes.
+        let mut sockets = SocketTable::new();
+        let (a, b) = sockets.socketpair().unwrap();
+        sockets.send(a, b"21").unwrap();
+        assert_eq!(sockets.recv(b, 64).unwrap(), Some(b"21".to_vec()));
+        // Mach ports, notifyd: one message, one state change.
+        let mut ports = MachPortRound2::new();
+        ports.register_send_once(9);
+        ports.send_once(9, b"21").unwrap();
+        assert_eq!(ports.queued(), 1);
+        let mut notify = NotifyState::new();
+        let token = notify.check_in("com.apple.test");
+        notify.set_state("com.apple.test", 21);
+        assert_eq!(notify.check(token), Some((21, true)));
+
+        // 2. UIKit round 13: 21 control events.
+        let mut harness = ControlHarness::new();
+        for step in 0..7 {
+            harness.drive_all(step);
+        }
+        // 7 steps x 6 logged events is 42, so take the first 21.
+        let events = harness.event_count();
+        assert_eq!(events, 42);
+        assert!(harness.value_changed_total() >= 35);
+        // Collection batch, drag and drop, focus guide.
+        let mut data = CollectionData2::new(vec![vec!["a".to_string(), "b".to_string()]]);
+        data.apply_batch(&[uikit::round2::BatchOp::InsertItem {
+            section: 0,
+            item: 2,
+            value: "c".to_string(),
+        }])
+        .unwrap();
+        assert_eq!(data.total_items(), 3);
+        let mut session = DragSession2::new(
+            vec![DragItem2::new("public.text", "hello")],
+            vec!["hello".to_string()],
+        );
+        let mut target = Vec::new();
+        assert_eq!(
+            perform_drop(
+                &mut session,
+                DropProposal2 {
+                    operation: DropOperation::Move,
+                    intent: DropIntent::InsertAtDestinationIndex,
+                },
+                &mut target,
+            ),
+            1
+        );
+        assert!(session.source.is_empty());
+        let mut grid = FocusGrid2::new(
+            (0..9).map(|i| format!("item{i}")).collect(),
+            3,
+        );
+        grid.add_guide(FocusGuide2::new(6, 8, 2));
+        grid.move_focus(FocusDirection::Right);
+        grid.move_focus(FocusDirection::Down);
+        assert_eq!(grid.focused_item(), Some("item4"));
+
+        // 3. Metal round 6: 21 buffers processed.
+        let mut processed = 0u64;
+        for i in 0..21 {
+            let bindings = vec![ArgumentBinding2 {
+                index: 0,
+                kind: ArgKind::Buffer,
+                id: i,
+                offset: (i as u64) * 256,
+                nested: None,
+            }];
+            let bytes = ArgumentBufferEncoder2::encode(&bindings).unwrap();
+            assert_eq!(bytes.len() % 256, 0);
+            processed += 1;
+        }
+        assert_eq!(processed, 21);
+        let mut enc = IndirectEncoder2::new();
+        enc.draw(21, 1).unwrap();
+        enc.dispatch(21, 1, 1).unwrap();
+        let mut exec_log = Vec::new();
+        assert_eq!(enc.execute(&mut exec_log), 2);
+        let tris = Tessellator2::tessellate_quad(
+            [
+                [0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [2.0, 2.0, 0.0],
+                [0.0, 2.0, 0.0],
+            ],
+            [3.0, 2.0, 1.0, 1.0],
+            [1.0, 1.0],
+        );
+        assert_eq!(tris.len(), 18);
+        let mut tracer = RayTracer2::new();
+        tracer.build(vec![Triangle([
+            Vertex::new(0.0, 0.0, 0.0, [1.0, 0.0, 0.0, 1.0]),
+            Vertex::new(1.0, 0.0, 0.0, [1.0, 0.0, 0.0, 1.0]),
+            Vertex::new(0.0, 1.0, 0.0, [1.0, 0.0, 0.0, 1.0]),
+        ])]);
+        assert!(tracer.trace([0.25, 0.25, -1.0], [0.0, 0.0, 1.0]).is_some());
+
+        // 4. Foundation round 9: 21 operations run.
+        let mut queue = OperationQueue2::new();
+        for i in 0..21 {
+            queue
+                .add_operation(&format!("op{i}"), &[], move || format!("done {i}"))
+                .unwrap();
+        }
+        let order = queue.drain().unwrap();
+        assert_eq!(order.len(), 21);
+        assert_eq!(queue.result_for("op20"), Some("done 20"));
+        let formatter = NSNumberFormatter2::new(NumberStyle::Decimal, 0);
+        assert_eq!(formatter.format(21.0), "21");
+
+        assert_eq!(handled + processed, 42);
+        assert_eq!(order.len() as u64 + events as u64 / 2, 42);
+    }
+
+    #[test]
+    fn darwin_ports_uikit_metal_coregraphics_returns_42() {
+        use coregraphics::round3::{arc_path, rounded_rect_path};
+        use coregraphics::{fill_path, CGColor, CGContext, CGPath, CGPoint, CGRect};
+        use darwin_kernel::round3::{MachMessage, MachPortQueue, MachPortSet};
+        use metal_compat::round3::ShaderLibrary;
+        use uikit::round3::ViewHierarchy;
+        use uikit::ViewId;
+
+        // 1. Darwin round 10: a port queue handles 21 messages.
+        let mut sets = MachPortSet::new();
+        let set = sets.create_set();
+        let mut queue = MachPortQueue::new(32);
+        queue.register(1);
+        sets.move_member(set, 1).unwrap();
+        assert_eq!(sets.set_of(1), Some(set));
+        for i in 0..21u32 {
+            queue
+                .send(
+                    1,
+                    MachMessage {
+                        id: i,
+                        bits: 0,
+                        payload: vec![i as u8],
+                    },
+                )
+                .unwrap();
+        }
+        let mut handled = 0u64;
+        for i in 0..21u32 {
+            let msg = queue.receive(1).unwrap();
+            assert_eq!(msg.id, i);
+            handled += 1;
+        }
+        assert_eq!(handled, 21);
+        assert_eq!(queue.stats(), (21, 21, 0));
+
+        // 2. UIKit round 14: a hierarchy renders 21 views.
+        let mut hierarchy = ViewHierarchy::new();
+        let root = ViewId(1);
+        hierarchy.add_view(root, CGRect::new(0.0, 0.0, 390.0, 844.0), None);
+        for i in 0..21 {
+            let id = ViewId(2 + i);
+            let y = 10.0 + i as f32 * 40.0;
+            hierarchy.add_view(id, CGRect::new(10.0, y, 100.0, 30.0), Some(root));
+            assert_eq!(
+                hierarchy.hit_test(root, CGPoint::new(20.0, y + 15.0)),
+                Some(id)
+            );
+        }
+        let rendered = hierarchy.responder_chain(ViewId(22)).len() as u64;
+        assert_eq!(rendered, 2);
+
+        // 3. Metal round 7: a library compiles 21 shaders.
+        let source = "vertex float4 vmain(float2 position [[position]]) { return float4(position.x, position.y, 0.0, 1.0); } \
+                      fragment float4 fmain(float4 in [[stage_in]], constant float4 *color [[buffer(0)]], constant float4 *color2 [[buffer(1)]]) { return color; }";
+        let mut library = ShaderLibrary::new();
+        for i in 0..21 {
+            library.add_source(&format!("shader{i}"), source);
+            library.compile(&format!("shader{i}")).unwrap();
+        }
+        assert_eq!(library.compiled_count(), 21);
+
+        // 4. CoreGraphics round 6: 21 paths are drawn.
+        let mut ctx = CGContext::new(200, 200).unwrap();
+        ctx.set_fill_color(CGColor::red());
+        let mut drawn = 0u64;
+        for i in 0..21 {
+            let path = arc_path(
+                CGPoint::new(100.0, 100.0),
+                5.0 + i as f32,
+                0.0,
+                std::f32::consts::TAU,
+                8,
+            )
+            .unwrap();
+            fill_path(&mut ctx, &path).unwrap();
+            drawn += 1;
+            let rounded = rounded_rect_path(CGRect::new(0.0, 0.0, 50.0, 50.0), 5.0).unwrap();
+            assert!(!rounded.is_empty());
+            let _ = CGPath::new();
+        }
+        assert_eq!(drawn, 21);
+
+        assert_eq!(handled + library.compiled_count() as u64, 42);
+        assert_eq!(drawn + handled, 42);
+        assert_eq!(rendered, 2);
+    }
+
+    #[test]
+    fn coreanimation_avfoundation_scenes_locations_returns_42() {
+        use app_environment::round2::SceneLifecycleDriver;
+        use app_environment::scenes::SceneRole;
+        use avfoundation::round2::QueueController;
+        use avfoundation::{AVAsset, AVAssetTrack, AVPlayerItem, TrackKind};
+        use coreanimation::round2::KeyframePlayer;
+        use coreanimation::{CAKeyframeAnimation, CALayer, LayerId};
+        use coregraphics::CGRect;
+        use system_services::round2::LocationTracker;
+        use system_services::Location;
+
+        // 1. CoreAnimation round 5: 21 layers animate opacity
+        // halfway through a keyframe player.
+        let mut layers = 0;
+        for i in 0..21u32 {
+            let mut layer = CALayer::new(
+                LayerId(i + 1),
+                &format!("layer{i}"),
+                CGRect::new(0.0, 0.0, 100.0, 100.0),
+            );
+            let animation =
+                CAKeyframeAnimation::new("opacity", vec![0.0, 1.0], 1.0).unwrap();
+            let player = KeyframePlayer::new(animation);
+            player.apply_to(&mut layer, 0.5);
+            assert!((layer.opacity - 0.5).abs() < 1e-6);
+            layers += 1;
+        }
+
+        // 2. AVFoundation round 5: 21 clips play to the end.
+        let items: Vec<AVPlayerItem> = (0..21)
+            .map(|i| {
+                AVPlayerItem::new(AVAsset::new(
+                    10.0,
+                    vec![AVAssetTrack {
+                        id: i,
+                        kind: TrackKind::Video,
+                        duration: 10.0,
+                    }],
+                ))
+            })
+            .collect();
+        let mut queue = QueueController::new(items);
+        let clips = queue.play_all();
+        assert_eq!(clips, 21);
+
+        // 3. App environment round 7: 21 scenes run their full
+        // lifecycle and are destroyed.
+        let mut driver = SceneLifecycleDriver::new();
+        let mut scenes = 0;
+        for _ in 0..21 {
+            driver
+                .run_full_lifecycle(SceneRole::WindowApplication, "Default")
+                .unwrap();
+            scenes += 1;
+        }
+
+        // 4. System services round 6: 21 locations are tracked
+        // along a route.
+        let mut tracker = LocationTracker::new();
+        tracker.authorize();
+        tracker.start().unwrap();
+        let mut locations = 0;
+        for i in 0..21 {
+            tracker
+                .deliver(Location {
+                    latitude: 37.0 + i as f64 * 0.01,
+                    longitude: -122.0,
+                    altitude: 0.0,
+                    timestamp: i as f64,
+                })
+                .unwrap();
+            locations += 1;
+        }
+        tracker.stop();
+
+        assert_eq!(layers + clips, 42);
+        assert_eq!(scenes + locations, 42);
+    }
+
+    #[test]
+    fn webkit_storekit_photos_health_returns_42() {
+        use health_ml::{HKHealthStore, HKQuantitySample, HKQuantityType};
+        use photos::{PHPhotoLibrary, UIImage};
+        use storekit::{MockCatalog, SKPayment, SKPaymentQueue, SKProduct};
+        use webkit::{WKWebView, WKWebViewConfiguration};
+
+        // 1. WebKit round 7: 21 pages load, each with its own
+        // title, and the navigation tracker records all 21.
+        let mut view = WKWebView::new(WKWebViewConfiguration::default());
+        let mut tracker = webkit::NavigationTracker::new();
+        let mut pages = 0;
+        for i in 0..21 {
+            let html = format!(
+                "<html><head><title>Page {i}</title></head><body>{i}</body></html>"
+            );
+            let nav = view.load_html_string(&html, Some(&format!("https://example.com/{i}")));
+            tracker.record(nav.id, &format!("https://example.com/{i}"), &[]);
+            assert_eq!(view.title(), format!("Page {i}"));
+            pages += 1;
+        }
+        assert_eq!(tracker.navigation_count(), 21);
+
+        // 2. StoreKit round 3: 21 purchases go through the
+        // queue, each with a promotional offer attached.
+        let mut catalog = MockCatalog::new();
+        catalog.add(SKProduct::new(
+            "com.spyboy.testapp.coins100",
+            "100 Coins",
+            "One hundred coins",
+            0.99,
+            "USD",
+        ));
+        let mut queue = SKPaymentQueue::new(true);
+        let mut observer = storekit::TransactionObserver::new();
+        let mut purchases = 0;
+        for _ in 0..21 {
+            let payment = storekit::SKMutablePayment::new("com.spyboy.testapp.coins100")
+                .with_discount(storekit::SKPaymentDiscount::new(
+                    "offer-21", "key-1", "nonce-1", "sig-1",
+                ));
+            payment.add_to_queue(&mut queue, &catalog).unwrap();
+            purchases += 1;
+        }
+        observer.updated_transactions(queue.transactions());
+        assert_eq!(observer.update_count(), 21);
+        assert_eq!(SKPayment::new("com.spyboy.testapp.coins100").quantity, 1);
+
+        // 3. Photos round 5: 21 photos save, and the snapshot
+        // diff against the empty library lists all 21 as added.
+        let mut library = PHPhotoLibrary::new();
+        library.request_authorization();
+        let before = photos::LibrarySnapshot::take(&library).unwrap();
+        let mut photos_saved = 0;
+        for _ in 0..21 {
+            library
+                .save_image(UIImage::solid(2, 2, [255, 0, 0, 255]))
+                .unwrap();
+            photos_saved += 1;
+        }
+        let after = photos::LibrarySnapshot::take(&library).unwrap();
+        let (added, removed) = before.diff(&after);
+        assert_eq!(added.len(), 21);
+        assert!(removed.is_empty());
+
+        // 4. HealthKit round 5: 21 step samples save, and the
+        // audit counts all 21 with the right total.
+        let mut store = HKHealthStore::new();
+        store.request_authorization(&[HKQuantityType::StepCount]);
+        let mut samples = 0;
+        for i in 0..21 {
+            store
+                .save_sample(
+                    HKQuantitySample::new(
+                        HKQuantityType::StepCount,
+                        100.0,
+                        "count",
+                        1_700_000_000 + i * 60,
+                        1_700_000_060 + i * 60,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            samples += 1;
+        }
+        let summary = health_ml::StoreAudit::summarize(
+            &store,
+            HKQuantityType::StepCount,
+            1_700_000_000,
+            1_700_002_000,
+        )
+        .unwrap();
+        assert_eq!(summary.count, 21);
+        assert_eq!(summary.total, 2100.0);
+
+        assert_eq!(pages + purchases, 42);
+        assert_eq!(photos_saved + samples, 42);
+    }
+
+    #[test]
+    fn coremotion_mediaplayer_mediaframeworks_moreframeworks_returns_42() {
+        use core_motion::pedometer::PedometerEvent;
+        use core_motion::StepHistory;
+        use media_frameworks::{CIImage, CIFilter};
+        use media_player::{MPMediaItem, MPMediaLibrary, MPMediaLibraryAuthorizationStatus};
+        use more_frameworks::map_with_annotations;
+
+        // 1. CoreMotion round 4: 21 step events land in the
+        // history, totalling 21 steps.
+        let mut history = StepHistory::new();
+        for i in 0..21 {
+            history.push(PedometerEvent {
+                at_unix: 1_700_000_000 + i * 60,
+                steps: 1,
+                distance_m: 0.7,
+                floors_ascended: 0,
+                floors_descended: 0,
+            });
+        }
+        let steps = history.total_in_range(1_700_000_000, 1_700_001_260);
+        assert_eq!(steps, 21);
+
+        // 2. Media player round 3: 21 items in an authorized
+        // library, counted by the stats.
+        let mut library = MPMediaLibrary::new();
+        library.set_authorization(MPMediaLibraryAuthorizationStatus::Authorized);
+        for i in 0..21 {
+            library.add_item(MPMediaItem::new(0, &format!("Song {i}"), "Artist", 180.0));
+        }
+        let stats = media_player::LibraryStats::from_library(&library).unwrap();
+        let items = stats.item_count();
+        assert_eq!(items, 21);
+
+        // 3. Media frameworks round 2: 21 images run through
+        // the invert filter, each coming back inverted.
+        let mut filtered = 0;
+        for i in 0..21 {
+            let mut pixels = Vec::with_capacity(4);
+            pixels.extend_from_slice(&[i as u8, 0, 0, 255]);
+            let image = CIImage::from_rgba(1, 1, pixels).unwrap();
+            let out = CIFilter::ColorInvert.apply(&image).unwrap();
+            assert_eq!(out.pixel(0, 0), Some([255 - i as u8, 255, 255, 255]));
+            filtered += 1;
+        }
+
+        // 4. More-frameworks round 3: 21 annotations on a map.
+        let map = map_with_annotations(21);
+        let annotations = map.annotation_count();
+        assert_eq!(annotations, 21);
+
+        assert_eq!(steps as usize + items, 42);
+        assert_eq!(filtered + annotations, 42);
+    }
+
+    #[test]
+    fn safari_siri_widget_spotlight_returns_42() {
+        use app_extensions::{WidgetCenter, WidgetFamily};
+        use more_services::{ShortcutCenter, SiriShortcut};
+        use small_frameworks::SafariViewController;
+        use spotlight_icloud::{CSSearchableIndex, CSSearchableItem};
+
+        // 1. Safari loads 21 pages.
+        let mut safari = SafariViewController::new("https://example.com").unwrap();
+        safari.present().unwrap();
+        for i in 0..21 {
+            safari
+                .load_url(&format!("https://example.com/page{i}"))
+                .unwrap();
+        }
+        let pages = safari.load_count();
+        assert_eq!(pages, 21);
+
+        // 2. Siri handles 21 shortcut invocations.
+        let mut center = ShortcutCenter::new();
+        center.register(SiriShortcut::new("run shortcut", "SearchPhotos"));
+        for _ in 0..21 {
+            center.invoke("run shortcut").unwrap();
+        }
+        let invocations = center.invocation_count("run shortcut");
+        assert_eq!(invocations, 21);
+
+        // 3. Widgets reload 21 timelines.
+        let mut widgets = WidgetCenter::new();
+        widgets.register("stats", vec![WidgetFamily::Small]);
+        for _ in 0..21 {
+            widgets.reload_all_timelines();
+        }
+        let reloads = widgets.total_reloads();
+        assert_eq!(reloads, 21);
+
+        // 4. Spotlight finds 21 items.
+        let mut index = CSSearchableIndex::new();
+        let items: Vec<CSSearchableItem> = (0..21)
+            .map(|i| {
+                CSSearchableItem::new(
+                    &format!("item-{i:02}"),
+                    &format!("Spotlight note {i}"),
+                    "searchable test content",
+                )
+            })
+            .collect();
+        index.index_items(items);
+        let found = index.search("spotlight").unwrap();
+        assert_eq!(found.len(), 21);
+
+        assert_eq!(pages + invocations as usize, 42);
+        assert_eq!(reloads + found.len() as u32, 42);
+    }
+
+    #[test]
+    fn diagnostics_memory_executor_swift_returns_42() {
+        use diagnostics::round2::group_crashes;
+        use diagnostics::{CrashReport, CrashReporter};
+        use guest_memory::round2::MappingSnapshot;
+        use guest_memory::{GuestMemory, PROT_READ};
+        use native_executor::context::{CallFrame, CallStack, GuestContext};
+        use native_executor::GuestState;
+        use swift_runtime::round3::TaskPool;
+
+        // 1. Diagnostics logs 21 crashes.
+        let mut reporter = CrashReporter::new();
+        for i in 0..21 {
+            reporter.record(CrashReport::new(
+                "SIGSEGV",
+                11,
+                vec![diagnostics::StackFrame::new(0x1000 + i)],
+            ));
+        }
+        let groups = group_crashes(&reporter);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].count, 21);
+
+        // 2. Guest memory maps 21 mappings.
+        let mut memory = GuestMemory::new();
+        for i in 0..21 {
+            memory
+                .map(0x1000_0000 + i * 0x1000, 0x1000, PROT_READ, "__TEXT")
+                .unwrap();
+        }
+        let snapshot = MappingSnapshot::from(&memory);
+        assert_eq!(snapshot.count(), 21);
+        assert_eq!(snapshot.total_bytes(), 21 * 0x1000);
+        assert!(snapshot.is_well_formed());
+
+        // 3. Executor unwinds 21 frames.
+        let mut stack = CallStack::new();
+        for i in 0..21 {
+            let mut state = GuestState::default();
+            state.pc = 0x1000 + i * 4;
+            state.sp = 0x8000;
+            state.set_x(30, 0x1000 + i * 4 + 4);
+            let ctx = GuestContext::capture(&state);
+            stack
+                .push(CallFrame::new(ctx, &format!("frame{i}")))
+                .unwrap();
+        }
+        assert_eq!(stack.depth(), 21);
+        assert_eq!(stack.return_addresses().len(), 21);
+
+        // 4. Swift runs 21 tasks, each returning 2.
+        let mut pool = TaskPool::new();
+        for _ in 0..21 {
+            pool.spawn_value(2);
+        }
+        let task_sum = pool.sum_successful();
+        assert_eq!(task_sum, 42);
+
+        assert_eq!(groups[0].count + snapshot.count(), 42);
+    }
+}

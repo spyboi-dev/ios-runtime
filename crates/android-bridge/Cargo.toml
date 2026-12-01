@@ -1,0 +1,57 @@
+[package]
+name = "android-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "C ABI and JNI bridge between the Android launcher and the iOS runtime"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+runtime-core = { path = "../runtime-core" }
+uikit = { path = "../uikit" }
+coregraphics = { path = "../coregraphics" }
+ipa-loader = { path = "../ipa-loader" }
+libc = "0.2"
+jni = "0.21"
+
+[dev-dependencies]
+diagnostics = { path = "../diagnostics" }
+foundation = { path = "../foundation" }
+objc-runtime = { path = "../objc-runtime" }
+ipa-loader = { path = "../ipa-loader" }
+app-environment = { path = "../app-environment" }
+webkit = { path = "../webkit" }
+metal-compat = { path = "../metal-compat" }
+health-ml = { path = "../health-ml" }
+core-motion = { path = "../core-motion" }
+photos = { path = "../photos" }
+swiftui = { path = "../swiftui" }
+avfoundation = { path = "../avfoundation" }
+darwin-kernel = { path = "../darwin-kernel" }
+coreanimation = { path = "../coreanimation" }
+networking = { path = "../networking" }
+swift-runtime = { path = "../swift-runtime" }
+system-services = { path = "../system-services" }
+persistence = { path = "../persistence" }
+app-extensions = { path = "../app-extensions" }
+combine = { path = "../combine" }
+javascriptcore = { path = "../javascriptcore" }
+guest-memory = { path = "../guest-memory" }
+media-player = { path = "../media-player" }
+media-frameworks = { path = "../media-frameworks" }
+storekit = { path = "../storekit" }
+more-services = { path = "../more-services" }
+more-frameworks = { path = "../more-frameworks" }
+spotlight-icloud = { path = "../spotlight-icloud" }
+small-frameworks = { path = "../small-frameworks" }
+native-executor = { path = "../native-executor" }
+dyld-compat = { path = "../dyld-compat" }
+macho-parser = { path = "../macho-parser" }
+
+# Only used by run_proof, which is compiled on AArch64 only.
+# Gating them keeps the host build warning-free.
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+native-executor = { path = "../native-executor" }
+guest-memory = { path = "../guest-memory" }

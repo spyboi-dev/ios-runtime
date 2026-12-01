@@ -1,0 +1,22 @@
+[package]
+name = "objc-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Objective-C metadata parsing, class and selector registration, message dispatch"
+
+[dependencies]
+macho-parser = { path = "../macho-parser" }
+native-executor = { path = "../native-executor" }
+guest-memory = { path = "../guest-memory" }
+
+[dev-dependencies]
+macho-loader = { path = "../macho-loader" }
+dyld-compat = { path = "../dyld-compat" }
+networking = { path = "../networking" }
+test-fixtures = { path = "../test-fixtures" }
+uikit = { path = "../uikit" }
+foundation = { path = "../foundation" }
+coregraphics = { path = "../coregraphics" }
+app-extensions = { path = "../app-extensions" }
+metal-compat = { path = "../metal-compat" }

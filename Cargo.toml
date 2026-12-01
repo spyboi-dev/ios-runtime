@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/runtime-core",
+    "crates/macho-parser",
+    "crates/macho-loader",
+    "crates/dyld-compat",
+    "crates/guest-memory",
+    "crates/native-executor",
+    "crates/darwin-kernel",
+    "crates/diagnostics",
+    "crates/objc-runtime",
+    "crates/swift-runtime",
+    "crates/foundation",
+    "crates/uikit",
+    "crates/coregraphics",
+    "crates/coreanimation",
+    "crates/metal-compat",
+    "crates/avfoundation",
+    "crates/app-environment",
+    "crates/networking",
+    "crates/persistence",
+    "crates/webkit",
+    "crates/javascriptcore",
+    "crates/system-services",
+    "crates/combine",
+    "crates/swiftui",
+    "crates/photos",
+    "crates/ipa-loader",
+    "crates/storekit",
+    "crates/more-frameworks",
+    "crates/health-ml",
+    "crates/small-frameworks",
+    "crates/media-player",
+    "crates/core-motion",
+    "crates/dyld-cache",
+    "crates/media-frameworks",
+    "crates/app-extensions",
+    "crates/spotlight-icloud",
+    "crates/more-services",
+    "crates/android-bridge",
+    "crates/test-fixtures",
+    "tools/macho-inspector",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+version = "0.66.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

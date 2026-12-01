@@ -1,0 +1,12 @@
+[package]
+name = "dyld-compat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "dyld-compatible dynamic linking: dependency graph, binding, fixups"
+
+[dependencies]
+macho-parser = { path = "../macho-parser" }
+
+[dev-dependencies]
+test-fixtures = { path = "../test-fixtures" }

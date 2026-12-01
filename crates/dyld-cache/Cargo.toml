@@ -1,0 +1,17 @@
+[package]
+name = "dyld-cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "dyld shared cache parser: header, mappings, images, subcaches, local symbols, per-image export trie"
+
+[dependencies]
+macho-parser = { path = "../macho-parser" }
+dyld-compat = { path = "../dyld-compat" }
+
+[dev-dependencies]
+test-fixtures = { path = "../test-fixtures" }
+native-executor = { path = "../native-executor" }
+guest-memory = { path = "../guest-memory" }
+macho-loader = { path = "../macho-loader" }
+objc-runtime = { path = "../objc-runtime" }

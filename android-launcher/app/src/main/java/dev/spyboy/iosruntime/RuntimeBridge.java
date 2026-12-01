@@ -1,0 +1,35 @@
+package dev.spyboy.iosruntime;
+
+/** JNI bridge to libandroid_bridge.so (crates/android-bridge). */
+public class RuntimeBridge {
+    static {
+        System.loadLibrary("android_bridge");
+    }
+
+    public native int nativeInit();
+
+    public native int nativeLaunch();
+
+    /** Loads an .ipa from its bytes and runs its launch sequence. Returns 0 on success. */
+    public native int nativeLoadIpa(byte[] ipa);
+
+    public native int nativeShutdown();
+
+    public native int nativeSetupDemoWindow();
+
+    public native int nativeRenderFrame(int width, int height);
+
+    /** Copies the latest RGBA frame into a direct ByteBuffer. Returns bytes copied. */
+    public native int nativePullFrame(java.nio.ByteBuffer buffer);
+
+    public native int nativeTouchDown(float x, float y);
+
+    public native int nativeTouchMove(float x, float y);
+
+    /** Returns 1 when the lift pressed a button, 0 otherwise. */
+    public native int nativeTouchUp(float x, float y);
+
+    public native int nativeDemoButtonId();
+
+    public native int nativeButtonTapCount(int viewId);
+}

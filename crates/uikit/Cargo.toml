@@ -1,0 +1,17 @@
+[package]
+name = "uikit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "UIKit-compatible windows, views, controls, and view controllers backed by the Objective-C runtime"
+
+[dependencies]
+coreanimation = { path = "../coreanimation" }
+coregraphics = { path = "../coregraphics" }
+objc-runtime = { path = "../objc-runtime" }
+
+[dev-dependencies]
+native-executor = { path = "../native-executor" }
+guest-memory = { path = "../guest-memory" }
+photos = { path = "../photos" }
+image = { version = "0.25", default-features = false, features = ["png"] }

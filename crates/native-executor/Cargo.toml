@@ -1,0 +1,13 @@
+[package]
+name = "native-executor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native ARM64 guest execution state and ABI bridge"
+
+[dev-dependencies]
+macho-parser = { path = "../macho-parser" }
+macho-loader = { path = "../macho-loader" }
+guest-memory = { path = "../guest-memory" }
+dyld-compat = { path = "../dyld-compat" }
+test-fixtures = { path = "../test-fixtures" }

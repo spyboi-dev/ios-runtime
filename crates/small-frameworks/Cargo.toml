@@ -1,0 +1,13 @@
+[package]
+name = "small-frameworks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SafariServices, MessageUI, AdSupport, AppTrackingTransparency, LocalAuthentication"
+
+[dependencies]
+
+[dev-dependencies]
+guest-memory = { path = "../guest-memory" }
+ipa-loader = { path = "../ipa-loader" }
+native-executor = { path = "../native-executor" }

@@ -1,0 +1,204 @@
+//! Mach VM calls: `mach_vm_allocate`, `mach_vm_protect`,
+//! `mach_vm_deallocate`, `mach_vm_map`.
+//!
+//! Milestone 43. These are the Mach-port forms of the `vm_*`
+//! calls in `lib.rs`: same regions, same caller-controlled
+//! backing, but addressed through a task port the way a Mach
+//! client calls them. The task port here is only a handle: the
+//! runtime has one task, and a port that was never allocated is
+//! a typed error. `mach_vm_map` allocates at any address the
+//! way `vm_allocate` does; a caller asking for a specific
+//! address gets `NotImplemented`, because the underlying
+//! `mmap` ignores its address hint and silently mapping
+//! somewhere else would be worse than refusing.
+
+use super::{DarwinError, DarwinLayer, MachPort};
+
+impl DarwinLayer {
+    /// `mach_vm_allocate`: allocate a zeroed anonymous region
+    /// for the task named by `task`. Unknown task port is an
+    /// error.
+    pub fn mach_vm_allocate(
+        &mut self,
+        task: MachPort,
+        size: usize,
+    ) -> Result<u64, DarwinError> {
+        self.check_task_port(task)?;
+        self.vm_allocate(size)
+    }
+
+    /// `mach_vm_protect`: change protections on a whole live
+    /// mapping owned by the task.
+    pub fn mach_vm_protect(
+        &mut self,
+        task: MachPort,
+        addr: u64,
+        size: usize,
+        prot: u32,
+    ) -> Result<(), DarwinError> {
+        self.check_task_port(task)?;
+        self.vm_protect(addr, size, prot)
+    }
+
+    /// `mach_vm_deallocate`: release a whole live mapping owned
+    /// by the task.
+    pub fn mach_vm_deallocate(
+        &mut self,
+        task: MachPort,
+        addr: u64,
+        size: usize,
+    ) -> Result<(), DarwinError> {
+        self.check_task_port(task)?;
+        self.vm_deallocate(addr, size)
+    }
+
+    /// `mach_vm_map`: map a new region. `address` of `None`
+    /// allocates anywhere, like `mach_vm_allocate`; `Some`
+    /// asks for a specific address and is refused, because the
+    /// backing `mmap` cannot place a mapping at a chosen
+    /// address.
+    pub fn mach_vm_map(
+        &mut self,
+        task: MachPort,
+        address: Option<u64>,
+        size: usize,
+        prot: u32,
+    ) -> Result<u64, DarwinError> {
+        self.check_task_port(task)?;
+        match address {
+            Some(_) => Err(DarwinError::NotImplemented(
+                "mach_vm_map at a fixed address",
+            )),
+            None => {
+                let addr = self.vm_allocate(size)?;
+                if prot != super::VM_PROT_READ | super::VM_PROT_WRITE {
+                    self.vm_protect(addr, size, prot)?;
+                }
+                Ok(addr)
+            }
+        }
+    }
+
+    /// The runtime's own task port. Mach calls that name a
+    /// task use this port; any other port is not a task here.
+    pub fn self_task_port(&self) -> MachPort {
+        MachPort(0)
+    }
+
+    fn check_task_port(&self, task: MachPort) -> Result<(), DarwinError> {
+        if task == self.self_task_port() {
+            Ok(())
+        } else {
+            Err(DarwinError::InvalidArgument {
+                call: "mach_vm unknown task port",
+                value: task.0 as u64,
+            })
+        }
+    }
+
+    // ------------------------------------------------------------ IOKit
+
+    /// Register an IOKit service in the device registry.
+    pub fn io_register_service(&mut self, service: super::iokit::IOService) {
+        self.io_registry.register(service);
+    }
+
+    /// Register a service as a child of an existing parent.
+    /// Returns false when the parent is not registered.
+    pub fn io_register_child(&mut self, parent: &str, service: super::iokit::IOService) -> bool {
+        self.io_registry.register_child(parent, service)
+    }
+
+    /// Look an IOKit service up by name.
+    pub fn io_find_service(&self, name: &str) -> Option<&super::iokit::IOService> {
+        self.io_registry.find_service(name)
+    }
+
+    /// Every registered service of one IOKit class.
+    pub fn io_services_by_class(&self, class_name: &str) -> Vec<&super::iokit::IOService> {
+        self.io_registry.find_by_class(class_name)
+    }
+
+    /// The children of a registered service.
+    pub fn io_children_of(&self, name: &str) -> Vec<&super::iokit::IOService> {
+        self.io_registry.children_of(name)
+    }
+
+    /// How many services the registry holds.
+    pub fn io_service_count(&self) -> usize {
+        self.io_registry.service_count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::iokit::IOService;
+    use crate::{VM_PROT_EXECUTE, VM_PROT_READ, VM_PROT_WRITE};
+
+    #[test]
+    fn mach_vm_allocate_protect_deallocate_round_trip() {
+        let mut layer = DarwinLayer::new();
+        let task = layer.self_task_port();
+        let addr = layer.mach_vm_allocate(task, 4096).unwrap();
+        assert_ne!(addr, 0);
+        layer.mach_vm_protect(task, addr, 4096, VM_PROT_READ).unwrap();
+        layer
+            .mach_vm_protect(task, addr, 4096, VM_PROT_READ | VM_PROT_WRITE)
+            .unwrap();
+        layer.mach_vm_deallocate(task, addr, 4096).unwrap();
+        // Deallocating twice is an error.
+        assert!(layer.mach_vm_deallocate(task, addr, 4096).is_err());
+    }
+
+    #[test]
+    fn mach_vm_map_allocates_anywhere_and_refuses_fixed() {
+        let mut layer = DarwinLayer::new();
+        let task = layer.self_task_port();
+        let addr = layer
+            .mach_vm_map(task, None, 8192, VM_PROT_READ | VM_PROT_WRITE)
+            .unwrap();
+        assert_ne!(addr, 0);
+        layer.mach_vm_deallocate(task, addr, 8192).unwrap();
+        assert!(matches!(
+            layer.mach_vm_map(task, Some(0x1000_0000), 4096, VM_PROT_READ),
+            Err(DarwinError::NotImplemented(_))
+        ));
+        // A read-only map is honored through protect.
+        let addr = layer
+            .mach_vm_map(task, None, 4096, VM_PROT_READ)
+            .unwrap();
+        assert!(layer.mprotect(addr, 4096, VM_PROT_READ).is_ok());
+        layer.mach_vm_deallocate(task, addr, 4096).unwrap();
+        let _ = VM_PROT_EXECUTE;
+    }
+
+    #[test]
+    fn unknown_task_port_is_rejected() {
+        let mut layer = DarwinLayer::new();
+        let bad = MachPort(99);
+        assert!(layer.mach_vm_allocate(bad, 4096).is_err());
+        assert!(layer.mach_vm_protect(bad, 0, 4096, VM_PROT_READ).is_err());
+        assert!(layer.mach_vm_deallocate(bad, 0, 4096).is_err());
+        assert!(layer.mach_vm_map(bad, None, 4096, VM_PROT_READ).is_err());
+    }
+
+    #[test]
+    fn iokit_registry_through_the_layer() {
+        let mut layer = DarwinLayer::new();
+        layer.io_register_service(IOService::new("Root", "IORegistryEntry"));
+        layer.io_register_child("Root", IOService::new("AppleARMPE", "IOPlatformExpertDevice"));
+        for i in 0..3 {
+            layer.io_register_child(
+                "AppleARMPE",
+                IOService::new(&format!("usb-{i}"), "IOUSBDevice"),
+            );
+        }
+        assert_eq!(layer.io_service_count(), 5);
+        let pe = layer.io_find_service("AppleARMPE").unwrap();
+        assert_eq!(pe.class_name, "IOPlatformExpertDevice");
+        assert_eq!(layer.io_services_by_class("IOUSBDevice").len(), 3);
+        assert_eq!(layer.io_children_of("AppleARMPE").len(), 3);
+        assert!(layer.io_find_service("Missing").is_none());
+    }
+}

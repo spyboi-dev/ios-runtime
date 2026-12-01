@@ -1,0 +1,14 @@
+[package]
+name = "app-environment"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "iOS app environment: NSBundle with Info.plist, UIApplication lifecycle, sandbox filesystem, NSUserDefaults, UIDevice"
+
+[dev-dependencies]
+avfoundation = { path = "../avfoundation" }
+coregraphics = { path = "../coregraphics" }
+uikit = { path = "../uikit" }
+native-executor = { path = "../native-executor" }
+guest-memory = { path = "../guest-memory" }
+networking = { path = "../networking" }

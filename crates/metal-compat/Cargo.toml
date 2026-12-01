@@ -1,0 +1,24 @@
+[package]
+name = "metal-compat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Metal API surface with Vulkan translation, CPU rasterizer, and lavapipe software rendering"
+
+[dependencies]
+coregraphics = { path = "../coregraphics" }
+rspirv = "0.13"
+
+# ash only builds on the x86_64 host: the qemu-aarch64 test target
+# has no Vulkan loader.
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+ash = "0.38"
+
+[dev-dependencies]
+avfoundation = { path = "../avfoundation" }
+guest-memory = { path = "../guest-memory" }
+native-executor = { path = "../native-executor" }
+swift-runtime = { path = "../swift-runtime" }
+darwin-kernel = { path = "../darwin-kernel" }
+uikit = { path = "../uikit" }
+spotlight-icloud = { path = "../spotlight-icloud" }

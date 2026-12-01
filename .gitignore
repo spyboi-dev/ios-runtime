@@ -1,0 +1,9 @@
+target/
+.cargo/
+emulator-test/
+local.properties
+*.img
+*.ext4
+.gradle/
+build/
+tools/real-app/

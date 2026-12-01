@@ -1,0 +1,10 @@
+[package]
+name = "macho-loader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Maps parsed Mach-O images into guest memory"
+
+[dependencies]
+macho-parser = { path = "../macho-parser" }
+guest-memory = { path = "../guest-memory" }

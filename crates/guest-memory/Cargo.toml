@@ -1,0 +1,10 @@
+[package]
+name = "guest-memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Guest virtual address space manager with W^X enforcement"
+
+[dependencies]
+macho-parser = { path = "../macho-parser" }
+libc = "0.2"

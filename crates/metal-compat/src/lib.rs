@@ -1,0 +1,1071 @@
+//! Metal-compatible API surface with a Vulkan translation record
+//! and a CPU rasterizer that executes the recorded commands into
+//! real pixels. Milestone 12: `rasterizer` draws the triangle the
+//! translation records, and `vulkan` (x86_64 host only) runs the
+//! same triangle through the lavapipe software Vulkan device and
+//! compares pixels. No GPU is involved anywhere here.
+
+pub mod advanced;
+pub mod capture;
+pub mod compute;
+pub mod encoders;
+pub mod mps;
+pub mod msl;
+pub mod rasterizer;
+pub mod round2;
+pub mod round3;
+pub mod spirv;
+pub mod states;
+#[cfg(target_arch = "x86_64")]
+pub mod vulkan;
+
+pub use advanced::{
+    tessellate_triangle, AdvancedMetalError, FunctionConstantValues,
+    MTLAccelerationStructure, MTLArgumentBuffer, MTLIndirectCommandBuffer,
+    MTLTessellationState, RayHit, TessellationPatchType,
+};
+pub use capture::{
+    CapturedFrame, HeapAllocation, HeapAllocationKind, MTLCaptureManager,
+    MTLHeap, HEAP_ALIGNMENT,
+};
+pub use compute::{
+    compile_kernel_to_spirv, compile_kernel_to_spirv_with_constants,
+    run_kernel_cpu, run_kernel_cpu_with_constants, ComputeError, COMPUTE_LOCAL_SIZE,
+};
+pub use encoders::{
+    MTLBlitCommandEncoder, MTLFunction, MTLLibrary, MTLRenderCommandEncoder,
+};
+pub use mps::{gaussian_blur_rgba, histogram_rgba, sobel_rgba, MpsHistogram};
+pub use msl::{MslError, MslKernel, MslProgram, Uniforms};
+pub use spirv::{
+    compile_msl_to_spirv, push_constant_bytes, validate_spirv, CompiledShaders,
+    SpirvError, PUSH_CONSTANT_SIZE,
+};
+pub use states::{
+    make_render_pipeline_state, MTLCompareFunction, MTLDepthStencilDescriptor,
+    MTLDepthStencilState, MTLRenderPipelineDescriptor, MTLSamplerAddressMode,
+    MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState,
+    MTLStencilDescriptor, MTLStencilOperation,
+};
+pub use rasterizer::{Framebuffer, SoftwareRenderer, Triangle, Vertex};
+
+use coregraphics::CGColor;
+use std::fmt;
+
+#[derive(Debug)]
+pub enum MetalError {
+    InvalidSize { length: usize },
+    OutOfBounds { offset: usize, length: usize },
+    NotCommitted,
+    UnknownPipeline(u32),
+    UnknownFunction(String),
+    AlreadyCapturing,
+    NotCapturing,
+    UnknownFrame(usize),
+}
+
+impl fmt::Display for MetalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSize { length } => write!(f, "invalid resource size {length}"),
+            Self::OutOfBounds { offset, length } => {
+                write!(f, "write at offset {offset} exceeds length {length}")
+            }
+            Self::NotCommitted => write!(f, "command buffer was not committed"),
+            Self::UnknownPipeline(id) => write!(f, "unknown pipeline {id}"),
+            Self::UnknownFunction(name) => {
+                write!(f, "unknown shader function {name}")
+            }
+            Self::AlreadyCapturing => {
+                write!(f, "a capture is already in progress")
+            }
+            Self::NotCapturing => write!(f, "no capture is in progress"),
+            Self::UnknownFrame(i) => write!(f, "unknown captured frame {i}"),
+        }
+    }
+}
+
+impl std::error::Error for MetalError {}
+
+/// Vulkan-style buffer creation descriptor (record only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VkBufferCreateInfo {
+    pub size: u64,
+    pub usage: u32,
+}
+
+pub const VK_BUFFER_USAGE_VERTEX: u32 = 0x01;
+pub const VK_BUFFER_USAGE_UNIFORM: u32 = 0x02;
+pub const VK_BUFFER_USAGE_STORAGE: u32 = 0x04;
+
+/// Vulkan-style image creation descriptor (record only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VkImageCreateInfo {
+    pub width: u32,
+    pub height: u32,
+    pub format: String,
+    pub usage: u32,
+}
+
+pub const VK_IMAGE_USAGE_COLOR_ATTACHMENT: u32 = 0x01;
+pub const VK_IMAGE_USAGE_SAMPLED: u32 = 0x02;
+
+/// One recorded Vulkan command in a translated render pass.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VulkanCommand {
+    BeginRenderPass { clear_color: [f32; 4] },
+    ClearColor { clear_color: [f32; 4] },
+    BindPipeline { pipeline_id: u32 },
+    BindVertexBuffer { buffer_id: u32 },
+    Draw { vertex_count: u32, first_vertex: u32 },
+    DispatchCompute {
+        group_count_x: u32,
+        group_count_y: u32,
+        group_count_z: u32,
+    },
+    EndRenderPass,
+    CopyBufferToImage { buffer_id: u32, image_id: u32 },
+    CopyBuffer {
+        src_buffer: u32,
+        dst_buffer: u32,
+        size: u64,
+    },
+    FillBuffer {
+        buffer_id: u32,
+        value: u8,
+        length: usize,
+    },
+    CopyTexture {
+        src_texture: u32,
+        dst_texture: u32,
+    },
+    SetViewport {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    },
+    SetScissor {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    },
+    DrawIndexed {
+        index_count: u32,
+        first_index: u32,
+    },
+}
+
+/// A Vulkan backend: anything that accepts recorded commands.
+pub trait VulkanBackend {
+    fn record(&mut self, cmd: VulkanCommand);
+    fn commands(&self) -> &[VulkanCommand];
+}
+
+/// The recording backend used by the tests and the integration proof.
+#[derive(Debug, Default)]
+pub struct RecordingBackend {
+    commands: Vec<VulkanCommand>,
+}
+
+impl VulkanBackend for RecordingBackend {
+    fn record(&mut self, cmd: VulkanCommand) {
+        self.commands.push(cmd);
+    }
+
+    fn commands(&self) -> &[VulkanCommand] {
+        &self.commands
+    }
+}
+
+impl RecordingBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.commands.clear();
+    }
+}
+
+/// Feature sets this device claims. These are capability
+/// queries only: the runtime renders and computes in software,
+/// so a set being listed means the API surface is present, not
+/// that a GPU backs it.
+pub const FEATURE_SETS: &[&str] = &[
+    "iOS_GPUFamily1_v1",
+    "iOS_GPUFamily1_v2",
+    "iOS_GPUFamily1_v3",
+    "iOS_GPUFamily1_v4",
+    "iOS_GPUFamily2_v1",
+    "iOS_GPUFamily3_v1",
+    "iOS_GPUFamily4_v1",
+    "iOS_GPUFamily5_v1",
+];
+
+#[derive(Debug, Clone)]
+pub struct MTLDevice {
+    pub name: String,
+    pub vendor: String,
+    pub supports_family: u32,
+}
+
+impl MTLDevice {
+    pub fn default_device() -> Self {
+        Self {
+            name: "ios-runtime-vulkan".to_string(),
+            vendor: "Vulkan".to_string(),
+            supports_family: 1,
+        }
+    }
+
+    pub fn feature_sets(&self) -> Vec<&'static str> {
+        FEATURE_SETS.to_vec()
+    }
+
+    pub fn supports_feature_set(&self, name: &str) -> bool {
+        FEATURE_SETS.contains(&name)
+    }
+
+    pub fn supports_family(&self, family: u32) -> bool {
+        family <= self.supports_family
+    }
+
+    pub fn new_buffer(&self, id: u32, length: usize) -> Result<MTLBuffer, MetalError> {
+        MTLBuffer::new(id, length)
+    }
+
+    pub fn new_texture(
+        &self,
+        id: u32,
+        width: u32,
+        height: u32,
+        format: &str,
+    ) -> Result<MTLTexture, MetalError> {
+        MTLTexture::new(id, width, height, format)
+    }
+
+    pub fn new_command_queue(&self) -> MTLCommandQueue {
+        MTLCommandQueue {
+            device_name: self.name.clone(),
+            next_buffer_id: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MTLBuffer {
+    pub id: u32,
+    pub length: usize,
+    pub usage: u32,
+    data: Vec<u8>,
+}
+
+impl MTLBuffer {
+    pub fn new(id: u32, length: usize) -> Result<Self, MetalError> {
+        if length == 0 {
+            return Err(MetalError::InvalidSize { length });
+        }
+        Ok(Self {
+            id,
+            length,
+            usage: VK_BUFFER_USAGE_VERTEX,
+            data: vec![0; length],
+        })
+    }
+
+    pub fn with_usage(mut self, usage: u32) -> Self {
+        self.usage = usage;
+        self
+    }
+
+    pub fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), MetalError> {
+        let end = offset.checked_add(bytes.len()).ok_or(MetalError::OutOfBounds {
+            offset,
+            length: self.length,
+        })?;
+        if end > self.length {
+            return Err(MetalError::OutOfBounds {
+                offset,
+                length: self.length,
+            });
+        }
+        self.data[offset..end].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    pub fn contents(&self) -> &[u8] {
+        &self.data
+    }
+
+    pub fn descriptor(&self) -> VkBufferCreateInfo {
+        VkBufferCreateInfo {
+            size: self.length as u64,
+            usage: self.usage,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MTLPixelFormat(pub String);
+
+impl MTLPixelFormat {
+    pub fn rgba8_unorm() -> Self {
+        Self("VK_FORMAT_R8G8B8A8_UNORM".to_string())
+    }
+
+    pub fn bgra8_unorm() -> Self {
+        Self("VK_FORMAT_B8G8R8A8_UNORM".to_string())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MTLTexture {
+    pub id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pixel_format: MTLPixelFormat,
+    pixels: Vec<u8>,
+}
+
+impl MTLTexture {
+    pub fn new(id: u32, width: u32, height: u32, format: &str) -> Result<Self, MetalError> {
+        if width == 0 || height == 0 {
+            return Err(MetalError::InvalidSize {
+                length: (width as usize) * (height as usize),
+            });
+        }
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(MetalError::InvalidSize { length: 0 })?;
+        Ok(Self {
+            id,
+            width,
+            height,
+            pixel_format: MTLPixelFormat(format.to_string()),
+            pixels: vec![0; len],
+        })
+    }
+
+    pub fn set_pixel(&mut self, x: u32, y: u32, color: CGColor) {
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        let off = ((y * self.width + x) * 4) as usize;
+        self.pixels[off..off + 4].copy_from_slice(&color.to_rgba_u8());
+    }
+
+    pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let off = ((y * self.width + x) * 4) as usize;
+        Some([
+            self.pixels[off],
+            self.pixels[off + 1],
+            self.pixels[off + 2],
+            self.pixels[off + 3],
+        ])
+    }
+
+    pub fn descriptor(&self) -> VkImageCreateInfo {
+        VkImageCreateInfo {
+            width: self.width,
+            height: self.height,
+            format: self.pixel_format.0.clone(),
+            usage: VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_SAMPLED,
+        }
+    }
+
+    /// Overwrite the texture's pixels with raw RGBA bytes.
+    /// Fewer bytes than the texture holds leaves the rest
+    /// untouched; more bytes than it holds is an error.
+    pub fn write_raw(&mut self, bytes: &[u8]) -> Result<(), MetalError> {
+        if bytes.len() > self.pixels.len() {
+            return Err(MetalError::OutOfBounds {
+                offset: self.pixels.len(),
+                length: bytes.len(),
+            });
+        }
+        self.pixels[..bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    pub fn raw_pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MTLRenderPipelineState {
+    pub id: u32,
+    pub label: String,
+    pub vertex_function: String,
+    pub fragment_function: String,
+    pub color_attachment_format: MTLPixelFormat,
+}
+
+impl MTLRenderPipelineState {
+    pub fn new(
+        id: u32,
+        label: &str,
+        vertex_function: &str,
+        fragment_function: &str,
+    ) -> Self {
+        Self {
+            id,
+            label: label.to_string(),
+            vertex_function: vertex_function.to_string(),
+            fragment_function: fragment_function.to_string(),
+            color_attachment_format: MTLPixelFormat::bgra8_unorm(),
+        }
+    }
+}
+
+/// A compute pipeline: an MSL kernel compiled to a real SPIR-V
+/// compute module. On the host it dispatches on lavapipe through
+/// `VulkanSoftwareDevice::dispatch_compute`.
+#[derive(Debug, Clone)]
+pub struct MTLComputePipelineState {
+    pub id: u32,
+    pub label: String,
+    pub kernel_name: String,
+    pub compute_spv: Vec<u32>,
+}
+
+impl MTLComputePipelineState {
+    pub fn new(id: u32, label: &str, kernel: &MslKernel) -> Result<Self, ComputeError> {
+        let spv = compile_kernel_to_spirv(kernel)?;
+        Ok(Self {
+            id,
+            label: label.to_string(),
+            kernel_name: kernel.name.clone(),
+            compute_spv: spv,
+        })
+    }
+
+    /// A compute pipeline with function constants: the kernel is
+    /// compiled with specialization constants, and the values
+    /// are applied at dispatch time through
+    /// `VulkanSoftwareDevice::dispatch_compute_with_constants`.
+    pub fn with_function_constants(
+        id: u32,
+        label: &str,
+        kernel: &MslKernel,
+        constants: &FunctionConstantValues,
+    ) -> Result<(Self, Vec<(u32, f32)>), ComputeError> {
+        let spv = compile_kernel_to_spirv_with_constants(kernel, constants)?;
+        let pipeline = Self {
+            id,
+            label: label.to_string(),
+            kernel_name: kernel.name.clone(),
+            compute_spv: spv,
+        };
+        Ok((pipeline, constants.sorted_pairs()))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MTLRenderPassDescriptor {
+    pub clear_color: [f32; 4],
+    pub load_action: String,
+}
+
+impl MTLRenderPassDescriptor {
+    pub fn new(clear_color: [f32; 4]) -> Self {
+        Self {
+            clear_color,
+            load_action: "clear".to_string(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct MTLCommandQueue {
+    pub device_name: String,
+    next_buffer_id: u32,
+}
+
+impl MTLCommandQueue {
+    pub fn make_command_buffer(&mut self) -> MTLCommandBuffer {
+        self.next_buffer_id += 1;
+        MTLCommandBuffer {
+            backend: RecordingBackend::new(),
+            committed: false,
+        }
+    }
+}
+
+/// A command buffer: Metal calls record Vulkan commands.
+#[derive(Debug)]
+pub struct MTLCommandBuffer {
+    backend: RecordingBackend,
+    committed: bool,
+}
+
+impl MTLCommandBuffer {
+    pub fn begin_render_pass(&mut self, descriptor: &MTLRenderPassDescriptor) {
+        self.backend.record(VulkanCommand::BeginRenderPass {
+            clear_color: descriptor.clear_color,
+        });
+        self.backend.record(VulkanCommand::ClearColor {
+            clear_color: descriptor.clear_color,
+        });
+    }
+
+    pub fn set_render_pipeline(&mut self, pipeline: &MTLRenderPipelineState) {
+        self.backend.record(VulkanCommand::BindPipeline {
+            pipeline_id: pipeline.id,
+        });
+    }
+
+    pub fn set_vertex_buffer(&mut self, buffer: &MTLBuffer) {
+        self.backend.record(VulkanCommand::BindVertexBuffer {
+            buffer_id: buffer.id,
+        });
+    }
+
+    pub fn draw_primitives(&mut self, vertex_count: u32) {
+        self.backend.record(VulkanCommand::Draw {
+            vertex_count,
+            first_vertex: 0,
+        });
+    }
+
+    pub fn dispatch_compute(&mut self, x: u32, y: u32, z: u32) {
+        self.backend.record(VulkanCommand::DispatchCompute {
+            group_count_x: x,
+            group_count_y: y,
+            group_count_z: z,
+        });
+    }
+
+    pub fn end_render_pass(&mut self) {
+        self.backend.record(VulkanCommand::EndRenderPass);
+    }
+
+    pub fn commit(&mut self) {
+        self.committed = true;
+    }
+
+    /// Record one raw translated command, as a capture replay
+    /// does. Normal Metal calls go through the typed methods
+    /// above; this exists so a replay reproduces the exact
+    /// command list, including commands the typed methods emit
+    /// in pairs.
+    pub fn replay_command(&mut self, cmd: VulkanCommand) {
+        self.backend.record(cmd);
+    }
+
+    /// A blit encoder borrowing this buffer. It performs the
+    /// copies on the host resources and records the matching
+    /// Vulkan commands.
+    pub fn blit_command_encoder(&mut self) -> encoders::MTLBlitCommandEncoder<'_> {
+        encoders::MTLBlitCommandEncoder::new(self)
+    }
+
+    /// A render encoder borrowing this buffer. It begins the
+    /// render pass from the descriptor at once.
+    pub fn render_command_encoder(
+        &mut self,
+        descriptor: &MTLRenderPassDescriptor,
+    ) -> encoders::MTLRenderCommandEncoder<'_> {
+        encoders::MTLRenderCommandEncoder::new(self, descriptor)
+    }
+
+    pub fn is_committed(&self) -> bool {
+        self.committed
+    }
+
+    pub fn commands(&self) -> &[VulkanCommand] {
+        self.backend.commands()
+    }
+}
+
+/// Translate one triangle render pass: clear, bind pipeline and
+/// vertex buffer, draw three vertices, end the pass.
+pub fn translate_triangle(
+    buffer: &mut MTLCommandBuffer,
+    pipeline: &MTLRenderPipelineState,
+    vertex_buffer: &MTLBuffer,
+    clear_color: [f32; 4],
+) {
+    let descriptor = MTLRenderPassDescriptor::new(clear_color);
+    buffer.begin_render_pass(&descriptor);
+    buffer.set_render_pipeline(pipeline);
+    buffer.set_vertex_buffer(vertex_buffer);
+    buffer.draw_primitives(3);
+    buffer.end_render_pass();
+    buffer.commit();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_creates_buffer_and_texture_with_vulkan_descriptors() {
+        let device = MTLDevice::default_device();
+        let buffer = device.new_buffer(1, 48).unwrap();
+        assert_eq!(
+            buffer.descriptor(),
+            VkBufferCreateInfo {
+                size: 48,
+                usage: VK_BUFFER_USAGE_VERTEX
+            }
+        );
+        assert!(device.new_buffer(2, 0).is_err());
+        let mut texture = device
+            .new_texture(1, 2, 2, "VK_FORMAT_B8G8R8A8_UNORM")
+            .unwrap();
+        assert_eq!(
+            texture.descriptor(),
+            VkImageCreateInfo {
+                width: 2,
+                height: 2,
+                format: "VK_FORMAT_B8G8R8A8_UNORM".to_string(),
+                usage: VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_SAMPLED,
+            }
+        );
+        texture.set_pixel(0, 0, CGColor::red());
+        assert_eq!(texture.pixel(0, 0), Some([255, 0, 0, 255]));
+        assert_eq!(texture.pixel(5, 5), None);
+    }
+
+    #[test]
+    fn buffer_write_is_bounds_checked() {
+        let mut buffer = MTLBuffer::new(1, 4).unwrap();
+        buffer.write(0, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(buffer.contents(), &[1, 2, 3, 4]);
+        assert!(buffer.write(3, &[1, 2]).is_err());
+    }
+
+    #[test]
+    fn triangle_translates_to_recorded_vulkan_commands() {
+        let device = MTLDevice::default_device();
+        let pipeline = MTLRenderPipelineState::new(7, "triangle", "vertex_main", "fragment_main");
+        let buffer = device.new_buffer(1, 36).unwrap();
+        let mut queue = device.new_command_queue();
+        let mut cmd = queue.make_command_buffer();
+        translate_triangle(&mut cmd, &pipeline, &buffer, [0.0, 0.0, 0.0, 1.0]);
+        assert!(cmd.is_committed());
+        assert_eq!(
+            cmd.commands(),
+            &[
+                VulkanCommand::BeginRenderPass {
+                    clear_color: [0.0, 0.0, 0.0, 1.0]
+                },
+                VulkanCommand::ClearColor {
+                    clear_color: [0.0, 0.0, 0.0, 1.0]
+                },
+                VulkanCommand::BindPipeline { pipeline_id: 7 },
+                VulkanCommand::BindVertexBuffer { buffer_id: 1 },
+                VulkanCommand::Draw {
+                    vertex_count: 3,
+                    first_vertex: 0
+                },
+                VulkanCommand::EndRenderPass,
+            ]
+        );
+    }
+
+    #[test]
+    fn pipeline_state_carries_shader_names() {
+        let pipeline = MTLRenderPipelineState::new(3, "p", "vs", "fs");
+        assert_eq!(pipeline.vertex_function, "vs");
+        assert_eq!(pipeline.fragment_function, "fs");
+        assert_eq!(
+            pipeline.color_attachment_format,
+            MTLPixelFormat::bgra8_unorm()
+        );
+    }
+}
+
+/// Integration proof. AArch64 only: the trampoline is compiled out
+/// on x86_64, and this test is excluded there. Renders a Metal
+/// triangle to a framebuffer, plays a sine buffer to the WAV sink,
+/// and runs guest code returning 42.
+#[cfg(all(test, target_arch = "aarch64"))]
+mod integration {
+    use super::*;
+    use avfoundation::audio_output::{
+        sine_wave, AudioOutputBridge, WavFileSink,
+    };
+    use guest_memory::RealMapping;
+    use native_executor::{enter_guest, GuestState};
+
+    const GUEST_42: &[u8] = &[0x40, 0x05, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6];
+    // mov x0, #21; ret (21 << 5 = 0x2a0, same shift as GUEST_42)
+    const GUEST_21: &[u8] = &[0xa0, 0x02, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6];
+
+    #[test]
+    fn msl_spirv_swift_builder_semaphore_returns_42() {
+        use darwin_kernel::sync::DarwinSemaphore;
+        use darwin_kernel::DarwinLayer;
+        use msl::{render_msl_triangle, MslProgram};
+        use spirv::{compile_msl_to_spirv, validate_spirv};
+        use std::sync::{Arc, Mutex};
+        use swift_runtime::wrappers::ArrayBuilder;
+
+        // 1. MSL -> SPIR-V: the compiled modules validate, and the
+        // same program renders a red triangle through the CPU
+        // rasterizer (lavapipe is x86_64-only, so the Vulkan side
+        // is proven by the host test, not here).
+        let source = r#"
+            vertex float4 vmain(float2 position [[position]], constant float2 *scale [[buffer(0)]]) {
+                return float4(position.x * scale.x, position.y * scale.y, 0.0, 1.0);
+            }
+            fragment float4 fmain(float4 in [[stage_in]], constant float4 *color [[buffer(0)]], constant float4 *color2 [[buffer(1)]]) {
+                return color;
+            }
+        "#;
+        let program = MslProgram::parse(source).unwrap();
+        let compiled = compile_msl_to_spirv(&program).unwrap();
+        validate_spirv(&compiled.vertex).unwrap();
+        validate_spirv(&compiled.fragment).unwrap();
+        let uniforms = Uniforms {
+            scale: [2.0, 2.0],
+            color: [1.0, 0.0, 0.0, 1.0],
+            ..Uniforms::default()
+        };
+        let fb = render_msl_triangle(64, 64, &program, &uniforms, [0.0, 0.0, 1.0, 1.0])
+            .unwrap();
+        assert_eq!(fb.pixel(32, 32), Some([255, 0, 0, 255]));
+
+        // 2. A Swift result builder builds a list of 21 items.
+        let items = ArrayBuilder::build_array(vec![
+            ArrayBuilder::build_block((1..=10).collect::<Vec<i64>>()),
+            ArrayBuilder::build_optional(Some(11)),
+            ArrayBuilder::build_either(
+                Some(vec![12, 13, 14, 15, 16, 17, 18, 19, 20, 21]),
+                None,
+            ),
+        ]);
+        assert_eq!(items.len(), 21);
+
+        // 3. A Darwin semaphore gates the flow: the guest pthread
+        // runs `mov x0, #21; ret`, the main thread joins it, and
+        // only then signals the semaphore. A worker thread blocked
+        // on the semaphore computes the sum once released, so the
+        // 42 cannot be produced before the guest thread returns.
+        let sem = DarwinSemaphore::new(0);
+        let exec = RealMapping::new_exec(GUEST_21).unwrap();
+        let start = exec.as_ptr() as u64;
+        let mut layer = DarwinLayer::new();
+        let thread = layer.pthread_create(None, start, 0).unwrap();
+        let items_len = items.len() as u64;
+        let guest_slot = Arc::new(Mutex::new(None::<u64>));
+        let guest_slot2 = Arc::clone(&guest_slot);
+        let total = Arc::new(Mutex::new(None::<u64>));
+        let total2 = Arc::clone(&total);
+        let sem2 = sem.clone();
+        let worker = std::thread::spawn(move || {
+            sem2.wait();
+            let guest = guest_slot2
+                .lock()
+                .unwrap()
+                .expect("guest result was stored before the signal");
+            *total2.lock().unwrap() = Some(items_len + guest);
+        });
+        let guest_result = layer.pthread_join(thread).unwrap();
+        assert_eq!(guest_result, 21);
+        *guest_slot.lock().unwrap() = Some(guest_result);
+        sem.signal();
+        worker.join().unwrap();
+        let total = total.lock().unwrap().expect("worker computed the sum");
+        assert_eq!(total, 42);
+    }
+
+    #[test]
+    fn milestone_28_integration_returns_42() {
+        use compute::{compile_kernel_to_spirv, run_kernel_cpu};
+        use darwin_kernel::DarwinLayer;
+        use msl::MslKernel;
+        use spirv::validate_spirv;
+        use spotlight_icloud::{CSSearchableIndex, CSSearchableItem};
+        use uikit::UIKitRuntime;
+
+        // 1. A compute kernel adds two arrays to 42. The kernel
+        // also compiles to a real SPIR-V compute module that
+        // validates here; the lavapipe dispatch of the same
+        // module is proven by the host test, since Vulkan is
+        // x86_64-only.
+        let add_source = r#"
+            kernel void add_arrays(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]], device float *out [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+                out[gid] = a[gid] + b[gid];
+            }
+        "#;
+        let add_kernel = MslKernel::parse(add_source).unwrap();
+        let spv = compile_kernel_to_spirv(&add_kernel).unwrap();
+        validate_spirv(&spv).unwrap();
+        let a = [10.0f32, 11.0];
+        let b = [11.0f32, 10.0];
+        let added = run_kernel_cpu(&add_kernel, &[("a", &a), ("b", &b)], 2).unwrap();
+        assert_eq!(added, vec![21.0, 21.0]);
+        assert_eq!(added.iter().sum::<f32>(), 42.0);
+
+        // The square kernel runs on the CPU too, with exact
+        // values.
+        let square_source = r#"
+            kernel void square(device const float *a [[buffer(0)]], device float *out [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+                out[gid] = a[gid] * a[gid];
+            }
+        "#;
+        let square_kernel = MslKernel::parse(square_source).unwrap();
+        validate_spirv(&compile_kernel_to_spirv(&square_kernel).unwrap()).unwrap();
+        let base = [1.0f32, 2.0, 3.0, 4.0];
+        let squared = run_kernel_cpu(&square_kernel, &[("a", &base)], 4).unwrap();
+        assert_eq!(squared, vec![1.0, 4.0, 9.0, 16.0]);
+
+        // 2. A picker with 42 rows selects row 21.
+        let mut rt = UIKitRuntime::new();
+        let rows: Vec<String> = (0..42).map(|n| n.to_string()).collect();
+        let picker = rt.create_picker(vec![rows]).unwrap();
+        rt.select_picker_row(picker, 21, 0).unwrap();
+        let picked = rt.pickers[&picker].selected_row(0).unwrap();
+        assert_eq!(picked, 21);
+        assert_eq!(
+            rt.pickers[&picker].delegate_events,
+            vec!["didSelectRow 21 inComponent 0: 21".to_string()]
+        );
+
+        // 3. A spotlight search finds 21 of 42 indexed items.
+        let mut index = CSSearchableIndex::new();
+        let items: Vec<CSSearchableItem> = (0..42)
+            .map(|n| {
+                if n % 2 == 0 {
+                    CSSearchableItem::new(
+                        &format!("item-{n}"),
+                        &format!("Answer {n}"),
+                        "the answer is here",
+                    )
+                } else {
+                    CSSearchableItem::new(
+                        &format!("item-{n}"),
+                        &format!("Note {n}"),
+                        "something else entirely",
+                    )
+                }
+            })
+            .collect();
+        index.index_items(items);
+        assert_eq!(index.item_count(), 42);
+        let found = index.search("answer").unwrap();
+        assert_eq!(found.len(), 21);
+
+        // 4. The guest returns 21 through the trampoline, and
+        // the flow returns 42: the picked row plus the guest
+        // result, gated on the kernel sum and the search count.
+        let exec = RealMapping::new_exec(GUEST_21).unwrap();
+        let start = exec.as_ptr() as u64;
+        let mut layer = DarwinLayer::new();
+        let thread = layer.pthread_create(None, start, 0).unwrap();
+        let guest = layer.pthread_join(thread).unwrap();
+        assert_eq!(guest, 21);
+        assert_eq!(picked as u64 + guest, 42);
+    }
+
+    #[test]
+    fn render_triangle_and_audio_returns_42() {
+        let fb =
+            rasterizer::render_metal_triangle(64, 64, [0.0, 0.0, 1.0, 1.0]).unwrap();
+        assert_eq!(fb.pixel(32, 32), Some([255, 0, 0, 255]));
+        assert_eq!(fb.pixel(0, 0), Some([0, 0, 255, 255]));
+
+        let samples = sine_wave(440.0, 44100, 1, 1.0, 0.8);
+        assert_eq!(samples.len(), 44100);
+        let path = std::env::temp_dir().join("ios-runtime-m12-sine.wav");
+        let mut bridge = AudioOutputBridge::new(44100, 1, WavFileSink::new(1)).unwrap();
+        bridge.create().unwrap();
+        bridge.start().unwrap();
+        bridge.write_samples(&samples).unwrap();
+        bridge.stop().unwrap();
+        let info = bridge.into_sink().finish_wav(&path, 44100, 1).unwrap();
+        assert_eq!(info.sample_count, 44100);
+        assert!((info.duration - 1.0).abs() < 1e-9);
+        assert!(info.peak > 20000);
+
+        let exec = RealMapping::new_exec(GUEST_42).unwrap();
+        let stack = RealMapping::new_stack(64 * 1024).unwrap();
+        let top = stack.as_ptr() as u64 + stack.len() as u64;
+        let mut state = GuestState {
+            regs: [0; 31],
+            sp: top,
+            pc: exec.as_ptr() as u64,
+            tpidrro_el0: 0,
+            vregs: [0; 8],
+        };
+        let ret = enter_guest(&mut state).expect("guest code runs");
+        assert_eq!(ret, 42);
+    }
+
+    #[test]
+    fn syscall_capture_regex_returns_42() {
+        use darwin_kernel::syscalls::{
+            enc_add_imm, enc_b_cond, enc_blr, enc_cmp_rr, enc_ldr_literal,
+            enc_movz, enc_pop_lr, enc_push_lr, enc_ret, SyscallBridge,
+            SYSCALL_SENTINEL,
+        };
+        use darwin_kernel::{
+            DarwinCompat, DarwinLayer, MAP_ANON, MAP_PRIVATE, SYS_MMAP,
+            VM_PROT_READ, VM_PROT_WRITE,
+        };
+        use swift_runtime::regex::SwiftRegex;
+
+        // Guest code builder: instructions plus a literal pool,
+        // the same shape as the syscall bridge's own test.
+        struct GuestCode {
+            words: Vec<u32>,
+            lits: Vec<(usize, u32, u64)>,
+        }
+        impl GuestCode {
+            fn new() -> Self {
+                Self {
+                    words: Vec::new(),
+                    lits: Vec::new(),
+                }
+            }
+            fn emit(&mut self, word: u32) {
+                self.words.push(word);
+            }
+            fn ldr(&mut self, reg: u32, value: u64) {
+                let idx = self.words.len();
+                self.words.push(enc_ldr_literal(reg, 0));
+                self.lits.push((idx, reg, value));
+            }
+            /// Call the syscall stub, then check for the
+            /// sentinel: on a match, restore x30 from the
+            /// prologue save and return to the host.
+            fn call_syscall(&mut self, stub_addr: u64) {
+                self.ldr(17, stub_addr);
+                self.emit(enc_blr(17));
+                self.ldr(9, SYSCALL_SENTINEL);
+                self.emit(enc_cmp_rr(0, 9));
+                self.emit(enc_b_cond(1, 12));
+                self.emit(enc_pop_lr());
+                self.emit(enc_ret());
+            }
+            fn finish(mut self) -> Vec<u8> {
+                while self.words.len() % 2 != 0 {
+                    self.words.push(0xd503_201f); // nop
+                }
+                let code_bytes = self.words.len() * 4;
+                for (i, (idx, reg, _)) in self.lits.iter().enumerate() {
+                    let pool_off = code_bytes + i * 8;
+                    let rel = pool_off as i32 - (*idx as i32) * 4;
+                    self.words[*idx] = enc_ldr_literal(*reg, rel);
+                }
+                let mut bytes = Vec::new();
+                for w in &self.words {
+                    bytes.extend_from_slice(&w.to_le_bytes());
+                }
+                for (_, _, value) in &self.lits {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                bytes
+            }
+        }
+
+        // 1. Guest syscall: write "21" to fd 1, then getpid, add
+        // 20, and return 21. getpid itself returns 1, the guest
+        // pid; the +20 is guest arithmetic, stated here so the 21
+        // is not mistaken for the pid.
+        let mut bridge = SyscallBridge::new().unwrap();
+        let stub_addr = bridge.stub_addr();
+        let mut layer = DarwinLayer::new();
+        let buf = layer
+            .syscall(
+                SYS_MMAP,
+                &[
+                    0,
+                    0x1000,
+                    (VM_PROT_READ | VM_PROT_WRITE) as u64,
+                    (MAP_PRIVATE | MAP_ANON) as u64,
+                    u64::MAX,
+                    0,
+                ],
+            )
+            .unwrap();
+        unsafe {
+            std::ptr::copy_nonoverlapping(b"21".as_ptr(), buf as *mut u8, 2);
+        }
+        let mut code = GuestCode::new();
+        code.emit(enc_push_lr());
+        // write(1, buf, 2)
+        code.emit(enc_movz(0, 1));
+        code.ldr(1, buf);
+        code.emit(enc_movz(2, 2));
+        code.emit(enc_movz(16, 4)); // SYS_WRITE
+        code.call_syscall(stub_addr);
+        // getpid()
+        code.emit(enc_movz(16, 20)); // SYS_GETPID
+        code.call_syscall(stub_addr);
+        code.emit(enc_add_imm(0, 0, 20));
+        code.emit(enc_pop_lr());
+        code.emit(enc_ret());
+        let bytes = code.finish();
+        let exec = RealMapping::new_exec(&bytes).unwrap();
+        let code_base = exec.as_ptr() as u64;
+        let stack = RealMapping::new_stack(64 * 1024).unwrap();
+        let top = stack.as_ptr() as u64 + stack.len() as u64;
+        let entry = GuestState {
+            regs: [0; 31],
+            sp: top,
+            pc: code_base,
+            tpidrro_el0: 0,
+            vregs: [0; 8],
+        };
+        let guest = bridge.run(&mut layer, entry).unwrap();
+        assert_eq!(guest, 21);
+        assert_eq!(bridge.calls(), 2);
+        assert_eq!(layer.stdout_captured(), b"21");
+        assert!(bridge.last_error().is_none());
+
+        // 2. A capture replays 21 commands: three triangle
+        // passes (6 commands each) plus three compute dispatches.
+        let device = MTLDevice::default_device();
+        let pipeline = MTLRenderPipelineState::new(
+            7,
+            "triangle",
+            "vertex_main",
+            "fragment_main",
+        );
+        let buffer = device.new_buffer(1, 36).unwrap();
+        let mut queue = device.new_command_queue();
+        let mut cmd = queue.make_command_buffer();
+        for _ in 0..3 {
+            translate_triangle(&mut cmd, &pipeline, &buffer, [0.0, 0.0, 0.0, 1.0]);
+        }
+        cmd.dispatch_compute(1, 1, 1);
+        cmd.dispatch_compute(2, 1, 1);
+        cmd.dispatch_compute(3, 1, 1);
+        cmd.commit();
+        assert_eq!(cmd.commands().len(), 21);
+        let mut manager = MTLCaptureManager::new();
+        manager.start_capture("m37").unwrap();
+        manager.capture_command_buffer(&cmd).unwrap();
+        let frame = manager.stop_capture().unwrap();
+        assert_eq!(frame.commands.len(), 21);
+        let mut replayed = queue.make_command_buffer();
+        manager.replay_frame_into(0, &mut replayed).unwrap();
+        assert_eq!(replayed.commands(), cmd.commands());
+
+        // 3. A regex matches 21 of 42 strings.
+        let re = SwiftRegex::new(r"^pass-\d+$").unwrap();
+        let strings: Vec<String> = (0..21)
+            .map(|n| format!("pass-{n}"))
+            .chain((0..21).map(|n| format!("fail-{n}")))
+            .collect();
+        let matched = strings
+            .iter()
+            .filter(|s| re.matches_string(s))
+            .count();
+        assert_eq!(matched, 21);
+
+        // 4. The flow returns 42: the guest result plus the
+        // regex count, gated on the capture replay.
+        assert_eq!(guest as usize + matched, 42);
+    }
+}
