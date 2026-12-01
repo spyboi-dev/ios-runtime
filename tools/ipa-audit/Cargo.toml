@@ -1,0 +1,15 @@
+[package]
+name = "ipa-audit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Audit an IPA's references against runtime coverage; optionally launch it and report the hit census"
+
+[[bin]]
+name = "ipa-audit"
+path = "src/main.rs"
+
+[dependencies]
+ipa-loader = { path = "../../crates/ipa-loader" }
+android-bridge = { path = "../../crates/android-bridge" }
+api-registry = { path = "../../crates/api-registry" }

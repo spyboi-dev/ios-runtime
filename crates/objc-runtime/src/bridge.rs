@@ -131,6 +131,12 @@ pub enum BridgeError {
     /// bridge (sending `raise` to an NSException object). The
     /// guest run aborts and the host catches it by name/reason.
     ObjCException { name: String, reason: String },
+    /// The direct bridge has no class registered under this name.
+    UnknownClass(String),
+    /// A class has no implementation for this selector.
+    UnknownSelector { class: String, selector: String },
+    /// The direct bridge is in a state that cannot serve the call.
+    InvalidState(String),
 }
 
 impl fmt::Display for BridgeError {
@@ -162,6 +168,11 @@ impl fmt::Display for BridgeError {
             Self::ObjCException { name, reason } => {
                 write!(f, "guest raised {name}: {reason}")
             }
+            Self::UnknownClass(n) => write!(f, "no class named {n}"),
+            Self::UnknownSelector { class, selector } => {
+                write!(f, "{class} does not respond to {selector}")
+            }
+            Self::InvalidState(m) => write!(f, "bridge state: {m}")
         }
     }
 }
@@ -182,13 +193,13 @@ impl From<ExecutorError> for BridgeError {
 
 /// The arguments to one message send, as the guest passed them:
 /// integer/pointer arguments in x2..x7, floating-point arguments
-/// in v0..v7, and up to four variadic arguments read off the
-/// guest stack (starting at the saved stack pointer plus 16).
+/// in v0..v7, and up to eight variadic arguments read off the
+/// guest stack.
 #[derive(Debug, Clone)]
 pub struct MsgSendArgs {
     pub ints: [u64; 6],
     pub floats: [u128; 8],
-    pub stack: [u64; 4],
+    pub stack: [u64; 8],
 }
 
 impl MsgSendArgs {
@@ -202,7 +213,7 @@ impl MsgSendArgs {
         f32::from_bits(self.floats[n] as u32)
     }
 
-    /// Variadic stack argument `n` (0-3), or 0 when the guest
+    /// Variadic stack argument `n` (0-7), or 0 when the guest
     /// passed fewer.
     pub fn stack(&self, n: usize) -> u64 {
         self.stack.get(n).copied().unwrap_or(0)
@@ -210,7 +221,7 @@ impl MsgSendArgs {
 }
 
 /// Result of one HLE message dispatch, in guest terms.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MsgSendResult {
     /// A raw 64-bit value: integer, bool, or guest pointer.
     Value(u64),
@@ -922,8 +933,8 @@ impl MsgSendBridge {
             // 16-byte frame holds the saved link register at [sp]
             // and the first variadic argument at [sp, #8]. An
             // unreadable slot reads as 0.
-            let mut stack = [0u64; 4];
-            for i in 0..4 {
+            let mut stack = [0u64; 8];
+            for i in 0..8 {
                 if let Some(host) = resolve(rec.sp + 8 + (i as u64) * 8) {
                     stack[i] = unsafe { std::ptr::read_unaligned(host as *const u64) };
                 }

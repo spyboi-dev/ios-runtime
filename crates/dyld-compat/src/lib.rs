@@ -35,12 +35,14 @@
 //! here trusts a length or offset from the file.
 
 pub mod arm64e;
+pub mod classic;
 pub mod closure;
 pub mod interpose;
 pub mod round2;
 pub mod round3;
 
 use arm64e::{Arm64eFixup, PtrauthInfo, PtrauthPolicy};
+pub use classic::{apply_dyld_info_fixups, ClassicBindReport, ClassicFixup};
 pub use interpose::{InsertLibraries, InterposeTable, Interposition};
 use macho_parser::{MachOImage, MachOParser, Parser};
 use std::collections::HashMap;

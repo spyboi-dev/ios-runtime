@@ -38,15 +38,17 @@ members = [
     "crates/app-extensions",
     "crates/spotlight-icloud",
     "crates/more-services",
+    "crates/api-registry",
     "crates/android-bridge",
     "crates/test-fixtures",
     "tools/macho-inspector",
+    "tools/ipa-audit",
 ]
 
 [workspace.package]
 edition = "2021"
 license = "MIT OR Apache-2.0"
-version = "0.71.0"
+version = "0.72.0"
 
 [profile.release]
 opt-level = 3

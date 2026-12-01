@@ -29,7 +29,9 @@ use runtime_core::{GuestApplication, RuntimeConfig, RuntimeError};
 use std::ffi::{CStr, CString};
 
 pub mod aaudio;
+pub mod audit;
 pub mod frame;
+pub mod hle_dispatch;
 pub mod round2;
 pub mod touch;
 
@@ -3981,5 +3983,87 @@ mod tests {
 
         assert_eq!(window.count() + fusion.reading_count(), 42);
         assert_eq!(playback.completions() + processed.len(), 42);
+    }
+
+    #[test]
+    fn moreframeworks_smallframeworks_services_extensions_returns_42() {
+        use app_extensions::round4::{FamilyLayout4, TimelinePlan4};
+        use app_extensions::{TimelinePolicy, WidgetFamily};
+        use more_frameworks::round4::{cluster_annotations, region_fitting, LocalSearch4};
+        use more_frameworks::{CLLocationCoordinate2D, MKPointAnnotation};
+        use more_services::round4::{DonationCenter4, IntentSchema4};
+        use more_services::siri::{IntentKind, SiriHandler, SiriIntent};
+        use small_frameworks::round4::SafariSession4;
+
+        // 1. MapKit clusters 21 annotations in one grid cell;
+        // the fitted region holds them all, and local search
+        // finds the cafes near the cluster.
+        let mut annotations = Vec::new();
+        for i in 0..21 {
+            annotations.push(
+                MKPointAnnotation::new(CLLocationCoordinate2D::new(
+                    37.334 + i as f64 * 0.0001,
+                    -122.009 + i as f64 * 0.0001,
+                ))
+                .with_title(&format!("pin {i}")),
+            );
+        }
+        let clusters = cluster_annotations(&annotations, 0.01);
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[0].count, 21);
+        let coordinates: Vec<CLLocationCoordinate2D> =
+            annotations.iter().map(|a| a.coordinate).collect();
+        let fitted = region_fitting(&coordinates, 0.1).unwrap();
+        let search = LocalSearch4::canned();
+        let landmarks = search.search("landmark", Some(&fitted));
+        assert_eq!(landmarks.len(), 2);
+
+        // 2. Safari loads 21 pages in one session; back and
+        // forward walk the history.
+        let mut session = SafariSession4::new("https://example.com/1").unwrap();
+        for i in 2..=21 {
+            session
+                .navigate(&format!("https://example.com/{i}"))
+                .unwrap();
+        }
+        assert_eq!(session.page_count(), 21);
+        assert!(session.go_back());
+        assert_eq!(session.current_url(), "https://example.com/20");
+        assert!(session.go_forward());
+        assert_eq!(session.current_url(), "https://example.com/21");
+
+        // 3. Siri handles 21 validated intents; donations of
+        // the same intent count up to 21.
+        let mut handler = SiriHandler::new();
+        handler.photos = (0..21).map(|i| format!("beach-{i}")).collect();
+        let schema = IntentSchema4::builtin(&IntentKind::SearchPhotos);
+        let intent = SiriIntent::new(IntentKind::SearchPhotos)
+            .with_param("query", "beach")
+            .with_phrase("find beach photos");
+        let mut donations = DonationCenter4::new();
+        for _ in 0..21 {
+            let result = schema.handle(&mut handler, &intent).unwrap();
+            assert_eq!(result.code, 0);
+            assert_eq!(result.values["result_count"], "21");
+            donations.donate(intent.clone());
+        }
+        assert_eq!(handler.handled.len(), 21);
+        assert_eq!(donations.donation_count(&intent), 21);
+
+        // 4. WidgetKit plans 21 timeline entries; the reload
+        // lands at the last entry, and the small family fits
+        // its values to budget.
+        let mut plan = TimelinePlan4::new(TimelinePolicy::AtEnd);
+        for i in 0..21u64 {
+            plan.add_entry(1000 + i * 60, &format!("value {i}"));
+        }
+        assert_eq!(plan.entry_count(), 21);
+        assert_eq!(plan.entry_at(1000 + 20 * 60).unwrap().value, "value 20");
+        assert_eq!(plan.next_reload(1000), Some(1000 + 20 * 60));
+        assert!(plan.should_reload(1000, 1000 + 20 * 60));
+        assert!(FamilyLayout4::fits(WidgetFamily::Medium, "value 20"));
+
+        assert_eq!(clusters[0].count + session.page_count(), 42);
+        assert_eq!(handler.handled.len() + plan.entry_count(), 42);
     }
 }

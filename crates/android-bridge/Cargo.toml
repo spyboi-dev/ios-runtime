@@ -6,13 +6,21 @@ license.workspace = true
 description = "C ABI and JNI bridge between the Android launcher and the iOS runtime"
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 runtime-core = { path = "../runtime-core" }
 uikit = { path = "../uikit" }
 coregraphics = { path = "../coregraphics" }
 ipa-loader = { path = "../ipa-loader" }
+api-registry = { path = "../api-registry" }
+foundation = { path = "../foundation" }
+objc-runtime = { path = "../objc-runtime" }
+app-environment = { path = "../app-environment" }
+dyld-compat = { path = "../dyld-compat" }
+macho-loader = { path = "../macho-loader" }
+native-executor = { path = "../native-executor" }
+guest-memory = { path = "../guest-memory" }
 libc = "0.2"
 jni = "0.21"
 

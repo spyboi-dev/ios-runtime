@@ -13,46 +13,11 @@ fn read_undefined_symbols(
     image: &macho_parser::MachOImage,
     bytes: &[u8],
 ) -> Vec<(String, String)> {
-    // (symbol, library) for every N_UNDF | N_EXT entry.
-    let Some(symtab) = &image.symtab else {
-        return Vec::new();
-    };
-    let libs: Vec<String> = image
-        .dependencies
-        .iter()
-        .map(|d| d.name.clone())
-        .collect();
-    let mut out = Vec::new();
-    for i in 0..symtab.symbol_count as usize {
-        let off = symtab.symbol_offset as usize + i * 16;
-        if off + 16 > bytes.len() {
-            break;
-        }
-        let n_strx = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
-        let n_type = bytes[off + 4];
-        let n_desc = u16::from_le_bytes(bytes[off + 6..off + 8].try_into().unwrap());
-        if n_type & 0x0e != 0 || n_type & 0x01 == 0 {
-            continue;
-        }
-        let str_off = symtab.string_offset as usize + n_strx as usize;
-        if str_off >= bytes.len() {
-            continue;
-        }
-        let end = bytes[str_off..]
-            .iter()
-            .position(|&b| b == 0)
-            .map(|p| str_off + p)
-            .unwrap_or(bytes.len());
-        let name = String::from_utf8_lossy(&bytes[str_off..end]).into_owned();
-        let lib_ord = (n_desc >> 8) as usize;
-        let lib = if lib_ord >= 1 && lib_ord <= libs.len() {
-            libs[lib_ord - 1].clone()
-        } else {
-            format!("ordinal {lib_ord}")
-        };
-        out.push((name, lib));
-    }
-    out
+    // Shared with the ipa-audit tool: ipa_loader::audit.
+    ipa_loader::audit::undefined_symbols(image, bytes)
+        .into_iter()
+        .map(|s| (s.name, s.library))
+        .collect()
 }
 
 #[test]
@@ -143,12 +108,66 @@ fn real_ipa_launch_probe() {
         }
     }
 
+    eprintln!("== stage 5: launch_real_ipa (bind + guest main)");
+    let report = android_bridge::hle_dispatch::launch_real_ipa(&ipa).expect("launch_real_ipa");
+    eprintln!("bundle: {}", report.bundle_id);
+    eprintln!(
+        "bound symbols: {}, unresolved: {:?}",
+        report.bound_symbols, report.unresolved_symbols
+    );
+    eprintln!(
+        "initializers: {} run of {} found",
+        report.initializers_run, report.initializers_found
+    );
+    eprintln!("guest classes: {:?}", report.guest_classes);
+    eprintln!("categories: {}", report.category_count);
+    eprintln!("placeholder classes: {:?}", report.placeholder_classes);
+    eprintln!("executed: {}", report.executed);
+    eprintln!("delegate: {:?}", report.delegate_class_name);
+    eprintln!("principal: {:?}", report.principal_class_name);
+    eprintln!("argc {} argv0 {:?}", report.argc, report.argv0);
+    eprintln!("main_return: {:?}", report.main_return);
+    eprintln!("dispatches: {}", report.dispatch_count);
+    eprintln!("unknown dispatches: {:?}", report.unknown_dispatches);
+    eprintln!("traps: {:?}", report.traps);
+    eprintln!("fatal: {:?}", report.fatal);
+    eprintln!("lifecycle: {:?}", report.lifecycle_log);
+    for line in &report.log_lines {
+        eprintln!("guest log: {line}");
+    }
+    eprintln!("bulk-bound symbols: {:?}", report.bulk_bound_symbols);
+    eprintln!("bulk trap hits: {:?}", report.bulk_trap_hits);
+    eprintln!("-- missing by use (top 15)");
+    for (name, count) in
+        android_bridge::audit::missing_by_use(&report.selector_census, &report.bulk_trap_hits)
+            .into_iter()
+            .take(15)
+    {
+        eprintln!("   {count:>6}  {name}");
+    }
+    assert!(
+        report.unresolved_symbols.is_empty(),
+        "every import binds: {:?}",
+        report.unresolved_symbols
+    );
+    assert!(
+        report.bulk_bound_symbols.is_empty(),
+        "the calculator binds fully for real, no bulk stubs: {:?}",
+        report.bulk_bound_symbols
+    );
+    assert!(report.fatal.is_none(), "no fatal error: {:?}", report.fatal);
     #[cfg(target_arch = "aarch64")]
     {
-        eprintln!("== stage 5: run_main (guest execution)");
-        match ipa_loader::run_main(&ipa) {
-            Ok(ret) => eprintln!("run_main returned {ret}"),
-            Err(e) => eprintln!("run_main failed: {e}"),
-        }
+        assert!(report.executed, "guest code executed");
+        assert_eq!(
+            report.delegate_class_name.as_deref(),
+            Some("AppDelegate"),
+            "UIApplicationMain recorded the delegate class name"
+        );
+        assert_eq!(
+            report.initializers_run, report.initializers_found,
+            "all initializers ran"
+        );
+        assert_eq!(report.main_return, Some(0), "main returned 0");
     }
 }

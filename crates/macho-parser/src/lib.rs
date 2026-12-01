@@ -162,8 +162,19 @@ pub struct Dependency {
     pub compatibility_version: u32,
 }
 
+/// One `LC_DYLD_INFO` / `LC_DYLD_INFO_ONLY` command: the five
+/// opcode-stream and trie ranges, each an offset and a size into
+/// the file. The dyld-compat crate interprets the streams.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DyldInfo {
+    pub rebase_offset: u32,
+    pub rebase_size: u32,
+    pub bind_offset: u32,
+    pub bind_size: u32,
+    pub weak_bind_offset: u32,
+    pub weak_bind_size: u32,
+    pub lazy_bind_offset: u32,
+    pub lazy_bind_size: u32,
     pub export_offset: u32,
     pub export_size: u32,
 }
@@ -467,18 +478,30 @@ fn parse_load_command(
         }
         LC_DYLD_INFO_ONLY => {
             let mut r = Reader::new(data, pos + 8);
-            let _rebase_off = r.read_u32()?;
-            let _rebase_size = r.read_u32()?;
-            let _bind_off = r.read_u32()?;
-            let _bind_size = r.read_u32()?;
-            let _weak_off = r.read_u32()?;
-            let _weak_size = r.read_u32()?;
-            let _lazy_off = r.read_u32()?;
-            let _lazy_size = r.read_u32()?;
+            let rebase_off = r.read_u32()?;
+            let rebase_size = r.read_u32()?;
+            let bind_off = r.read_u32()?;
+            let bind_size = r.read_u32()?;
+            let weak_off = r.read_u32()?;
+            let weak_size = r.read_u32()?;
+            let lazy_off = r.read_u32()?;
+            let lazy_size = r.read_u32()?;
             let export_off = r.read_u32()?;
             let export_size = r.read_u32()?;
+            check_region(data.len(), rebase_off, rebase_size, "dyld rebase opcodes")?;
+            check_region(data.len(), bind_off, bind_size, "dyld bind opcodes")?;
+            check_region(data.len(), weak_off, weak_size, "dyld weak bind opcodes")?;
+            check_region(data.len(), lazy_off, lazy_size, "dyld lazy bind opcodes")?;
             check_region(data.len(), export_off, export_size, "dyld export trie")?;
             image.dyld_info = Some(DyldInfo {
+                rebase_offset: rebase_off,
+                rebase_size,
+                bind_offset: bind_off,
+                bind_size,
+                weak_bind_offset: weak_off,
+                weak_bind_size: weak_size,
+                lazy_bind_offset: lazy_off,
+                lazy_bind_size: lazy_size,
                 export_offset: export_off,
                 export_size,
             });

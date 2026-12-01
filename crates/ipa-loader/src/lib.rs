@@ -13,6 +13,7 @@
 //! recorded and skipped, and the loader says so. App Store IPAs
 //! are encrypted and out of scope for execution.
 
+pub mod audit;
 pub mod extensions;
 pub mod odr;
 pub mod round2;

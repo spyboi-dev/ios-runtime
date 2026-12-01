@@ -654,11 +654,77 @@ extern "C" {
     fn guest_trampoline(state: *mut GuestState) -> u64;
 }
 
-/// Entries are serialized: the trampoline crosses the boundary
-/// through two globals, so two concurrent entries would corrupt each
-/// other. The executor is single-threaded for now.
+/// Entries are serialized across threads: the trampoline crosses
+/// the boundary through two globals, so two concurrent entries
+/// would corrupt each other. Entry is reentrant on one thread:
+/// host code called from guest code (an HLE stub) may enter the
+/// guest again to run a callback. The trampoline saves the host
+/// stack pointer in `__ios_runtime_host_sp` at entry and reads it
+/// back on the return path, so a nested entry must restore the
+/// outer entry's saved value before the outer return path runs;
+/// `enter_guest` does that around the trampoline call.
 #[cfg(target_arch = "aarch64")]
-static ENTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+struct EnterLock {
+    state: std::sync::Mutex<(Option<std::thread::ThreadId>, u32)>,
+    freed: std::sync::Condvar,
+}
+
+#[cfg(target_arch = "aarch64")]
+static ENTER_LOCK: EnterLock = EnterLock {
+    state: std::sync::Mutex::new((None, 0)),
+    freed: std::sync::Condvar::new(),
+};
+
+#[cfg(target_arch = "aarch64")]
+struct EnterGuard;
+
+#[cfg(target_arch = "aarch64")]
+impl EnterGuard {
+    fn acquire() -> Result<Self, ExecutorError> {
+        let me = std::thread::current().id();
+        let mut state = ENTER_LOCK.state.lock().map_err(|_| {
+            ExecutorError::InvalidState("trampoline lock is poisoned".to_string())
+        })?;
+        loop {
+            match state.0 {
+                None => {
+                    state.0 = Some(me);
+                    state.1 = 1;
+                    return Ok(Self);
+                }
+                Some(owner) if owner == me => {
+                    state.1 += 1;
+                    return Ok(Self);
+                }
+                Some(_) => {
+                    state = ENTER_LOCK.freed.wait(state).map_err(|_| {
+                        ExecutorError::InvalidState("trampoline lock is poisoned".to_string())
+                    })?;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Drop for EnterGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = ENTER_LOCK.state.lock() {
+            state.1 = state.1.saturating_sub(1);
+            if state.1 == 0 {
+                state.0 = None;
+                ENTER_LOCK.freed.notify_all();
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+extern "C" {
+    /// Host stack pointer saved by the trampoline at entry; see
+    /// the trampoline comment above.
+    static __ios_runtime_host_sp: u64;
+}
 
 /// Enter guest code at `state.pc` with the registers, stack pointer,
 /// and entry state in `state`. Returns the guest x0 on the guest
@@ -669,10 +735,17 @@ pub fn enter_guest(state: &mut GuestState) -> Result<u64, ExecutorError> {
     state.validate_entry()?;
     #[cfg(target_arch = "aarch64")]
     {
-        let _guard = ENTER_LOCK.lock().map_err(|_| {
-            ExecutorError::InvalidState("trampoline lock is poisoned".to_string())
-        })?;
+        let _guard = EnterGuard::acquire()?;
+        // Preserve the outer entry's saved host SP across this
+        // entry: the trampoline overwrites the global at entry
+        // and its return path reads it back, so the outer value
+        // must be in place again before the outer return path
+        // runs. This entry's own return path has already read
+        // its value by the time the trampoline returns here.
+        let host_sp_slot = std::ptr::addr_of!(__ios_runtime_host_sp) as *mut u64;
+        let outer_host_sp = unsafe { std::ptr::read_volatile(host_sp_slot) };
         let ret = unsafe { guest_trampoline(state as *mut GuestState) };
+        unsafe { std::ptr::write_volatile(host_sp_slot, outer_host_sp) };
         state.set_x(0, ret);
         Ok(ret)
     }

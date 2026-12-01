@@ -656,7 +656,7 @@ mod tests {
         let mut args = MsgSendArgs {
             ints: [0; 6],
             floats: [0; 8],
-            stack: [0; 4],
+            stack: [0; 8],
         };
         args.ints[0] = 5;
         args.ints[2] = 9;

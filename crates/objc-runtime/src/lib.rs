@@ -19,6 +19,7 @@ pub mod autorelease;
 pub mod blocks;
 pub mod bridge;
 pub mod bridging;
+pub mod direct;
 pub mod distributed;
 pub mod exceptions;
 pub mod forwarding;
