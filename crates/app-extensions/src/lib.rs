@@ -27,6 +27,7 @@ pub mod notifications;
 pub mod passkit;
 pub mod round2;
 pub mod round3;
+pub mod round4;
 pub mod widget;
 
 pub use activity::{ActivityCenter, ActivityState, DismissalPolicy, LiveActivity};
@@ -59,6 +60,11 @@ pub use round3::{
     ExtensionRequestState, IntentParameterResolution, IntentParameterResolver,
     KeyboardInputMode, KeyboardModeCenter, NCWidgetController, PKPassLibrary, PKPaymentMethod,
     PKPaymentMethodType, PKPaymentToken, WidgetBundle, WidgetPreview, WidgetPreviewContext,
+};
+pub use round4::{
+    BarcodeFormat4, BarcodePayload4, FamilyLayout4, IntentRouter4, PassField4, PassFields4,
+    PaymentTotals4, ResponseCodeTable4, SchedulePlanner4, TaskWindow4, TimelinePlan4,
+    response_code_name, response_is_terminal,
 };
 pub use widget::{TimelineEntry, TimelinePolicy, TimelineProvider, WidgetTimeline};
 

@@ -17,6 +17,7 @@ pub mod gamecenter;
 pub mod mapkit;
 pub mod round2;
 pub mod round3;
+pub mod round4;
 pub mod scenekit;
 pub mod spritekit;
 
@@ -40,6 +41,14 @@ pub use round3::{
     HitTester, LeaderboardSet, MapRoute, Matchmaker, Particle, ParticleBurst, QueryCursor,
     RecordSync, ReminderList, SceneManager, TileOverlay, find_scene_node, map_with_annotations,
     sprite_at,
+};
+pub use round4::{
+    AchievementStore4, ActionSequence4, ActionTimeline4, AnnotationCluster4, ContactPredicate4,
+    EventPredicate4, GroupDirectory4, LeaderboardSet4, LocalSearch4, MatchmakerQueue4, PhysicsWorld4,
+    Place4, QueryPager4, RecurrenceExceptions4, ReminderStats4, SCNPhysicsWorld4, SceneQuery4,
+    SceneTraversal4, ShareManager4, ShareRole4, TileTemplate4, TimedAction4, ZoneStore4,
+    action_duration, cluster_annotations, contact_from_vcard, contact_to_vcard, region_contains,
+    region_fitting, region_size_m,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]

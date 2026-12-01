@@ -16,6 +16,7 @@ pub mod carplay;
 pub mod homekit;
 pub mod round2;
 pub mod round3;
+pub mod round4;
 pub mod siri;
 
 pub use round2::{
@@ -29,6 +30,11 @@ pub use round3::{
     CPMapTemplate, CPNowPlayingTemplate, CPSearchTemplate, DirectoryVerdict, FirmwareUpdate,
     HomeScene, HomeZone, IntentParameterResolution, IntentParameterResolver, SceneAction,
     VoiceShortcut, VoiceShortcutCenter,
+};
+pub use round4::{
+    AlertAction4, AlertActionStyle4, AlertFlow4, CallStats4, CallUpdate4,
+    CharacteristicSpec4, DonationCenter4, IntentSchema4, ListPager4, ListRow4,
+    ParameterSpec4, ParameterType4, ProviderSession4, RoomPlanner4, apply_characteristic4,
 };
 
 use std::fmt;

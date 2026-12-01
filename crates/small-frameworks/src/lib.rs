@@ -11,6 +11,7 @@ pub mod localauth;
 pub mod message;
 pub mod round2;
 pub mod round3;
+pub mod round4;
 pub mod safari;
 pub mod tracking;
 
@@ -25,6 +26,13 @@ pub use round3::{
     AdAttribution, BiometryLockout, FilterVerdict, LAAccessControl, LOCKOUT_AFTER_FAILURES,
     MailComposer, MailMessage, MessageFilter, SafariActivity, SafariExtensionManager,
     SFSafariExtension, TrackingRequest, TrackingRequestLog, UniversalLinkChecker,
+};
+pub use round4::{
+    AttachmentBudget4, AttributionPayload4, AuthMethod4, AuthOutcome4, BlockerAction4,
+    BlockerRule4, BlockerVerdict4, ContentBlockerRules4, DismissButtonStyle4,
+    IdentifierRotation4, MessageComposer4, PolicyEvaluator4, PromptState4,
+    RecipientValidator4, RotationRecord4, SafariConfiguration4, SafariSession4,
+    TrackingPromptQueue4, sms_segment_count,
 };
 pub use safari::SafariViewController;
 pub use tracking::{TrackingManager, TrackingStatus};
