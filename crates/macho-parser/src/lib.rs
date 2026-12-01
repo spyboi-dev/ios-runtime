@@ -5,12 +5,24 @@
 //! The export trie and chained fixups are not walked in v0.1.
 
 pub mod round2;
+pub mod round3;
 
 pub use round2::{
     find_chained_fixups, find_code_signature, find_dyld_info_only, find_exports_trie,
     lookup_export, walk_arm64e_chain, walk_exports, ChainFixup, ChainFixupKind,
     ChainedFixupsHeader, ChainedStarts, CodeSignature, DataRegion, DyldInfoOnly, ExportEntry,
-    LoadCommandView,
+    ExportSymbolKind, LoadCommandView,
+};
+pub use round3::{
+    data_in_code_at, decode_function_starts, decode_section_attributes, decode_segment_flags,
+    decode_source_version, decode_version, encode_version, export_trie_stats,
+    find_build_version, find_data_in_code, find_dylib_code_sign_drs, find_function_starts,
+    find_linkedit_data, find_linker_options, find_notes, find_source_version,
+    function_containing, parse_chained_segment_starts, parse_data_in_code, platform_name,
+    pointer_format_name, pointer_format_size, rebase_target_is_offset, section_type, tool_name,
+    validate_chained_fixups, version_min_commands, BuildToolVersion, BuildVersion,
+    ChainedFixupsValidation, ChainedSegmentStarts, CodeSignDrs, DataInCodeEntry, DataInCodeKind,
+    ExportTrieStats, MachONote, SectionAttributes, SectionType, SegmentFlags, VersionMin,
 };
 
 use std::fmt;

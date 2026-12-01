@@ -7,8 +7,13 @@
 //! and does not execute guest code.
 
 pub mod round2;
+pub mod round3;
 
 pub use round2::{ExportResolver, FixupApplier, SegmentValidator};
+pub use round3::{
+    load_order, ExportGraph, GraphResolution, ImageExports, ImageNode, LoadPlan, ResolvedExport,
+    TrieSource,
+};
 
 use guest_memory::{GuestAddr, GuestMemory, MemoryError, RealMapping, PAGE_SIZE};
 use macho_parser::{FileType, MachOImage};
@@ -22,6 +27,9 @@ pub enum LoaderError {
     MissingTextSegment,
     MissingEntry,
     InvalidEntryOffset(u64),
+    /// The named images depend on each other in a cycle and
+    /// cannot be ordered for loading.
+    DependencyCycle(Vec<String>),
     NotImplemented(&'static str),
 }
 
@@ -37,6 +45,9 @@ impl fmt::Display for LoaderError {
             Self::MissingEntry => write!(f, "executable has no LC_MAIN entry point"),
             Self::InvalidEntryOffset(o) => {
                 write!(f, "entry offset 0x{o:x} is outside the __TEXT segment")
+            }
+            Self::DependencyCycle(names) => {
+                write!(f, "dependency cycle among: {}", names.join(", "))
             }
             Self::NotImplemented(m) => write!(f, "not implemented: {m}"),
         }

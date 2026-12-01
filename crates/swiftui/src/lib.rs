@@ -12,6 +12,7 @@
 //! state change shows up after `update`.
 
 pub mod round2;
+pub mod round3;
 
 use combine::{AnyPublisher, PassthroughSubject, Published};
 use coregraphics::{CGColor, CGPoint, CGRect, CGSize};

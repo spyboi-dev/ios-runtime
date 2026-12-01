@@ -17,7 +17,17 @@ pub mod audit;
 pub mod extensions;
 pub mod odr;
 pub mod round2;
+pub mod round3;
 pub mod thinning;
+
+pub use round3::{
+    asset_catalog_icon_name, background_modes, bundle_id_is_valid, check_minimum_os,
+    discover_frameworks, effective_minimum_os, is_known_capability, minimum_os, parse_app_info,
+    parse_png_dimensions, parse_version, required_capabilities, scene_manifest, select_icon,
+    unmet_capabilities, url_type_for_scheme, url_types, validate_extension_bundle, AppInfo,
+    BackgroundMode, CapabilityRequirement, EmbeddedFramework, ExtensionBundleReport, IconChoice,
+    SceneConfiguration, SceneManifest, UrlRole, UrlType, KNOWN_CAPABILITIES,
+};
 
 pub use round2::{
     activity_types, shortcut_items, EntitlementsCheck, ExtensionValidator, OdrPrefetch,
@@ -80,6 +90,8 @@ pub enum IpaError {
     ExecutableNotMachO(String),
     FrameworkNotMachO(String),
     InvalidExecutableName(String),
+    /// The app's minimum OS is newer than the runtime's.
+    MinimumOsTooHigh { required: String, runtime: String },
     Io(String),
     MachO(String),
     Loader(String),
@@ -109,6 +121,9 @@ impl fmt::Display for IpaError {
             Self::ExecutableNotMachO(m) => write!(f, "executable is not a Mach-O: {m}"),
             Self::FrameworkNotMachO(m) => write!(f, "framework is not a Mach-O: {m}"),
             Self::InvalidExecutableName(n) => write!(f, "invalid executable name: {n}"),
+            Self::MinimumOsTooHigh { required, runtime } => {
+                write!(f, "app requires iOS {required}, runtime is iOS {runtime}")
+            }
             Self::Io(m) => write!(f, "io error: {m}"),
             Self::MachO(m) => write!(f, "Mach-O error: {m}"),
             Self::Loader(m) => write!(f, "loader error: {m}"),

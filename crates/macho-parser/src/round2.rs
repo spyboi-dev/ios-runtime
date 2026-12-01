@@ -16,13 +16,46 @@ use crate::{
 /// `LC_CODE_SIGNATURE`, from `mach-o/loader.h`.
 pub const LC_CODE_SIGNATURE: u32 = 0x1d;
 
-/// Export-trie symbol flags, from `mach-o/nlist.h` via dyld.
+/// Export-trie symbol flags, from dyld's `ExportTrie.h` (the
+/// same values LLVM's `MachO.h` carries): the low two bits are
+/// the symbol kind, then weak-definition, reexport, and
+/// stub-and-resolver bits.
+pub const EXPORT_SYMBOL_FLAGS_KIND_MASK: u64 = 0x03;
+pub const EXPORT_SYMBOL_FLAGS_KIND_REGULAR: u64 = 0x00;
+pub const EXPORT_SYMBOL_FLAGS_KIND_THREAD_LOCAL: u64 = 0x01;
+pub const EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE: u64 = 0x02;
 pub const EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION: u64 = 0x04;
 pub const EXPORT_SYMBOL_FLAGS_REEXPORT: u64 = 0x08;
 pub const EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER: u64 = 0x10;
 
-/// Chained-fixup pointer formats, from `mach-o/fixup-chains.h`.
-pub const DYLD_CHAINED_PTR_ARM64E: u16 = 6;
+/// The kind of an exported symbol: `flags & 0x03`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportSymbolKind {
+    Regular,
+    ThreadLocal,
+    Absolute,
+}
+
+impl ExportSymbolKind {
+    pub fn from_flags(flags: u64) -> Self {
+        match flags & EXPORT_SYMBOL_FLAGS_KIND_MASK {
+            EXPORT_SYMBOL_FLAGS_KIND_THREAD_LOCAL => Self::ThreadLocal,
+            EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE => Self::Absolute,
+            _ => Self::Regular,
+        }
+    }
+}
+
+/// Chained-fixup pointer formats, from `mach-o/fixup-chains.h`
+/// (values verified against LLVM's `BinaryFormat/MachO.h` enum:
+/// ARM64E 1, 64 2, 32 3, 32_CACHE 4, 32_FIRMWARE 5, 64_OFFSET 6,
+/// ARM64E_KERNEL 7, 64_KERNEL_CACHE 8, ARM64E_USERLAND 9,
+/// ARM64E_FIRMWARE 10, X86_64_KERNEL_CACHE 11, ARM64E_USERLAND24
+/// 12, ARM64E_SHARED_CACHE 13, ARM64E_SEGMENTED 14).
+pub const DYLD_CHAINED_PTR_ARM64E: u16 = 1;
+pub const DYLD_CHAINED_PTR_64: u16 = 2;
+pub const DYLD_CHAINED_PTR_64_OFFSET: u16 = 6;
+/// Old name for `DYLD_CHAINED_PTR_ARM64E_KERNEL`.
 pub const DYLD_CHAINED_PTR_ARM64E_OFFSET: u16 = 7;
 
 /// Chained-fixups header version dyld writes.
@@ -191,7 +224,7 @@ pub fn find_chained_fixups(data: &[u8]) -> Result<Option<DataRegion>, MachOError
     find_data_region(data, LC_DYLD_CHAINED_FIXUPS)
 }
 
-fn read_uleb(bytes: &[u8], pos: &mut usize) -> Result<u64, MachOError> {
+pub(crate) fn read_uleb(bytes: &[u8], pos: &mut usize) -> Result<u64, MachOError> {
     let mut out: u64 = 0;
     let mut shift = 0u32;
     loop {
@@ -235,15 +268,40 @@ fn read_cstring(bytes: &[u8], pos: &mut usize) -> Result<String, MachOError> {
     Ok(text.to_string())
 }
 
-/// One exported symbol found in the trie.
+/// One exported symbol found in the trie. `address` is the
+/// symbol's vmaddr offset for a defined export, the stub
+/// offset for a stub-and-resolver export, and the library
+/// ordinal (1-based into the dependency list; 0 is the image
+/// itself) for a reexport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportEntry {
     pub name: String,
     pub flags: u64,
+    pub kind: ExportSymbolKind,
     pub address: u64,
-    /// Name of the library the symbol is re-exported from,
-    /// only when `flags` has `EXPORT_SYMBOL_FLAGS_REEXPORT`.
+    /// The imported name of a reexport; an empty string means
+    /// the symbol is re-exported under the same name. Only
+    /// when `flags` has `EXPORT_SYMBOL_FLAGS_REEXPORT`.
     pub reexport_from: Option<String>,
+    /// The resolver offset of a stub-and-resolver export; the
+    /// resolver is called to get the real address for lazy
+    /// pointers. Only when `flags` has
+    /// `EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER`.
+    pub resolver: Option<u64>,
+}
+
+impl ExportEntry {
+    pub fn is_weak_definition(&self) -> bool {
+        self.flags & EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION != 0
+    }
+
+    pub fn is_reexport(&self) -> bool {
+        self.flags & EXPORT_SYMBOL_FLAGS_REEXPORT != 0
+    }
+
+    pub fn is_stub_and_resolver(&self) -> bool {
+        self.flags & EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER != 0
+    }
 }
 
 /// Walk the whole export trie under `region` and return every
@@ -291,16 +349,25 @@ pub fn walk_exports(data: &[u8], region: Region) -> Result<Vec<ExportEntry>, Mac
             });
         }
         if terminal_size > 0 {
+            // Terminal layout (dyld's ExportTrie): flags, then
+            // per kind — reexport: library ordinal + imported
+            // name; stub-and-resolver: stub offset + resolver
+            // offset; otherwise the symbol address.
             let mut tpos = pos;
             let flags = read_uleb(trie, &mut tpos)?;
-            let address = read_uleb(trie, &mut tpos)?;
             let mut reexport_from = None;
-            if flags & EXPORT_SYMBOL_FLAGS_REEXPORT != 0 {
+            let mut resolver = None;
+            let address = if flags & EXPORT_SYMBOL_FLAGS_REEXPORT != 0 {
+                let ordinal = read_uleb(trie, &mut tpos)?;
                 reexport_from = Some(read_cstring(trie, &mut tpos)?);
+                ordinal
             } else if flags & EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER != 0 {
-                let _stub = read_uleb(trie, &mut tpos)?;
-                let _resolver = read_uleb(trie, &mut tpos)?;
-            }
+                let stub = read_uleb(trie, &mut tpos)?;
+                resolver = Some(read_uleb(trie, &mut tpos)?);
+                stub
+            } else {
+                read_uleb(trie, &mut tpos)?
+            };
             if tpos > terminal_end {
                 return Err(MachOError::Truncated {
                     expected: tpos,
@@ -310,8 +377,10 @@ pub fn walk_exports(data: &[u8], region: Region) -> Result<Vec<ExportEntry>, Mac
             out.push(ExportEntry {
                 name: prefix.clone(),
                 flags,
+                kind: ExportSymbolKind::from_flags(flags),
                 address,
                 reexport_from,
+                resolver,
             });
         }
         pos = terminal_end;
@@ -593,6 +662,38 @@ mod tests {
         let found = walk_exports(&trie, region_of(&trie)).expect("trie walks");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].reexport_from.as_deref(), Some("libSystem"));
+        // The uleb after the flags is the library ordinal.
+        assert_eq!(found[0].address, 0);
+        assert!(found[0].is_reexport());
+    }
+
+    #[test]
+    fn export_trie_stub_and_resolver_and_kinds() {
+        // One stub-and-resolver symbol: flags STUB_AND_RESOLVER,
+        // stub 0x200, resolver 0x300 — two ulebs after flags.
+        let mut trie = Vec::new();
+        let mut term = Vec::new();
+        push_uleb(&mut term, EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER);
+        push_uleb(&mut term, 0x200);
+        push_uleb(&mut term, 0x300);
+        push_uleb(&mut trie, term.len() as u64);
+        trie.extend_from_slice(&term);
+        trie.push(0);
+        let found = walk_exports(&trie, region_of(&trie)).expect("trie walks");
+        assert_eq!(found.len(), 1);
+        assert!(found[0].is_stub_and_resolver());
+        assert_eq!(found[0].address, 0x200);
+        assert_eq!(found[0].resolver, Some(0x300));
+        assert_eq!(found[0].kind, ExportSymbolKind::Regular);
+        // Kind bits: thread-local and absolute decode from flags.
+        assert_eq!(
+            ExportSymbolKind::from_flags(EXPORT_SYMBOL_FLAGS_KIND_THREAD_LOCAL),
+            ExportSymbolKind::ThreadLocal
+        );
+        assert_eq!(
+            ExportSymbolKind::from_flags(EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE),
+            ExportSymbolKind::Absolute
+        );
     }
 
     fn chained_header_bytes() -> Vec<u8> {
