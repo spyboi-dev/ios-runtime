@@ -117,15 +117,15 @@ fn print_registry_coverage() -> ExitCode {
         coverage.runtime_only_classes, coverage.runtime_only_selectors
     );
     println!(
-        "   {:<28} {:>14} {:>14} {:>14} {:>14} {:>8}",
-        "framework", "classes", "selectors", "functions", "constants", "real %"
+        "   {:<28} {:>14} {:>14} {:>14} {:>14} {:>14} {:>8}",
+        "framework", "classes", "selectors", "functions", "constants", "swift stub", "real %"
     );
     for fw in &coverage.frameworks {
-        if fw.total() == 0 && fw.swift_types == 0 && fw.swift_functions == 0 {
+        if fw.total() == 0 {
             continue;
         }
         println!(
-            "   {:<28} {:>6}/{:<7} {:>6}/{:<7} {:>6}/{:<7} {:>6}/{:<7} {:>7.1}%",
+            "   {:<28} {:>6}/{:<7} {:>6}/{:<7} {:>6}/{:<7} {:>6}/{:<7} {:>14} {:>7.1}%",
             fw.framework,
             fw.classes_real,
             fw.classes_real + fw.classes_stub,
@@ -135,6 +135,7 @@ fn print_registry_coverage() -> ExitCode {
             fw.functions_real + fw.functions_stub,
             fw.constants_real,
             fw.constants_real + fw.constants_stub,
+            fw.swift_types + fw.swift_functions,
             fw.real_percent()
         );
     }

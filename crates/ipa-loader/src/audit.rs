@@ -337,23 +337,25 @@ impl FileReader<'_> {
 mod tests {
     use super::*;
 
-    const TEST_IPA: &[u8] = include_bytes!("../../../tests/fixtures/test-app.ipa");
+    const TEST_IPA: &[u8] = include_bytes!("../../../tests/fixtures/audit-app.ipa");
 
     #[test]
     fn audit_extracts_test_app_references() {
         let parsed = crate::parse_ipa(TEST_IPA).expect("test ipa parses");
         let audit = audit_ipa(&parsed);
-        assert_eq!(audit.bundle_id, "com.spyboy.testapp");
+        assert_eq!(audit.bundle_id, "com.spyboy.auditapp");
         // Main executable plus the embedded TestKit framework.
         assert_eq!(audit.images.len(), 2);
         let main = &audit.images[0];
         assert!(
-            !main.imported_classes.is_empty(),
-            "the test app imports classes"
+            main.imported_classes.iter().any(|c| c == "UILabel"),
+            "imported: {:?}",
+            main.imported_classes
         );
         assert!(
-            !main.selectors.is_empty(),
-            "the test app references selectors"
+            main.selectors.iter().any(|s| s == "setText:"),
+            "selectors: {:?}",
+            main.selectors
         );
         assert!(main.classref_count > 0, "classrefs are counted");
         assert!(
@@ -363,13 +365,20 @@ mod tests {
             "undefined: {:?}",
             main.undefined
         );
+        assert!(
+            main.defined_classes.iter().any(|c| c.name == "AuditThing"),
+            "defined: {:?}",
+            main.defined_classes
+        );
         let testkit = &audit.images[1];
         assert_eq!(testkit.image_name, "TestKit.framework");
         assert!(
             testkit
                 .defined_classes
                 .iter()
-                .all(|c| !c.name.is_empty())
+                .any(|c| c.name == "TestKitGreeter"),
+            "testkit defined: {:?}",
+            testkit.defined_classes
         );
     }
 

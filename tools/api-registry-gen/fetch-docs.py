@@ -22,6 +22,7 @@ gen.py; no documentation prose is copied into the registry.
 """
 
 import concurrent.futures
+import http.client
 import json
 import os
 import re
@@ -45,7 +46,9 @@ MAJOR = {
     "authenticationservices", "appintents", "widgetkit",
     "activitykit", "realitykit", "pencilkit", "pdfkit",
     "natural language".replace(" ", ""), "coretext", "imageio",
-    "accelerate", "simd", "oslog", "os", "osactivity",
+    "oslog", "os", "osactivity",
+    # accelerate/simd stay minor: thousands of flat C
+    # function pages add nothing over their headers.
 }
 
 IDENT_RE = re.compile(r"^doc://[^/]+/documentation/([^/]+)/(.+)$")
@@ -58,7 +61,7 @@ def fetch(url):
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return resp.read()
-    except (urllib.error.URLError, TimeoutError):
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
         return None
 
 
@@ -146,52 +149,78 @@ def main():
             parts = tail_parts(ident)
             return len(parts) >= 2 and parts[0] in type_symbols
 
-        while queue:
-            ident = queue.pop()
-            if ident in seen_pages or ident in symbols:
-                continue
-            seen_pages.add(ident)
-            parts = tail_parts(ident)
-            if is_member(ident):
-                # Member of a known type: classify by shape,
-                # no fetch needed. Member details for major
-                # frameworks come from the type's own page.
-                last = parts[-1]
-                if "(" in last:
-                    symbols[ident] = "init" if last.startswith("init") else "method"
-                elif last[:1].isupper():
-                    symbols[ident] = "type"
-                else:
-                    symbols[ident] = "property"
-                continue
-            if len(parts) >= 2 and parts[0] not in type_symbols and "(" in parts[-1]:
-                symbols[ident] = "method"
-                continue
+        major = slug in MAJOR
+
+        def shape_classify(ident, parts):
+            last = parts[-1] if parts else ""
+            if "(" in last:
+                return "init" if last.startswith("init") else "method"
+            if last[:1].isupper():
+                return "type"
+            if len(parts) >= 2:
+                return "property"
+            return "symbol"
+
+        def fetch_page(ident):
             url = ident_to_url(ident)
             if url is None:
+                return ident, None
+            return ident, cached_fetch(url, ident_cache_path(ident))
+
+        while queue:
+            # Split the queue into shape-classified symbols
+            # and pages that need fetching; fetch in parallel.
+            to_fetch = []
+            pending, queue = queue, []
+            for ident in pending:
+                if ident in seen_pages or ident in symbols:
+                    continue
+                seen_pages.add(ident)
+                parts = tail_parts(ident)
+                if not major:
+                    # Minor frameworks: headers already
+                    # enumerate their selectors and functions,
+                    # so the docs pass only records symbol
+                    # identifiers. Fetch collection pages
+                    # (hyphenated tails) to discover symbols;
+                    # classify the rest by shape.
+                    last = parts[-1] if parts else ""
+                    if "-" not in last:
+                        symbols[ident] = shape_classify(ident, parts)
+                        continue
+                elif is_member(ident):
+                    # Member of a known type: classify by
+                    # shape, no fetch needed. Member details
+                    # for major frameworks come from the
+                    # type's own page.
+                    symbols[ident] = shape_classify(ident, parts)
+                    continue
+                elif len(parts) >= 2 and "(" in parts[-1]:
+                    symbols[ident] = "method"
+                    continue
+                to_fetch.append(ident)
+            if not to_fetch:
                 continue
-            data = cached_fetch(url, ident_cache_path(ident))
-            if data is None:
-                continue
-            try:
-                page = json.loads(data)
-            except json.JSONDecodeError:
-                continue
-            metadata = page.get("metadata", {})
-            if metadata.get("role") == "symbol":
-                kind = metadata.get("symbolKind", "")
-                symbols[ident] = kind
-                if kind in ("class", "protocol", "struct", "enum", "actor") and len(parts) == 1:
-                    type_symbols.add(parts[0])
-                    # Members of this type: record from the
-                    # page's references without fetching them.
-                    for child, ref in page.get("references", {}).items():
-                        if IDENT_RE.match(child) and f"/{slug}/" in child.lower():
-                            queue.append(child)
-                continue
-            for child, ref in page.get("references", {}).items():
-                if IDENT_RE.match(child) and f"/{slug}/" in child.lower():
-                    queue.append(child)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+                pages = dict(pool.map(fetch_page, to_fetch))
+            for ident in to_fetch:
+                data = pages.get(ident)
+                if data is None:
+                    continue
+                try:
+                    page = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                parts = tail_parts(ident)
+                metadata = page.get("metadata", {})
+                if metadata.get("role") == "symbol":
+                    kind = metadata.get("symbolKind", "")
+                    symbols[ident] = kind
+                    if kind in ("class", "protocol", "struct", "enum", "actor") and len(parts) == 1:
+                        type_symbols.add(parts[0])
+                for child, ref in page.get("references", {}).items():
+                    if IDENT_RE.match(child) and f"/{slug}/" in child.lower():
+                        queue.append(child)
         return slug, symbols
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:

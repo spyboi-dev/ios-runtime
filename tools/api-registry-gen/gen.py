@@ -24,6 +24,7 @@ are extracted (names, selectors, symbols); no documentation
 prose or header text is copied into the output.
 """
 
+import json
 import os
 import re
 import sys
@@ -212,22 +213,48 @@ def strip_at_blocks(text):
 
 def strip_typedefs_and_bodies(text):
     # Remove typedef statements and brace bodies (struct/enum
-    # definitions, inline function bodies).
-    text = re.sub(r"typedef\b[^;]*;", " ", text, flags=re.S)
+    # definitions, inline function bodies). A typedef ends at
+    # the first semicolon at brace depth 0, so semicolons
+    # inside a struct body do not end it early.
     out = []
+    i = 0
+    n = len(text)
     depth = 0
-    for ch in text:
+    while i < n:
+        if depth == 0 and text.startswith("typedef", i) and (
+            i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")
+        ):
+            j = i + len("typedef")
+            inner = 0
+            while j < n:
+                if text[j] == "{":
+                    inner += 1
+                elif text[j] == "}":
+                    inner = max(0, inner - 1)
+                elif text[j] == ";" and inner == 0:
+                    break
+                j += 1
+            out.append(" ")
+            i = j + 1
+            continue
+        ch = text[i]
         if ch == "{":
             depth += 1
         elif ch == "}":
             depth = max(0, depth - 1)
+            if depth == 0:
+                # Terminate the statement the body belonged
+                # to, so an inline function's signature does
+                # not merge into the next declaration.
+                out.append(";")
         elif depth == 0:
             out.append(ch)
+        i += 1
     return "".join(out)
 
 
 EXPORT_PREFIX_RE = re.compile(
-    r"^\s*(?:extern|[A-Z][A-Z0-9_]*_EXPORT|[A-Z][A-Z0-9_]*_EXTERN)\b"
+    r"^\s*(?:[A-Z][A-Z0-9_]*\s+)*(?:extern|[A-Z][A-Z0-9_]*_EXPORT|[A-Z][A-Z0-9_]*_EXTERN)\b"
 )
 FUNC_NAME_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
 IDENT_RE = re.compile(r"[A-Za-z_]\w*")
@@ -249,17 +276,27 @@ def strip_macro_calls(text):
                 k += 1
             if k < n and text[k] == "(":
                 depth = 0
-                while k < n:
+                limit = min(n, k + 4000)
+                closed = False
+                while k < limit:
                     if text[k] == "(":
                         depth += 1
                     elif text[k] == ")":
                         depth -= 1
                         if depth == 0:
                             k += 1
+                            closed = True
                             break
                     k += 1
-                out.append(" ")
-                i = k
+                if closed:
+                    out.append(" ")
+                    i = k
+                    continue
+                # Unbalanced within the cap (an earlier strip
+                # removed a paren): not a macro call we can
+                # trust; emit the name and move on.
+                out.append(m.group(0))
+                i = j
                 continue
             out.append(m.group(0))
             i = j
@@ -300,7 +337,10 @@ def parse_c_surface(text, functions, constants):
             m = EXPORT_PREFIX_RE.match(statement)
             if not m:
                 continue
-            if "const" not in statement and "*" not in statement:
+            # An export-prefixed declaration with no parens is
+            # a data symbol (const or not: UIAccessibilityTrait
+            # values are plain externs).
+            if len(IDENT_RE.findall(statement)) < 2:
                 continue
             idents = IDENT_RE.findall(statement)
             if not idents:
@@ -494,14 +534,31 @@ def collect():
         ("libobjc", "_objc_moveWeak"),
         ("libobjc", "_objc_copyWeak"),
         ("libobjc", "_objc_loadWeak"),
+        ("libobjc", "_objc_alloc_init"),
+        ("libobjc", "_objc_opt_new"),
+        ("libobjc", "_objc_opt_self"),
+        ("libobjc", "_objc_autoreleaseReturnValue"),
+        ("libobjc", "_objc_retainAutorelease"),
+        ("libobjc", "_objc_setProperty_nonatomic_copy"),
+        ("libobjc", "_objc_setProperty_atomic_copy"),
+        ("libobjc", "___objc_personality_v0"),
         ("libSystem", "__NSConcreteGlobalBlock"),
         ("libSystem", "__NSConcreteStackBlock"),
-        ("libSystem", "_Block_copy"),
-        ("libSystem", "_Block_release"),
-        ("libSystem", "_Block_object_assign"),
-        ("libSystem", "_Block_object_dispose"),
+        ("libSystem", "__Block_copy"),
+        ("libSystem", "__Block_release"),
+        ("libSystem", "__Block_object_assign"),
+        ("libSystem", "__Block_object_dispose"),
+        ("libSystem", "__Unwind_Resume"),
+        ("libSystem", "___stack_chk_fail"),
+        ("libSystem", "___stack_chk_guard"),
     ]:
         functions.add((library, symbol))
+    for library, symbol in [
+        ("Foundation", "___NSArray0__"),
+        ("Foundation", "___NSDictionary0__"),
+        ("libSystem", "__dispatch_main_q"),
+    ]:
+        constants.add((library, symbol))
 
     # Docs phase (primary enumeration): classes and ObjC
     # selectors the 16.5 headers predate, Swift surface.
@@ -599,7 +656,10 @@ def collect_docs():
             doc_symbols.add((framework, name, kind or "symbol"))
             if kind == "class" and "." not in name:
                 doc_classes.setdefault((framework, name), "")
-    # Member lists + inheritance from fetched symbol pages.
+    # Inheritance + Objective-C availability from fetched
+    # type pages (references there carry no symbolKind, so
+    # member kinds come from the crawl index below).
+    occ_owners = set()
     symbols_dir = os.path.join(DOCS_DIR, "symbols")
     if os.path.isdir(symbols_dir):
         for slug in sorted(os.listdir(symbols_dir)):
@@ -626,35 +686,41 @@ def collect_docs():
                             if m:
                                 superclass = doc_symbol_name(m.group(2))
                                 doc_classes[(framework, owner)] = superclass
-                occ = any(
+                if any(
                     trait.get("interfaceLanguage") == "occ"
                     for variant in page.get("variants", [])
                     for trait in variant.get("traits", [])
-                )
-                for ident, ref in page.get("references", {}).items():
-                    kind = ref.get("symbolKind", "")
-                    if kind not in ("method", "property", "init", "typeMethod", "typeProperty"):
-                        continue
-                    m = DOC_IDENT_RE.match(ident)
-                    if not m:
-                        continue
-                    tail = m.group(2)
-                    if "/" not in tail:
-                        continue
-                    member = tail.rsplit("/", 1)[1]
-                    member = DOC_SUFFIX_RE.sub("", member)
-                    member = re.sub(r"-swift\.(property|method)$", "", member)
-                    doc_methods.add((framework, owner, member, kind))
-                    if occ and kind in ("method", "init", "typeMethod"):
-                        selector = swift_to_objc_selector(member)
-                        if selector:
-                            doc_methods.add(
-                                (framework, owner, "objc:" + selector, "objcSelector")
-                            )
-                    if occ and kind in ("property", "typeProperty"):
+                ):
+                    occ_owners.add((framework, owner))
+    # Members from the crawl index: identifiers below a type
+    # (tail has "/"), kind from the crawl classification.
+    for slug, symbols in index.get("symbols", {}).items():
+        framework = frameworks.get(slug, slug)
+        for ident, kind in symbols.items():
+            if kind not in ("method", "property", "init", "typeMethod", "typeProperty"):
+                continue
+            m = DOC_IDENT_RE.match(ident)
+            if not m:
+                continue
+            tail = m.group(2)
+            if "/" not in tail:
+                continue
+            owner = doc_symbol_name(tail.split("/", 1)[0])
+            member = tail.rsplit("/", 1)[1]
+            member = DOC_SUFFIX_RE.sub("", member)
+            member = re.sub(r"-swift\.(property|method)$", "", member)
+            doc_methods.add((framework, owner, member, kind))
+            if (framework, owner) in occ_owners:
+                if kind in ("method", "init", "typeMethod"):
+                    selector = swift_to_objc_selector(member)
+                    if selector:
                         doc_methods.add(
-                            (framework, owner, "objc:" + member, "objcSelector")
+                            (framework, owner, "objc:" + selector, "objcSelector")
                         )
+                elif kind in ("property", "typeProperty"):
+                    doc_methods.add(
+                        (framework, owner, "objc:" + member, "objcSelector")
+                    )
     return doc_symbols, doc_methods, doc_classes
 
 
@@ -797,8 +863,8 @@ MACHINERY = [
 # notes. Filled from actual runs; update after each proof.
 VERIFICATION = [
     # (app, bundle id, status, stage, note)
-    ("iPhoneCalculator", "com.example.iphonecalculator", "partial", "UIApplicationMain + lifecycle", "Binds 23/23 real, guest main reaches UIApplicationMain, delegate didFinishLaunching + didBecomeActive; first frame and taps are R3/R4"),
-    ("SPYTube", "in.spytube.app", "partial", "audit + bound launch attempt", "Local-only audit; see registry run notes"),
+    ("iPhoneCalculator", "com.example.iphonecalculator", "partial", "guest window + first frame", "Binds 23/23 real, 0 bulk-bound; guest window key and visible, 22 buttons built, label shows 0, 22/22 button rects painted under qemu; taps are R4"),
+    ("SPYTube", "in.spytube.app", "partial", "bound launch: lifecycle + tab UI construction", "154/154 symbols real, 0 bulk-bound, 690 dispatches, no fatal; census top UIFont fontWithName:size:, NSDictionary dictionaryWithObjects:forKeys:count:, UIImage systemImageNamed:; catalog and playback not reached; local-only audit"),
     ("TestKit test app", "com.spyboy.testapp", "runs", "full launch on device", "End-to-end device proof: window rendered, taps landed"),
 ]
 

@@ -327,7 +327,16 @@ impl FrameworkCoverage {
     }
 
     pub fn stub(&self) -> usize {
-        self.classes_stub + self.selectors_stub + self.functions_stub + self.constants_stub
+        // Swift surface counts as stub: no per-symbol real
+        // detection for Swift yet, so it belongs in the
+        // denominator (System is Swift-only and would
+        // otherwise read 0/0).
+        self.classes_stub
+            + self.selectors_stub
+            + self.functions_stub
+            + self.constants_stub
+            + self.swift_types
+            + self.swift_functions
     }
 
     pub fn total(&self) -> usize {
@@ -459,11 +468,29 @@ pub fn registry_coverage(probe: &mut CoverageProbe) -> RegistryCoverage {
     }
     let mut runtime_only_selectors = 0usize;
     for (class, selector) in &covered {
-        if !registry_selectors.contains(&(class.as_str(), selector.as_str())) {
-            runtime_only_selectors += 1;
-            let framework = class_framework(probe, class);
-            entry(&mut by_framework, framework).selectors_real += 1;
+        if registry_selectors.contains(&(class.as_str(), selector.as_str())) {
+            continue;
         }
+        // Inherited implementations are not union additions:
+        // if a registry ancestor already lists this selector,
+        // that entry carries the count. Without this, the
+        // NSObject basics would count once per subclass.
+        let mut ancestor = probe.superclass_of(class);
+        let mut inherited = false;
+        for _ in 0..32 {
+            let Some(name) = ancestor else { break };
+            if registry_selectors.contains(&(name.as_str(), selector.as_str())) {
+                inherited = true;
+                break;
+            }
+            ancestor = probe.superclass_of(&name);
+        }
+        if inherited {
+            continue;
+        }
+        runtime_only_selectors += 1;
+        let framework = class_framework(probe, class);
+        entry(&mut by_framework, framework).selectors_real += 1;
     }
 
     let mut frameworks: Vec<FrameworkCoverage> = by_framework.into_values().collect();
