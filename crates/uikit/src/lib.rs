@@ -7291,9 +7291,20 @@ impl UIKitRuntime {
         height: usize,
     ) -> Result<RenderedFrame, UIKitError> {
         let view = self.root_view(window)?;
+        let frame = self.view(view)?.frame;
         let mut ctx = CGContext::new(width, height)
             .map_err(|e| UIKitError::RenderError(e.to_string()))?;
         ctx.clear(CGColor::white());
+        if frame.width() > 0.0 && frame.height() > 0.0 {
+            // Scale the window's point space to fill the output,
+            // so a 200x200 window rendered at 600x600 fills the
+            // frame instead of sitting 1:1 in the top-left.
+            ctx.scale_ctm(
+                width as f32 / frame.width(),
+                height as f32 / frame.height(),
+            );
+            ctx.translate_ctm(-frame.x(), -frame.y());
+        }
         self.draw_hierarchy(view, &mut ctx)?;
         Ok(RenderedFrame {
             width,
@@ -7996,6 +8007,29 @@ mod tests {
         assert!(rt
             .render_window_to_rgba(WindowId(999), 200, 200)
             .is_err());
+    }
+
+    #[test]
+    fn render_window_to_rgba_scales_window_to_fill_output() {
+        let mut rt = UIKitRuntime::new();
+        let root = rt.create_view("UIView", frame()).unwrap();
+        rt.view_mut(root).unwrap().background_color = Some(CGColor::white());
+        let label = rt
+            .create_label(CGRect::new(10.0, 10.0, 100.0, 30.0), "Hello", 17.0)
+            .unwrap();
+        rt.view_mut(label).unwrap().background_color = Some(CGColor::red());
+        rt.add_subview(root, label).unwrap();
+        let vc = rt.create_controller("MainViewController");
+        rt.controllers.get_mut(&vc).unwrap().load_view(root);
+        let window = rt.create_window();
+        rt.make_key_and_visible(window, vc).unwrap();
+        // The 200x200 window rendered at 600x600 scales 3x: the
+        // label spans x 30..330, y 30..120 in device pixels.
+        let frame = rt.render_window_to_rgba(window, 600, 600).unwrap();
+        assert_eq!(frame.pixel(180, 75), Some([255, 0, 0, 255]));
+        assert_eq!(frame.pixel(320, 75), Some([255, 0, 0, 255]));
+        assert_eq!(frame.pixel(340, 75), Some([255, 255, 255, 255]));
+        assert_eq!(frame.pixel(590, 590), Some([255, 255, 255, 255]));
     }
 
     #[test]

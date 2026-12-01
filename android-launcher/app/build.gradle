@@ -10,7 +10,7 @@ android {
         applicationId 'dev.spyboy.iosruntime'
         minSdk 34
         targetSdk 36
-        versionCode 4
+        versionCode 5
         versionName '0.68.0'
         ndk {
             abiFilters 'arm64-v8a'

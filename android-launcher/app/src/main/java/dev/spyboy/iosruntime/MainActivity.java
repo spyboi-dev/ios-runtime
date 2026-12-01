@@ -195,19 +195,26 @@ public class MainActivity extends Activity {
 
     /** Render the runtime window and display the pulled frame. */
     private void renderAndShow() {
-        int rendered = bridge.nativeRenderFrame(FRAME_SIZE, FRAME_SIZE);
+        // Render at the frame view's pixel size so the guest
+        // window fills it at full sharpness. Before layout the
+        // view has no size yet; fall back to the fixed size.
+        int size = frameView.getWidth();
+        if (size <= 0) {
+            size = FRAME_SIZE;
+        }
+        int rendered = bridge.nativeRenderFrame(size, size);
         if (rendered != 0) {
             show("Render failed, code: " + rendered);
             return;
         }
-        ByteBuffer buffer = ByteBuffer.allocateDirect(FRAME_SIZE * FRAME_SIZE * 4);
+        ByteBuffer buffer = ByteBuffer.allocateDirect(size * size * 4);
         int copied = bridge.nativePullFrame(buffer);
         if (copied < 0) {
             show("Frame pull failed, code: " + copied);
             return;
         }
         buffer.rewind();
-        Bitmap bitmap = Bitmap.createBitmap(FRAME_SIZE, FRAME_SIZE, Bitmap.Config.ARGB_8888);
+        Bitmap bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
         bitmap.copyPixelsFromBuffer(buffer);
         runOnUiThread(() -> frameView.setImageBitmap(bitmap));
     }
