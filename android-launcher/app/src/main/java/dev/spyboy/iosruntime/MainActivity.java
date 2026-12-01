@@ -3,12 +3,15 @@ package dev.spyboy.iosruntime;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
+import android.graphics.Bitmap;
 import android.graphics.Insets;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
+import android.view.MotionEvent;
 import android.view.WindowInsets;
 import android.widget.Button;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -18,23 +21,33 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Minimal launcher. Initializes the runtime through the JNI bridge
  * on a worker thread. When a test-app.ipa sits in the app's files
- * directory it is loaded through the bridge (IPA launch sequence,
- * then a frame is rendered); otherwise the built-in guest proof
- * program runs and returns 42. The Import IPA button opens the
- * system file picker, copies the chosen IPA into the app's
- * internal files directory as test-app.ipa, and loads it from
- * that copied file. Anything else is an error code from the
- * bridge.
+ * directory it is loaded through the bridge and its window is
+ * rendered into the image view; otherwise the built-in guest
+ * proof program runs, returns 42, and the demo window is shown.
+ * The Import IPA button opens the system file picker, copies the
+ * chosen IPA into the app's internal files directory as
+ * test-app.ipa, and loads it from that copied file. Touches on
+ * the rendered frame are forwarded to the runtime window.
  */
 public class MainActivity extends Activity {
     private static final int PICK_IPA = 1;
+    /** The runtime window is 200x200 points; render at 3x. */
+    private static final int FRAME_SIZE = 600;
+    private static final float WINDOW_POINTS = 200f;
+
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final RuntimeBridge bridge = new RuntimeBridge();
 
     private TextView statusView;
+    private ImageView frameView;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -53,12 +66,17 @@ public class MainActivity extends Activity {
             startActivityForResult(intent, PICK_IPA);
         });
 
+        frameView = new ImageView(this);
+        frameView.setScaleType(ImageView.ScaleType.FIT_XY);
+        frameView.setOnTouchListener(this::onFrameTouch);
+
         LinearLayout layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
         int pad = (int) (16 * getResources().getDisplayMetrics().density);
         layout.setPadding(pad, pad, pad, pad);
         layout.addView(statusView);
         layout.addView(importButton);
+        layout.addView(frameView);
         // Android 15 and later draw edge to edge. Keep the content
         // clear of the status bar, camera cutout, and nav bar.
         layout.setOnApplyWindowInsetsListener((v, insets) -> {
@@ -70,7 +88,23 @@ public class MainActivity extends Activity {
         });
         setContentView(layout);
 
-        new Thread(this::runStartup).start();
+        // Keep the frame square so touch coordinates map 1:1.
+        frameView.post(() -> {
+            int width = frameView.getWidth();
+            if (width > 0) {
+                frameView.getLayoutParams().height = width;
+                frameView.requestLayout();
+            }
+        });
+
+        worker.execute(this::runStartup);
+    }
+
+    @Override
+    protected void onDestroy() {
+        worker.execute(bridge::nativeShutdown);
+        worker.shutdown();
+        super.onDestroy();
     }
 
     @Override
@@ -91,7 +125,7 @@ public class MainActivity extends Activity {
             // one-time grant still covers the copy below.
         }
         show("Importing IPA...");
-        new Thread(() -> {
+        worker.execute(() -> {
             File target = new File(getFilesDir(), "test-app.ipa");
             try {
                 byte[] bytes = readAll(uri);
@@ -110,11 +144,10 @@ public class MainActivity extends Activity {
                         + "\nPicked: " + uri
                         + "\nTarget: " + target.getAbsolutePath());
             }
-        }).start();
+        });
     }
 
     private void runStartup() {
-        RuntimeBridge bridge = new RuntimeBridge();
         int init = bridge.nativeInit();
         if (init != 0) {
             show("init failed: " + init);
@@ -129,42 +162,85 @@ public class MainActivity extends Activity {
         }
         if (ipa.exists()) {
             try {
-                byte[] bytes = Files.readAllBytes(ipa.toPath());
-                loadIpaWithBridge(bridge, bytes);
+                loadIpa(Files.readAllBytes(ipa.toPath()));
             } catch (Exception e) {
                 show("IPA read failed: " + e.getMessage()
                         + "\nPath: " + ipa.getAbsolutePath());
             }
-            bridge.nativeShutdown();
             return;
         }
         int result = bridge.nativeLaunch();
         if (result == 42) {
-            show(appTitle() + "\nGuest proof program returned 42.\nNo IPA yet. Tap Import IPA to load one.");
+            int setup = bridge.nativeSetupDemoWindow();
+            if (setup == 0) {
+                renderAndShow();
+                show(appTitle() + "\nGuest proof program returned 42.\nDemo window below. Tap Import IPA to load an app.");
+            } else {
+                show(appTitle() + "\nGuest proof program returned 42.\nDemo window failed, code: " + setup);
+            }
         } else {
             show("launch failed, code: " + result);
         }
-        bridge.nativeShutdown();
     }
 
     private void loadIpa(byte[] bytes) {
-        RuntimeBridge bridge = new RuntimeBridge();
-        int init = bridge.nativeInit();
-        if (init != 0) {
-            show("init failed: " + init);
-            return;
-        }
-        loadIpaWithBridge(bridge, bytes);
-        bridge.nativeShutdown();
-    }
-
-    private void loadIpaWithBridge(RuntimeBridge bridge, byte[] bytes) {
         int loaded = bridge.nativeLoadIpa(bytes);
         if (loaded != 0) {
             show("IPA load failed, code: " + loaded);
-        } else {
-            int rendered = bridge.nativeRenderFrame(200, 200);
-            show(appTitle() + "\nIPA loaded, frame rendered: " + rendered);
+            return;
+        }
+        renderAndShow();
+        show(appTitle() + "\nIPA loaded. Its window is below; tap the button in the frame.");
+    }
+
+    /** Render the runtime window and display the pulled frame. */
+    private void renderAndShow() {
+        int rendered = bridge.nativeRenderFrame(FRAME_SIZE, FRAME_SIZE);
+        if (rendered != 0) {
+            show("Render failed, code: " + rendered);
+            return;
+        }
+        ByteBuffer buffer = ByteBuffer.allocateDirect(FRAME_SIZE * FRAME_SIZE * 4);
+        int copied = bridge.nativePullFrame(buffer);
+        if (copied < 0) {
+            show("Frame pull failed, code: " + copied);
+            return;
+        }
+        buffer.rewind();
+        Bitmap bitmap = Bitmap.createBitmap(FRAME_SIZE, FRAME_SIZE, Bitmap.Config.ARGB_8888);
+        bitmap.copyPixelsFromBuffer(buffer);
+        runOnUiThread(() -> frameView.setImageBitmap(bitmap));
+    }
+
+    private boolean onFrameTouch(android.view.View view, MotionEvent event) {
+        int width = view.getWidth();
+        int height = view.getHeight();
+        if (width <= 0 || height <= 0) {
+            return false;
+        }
+        float x = event.getX() * WINDOW_POINTS / width;
+        float y = event.getY() * WINDOW_POINTS / height;
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                worker.execute(() -> bridge.nativeTouchDown(x, y));
+                return true;
+            case MotionEvent.ACTION_MOVE:
+                worker.execute(() -> bridge.nativeTouchMove(x, y));
+                return true;
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                worker.execute(() -> {
+                    int pressed = bridge.nativeTouchUp(x, y);
+                    renderAndShow();
+                    if (pressed == 1) {
+                        int buttonId = bridge.nativeDemoButtonId();
+                        int taps = buttonId >= 0 ? bridge.nativeButtonTapCount(buttonId) : -1;
+                        show(appTitle() + "\nButton tapped. Tap count: " + taps);
+                    }
+                });
+                return true;
+            default:
+                return false;
         }
     }
 
