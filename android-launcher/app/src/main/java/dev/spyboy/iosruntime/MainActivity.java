@@ -309,10 +309,10 @@ public class MainActivity extends AppCompatActivity {
         Canvas canvas = new Canvas(bitmap);
         Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         paint.setColor(MaterialColors.getColor(
-                this, com.google.android.material.R.attr.colorPrimaryContainer));
+                statusText, com.google.android.material.R.attr.colorPrimaryContainer));
         canvas.drawRoundRect(new RectF(0, 0, size, size), size / 5f, size / 5f, paint);
         paint.setColor(MaterialColors.getColor(
-                this, com.google.android.material.R.attr.colorOnPrimaryContainer));
+                statusText, com.google.android.material.R.attr.colorOnPrimaryContainer));
         paint.setTextSize(size * 0.5f);
         paint.setTextAlign(Paint.Align.CENTER);
         String letter = entry.name.isEmpty() ? "?" : entry.name.substring(0, 1).toUpperCase();
