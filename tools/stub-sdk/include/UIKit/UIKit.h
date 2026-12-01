@@ -12,7 +12,8 @@ typedef unsigned long UIControlEvents;
 
 typedef enum {
     UIButtonTypeCustom = 0,
-    UIButtonTypeSystem = 1
+    UIButtonTypeSystem = 1,
+    UIButtonTypeRoundedRect = 1
 } UIButtonType;
 
 typedef enum {
@@ -21,7 +22,41 @@ typedef enum {
     NSTextAlignmentRight = 2
 } NSTextAlignment;
 
+typedef enum {
+    UITextAlignmentLeft = 0,
+    UITextAlignmentCenter = 1,
+    UITextAlignmentRight = 2
+} UITextAlignment;
+
+enum {
+    UIControlStateNormal = 0
+};
+
+enum {
+    UIControlEventTouchUpInside = 1 << 6
+};
+
 int UIApplicationMain(int argc, char *argv[], NSString *principalClassName, NSString *delegateClassName);
+
+@class UIApplication;
+
+@protocol UIApplicationDelegate <NSObject>
+@optional
+- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions;
+- (void)applicationWillResignActive:(UIApplication *)application;
+- (void)applicationDidEnterBackground:(UIApplication *)application;
+- (void)applicationWillEnterForeground:(UIApplication *)application;
+- (void)applicationDidBecomeActive:(UIApplication *)application;
+- (void)applicationWillTerminate:(UIApplication *)application;
+@end
+
+@interface UIResponder : NSObject
+@end
+
+@interface UIApplication : UIResponder
++ (UIApplication *)sharedApplication;
+@property (nonatomic, assign) id<UIApplicationDelegate> delegate;
+@end
 
 @interface UIView : NSObject
 @property (nonatomic) CGRect frame;
@@ -39,6 +74,7 @@ int UIApplicationMain(int argc, char *argv[], NSString *principalClassName, NSSt
 @interface UILabel : UIView
 @property (nonatomic, strong) NSString *text;
 @property (nonatomic) NSTextAlignment textAlignment;
+@property (nonatomic, strong) id font;
 - (void)setText:(NSString *)text;
 - (void)setTextColor:(id)color;
 - (void)setFont:(id)font;

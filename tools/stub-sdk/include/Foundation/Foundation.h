@@ -17,7 +17,21 @@ typedef struct _NSRange {
 
 #define NSNotFound ((NSUInteger)0x7fffffffffffffffL)
 
-@interface NSObject
+static inline NSRange NSMakeRange(NSUInteger location, NSUInteger length) {
+    NSRange r = {location, length};
+    return r;
+}
+
+@protocol NSObject
+- (BOOL)isEqual:(id)object;
+- (NSUInteger)hash;
+- (Class)class;
+- (id)self;
+- (BOOL)isKindOfClass:(Class)aClass;
+- (BOOL)respondsToSelector:(SEL)aSelector;
+@end
+
+@interface NSObject <NSObject>
 + (id)alloc;
 + (Class)class;
 - (id)init;

@@ -22,4 +22,19 @@ typedef struct CGRect {
 
 typedef struct CGColor *CGColorRef;
 
+static inline CGPoint CGPointMake(CGFloat x, CGFloat y) {
+    CGPoint p = {x, y};
+    return p;
+}
+
+static inline CGSize CGSizeMake(CGFloat width, CGFloat height) {
+    CGSize s = {width, height};
+    return s;
+}
+
+static inline CGRect CGRectMake(CGFloat x, CGFloat y, CGFloat width, CGFloat height) {
+    CGRect r = {{x, y}, {width, height}};
+    return r;
+}
+
 #endif
