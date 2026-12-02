@@ -38,6 +38,7 @@
 //! own dylib fixtures, not copied from a real Apple cache.
 
 pub mod round2;
+pub mod round3;
 
 use dyld_compat::{lookup_export, DyldError};
 use macho_parser::{MachOError, MachOImage, MachOParser, Parser};

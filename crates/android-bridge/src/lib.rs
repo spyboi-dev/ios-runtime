@@ -5753,4 +5753,413 @@ mod tests {
 
         assert_eq!((shadings + keyframes + mips + samples) / 2, 42);
     }
+
+    #[test]
+    fn syscalls_resolutions_dispatches_binds_return_42() {
+        // Milestone 82 integration proof: 21 psynch/ulock/
+        // workq/ledger/fd syscalls + 21 ObjC resolutions
+        // (category merges and chain stages) + 21 Swift
+        // dispatches (existential witnesses and witness
+        // cache lookups) + 21 dyld binds (plan entries and
+        // lazy stubs) = 84, halved to 42.
+
+        // 21 syscalls through the round-6 dispatch.
+        use darwin_kernel::round6::{ThreadArgs6, ThreadBatch6, UL_COMPARE_AND_WAIT6};
+        use darwin_kernel::files::GuestFdTable;
+        let mut fds = GuestFdTable::new();
+        fds.add_dir("/tmp", &["a.txt"]);
+        fds.add_file("/tmp/a.txt", b"hello");
+        let mut batch = ThreadBatch6::new();
+        let mut syscalls = 0usize;
+        let mut run = |batch: &mut ThreadBatch6, number: u32, args: ThreadArgs6| {
+            let value = batch
+                .dispatch(number, &args, &mut fds)
+                .unwrap_or_else(|e| panic!("syscall {number} failed: {e:?}"));
+            syscalls += 1;
+            value
+        };
+        let args = |addr: u64, tid: u64| ThreadArgs6 {
+            addr,
+            tid,
+            ..ThreadArgs6::default()
+        };
+        assert_eq!(run(&mut batch, 301, args(0x1000, 1)), 0); // mutexwait acquires
+        assert_eq!(run(&mut batch, 302, args(0x1000, 1)), 0); // mutexdrop
+        // The drop advanced the generation; re-acquire with
+        // the current one, the way libpthread retries.
+        let mgen = batch.psync.mutex_generation(0x1000);
+        assert_eq!(
+            run(
+                &mut batch,
+                301,
+                ThreadArgs6 {
+                    gen: mgen,
+                    ..args(0x1000, 1)
+                }
+            ),
+            0
+        ); // mutexwait again
+        assert_eq!(run(&mut batch, 303, args(0x2000, 1)), 0); // cvbroadcast
+        assert_eq!(run(&mut batch, 312, args(0x2000, 1)), 0); // cvclrprepost
+        let rgen = batch.psync.rwlocks_gen(0x3000);
+        assert_eq!(
+            run(
+                &mut batch,
+                306,
+                ThreadArgs6 {
+                    gen: rgen,
+                    ..args(0x3000, 1)
+                }
+            ),
+            0
+        ); // rw_rdlock
+        let rgen = batch.psync.rwlocks_gen(0x3000);
+        assert_eq!(
+            run(
+                &mut batch,
+                306,
+                ThreadArgs6 {
+                    gen: rgen,
+                    ..args(0x3000, 2)
+                }
+            ),
+            0
+        ); // second reader
+        assert_eq!(run(&mut batch, 308, args(0x3000, 1)), 0); // rw_unlock
+        assert_eq!(run(&mut batch, 308, args(0x3000, 2)), 0); // rw_unlock
+        let rgen = batch.psync.rwlocks_gen(0x3000);
+        assert_eq!(
+            run(
+                &mut batch,
+                307,
+                ThreadArgs6 {
+                    gen: rgen,
+                    ..args(0x3000, 1)
+                }
+            ),
+            0
+        ); // rw_wrlock
+        assert_eq!(run(&mut batch, 299, args(0x3000, 1)), 0); // rw_downgrade
+        assert_eq!(run(&mut batch, 308, args(0x3000, 1)), 0); // rw_unlock
+        assert_eq!(
+            run(
+                &mut batch,
+                516,
+                ThreadArgs6 {
+                    flags: UL_COMPARE_AND_WAIT6,
+                    ..args(0x4000, 1)
+                }
+            ),
+            0
+        ); // ulock_wake, nobody waiting
+        assert_eq!(run(&mut batch, 367, args(0, 1)), 0); // workq_open
+        run(
+            &mut batch,
+            368,
+            ThreadArgs6 {
+                cmd: 1, // WORKQOPS_QUEUE_REQTHREADS
+                value: 2,
+                ..args(0, 1)
+            },
+        );
+        assert_eq!(
+            run(
+                &mut batch,
+                373,
+                ThreadArgs6 {
+                    cmd: 1, // ledger credit
+                    value: 7,
+                    value2: 100,
+                    ..args(0, 1)
+                }
+            ),
+            100
+        );
+        assert_eq!(
+            run(
+                &mut batch,
+                373,
+                ThreadArgs6 {
+                    cmd: 2, // ledger debit
+                    value: 7,
+                    value2: 40,
+                    ..args(0, 1)
+                }
+            ),
+            60
+        );
+        assert_eq!(
+            run(
+                &mut batch,
+                470,
+                ThreadArgs6 {
+                    fd: -100, // AT_FDCWD
+                    path: "/tmp/a.txt".to_string(),
+                    ..args(0, 1)
+                }
+            ),
+            5
+        ); // fstatat64 size
+        assert!(
+            run(
+                &mut batch,
+                476,
+                ThreadArgs6 {
+                    fd: -100,
+                    path: "/tmp/a.txt".to_string(),
+                    ..args(0, 1)
+                }
+            ) > 0
+        ); // getattrlistat bytes
+        assert_eq!(
+            run(
+                &mut batch,
+                500,
+                ThreadArgs6 {
+                    value: 16,
+                    ..args(0, 1)
+                }
+            ),
+            16
+        ); // getentropy
+        assert_eq!(
+            run(
+                &mut batch,
+                482,
+                ThreadArgs6 {
+                    now_us: 1000,
+                    ..args(0, 1)
+                }
+            ),
+            1000
+        ); // thread_selfusage
+        assert_eq!(syscalls, 21);
+        assert_eq!(batch.call_log.len(), 21);
+        assert_eq!(batch.workq.ledger_entries(7), 2);
+
+        // 21 ObjC resolutions: 10 category-merge winners
+        // verified in the runtime + 11 chain dispatches.
+        use objc_runtime::forwarding::InvocationValue;
+        use objc_runtime::round5::{
+            apply_merge5, merge_categories5, Category5, ResolutionChain5, ResolutionOutcome5,
+            Stage5,
+        };
+        use objc_runtime::{ObjCMethod, ObjCRuntime};
+        fn method(name: &str, imp: u64) -> ObjCMethod {
+            ObjCMethod {
+                name: name.to_string(),
+                types: "v@:".to_string(),
+                imp,
+                sel_ptr: 0,
+            }
+        }
+        let mut runtime = ObjCRuntime::new();
+        runtime.register_class("M82Thing", None);
+        for i in 0..10u64 {
+            runtime
+                .add_method("M82Thing", method(&format!("m{i}"), 0x1000 + i))
+                .unwrap();
+        }
+        runtime.register_class("M82Helper", None);
+        runtime.add_method("M82Helper", method("helper", 0x9000)).unwrap();
+        let cat_a = Category5 {
+            name: "A".to_string(),
+            methods: (0..5u64).map(|i| method(&format!("m{i}"), 0x2000 + i)).collect(),
+        };
+        let cat_b = Category5 {
+            name: "B".to_string(),
+            methods: (3..8u64).map(|i| method(&format!("m{i}"), 0x3000 + i)).collect(),
+        };
+        let thing_id = runtime.class_id("M82Thing").unwrap();
+        let base = runtime.class(thing_id).unwrap().methods.clone();
+        let report = merge_categories5(&base, &[cat_a.clone(), cat_b.clone()]);
+        assert_eq!(report.merged.len(), 10);
+        // A shadows 5 base methods; B shadows 2 of A's and
+        // 3 of the base's.
+        assert_eq!(report.shadowed.len(), 10);
+        let mut resolutions = apply_merge5(&mut runtime, "M82Thing", &[cat_a, cat_b]).unwrap();
+        assert_eq!(resolutions, 10);
+
+        let mut chain = ResolutionChain5::new();
+        chain.register_forwarding_target("M82Thing", "M82Helper");
+        chain.register_resolver(
+            "M82Thing",
+            Box::new(|rt: &mut ObjCRuntime, sel: &str| {
+                if sel == "dynamic" {
+                    rt.add_method("M82Thing", method(sel, 0xa000)).is_ok()
+                } else {
+                    false
+                }
+            }),
+        );
+        chain.register_signature("M82Thing", "forwarded", "v@:");
+        chain.register_forward_handler(
+            "M82Thing",
+            Box::new(|invocation| {
+                invocation.return_value = Some(InvocationValue::Int(42));
+                InvocationValue::Int(42)
+            }),
+        );
+        let mut stage_records = 0usize;
+        for i in 0..8u64 {
+            let (stages, outcome) =
+                chain.dispatch5(&mut runtime, "M82Thing", 1, &format!("m{i}"), Vec::new());
+            assert_eq!(stages, vec![Stage5::DirectLookup { found: true }]);
+            match outcome {
+                ResolutionOutcome5::Method(found) => {
+                    let want = if i < 3 { 0x2000 + i } else { 0x3000 + i };
+                    assert_eq!(found.imp, want, "m{i} winner");
+                }
+                other => panic!("m{i} resolved as {other:?}"),
+            }
+            stage_records += stages.len();
+            resolutions += 1;
+        }
+        let (stages, outcome) = chain.dispatch5(&mut runtime, "M82Thing", 1, "helper", Vec::new());
+        assert!(matches!(
+            outcome,
+            ResolutionOutcome5::ForwardedToTarget { .. }
+        ));
+        stage_records += stages.len();
+        resolutions += 1;
+        let (stages, outcome) =
+            chain.dispatch5(&mut runtime, "M82Thing", 1, "dynamic", Vec::new());
+        assert!(stages.contains(&Stage5::DynamicResolution {
+            ran: true,
+            added: true
+        }));
+        assert!(matches!(outcome, ResolutionOutcome5::Method(_)));
+        stage_records += stages.len();
+        resolutions += 1;
+        let (stages, outcome) =
+            chain.dispatch5(&mut runtime, "M82Thing", 1, "forwarded", Vec::new());
+        assert!(stages.contains(&Stage5::SignatureGate { ok: true }));
+        assert!(stages.contains(&Stage5::ForwardInvocation));
+        assert_eq!(outcome, ResolutionOutcome5::Forwarded(InvocationValue::Int(42)));
+        stage_records += stages.len();
+        resolutions += 1;
+        assert_eq!(resolutions, 21);
+        assert_eq!(stage_records, 18);
+
+        // 21 Swift dispatches: 8 existential witness
+        // dispatches + 13 witness-cache lookups.
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use swift_runtime::round6::{BoxLedger6, Existential6, WitnessCache6};
+        use swift_runtime::{ValueWitnessTable, WitnessTable};
+        let ledger = Rc::new(RefCell::new(BoxLedger6::default()));
+        let existential = Existential6::new(
+            "M82Value",
+            ValueWitnessTable {
+                size: 8,
+                stride: 8,
+                alignment: 8,
+                flags: 0,
+                extra_inhabitant_count: 0,
+            },
+            vec![
+                WitnessTable {
+                    entries: vec![0x10, 0x11, 0x12, 0x13],
+                },
+                WitnessTable {
+                    entries: vec![0x20, 0x21, 0x22, 0x23],
+                },
+            ],
+            &82u64.to_le_bytes(),
+            Rc::clone(&ledger),
+        )
+        .unwrap();
+        assert!(existential.is_inline());
+        let mut dispatches = 0usize;
+        for protocol in 0..2usize {
+            for method_index in 0..4usize {
+                let imp = existential.dispatch(protocol, method_index).unwrap();
+                assert_eq!(imp, (protocol as u64 + 1) * 0x10 + method_index as u64);
+                dispatches += 1;
+            }
+        }
+        let mut cache = WitnessCache6::new(16);
+        for i in 0..13u64 {
+            let table = cache
+                .lookup(&format!("Type{i}"), "Equatable", || {
+                    Ok(WitnessTable {
+                        entries: vec![0x100 + i],
+                    })
+                })
+                .unwrap();
+            assert_eq!(table.entries, vec![0x100 + i]);
+            dispatches += 1;
+        }
+        assert_eq!(dispatches, 21);
+        assert_eq!(cache.misses, 13);
+
+        // 21 dyld binds: 14 planned binds applied + 7 lazy
+        // stubs resolved.
+        use dyld_compat::round5::{decode_bind_plan5, decode_lazy_stubs5, SegmentSpan5};
+        let segments = vec![SegmentSpan5 {
+            vmaddr: 0x1_0000_0000,
+            vmsize: 0x4000,
+            fileoff: 0,
+        }];
+        let uleb = |mut v: u64| {
+            let mut out = Vec::new();
+            loop {
+                let mut byte = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if v == 0 {
+                    return out;
+                }
+            }
+        };
+        let mut stream = vec![0x11]; // SET_DYLIB_ORDINAL_IMM 1
+        stream.push(0x40); // SET_SYMBOL_TRAILING_FLAGS_IMM
+        stream.extend_from_slice(b"_m82_fn\0");
+        stream.push(0x70); // SET_SEGMENT_AND_OFFSET_ULEB seg 0
+        stream.extend(uleb(0x100));
+        stream.push(0xc0); // DO_BIND_ULEB_TIMES_SKIPPING_ULEB
+        stream.extend(uleb(14));
+        stream.extend(uleb(0));
+        stream.push(0x00); // DONE
+        let plan = decode_bind_plan5(&stream, &segments, false, false).unwrap();
+        assert_eq!(plan.entries.len(), 14);
+        let mut bytes = vec![0u8; 0x4000];
+        let applied = plan
+            .apply(&mut bytes, &|symbol, ordinal| {
+                (symbol == "_m82_fn" && ordinal == 1).then_some(0x7000)
+            })
+            .unwrap();
+        let mut binds = applied.written;
+        assert_eq!(binds, 14);
+        assert_eq!(
+            u64::from_le_bytes(bytes[0x100..0x108].try_into().unwrap()),
+            0x7000
+        );
+        let mut lazy_stream = Vec::new();
+        for i in 0..7u64 {
+            lazy_stream.push(0x11);
+            lazy_stream.push(0x40);
+            lazy_stream.extend_from_slice(format!("_lazy{i}\0").as_bytes());
+            lazy_stream.push(0x70);
+            lazy_stream.extend(uleb(0x400 + i * 8));
+            lazy_stream.push(0x90); // DO_BIND
+            lazy_stream.push(0x00); // DONE ends the entry
+        }
+        let mut stubs = decode_lazy_stubs5(&lazy_stream, &segments).unwrap();
+        assert_eq!(stubs.pending_count(), 7);
+        for i in 0..7u64 {
+            let value = stubs
+                .resolve(0x1_0000_0400 + i * 8, &|_, _| Some(0x8000))
+                .unwrap();
+            assert_eq!(value, Some(0x8000));
+            binds += 1;
+        }
+        assert_eq!(binds, 21);
+        assert_eq!(stubs.pending_count(), 0);
+
+        assert_eq!((syscalls + resolutions + dispatches + binds) / 2, 42);
+    }
 }

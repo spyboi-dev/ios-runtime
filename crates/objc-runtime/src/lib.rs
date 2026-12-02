@@ -29,6 +29,7 @@ pub mod proxy;
 pub mod round2;
 pub mod round3;
 pub mod round4;
+pub mod round5;
 pub mod weak;
 
 use macho_parser::{MachOImage, Section};
@@ -241,7 +242,14 @@ fn class_name_at(
 #[derive(Debug, Default)]
 pub struct ObjCRuntime {
     pub classes: Vec<ObjCClass>,
+    /// Lazily built name/id indexes over `classes`, rebuilt
+    /// when the class count changes. Dispatch walks class
+    /// chains constantly; linear scans made guest launches
+    /// quadratic under emulation.
+    class_index: std::cell::RefCell<Option<(usize, std::collections::HashMap<String, ClassId>, std::collections::HashMap<ClassId, usize>)>>,
     pub selectors: HashMap<String, SelectorId>,
+    /// Selector names by id (index = id - 1).
+    selector_names: Vec<String>,
     /// (selector, imp runtime address) from `__objc_msgrefs`.
     pub msgrefs: Vec<(SelectorId, u64)>,
     pub protocols: Vec<ObjCProtocol>,
@@ -271,6 +279,7 @@ impl ObjCRuntime {
         self.next_selector += 1;
         let id = SelectorId(self.next_selector);
         self.selectors.insert(name.to_string(), id);
+        self.selector_names.push(name.to_string());
         id
     }
 
@@ -278,24 +287,57 @@ impl ObjCRuntime {
         self.selectors.get(name).copied()
     }
 
+    fn ensure_class_index(&self) {
+        let mut slot = self.class_index.borrow_mut();
+        let stale = match &*slot {
+            Some((count, _, _)) => *count != self.classes.len(),
+            None => true,
+        };
+        if stale {
+            let mut by_name = std::collections::HashMap::with_capacity(self.classes.len());
+            let mut by_id = std::collections::HashMap::with_capacity(self.classes.len());
+            for (index, class) in self.classes.iter().enumerate() {
+                by_name.entry(class.name.clone()).or_insert(class.id);
+                by_id.insert(class.id, index);
+            }
+            *slot = Some((self.classes.len(), by_name, by_id));
+        }
+    }
+
     pub fn class_id(&self, name: &str) -> Option<ClassId> {
-        self.classes
-            .iter()
-            .find(|c| c.name == name)
-            .map(|c| c.id)
+        self.ensure_class_index();
+        self.class_index
+            .borrow()
+            .as_ref()
+            .and_then(|(_, by_name, _)| by_name.get(name).copied())
     }
 
     pub fn class(&self, id: ClassId) -> Option<&ObjCClass> {
-        self.classes.iter().find(|c| c.id == id)
+        self.ensure_class_index();
+        let index = self
+            .class_index
+            .borrow()
+            .as_ref()
+            .and_then(|(_, _, by_id)| by_id.get(&id).copied())?;
+        self.classes.get(index)
     }
 
     /// Look a method up on a class by selector id.
     pub fn lookup_method(&self, class: ClassId, selector: SelectorId) -> Option<&ObjCMethod> {
         let class = self.class(class)?;
-        class
-            .methods
-            .iter()
-            .find(|m| self.selectors.get(&m.name) == Some(&selector))
+        // Resolve the selector name once (ids are sequential
+        // from register_selector), then compare names: hashing
+        // every method name per lookup made dispatch quadratic
+        // under emulation.
+        let name = self.selector_name(selector)?;
+        class.methods.iter().find(|m| m.name == name)
+    }
+
+    /// Selector name by id.
+    pub fn selector_name(&self, selector: SelectorId) -> Option<&str> {
+        self.selector_names
+            .get((selector.0 as usize).checked_sub(1)?)
+            .map(|s| s.as_str())
     }
 
     /// Register a synthetic class (no file backing, vmaddr 0).
