@@ -14,6 +14,7 @@ pub mod pdf;
 pub mod pdf_context;
 pub mod round3;
 pub mod round4;
+pub mod round5;
 pub mod shading;
 pub mod text;
 
@@ -634,6 +635,7 @@ impl CGContext {
         ])
     }
 
+
     pub fn set_pixel(&mut self, x: usize, y: usize, color: CGColor) {
         if x >= self.width || y >= self.height {
             return;
@@ -1182,6 +1184,11 @@ impl CGImage {
             self.pixels[off + 2],
             self.pixels[off + 3],
         ])
+    }
+
+    /// The raw RGBA pixels, row-major, top to bottom.
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
     }
 
     /// Encode the image as PNG bytes.

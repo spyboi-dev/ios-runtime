@@ -15,6 +15,7 @@ pub mod metal_layer;
 pub mod replicator;
 pub mod round2;
 pub mod round3;
+pub mod round4;
 pub mod scroll;
 pub mod shape;
 pub mod spring;

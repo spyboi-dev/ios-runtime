@@ -4937,4 +4937,96 @@ mod tests {
             42
         );
     }
+
+    #[test]
+    fn gradient_animation_metal_av_returns_42() {
+        use coreanimation::round4::{FillMode4, TimedGroup4, TimedMember4};
+        use coregraphics::round5::{EasedGradient5, GradientEasing};
+        use coregraphics::CGColor;
+
+        // Gradient pixels: 21 samples from an eased gradient,
+        // endpoints exact.
+        let gradient = EasedGradient5::new(
+            vec![
+                (0.0, CGColor::new(1.0, 0.0, 0.0, 1.0)),
+                (1.0, CGColor::new(0.0, 0.0, 1.0, 1.0)),
+            ],
+            vec![GradientEasing::EaseInOut],
+        )
+        .unwrap();
+        let strip = gradient.render_strip5(21).unwrap();
+        assert_eq!(strip.len(), 21);
+        assert_eq!(strip[0].to_rgba_u8(), [255, 0, 0, 255]);
+        assert_eq!(strip[20].to_rgba_u8(), [0, 0, 255, 255]);
+        assert_eq!(strip[10].to_rgba_u8(), [128, 0, 128, 255]);
+        let gradient_pixels = strip.len();
+
+        // Animation samples: 21 samples of a timed group whose
+        // opacity member runs 0..1 over 2s after a 0.5s offset.
+        let mut group = TimedGroup4::new();
+        group.add(
+            TimedMember4::basic(
+                coreanimation::CABasicAnimation::new("opacity", 0.0, 1.0, 2.0).unwrap(),
+                0.5,
+                1.0,
+                false,
+                FillMode4::Both,
+            )
+            .unwrap(),
+        );
+        let mut animation_samples = 0usize;
+        for i in 0..21 {
+            let t = i as f64 * 0.125;
+            let sampled = group.sample4(t);
+            assert_eq!(sampled.len(), 1);
+            animation_samples += 1;
+        }
+        assert_eq!(group.sample4(0.0)[0].1, 0.0);
+        assert_eq!(group.sample4(1.5)[0].1, 0.5);
+        assert_eq!(group.sample4(2.5)[0].1, 1.0);
+
+        // Metal texels: 21 texels read through a BGRA swizzle
+        // of a 21x1 gradient texture.
+        let mut pixels = Vec::new();
+        for i in 0..21u8 {
+            pixels.extend_from_slice(&[i * 12, 0, 255 - i * 12, 255]);
+        }
+        let texture = metal_compat::round4::Texture2D::new(21, 1, pixels).unwrap();
+        let view = metal_compat::round5::SwizzledView5::new(
+            texture,
+            [
+                metal_compat::round5::SwizzleChannel5::Blue,
+                metal_compat::round5::SwizzleChannel5::Green,
+                metal_compat::round5::SwizzleChannel5::Red,
+                metal_compat::round5::SwizzleChannel5::Alpha,
+            ],
+        );
+        let mut metal_texels = 0usize;
+        for x in 0..21u32 {
+            let texel = view.texel(x, 0).unwrap();
+            assert_eq!(texel[0], 255 - (x as u8) * 12);
+            assert_eq!(texel[2], (x as u8) * 12);
+            metal_texels += 1;
+        }
+
+        // AV samples: 21 frames read from a 30 fps track over
+        // [0, 0.7), converted to gray.
+        let track = avfoundation::video::AVVideoTrack::new(1, 30.0, 4, 2, 300);
+        let read = avfoundation::round4::read_range4(
+            &track,
+            0.0,
+            0.7,
+            avfoundation::round4::PixelFormat4::Gray8,
+        )
+        .unwrap();
+        assert_eq!(read.len(), 21);
+        assert_eq!(read[0].0, 0);
+        assert_eq!(read[20].0, 20);
+        let av_samples = read.len();
+
+        assert_eq!(
+            (gradient_pixels + animation_samples + metal_texels + av_samples) / 2,
+            42
+        );
+    }
 }
