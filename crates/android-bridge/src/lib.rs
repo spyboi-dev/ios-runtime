@@ -6162,4 +6162,144 @@ mod tests {
 
         assert_eq!((syscalls + resolutions + dispatches + binds) / 2, 42);
     }
+
+    #[test]
+    fn signatures_scenes_anchors_preferences_return_42() {
+        use app_environment::round5::SceneLifecycle5;
+        use app_environment::scenes::SceneRole;
+        use health_ml::round5::{AnchoredQuery5, AnchoredStore5};
+        use health_ml::{HKQuantitySample, HKQuantityType};
+        use macho_loader::round5::{
+            parse_code_directory5, parse_superblob5, sha256_5, verify_code_page5,
+            CSMAGIC_CODEDIRECTORY, CSMAGIC_EMBEDDED_SIGNATURE, CS_HASHTYPE_SHA256,
+            CSSLOT_CODEDIRECTORY,
+        };
+        use macho_parser::round2::CodeSignature;
+        use swiftui::round4::ViewSpec5;
+        use swiftui::round5::{reduce_preference6, PreferenceReduce6};
+
+        // 21 signature checks: 21 code pages verified
+        // against a CodeDirectory built over the image.
+        let page_size = 4096usize;
+        let image: Vec<u8> = (0..21 * page_size)
+            .map(|i| ((i / page_size) * 7 + i % 251) as u8)
+            .collect();
+        let n_code = 21u32;
+        let hash_off = 200usize;
+        let cd_len = hash_off + n_code as usize * 32;
+        let mut cd_blob = vec![0u8; cd_len];
+        let put = |blob: &mut Vec<u8>, off: usize, v: u32| {
+            blob[off..off + 4].copy_from_slice(&v.to_be_bytes());
+        };
+        put(&mut cd_blob, 0, CSMAGIC_CODEDIRECTORY);
+        put(&mut cd_blob, 4, cd_len as u32);
+        put(&mut cd_blob, 8, 0x20400);
+        put(&mut cd_blob, 16, hash_off as u32);
+        put(&mut cd_blob, 20, 88);
+        put(&mut cd_blob, 24, 0);
+        put(&mut cd_blob, 28, n_code);
+        put(&mut cd_blob, 32, image.len() as u32);
+        cd_blob[36] = 32;
+        cd_blob[37] = CS_HASHTYPE_SHA256;
+        cd_blob[39] = 12;
+        cd_blob[88..88 + 15].copy_from_slice(b"com.example.app");
+        for slot in 0..n_code {
+            let page = &image[slot as usize * page_size..(slot as usize + 1) * page_size];
+            let hash = sha256_5(page);
+            let off = hash_off + slot as usize * 32;
+            cd_blob[off..off + 32].copy_from_slice(&hash);
+        }
+        let mut sig = vec![0u8; 20 + cd_blob.len()];
+        let sig_len = sig.len() as u32;
+        put(&mut sig, 0, CSMAGIC_EMBEDDED_SIGNATURE);
+        put(&mut sig, 4, sig_len);
+        put(&mut sig, 8, 1);
+        put(&mut sig, 12, CSSLOT_CODEDIRECTORY);
+        put(&mut sig, 16, 20);
+        sig[20..].copy_from_slice(&cd_blob);
+        let superblob = parse_superblob5(
+            &sig,
+            CodeSignature {
+                dataoff: 0,
+                datasize: sig.len() as u32,
+            },
+        )
+        .unwrap();
+        let cd = parse_code_directory5(superblob.blob(&sig, CSSLOT_CODEDIRECTORY).unwrap()).unwrap();
+        let mut signature_checks = 0u64;
+        for slot in 0..n_code {
+            assert!(verify_code_page5(&cd, &cd_blob, &image, slot).unwrap());
+            signature_checks += 1;
+        }
+        assert_eq!(signature_checks, 21);
+
+        // 21 scene transitions: callbacks across three
+        // scenes' lifecycles.
+        let mut lifecycle = SceneLifecycle5::new();
+        let a = lifecycle.connect(SceneRole::WindowApplication, "Default").unwrap();
+        lifecycle.background(&a).unwrap();
+        lifecycle.foreground(&a).unwrap();
+        lifecycle.disconnect(&a).unwrap();
+        let b = lifecycle.connect(SceneRole::WindowApplication, "Default").unwrap();
+        lifecycle.interrupt(&b).unwrap();
+        lifecycle.resume(&b).unwrap();
+        lifecycle.background(&b).unwrap();
+        lifecycle.disconnect(&b).unwrap();
+        let c = lifecycle.connect(SceneRole::WindowApplication, "Default").unwrap();
+        lifecycle.disconnect(&c).unwrap();
+        let scene_transitions = lifecycle.callbacks().len() as u64;
+        assert_eq!(scene_transitions, 21);
+        lifecycle.validate_stream5(&a).unwrap();
+        lifecycle.validate_stream5(&b).unwrap();
+        lifecycle.validate_stream5(&c).unwrap();
+
+        // 21 health anchors: 21 samples folded through
+        // anchored queries.
+        let mut store = AnchoredStore5::new();
+        store
+            .store_mut()
+            .request_authorization(&[HKQuantityType::StepCount]);
+        let mut anchor = 0u64;
+        let mut health_anchors = 0u64;
+        for i in 0..21i64 {
+            store
+                .save(
+                    "watch",
+                    HKQuantitySample::new(
+                        HKQuantityType::StepCount,
+                        10.0,
+                        "count",
+                        1000 + i * 60,
+                        1030 + i * 60,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let result = store
+                .query(&AnchoredQuery5::new(HKQuantityType::StepCount).from_anchor(anchor))
+                .unwrap();
+            health_anchors += result.added.len() as u64;
+            anchor = result.new_anchor;
+        }
+        assert_eq!(health_anchors, 21);
+
+        // 21 preference reductions: 21 emitted values
+        // reduced at the root.
+        let mut tree = ViewSpec5::new("VStack");
+        for i in 0..21 {
+            tree = tree.child(
+                ViewSpec5::new("Text").prop("preference:width", &format!("{}", i + 1)),
+            );
+        }
+        let reduced = reduce_preference6(&tree, "width", PreferenceReduce6::Count);
+        let preference_reductions = reduced.root_value("width").unwrap() as u64;
+        assert_eq!(preference_reductions, 21);
+        let summed = reduce_preference6(&tree, "width", PreferenceReduce6::Sum);
+        assert_eq!(summed.root_value("width"), Some(231.0));
+
+        assert_eq!(
+            (signature_checks + scene_transitions + health_anchors + preference_reductions) / 2,
+            42
+        );
+    }
 }

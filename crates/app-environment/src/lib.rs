@@ -15,6 +15,7 @@ pub mod push;
 pub mod round2;
 pub mod round3;
 pub mod round4;
+pub mod round5;
 pub mod scenes;
 
 pub use round4::{
