@@ -5645,4 +5645,112 @@ mod tests {
 
         assert_eq!((flows + navigations + events + findings) / 2, 42);
     }
+
+    #[test]
+    fn shadings_keyframes_mips_samples_return_42() {
+        // 21 shading samples: an exponential function shading
+        // evaluated at 21 axis positions; each sample's red
+        // channel must equal t^2 exactly (within float noise).
+        use coregraphics::round6::{FunctionShading6, ShadingFunction6};
+        use coregraphics::{CGPoint, CGRect};
+        let shading = FunctionShading6::new(
+            CGPoint::new(0.0, 0.0),
+            CGPoint::new(20.0, 0.0),
+            (0.0, 1.0),
+            ShadingFunction6::Exponential {
+                c0: [0.0, 0.0, 0.0, 1.0],
+                c1: [1.0, 1.0, 1.0, 1.0],
+                exponent: 2.0,
+            },
+        )
+        .unwrap();
+        let mut shadings = 0usize;
+        for i in 0..21 {
+            let t = i as f32 / 20.0;
+            let color = shading.color_at(CGPoint::new(i as f32, 0.0)).unwrap();
+            assert!((color.r - t * t).abs() < 1e-5, "shading sample {i}");
+            shadings += 1;
+        }
+        assert_eq!(shadings, 21);
+
+        // 21 keyframe samples: a paced keyframe animation over
+        // values 0, 20, 21 moves at constant rate, so sample i
+        // of 21 equals i * 21/20.
+        use coreanimation::round5::{CalcMode5, KeyframeAnim5};
+        let anim = KeyframeAnim5::new(vec![0.0, 20.0, 21.0])
+            .unwrap()
+            .with_mode(CalcMode5::Paced);
+        let mut keyframes = 0usize;
+        for i in 0..21 {
+            let p = i as f64 / 20.0;
+            let value = anim.value_at5(p);
+            assert!((value - p * 21.0).abs() < 1e-9, "keyframe sample {i}");
+            keyframes += 1;
+        }
+        assert_eq!(keyframes, 21);
+
+        // 21 mip samples: a 64x64 texture whose red channel is
+        // the x coordinate; trilinear samples at LOD 0 along
+        // the middle row must read back the texel values.
+        use metal_compat::round4::Texture2D;
+        use metal_compat::round6::MipSampler6;
+        let mut pixels = Vec::new();
+        for _y in 0..64 {
+            for x in 0..64u32 {
+                pixels.extend_from_slice(&[(x * 4) as u8, 0, 0, 255]);
+            }
+        }
+        let texture = Texture2D::new(64, 64, pixels).unwrap();
+        let sampler = MipSampler6::new(&texture).unwrap();
+        let mut mips = 0usize;
+        for i in 0..21u32 {
+            let x = i * 3;
+            let u = (x as f32 + 0.5) / 64.0;
+            let sample = sampler.sample_trilinear6(u, 0.5, 0.0);
+            assert_eq!(sample[0], (x * 4) as u8, "mip sample {i}");
+            mips += 1;
+        }
+        assert_eq!(mips, 21);
+
+        // 21 audio samples: two mix inputs summed; input A is
+        // constant 0.25 at gain 1, input B ramps 0 to 0.5
+        // across the buffer, so sample i equals 0.25 +
+        // 0.5 * (0.5 * i / 20).
+        use avfoundation::round4::RampCurve4;
+        use avfoundation::round5::{mix_inputs5, MixInput5};
+        let a = MixInput5 {
+            samples: vec![0.25; 21],
+            ramp_start: 0,
+            ramp_end: 0,
+            from_gain: 1.0,
+            to_gain: 1.0,
+            curve: RampCurve4::Linear,
+        };
+        let b = MixInput5 {
+            samples: vec![0.5; 21],
+            ramp_start: 0,
+            ramp_end: 20,
+            from_gain: 0.0,
+            to_gain: 1.0,
+            curve: RampCurve4::Linear,
+        };
+        let mixed = mix_inputs5(&[a, b]).unwrap();
+        assert_eq!(mixed.clipped, 0);
+        let mut samples = 0usize;
+        for i in 0..21 {
+            let want = 0.25 + 0.5 * (i as f32 / 20.0);
+            assert!((mixed.samples[i] - want).abs() < 1e-6, "audio sample {i}");
+            samples += 1;
+        }
+        assert_eq!(samples, 21);
+
+        // Cross-check: a layer frame survives the round trip
+        // through the presentation sampler untouched.
+        use coreanimation::round5::presentation_position_x5;
+        use coreanimation::{CALayer, LayerId};
+        let layer = CALayer::new(LayerId(81), "m81", CGRect::new(7.0, 0.0, 10.0, 10.0));
+        assert!((presentation_position_x5(&layer, &[], 0.0) - 7.0).abs() < 1e-9);
+
+        assert_eq!((shadings + keyframes + mips + samples) / 2, 42);
+    }
 }
