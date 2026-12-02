@@ -6302,4 +6302,83 @@ mod tests {
             42
         );
     }
+
+    #[test]
+    fn milestone_84_hpack_blocker_multicast_metrics_proof() {
+        use combine::round4::Demand4;
+        use combine::round6::RefcountedMulticast6;
+        use diagnostics::round5::{PayloadAggregator5, Sample5};
+        use networking::round6::{HeaderField6, HpackDecoder6, HpackEncoder6, HuffmanMode6};
+        use webkit::round4::LoadType4;
+        use webkit::round6::{BlockerAction6, BlockerProgram6, BlockerRule6};
+
+        // 21 header blocks: 21 header lists HPACK-encoded
+        // and decoded back to themselves.
+        let mut encoder = HpackEncoder6::new(4096).with_huffman(HuffmanMode6::Always);
+        let mut decoder = HpackDecoder6::new(4096);
+        let mut header_blocks = 0u64;
+        for i in 0..21 {
+            let fields = vec![
+                HeaderField6::new(":method", "GET"),
+                HeaderField6::new(":scheme", "https"),
+                HeaderField6::new(":path", &format!("/items/{i}")),
+                HeaderField6::new(":authority", "www.example.com"),
+                HeaderField6::new("x-request-id", &format!("req-{i}")),
+            ];
+            let block = encoder.encode(&fields);
+            assert_eq!(decoder.decode(&block).unwrap(), fields);
+            header_blocks += 1;
+        }
+        assert_eq!(header_blocks, 21);
+
+        // 21 blocker matches: 21 loads the compiled
+        // program decides on.
+        let program = BlockerProgram6::compile(vec![
+            BlockerRule6::new(r"ads\.example\.com", BlockerAction6::Block),
+            BlockerRule6::new(
+                r"ads\.example\.com",
+                BlockerAction6::CssDisplayNone(".ad".to_string()),
+            ),
+            BlockerRule6::new(r"^http://", BlockerAction6::MakeHttps),
+        ])
+        .unwrap();
+        let mut blocker_matches = 0u64;
+        for i in 0..21 {
+            let url = format!("http://cdn{i}.ads.example.com/banner.js");
+            let decision =
+                program.evaluate(&url, "script", LoadType4::ThirdParty, "https://news.example/");
+            assert!(decision.blocked);
+            assert!(decision.make_https);
+            assert_eq!(decision.selectors, vec![".ad".to_string()]);
+            if !decision.matched.is_empty() {
+                blocker_matches += 1;
+            }
+        }
+        assert_eq!(blocker_matches, 21);
+
+        // 21 multicast events: 21 upstream values
+        // delivered through the refcounted multicast.
+        let mut multicast = RefcountedMulticast6::<u32>::new();
+        let subscriber = multicast.subscribe(Demand4::Unlimited);
+        for value in 0..21u32 {
+            multicast.push(value);
+        }
+        let multicast_events = multicast.delivered(subscriber).len() as u64;
+        assert_eq!(multicast_events, 21);
+        assert!(multicast.stats().reconciles());
+
+        // 21 metric samples: 21 launches aggregated
+        // into payload windows.
+        let mut aggregator = PayloadAggregator5::new(0, 3600);
+        for i in 0..21u64 {
+            aggregator.add(Sample5::launch(i * 100, 200 + i));
+        }
+        let metric_samples = aggregator.merged().samples;
+        assert_eq!(metric_samples, 21);
+
+        assert_eq!(
+            (header_blocks + blocker_matches + multicast_events + metric_samples) / 2,
+            42
+        );
+    }
 }
