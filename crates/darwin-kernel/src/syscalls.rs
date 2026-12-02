@@ -91,6 +91,26 @@
 //! release (MACH_NOTIFY_FIRST is octal 0100, so dead-name is
 //! 72), and message dispositions from `osfmk/mach/message.h`.
 //!
+//! Milestone 78 adds the IPC and audit batch, every number
+//! read live from the same master file: setlogin 50, swapon
+//! 85, quotactl 165, minherit 250, semsys 251, msgsys 252,
+//! shmsys 253, semctl 254, semget 255, semop 256, msgctl 258,
+//! msgget 259, msgsnd 260, msgrcv 261, shmat 262, shmctl 263,
+//! shmdt 264, shmget 265, shm_open 266, shm_unlink 267,
+//! sem_open 268, sem_close 269, sem_unlink 270, sem_wait 271,
+//! sem_trywait 272, sem_post 273, mlockall 324, munlockall
+//! 325, __sigwait 330, sendfile 337, stat64 338, fstat64 339,
+//! lstat64 340, statfs64 345, fstatfs64 346, getfsstat64 347,
+//! audit 350, auditon 351, getauid 353, setauid 354,
+//! getaudit_addr 357, setaudit_addr 358, auditctl 359, lchown
+//! 364. The SysV entries sit behind SYSV_SEM, SYSV_MSG, and
+//! SYSV_SHM in the master file; those options are on in the
+//! shipped kernel configuration, so the live entries are the
+//! ones above, not the `nosys` fallbacks. 257 and 355 stay
+//! unnamed: 257 is the old semop slot and 355 the old
+//! getaudit slot, both `enosys` now. Dispatch for the batch
+//! lives in `round5`.
+//!
 //! Guest dispatch mirrors the objc_msgSend bridge (Milestone 18):
 //! guest code calls a small stub with the syscall number in x16
 //! and arguments in x0-x5, as a real `svc #0x80` would. The stub
@@ -152,6 +172,7 @@ pub static SYSCALL_TABLE: &[(u32, &str)] = &[
     (47, "getgid"),
     (48, "sigprocmask"),
     (49, "getlogin"),
+    (50, "setlogin"),
     (51, "acct"),
     (52, "sigpending"),
     (53, "sigaltstack"),
@@ -175,6 +196,7 @@ pub static SYSCALL_TABLE: &[(u32, &str)] = &[
     (81, "getpgrp"),
     (82, "setpgid"),
     (83, "setitimer"),
+    (85, "swapon"),
     (86, "getitimer"),
     (89, "getdtablesize"),
     (90, "dup2"),
@@ -218,6 +240,7 @@ pub static SYSCALL_TABLE: &[(u32, &str)] = &[
     (154, "pwrite"),
     (157, "statfs"),
     (158, "fstatfs"),
+    (165, "quotactl"),
     (173, "waitid"),
     (187, "fdatasync"),
     (188, "stat"),
@@ -244,16 +267,57 @@ pub static SYSCALL_TABLE: &[(u32, &str)] = &[
     (240, "listxattr"),
     (241, "flistxattr"),
     (244, "posix_spawn"),
+    (250, "minherit"),
+    (251, "semsys"),
+    (252, "msgsys"),
+    (253, "shmsys"),
+    (254, "semctl"),
+    (255, "semget"),
+    (256, "semop"),
+    (258, "msgctl"),
+    (259, "msgget"),
+    (260, "msgsnd"),
+    (261, "msgrcv"),
+    (262, "shmat"),
+    (263, "shmctl"),
+    (264, "shmdt"),
+    (265, "shmget"),
+    (266, "shm_open"),
+    (267, "shm_unlink"),
+    (268, "sem_open"),
+    (269, "sem_close"),
+    (270, "sem_unlink"),
+    (271, "sem_wait"),
+    (272, "sem_trywait"),
+    (273, "sem_post"),
     (274, "sysctlbyname"),
     (310, "getsid"),
+    (324, "mlockall"),
+    (325, "munlockall"),
     (327, "issetugid"),
     (328, "__pthread_kill"),
     (329, "__pthread_sigmask"),
+    (330, "__sigwait"),
+    (337, "sendfile"),
+    (338, "stat64"),
+    (339, "fstat64"),
+    (340, "lstat64"),
     (344, "getdirentries64"),
+    (345, "statfs64"),
+    (346, "fstatfs64"),
+    (347, "getfsstat64"),
+    (350, "audit"),
+    (351, "auditon"),
+    (353, "getauid"),
+    (354, "setauid"),
+    (357, "getaudit_addr"),
+    (358, "setaudit_addr"),
+    (359, "auditctl"),
     (360, "bsdthread_create"),
     (361, "bsdthread_terminate"),
     (362, "kqueue"),
     (363, "kevent"),
+    (364, "lchown"),
     (366, "bsdthread_register"),
     (369, "kevent64"),
     (372, "thread_selfid"),

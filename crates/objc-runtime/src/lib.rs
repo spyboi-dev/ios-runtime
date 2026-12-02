@@ -28,6 +28,7 @@ pub mod memory;
 pub mod proxy;
 pub mod round2;
 pub mod round3;
+pub mod round4;
 pub mod weak;
 
 use macho_parser::{MachOImage, Section};

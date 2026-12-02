@@ -40,6 +40,7 @@ pub mod closure;
 pub mod interpose;
 pub mod round2;
 pub mod round3;
+pub mod round4;
 
 use arm64e::{Arm64eFixup, PtrauthInfo, PtrauthPolicy};
 pub use classic::{apply_dyld_info_fixups, ClassicBindReport, ClassicFixup};

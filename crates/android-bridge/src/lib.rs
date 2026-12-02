@@ -5029,4 +5029,232 @@ mod tests {
             42
         );
     }
+
+    #[test]
+    fn ipc_swizzle_deadline_reexport_returns_42() {
+        use darwin_kernel::files::GuestFdTable;
+        use darwin_kernel::round5::{IpcArgs5, IpcBatch5, IPC_CREAT, SETVAL};
+
+        // 21 syscalls dispatched through the IPC batch.
+        let mut batch = IpcBatch5::new();
+        let mut table = GuestFdTable::new();
+        let args = |f: &dyn Fn(&mut IpcArgs5)| {
+            let mut a = IpcArgs5::default();
+            f(&mut a);
+            a
+        };
+        let sem = batch
+            .dispatch(&mut table, 255, &args(&|a| {
+                a.key = 5;
+                a.value = 1;
+                a.flags = IPC_CREAT;
+            }))
+            .unwrap();
+        batch
+            .dispatch(&mut table, 254, &args(&|a| {
+                a.id = sem;
+                a.cmd = SETVAL;
+                a.value2 = 2;
+            }))
+            .unwrap();
+        batch
+            .dispatch(&mut table, 256, &args(&|a| {
+                a.id = sem;
+                a.semops = vec![(0, -1, 0)];
+            }))
+            .unwrap();
+        assert_eq!(
+            batch
+                .dispatch(&mut table, 254, &args(&|a| {
+                    a.id = sem;
+                    a.cmd = darwin_kernel::round5::GETVAL;
+                }))
+                .unwrap(),
+            1
+        );
+        let queue = batch
+            .dispatch(&mut table, 259, &args(&|a| {
+                a.key = 6;
+                a.flags = IPC_CREAT;
+            }))
+            .unwrap();
+        for payload in [b"one".as_slice(), b"two"] {
+            batch
+                .dispatch(&mut table, 260, &args(&|a| {
+                    a.id = queue;
+                    a.mtype = 1;
+                    a.bytes = payload.to_vec();
+                }))
+                .unwrap();
+        }
+        assert_eq!(
+            batch
+                .dispatch(&mut table, 261, &args(&|a| {
+                    a.id = queue;
+                    a.len = 16;
+                }))
+                .unwrap(),
+            3
+        );
+        let shm = batch
+            .dispatch(&mut table, 265, &args(&|a| {
+                a.key = 7;
+                a.len = 32;
+                a.flags = IPC_CREAT;
+            }))
+            .unwrap();
+        let addr = batch
+            .dispatch(&mut table, 262, &args(&|a| a.id = shm))
+            .unwrap() as u64;
+        batch.shm_write(addr, 0, b"ipc").unwrap();
+        assert_eq!(batch.shm_read(addr, 0, 3).unwrap(), b"ipc");
+        batch
+            .dispatch(&mut table, 264, &args(&|a| a.value = addr))
+            .unwrap();
+        let sem_handle = batch
+            .dispatch(&mut table, 268, &args(&|a| {
+                a.name = "/m78".into();
+                a.flags = IPC_CREAT;
+                a.value = 1;
+            }))
+            .unwrap() as u64;
+        batch
+            .dispatch(&mut table, 271, &args(&|a| a.value = sem_handle))
+            .unwrap();
+        batch
+            .dispatch(&mut table, 273, &args(&|a| a.value = sem_handle))
+            .unwrap();
+        batch
+            .dispatch(&mut table, 272, &args(&|a| a.value = sem_handle))
+            .unwrap();
+        batch
+            .dispatch(&mut table, 269, &args(&|a| a.value = sem_handle))
+            .unwrap();
+        batch
+            .dispatch(&mut table, 266, &args(&|a| {
+                a.name = "/m78shm".into();
+                a.flags = IPC_CREAT;
+            }))
+            .unwrap();
+        batch
+            .dispatch(&mut table, 267, &args(&|a| a.name = "/m78shm".into()))
+            .unwrap();
+        batch.dispatch(&mut table, 353, &IpcArgs5::default()).unwrap();
+        batch
+            .dispatch(&mut table, 354, &args(&|a| a.value = 501))
+            .unwrap();
+        batch
+            .dispatch(&mut table, 324, &args(&|a| a.cmd = 1))
+            .unwrap();
+        let syscalls = batch.call_log.len();
+        assert_eq!(syscalls, 21);
+
+        // 21 objc audit findings: ten exchanged pairs across
+        // two classes, plus one selector swapped into a
+        // second pair, which the audit reports as drift.
+        use objc_runtime::round4::{SwizzleFinding4, SwizzleLedger4};
+        use objc_runtime::{ObjCMethod, ObjCRuntime};
+        let method = |name: &str, imp: u64| ObjCMethod {
+            name: name.to_string(),
+            types: "v@:".to_string(),
+            imp,
+            sel_ptr: 0,
+        };
+        let mut runtime = ObjCRuntime::new();
+        runtime.register_class("Alpha", None);
+        runtime.register_class("Beta", None);
+        for i in 0..10 {
+            runtime
+                .add_method("Alpha", method(&format!("a{i}"), 0x1000 + i))
+                .unwrap();
+        }
+        for i in 0..11 {
+            runtime
+                .add_method("Beta", method(&format!("b{i}"), 0x2000 + i))
+                .unwrap();
+        }
+        let mut ledger = SwizzleLedger4::new();
+        for i in (0..10).step_by(2) {
+            ledger
+                .exchange(&mut runtime, "Alpha", &format!("a{i}"), &format!("a{}", i + 1))
+                .unwrap();
+            ledger
+                .exchange(&mut runtime, "Beta", &format!("b{i}"), &format!("b{}", i + 1))
+                .unwrap();
+        }
+        ledger.exchange(&mut runtime, "Beta", "b10", "b0").unwrap();
+        let findings = ledger.audit(&runtime);
+        assert_eq!(findings.len(), 21);
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|f| matches!(f, SwizzleFinding4::Exchanged { .. }))
+                .count(),
+            20
+        );
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|f| matches!(f, SwizzleFinding4::Drifted { .. }))
+                .count(),
+            1
+        );
+        let objc_audits = findings.len();
+
+        // 21 swift tasks: a root and twenty children, all
+        // completing under their deadlines.
+        use swift_runtime::round5::DeadlineTree5;
+        let mut tree = DeadlineTree5::new();
+        let root = tree.spawn_root(|_| Ok(1), Some(100.0));
+        let mut children = Vec::new();
+        for i in 0..20u64 {
+            children.push(
+                tree.spawn_child(root, move |_| Ok(i + 2), Some(50.0))
+                    .unwrap(),
+            );
+        }
+        assert_eq!(tree.node_count(), 21);
+        assert!(tree.advance_clock(10.0).is_empty());
+        let mut swift_tasks = 0usize;
+        assert_eq!(tree.wait(root).unwrap(), 1);
+        swift_tasks += 1;
+        for (i, child) in children.iter().enumerate() {
+            assert_eq!(tree.wait(*child).unwrap(), i as u64 + 2);
+            swift_tasks += 1;
+        }
+        assert_eq!(swift_tasks, 21);
+
+        // 21 dyld resolutions through reexport ordinals.
+        use dyld_compat::round4::{ImageExports4, OrdinalResolver4, ReexportTrieBuilder4};
+        let mut lib = ReexportTrieBuilder4::new();
+        let mut main = ReexportTrieBuilder4::new();
+        for i in 0..21u64 {
+            lib.add(&format!("_s{i}"), 0, 100 + i);
+            main.add_reexport(&format!("_s{i}"), 1, "");
+        }
+        let resolver = OrdinalResolver4::new(vec![
+            ImageExports4 {
+                name: "main".into(),
+                trie: main.build(),
+            },
+            ImageExports4 {
+                name: "lib".into(),
+                trie: lib.build(),
+            },
+        ]);
+        let mut dyld_resolutions = 0usize;
+        for i in 0..21u64 {
+            let resolved = resolver.resolve(0, &format!("_s{i}")).unwrap();
+            assert_eq!(resolved.image, 1);
+            assert_eq!(resolved.address, 100 + i);
+            assert_eq!(resolved.hops.len(), 1);
+            dyld_resolutions += 1;
+        }
+        assert_eq!(dyld_resolutions, 21);
+
+        assert_eq!(
+            (syscalls + objc_audits + swift_tasks + dyld_resolutions) / 2,
+            42
+        );
+    }
 }
