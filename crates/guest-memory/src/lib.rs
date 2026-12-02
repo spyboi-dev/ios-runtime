@@ -15,6 +15,7 @@ use std::rc::Rc;
 
 pub mod round2;
 pub mod round3;
+pub mod round4;
 
 pub const PROT_READ: u32 = 0x1;
 pub const PROT_WRITE: u32 = 0x2;

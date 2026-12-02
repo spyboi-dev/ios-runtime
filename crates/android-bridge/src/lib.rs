@@ -5509,4 +5509,140 @@ mod tests {
 
         assert_eq!((binds + gates + photo_diffs + view_diffs) / 2, 42);
     }
+
+    #[test]
+    fn flows_navigations_events_findings_return_42() {
+        // 21 network flows: 21 cookies stored through
+        // the RFC 6265 jar, each matched back into the
+        // Cookie header for its URL.
+        use networking::round5::{CookieJar5, SetOutcome5, SiteContext5};
+        use networking::Url;
+        let mut jar = CookieJar5::new();
+        let page = Url::parse("https://shop.example.com/cart/items").unwrap();
+        let mut flows = 0usize;
+        for i in 0..21 {
+            let header = format!("c{i}=v{i}; Path=/cart; Max-Age=3600");
+            assert_eq!(jar.set_cookie(&header, &page, 1000), SetOutcome5::Stored);
+            let sent = jar
+                .cookie_header(&page, SiteContext5::SameSite, 1001)
+                .unwrap();
+            assert!(sent.contains(&format!("c{i}=v{i}")), "flow {i} missing");
+            flows += 1;
+        }
+        assert_eq!(flows, 21);
+
+        // 21 web navigations decided through the policy
+        // layer: 7 allowed loads, 7 downloads, 7
+        // external opens.
+        use webkit::round5::{
+            decide_action5, decide_response5, NavAction5, NavKind5, NavOutcome5, NavPolicy5,
+            NavResponse5, PolicyLog5,
+        };
+        let policy = NavPolicy5::default();
+        let mut log = PolicyLog5::default();
+        for i in 0..7 {
+            let action = NavAction5 {
+                kind: NavKind5::LinkActivated,
+                url: format!("https://example.com/page{i}"),
+                method: "GET".into(),
+                main_frame: true,
+                target_frame: Some("_self".into()),
+                user_gesture: true,
+            };
+            let decision = log.record(decide_action5(&policy, &action));
+            assert_eq!(decision.outcome, NavOutcome5::Allow);
+            let response = NavResponse5 {
+                url: format!("https://example.com/file{i}.zip"),
+                status: 200,
+                mime_type: "application/zip".into(),
+                content_disposition: None,
+                main_frame: true,
+            };
+            let decision = log.record(decide_response5(&response));
+            assert_eq!(decision.outcome, NavOutcome5::Download);
+            let action = NavAction5 {
+                kind: NavKind5::LinkActivated,
+                url: format!("tel:+1555000{i}"),
+                method: "GET".into(),
+                main_frame: true,
+                target_frame: Some("_self".into()),
+                user_gesture: true,
+            };
+            let decision = log.record(decide_action5(&policy, &action));
+            assert_eq!(decision.outcome, NavOutcome5::OpenExternal);
+        }
+        let navigations = log.total();
+        assert_eq!(navigations, 21);
+        assert_eq!(log.allowed, 7);
+        assert_eq!(log.downloads, 7);
+        assert_eq!(log.external, 7);
+
+        // 21 combine/persistence events: 11 values
+        // delivered through the demand-aware subject,
+        // 10 objects materialized by two batch faults.
+        use combine::round4::Demand4;
+        use combine::round5::Subject5;
+        let mut subject = Subject5::<i32>::new(0);
+        let sub = subject.subscribe(Demand4::max(5));
+        for value in 0..11 {
+            subject.send(value);
+        }
+        assert_eq!(subject.delivered(sub).len(), 5);
+        assert_eq!(subject.request(sub, Demand4::max(6)), 6);
+        let combine_events = subject.delivered(sub).len();
+        assert_eq!(combine_events, 11);
+
+        use persistence::round5::FaultWindow5;
+        use persistence::ManagedObject;
+        let rows: Vec<ManagedObject> = (1..=21)
+            .map(|id| ManagedObject {
+                id,
+                entity: "Item".into(),
+                values: std::collections::HashMap::new(),
+                links: std::collections::HashMap::new(),
+            })
+            .collect();
+        let mut faults = FaultWindow5::new(rows, 5);
+        assert_eq!(faults.fire(3).unwrap(), 5);
+        assert_eq!(faults.fire(15).unwrap(), 5);
+        let persistence_events = faults.materialized_count();
+        assert_eq!(persistence_events, 10);
+        let events = combine_events + persistence_events;
+        assert_eq!(events, 21);
+
+        // 21 diagnostics findings: 21 addresses
+        // symbolicated to 21 symbols through the image
+        // list, with a guest-memory cross-check (a
+        // forked COW page copies once on write).
+        use diagnostics::round4::{resolved_count4, symbolicate4, Image4};
+        use diagnostics::symbolication::Symbol;
+        let symbols: Vec<Symbol> = (0..21)
+            .map(|i| Symbol::new(0x1_0000_0000 + i * 0x100, &format!("fn{i}"), "app.rs", i as u32))
+            .collect();
+        let images = vec![Image4 {
+            name: "App".into(),
+            base: 0x1_0000_4000,
+            slide: 0x4000,
+            size: 0x1_0000,
+            symbols,
+        }];
+        let frames: Vec<_> = (0..21)
+            .map(|i| symbolicate4(&images, 0x1_0000_4000 + i * 0x100 + 0x10))
+            .collect();
+        let findings = resolved_count4(&frames);
+        assert_eq!(findings, 21);
+        assert_eq!(frames[7].symbol.as_deref(), Some("fn7"));
+        assert_eq!(frames[7].offset, 0x10);
+
+        use guest_memory::round4::{CowSpace4, CowStore4};
+        let mut store = CowStore4::new();
+        let mut parent = CowSpace4::new();
+        parent.map_zero(&mut store, 0);
+        let mut child = parent.fork(&mut store);
+        assert!(child.write(&mut store, 0, 0, b"copy").unwrap());
+        assert_eq!(store.copies(), 1);
+        assert_eq!(parent.read(&store, 0, 0, 4).unwrap(), vec![0u8; 4]);
+
+        assert_eq!((flows + navigations + events + findings) / 2, 42);
+    }
 }
