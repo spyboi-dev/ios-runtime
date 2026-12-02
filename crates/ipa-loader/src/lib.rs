@@ -18,7 +18,15 @@ pub mod extensions;
 pub mod odr;
 pub mod round2;
 pub mod round3;
+pub mod round4;
 pub mod thinning;
+
+pub use round4::{
+    app_group_id_is_valid, associated_domains4, evaluate_gates4, extract_capabilities4, gate_for4,
+    launch_gates4, permitted_task_identifiers4, privacy_declarations4, AppCapabilities4,
+    AssociatedDomain4, CapabilityIssue4, DenyReason4, GateReport4, PrivacyDeclaration4,
+    PrivacyService4, RuntimeGrants4,
+};
 
 pub use round3::{
     asset_catalog_icon_name, background_modes, bundle_id_is_valid, check_minimum_os,

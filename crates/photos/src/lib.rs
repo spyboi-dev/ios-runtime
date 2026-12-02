@@ -16,7 +16,13 @@ pub mod observers;
 pub mod requests;
 pub mod round2;
 pub mod round3;
+pub mod round4;
 pub mod shared;
+
+pub use round4::{
+    accumulating_observer4, diff_library4, diff_snapshots4, snapshot4, AssetChange4,
+    AssetFieldChange4, AssetFingerprint4, ChangeAccumulator4, SnapshotDiff4,
+};
 
 pub use fetch::{
     PHAssetCollectionChangeRequest, PHCollectionList, PHCollectionListChangeRequest, PHFetchOptions,

@@ -8,11 +8,19 @@
 
 pub mod round2;
 pub mod round3;
+pub mod round4;
 
 pub use round2::{ExportResolver, FixupApplier, SegmentValidator};
 pub use round3::{
     load_order, ExportGraph, GraphResolution, ImageExports, ImageNode, LoadPlan, ResolvedExport,
     TrieSource,
+};
+pub use round4::{
+    apply_chain_plan4, assess_load4, mappable_segments4, parse_chained_imports4, plan_chain4,
+    require_loadable4, resolve_import4, ChainPlan4, ChainedImport4, ImportResolution4,
+    LoadGateReport4, LoadRefusal4, LookupVia4, PlannedFixup4, PlannedKind4,
+    BIND_SPECIAL_DYLIB_FLAT_LOOKUP, BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE, BIND_SPECIAL_DYLIB_SELF,
+    BIND_SPECIAL_DYLIB_WEAK_LOOKUP,
 };
 
 use guest_memory::{GuestAddr, GuestMemory, MemoryError, RealMapping, PAGE_SIZE};

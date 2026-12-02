@@ -13,6 +13,14 @@
 
 pub mod round2;
 pub mod round3;
+pub mod round4;
+
+pub use round4::{
+    diff_views5, env_diff5, flatten_views5, layout_stack5, merge_transactions5,
+    negotiate_axis5, property_change5, sample_transaction5, EnvChain5, EnvChange5, FlatView5,
+    LayoutChild5, NegotiatedAxis5, PropChange5, StateReport5, StateStore5, ViewDiff5,
+    ViewDiffError5, ViewSpec5, ViewUpdate5,
+};
 
 use combine::{AnyPublisher, PassthroughSubject, Published};
 use coregraphics::{CGColor, CGPoint, CGRect, CGSize};

@@ -5257,4 +5257,256 @@ mod tests {
             42
         );
     }
+
+    #[test]
+    fn binds_gates_diffs_views_return_42() {
+        // 21 chained-fixup binds resolved two-level through
+        // the export graph.
+        use macho_loader::round3::{ExportGraph, ImageExports};
+        use macho_loader::round4::{plan_chain4, ChainedImport4};
+        use macho_parser::round2::{ChainFixup, ChainFixupKind};
+        use macho_parser::{Architecture, FileType, MachOImage, Region};
+
+        fn uleb_len(mut v: u64) -> usize {
+            let mut len = 1;
+            while v >= 0x80 {
+                v >>= 7;
+                len += 1;
+            }
+            len
+        }
+        fn push_uleb(buf: &mut Vec<u8>, mut v: u64) {
+            loop {
+                let mut b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                buf.push(b);
+                if v == 0 {
+                    return;
+                }
+            }
+        }
+        // One leaf per (name, flags, address); root offsets
+        // are recomputed until their uleb widths settle.
+        fn simple_trie(entries: &[(&str, u64, u64)]) -> Vec<u8> {
+            let mut nodes: Vec<Vec<u8>> = Vec::new();
+            for (_, flags, address) in entries {
+                let mut term = Vec::new();
+                push_uleb(&mut term, *flags);
+                push_uleb(&mut term, *address);
+                let mut node = Vec::new();
+                push_uleb(&mut node, term.len() as u64);
+                node.extend_from_slice(&term);
+                node.push(0);
+                nodes.push(node);
+            }
+            let mut root_len = 2 + entries.iter().map(|(n, _, _)| n.len() + 2).sum::<usize>();
+            let offsets = loop {
+                let mut cursor = root_len;
+                let mut offsets = Vec::new();
+                for node in &nodes {
+                    offsets.push(cursor);
+                    cursor += node.len();
+                }
+                let settled = 2
+                    + entries
+                        .iter()
+                        .zip(&offsets)
+                        .map(|((n, _, _), o)| n.len() + 1 + uleb_len(*o as u64))
+                        .sum::<usize>();
+                if settled == root_len {
+                    break offsets;
+                }
+                root_len = settled;
+            };
+            let mut root = Vec::new();
+            root.push(0);
+            root.push(entries.len() as u8);
+            for ((name, _, _), offset) in entries.iter().zip(&offsets) {
+                root.extend_from_slice(name.as_bytes());
+                root.push(0);
+                push_uleb(&mut root, *offset as u64);
+            }
+            let mut trie = root;
+            for node in nodes {
+                trie.extend_from_slice(&node);
+            }
+            trie
+        }
+
+        let names: Vec<String> = (0..21).map(|i| format!("_s{i}")).collect();
+        let entries: Vec<(&str, u64, u64)> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.as_str(), 0, 0x100 + i as u64 * 0x10))
+            .collect();
+        let trie = simple_trie(&entries);
+        let image = MachOImage {
+            architecture: Architecture::Arm64e,
+            file_type: FileType::Dylib,
+            flags: 0,
+            segments: Vec::new(),
+            dependencies: Vec::new(),
+            install_name: None,
+            rpaths: Vec::new(),
+            exports_trie: Some(Region {
+                offset: 0,
+                size: trie.len() as u32,
+            }),
+            chained_fixups: None,
+            dyld_info: None,
+            symtab: None,
+            entry_offset: None,
+            uuid: None,
+            build_platform: None,
+            encryption_info: None,
+            load_command_kinds: Vec::new(),
+        };
+        let mut graph = ExportGraph::new();
+        graph.add_image(
+            "libM79.dylib",
+            ImageExports::from_image(&trie, &image, 0x1000_0000).unwrap(),
+        );
+        let imports: Vec<ChainedImport4> = (0..21)
+            .map(|i| ChainedImport4 {
+                lib_ordinal: 1,
+                weak: false,
+                name: format!("_s{i}"),
+                addend: 0,
+            })
+            .collect();
+        let fixups: Vec<ChainFixup> = (0..21)
+            .map(|i| ChainFixup {
+                offset: i * 8,
+                kind: ChainFixupKind::Bind {
+                    ordinal: i as u16,
+                    addend: 0,
+                },
+            })
+            .collect();
+        let plan = plan_chain4(
+            &fixups,
+            &imports,
+            &graph,
+            "app",
+            &["/usr/lib/libM79.dylib".to_string()],
+            None,
+            0x1_0000_0000,
+        )
+        .unwrap();
+        assert_eq!(plan.bind_count, 21);
+        for (i, fixup) in plan.fixups.iter().enumerate() {
+            assert_eq!(fixup.value, 0x1000_0000 + 0x100 + i as u64 * 0x10);
+        }
+        let binds = plan.bind_count;
+
+        // 21 privacy gates: every declared service prompts
+        // once, grants, and passes its gate.
+        use app_environment::round4::{PrivacyCenter4, PrivacyService4, PrivacyState4};
+        let mut center = PrivacyCenter4::new();
+        for service in PrivacyService4::all() {
+            center.declare(service, "purpose");
+        }
+        let mut gates = 0usize;
+        for service in PrivacyService4::all() {
+            assert_eq!(
+                center.request(service, true).unwrap(),
+                PrivacyState4::Authorized
+            );
+            center.require(service).unwrap();
+            gates += 1;
+        }
+        assert_eq!(gates, 21);
+        assert_eq!(center.prompt_count(), 21);
+        assert_eq!(center.authorized_services().len(), 21);
+
+        // 21 photo diffs: 7 removed, 7 changed, 7 inserted.
+        use photos::requests::PHAssetChangeRequest;
+        use photos::round4::{diff_snapshots4, snapshot4};
+        use photos::{PHPhotoLibrary, UIImage};
+        let mut library = PHPhotoLibrary::new();
+        library.request_authorization();
+        let mut ids = Vec::new();
+        for i in 0..21u8 {
+            ids.push(
+                library
+                    .save_image(UIImage {
+                        width: 1,
+                        height: 1,
+                        pixels: vec![i; 4],
+                    })
+                    .unwrap(),
+            );
+        }
+        let before = snapshot4(&library).unwrap();
+        for id in &ids[0..7] {
+            library.delete_asset(*id).unwrap();
+        }
+        for id in &ids[7..14] {
+            library
+                .apply_asset_change(&PHAssetChangeRequest::new(*id).set_favorite(true))
+                .unwrap();
+        }
+        for i in 0..7u8 {
+            library
+                .save_image(UIImage {
+                    width: 1,
+                    height: 1,
+                    pixels: vec![100 + i; 4],
+                })
+                .unwrap();
+        }
+        let after = snapshot4(&library).unwrap();
+        let diff = diff_snapshots4(&before, &after);
+        assert_eq!(diff.removed.len(), 7);
+        assert_eq!(diff.changed.len(), 7);
+        assert_eq!(diff.inserted.len(), 7);
+        let photo_diffs = diff.touched();
+        assert_eq!(photo_diffs, 21);
+
+        // Health cross-check in the same area: 21 steps
+        // bucketed and totaled.
+        use health_ml::round4::cumulative_total4;
+        use health_ml::types::HKUnit;
+        use health_ml::{HKHealthStore, HKQuantitySample, HKQuantityType};
+        let mut store = HKHealthStore::new();
+        store.request_authorization(&[HKQuantityType::StepCount]);
+        store
+            .save_sample(
+                HKQuantitySample::new(HKQuantityType::StepCount, 21.0, "count", 0, 10).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            cumulative_total4(&store, HKQuantityType::StepCount, 0, 100, HKUnit::Count).unwrap(),
+            21.0
+        );
+
+        // 21 view diffs: 7 removed, 7 updated, 7 inserted.
+        use swiftui::round4::{diff_views5, ViewSpec5};
+        let mut old = ViewSpec5::new("VStack");
+        for i in 0..21 {
+            old = old.child(ViewSpec5::new("Text").id(&format!("v{i}")).prop("text", "old"));
+        }
+        let mut new = ViewSpec5::new("VStack");
+        for i in 7..14 {
+            new = new.child(ViewSpec5::new("Text").id(&format!("v{i}")).prop("text", "new"));
+        }
+        for i in 14..21 {
+            new = new.child(ViewSpec5::new("Text").id(&format!("v{i}")).prop("text", "old"));
+        }
+        for i in 0..7 {
+            new = new.child(ViewSpec5::new("Text").id(&format!("n{i}")).prop("text", "fresh"));
+        }
+        let view_diff = diff_views5(&old, &new).unwrap();
+        assert_eq!(view_diff.removed.len(), 7);
+        assert_eq!(view_diff.updated.len(), 7);
+        assert_eq!(view_diff.inserted.len(), 7);
+        assert!(view_diff.moved.is_empty());
+        let view_diffs = view_diff.touched();
+        assert_eq!(view_diffs, 21);
+
+        assert_eq!((binds + gates + photo_diffs + view_diffs) / 2, 42);
+    }
 }

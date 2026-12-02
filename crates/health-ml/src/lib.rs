@@ -12,7 +12,14 @@
 pub mod coreml;
 pub mod round2;
 pub mod round3;
+pub mod round4;
 pub mod types;
+
+pub use round4::{
+    aggregation_style4, convert_sample4, cumulative_total4, heart_rate_zones4,
+    statistics_buckets4, workout_energy4, AggregationStyle4, HeartRateZones4, StatisticsBucket4,
+    WorkoutEnergy4,
+};
 pub mod workouts;
 
 pub use round2::{

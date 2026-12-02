@@ -14,7 +14,15 @@ pub mod plist;
 pub mod push;
 pub mod round2;
 pub mod round3;
+pub mod round4;
 pub mod scenes;
+
+pub use round4::{
+    app_group_id_is_valid4, AppGroupRegistry4, AppGroupStore4, BackgroundGraceManager4,
+    EndOutcome4, GraceEvent4, GraceTask4, GraceTaskState4, GroupFile4, HandoffRecord4,
+    HandoffVia4, OpenUrlCenter4, PrivacyCenter4, PrivacyService4, PrivacyState4,
+    PrivacyTransition4,
+};
 pub mod shortcuts;
 pub mod windows;
 
