@@ -1,0 +1,8 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '@rpath/TestKit2.framework/TestKit2'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _testkit2_value ]
+...

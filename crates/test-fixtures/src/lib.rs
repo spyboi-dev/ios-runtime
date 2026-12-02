@@ -109,7 +109,7 @@ pub struct TrieEntry<'a> {
     pub name: &'a str,
     pub address: u64,
     pub flags: u64,
-    /// Import name when `flags` has REEXPORT (0x10) set.
+    /// Import name when `flags` has REEXPORT (0x08) set.
     pub reexport: Option<&'a str>,
 }
 
@@ -676,7 +676,7 @@ pub fn reexport_fixture() -> ReexportFixture {
     let trie = build_trie(&[TrieEntry {
         name: "_get_answer",
         address: 0,
-        flags: 0x10,
+        flags: 0x08, // EXPORT_SYMBOL_FLAGS_REEXPORT
         reexport: Some("_get_answer"),
     }]);
     // The trie offset is computed from the real command sizes: the

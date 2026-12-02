@@ -18,6 +18,7 @@ pub mod messages;
 pub mod pdf;
 pub mod round2;
 pub mod round3;
+pub mod round4;
 pub mod schemes;
 
 use javascriptcore::{JSError, JSValue, JsMessageQueue};
@@ -42,6 +43,10 @@ pub use round2::{
     CookiePolicy, DataStoreSnapshot, DownloadManager, FrameTree, LoggedMessage,
     NavigationTracker, PdfReader, PolicyCookieStore, RuleSet, SchemeResponseBuilder,
     SchemeResponseCache, ScriptMessageLog, TrackedNavigation, UserContentWorlds, WorldScript,
+};
+pub use round4::{
+    CompiledRuleList4, Delivery4, LoadType4, NavEvent4, NavState4, NavigationMachine4,
+    PageSnapshot4, Reply4, ReplyRouter4, Rule4, RuleAction4, SnapshotHistory4,
 };
 pub use schemes::{
     RecordingSchemeHandler, SchemeResponse, SchemeTaskState, WKURLSchemeHandler,

@@ -47,6 +47,10 @@ pub mod kind {
     /// the hit under the symbol name and returns zero, so an
     /// app runs as far as its real behavior allows.
     pub const BULK_TRAP: u64 = 9;
+    /// Host block invoke: a block the host hands to guest code
+    /// (an auth-challenge completion handler); calling it
+    /// records the arguments for the host to consume.
+    pub const HOST_BLOCK: u64 = 10;
 }
 
 /// Runtime-function indices for `kind::RUNTIME_FN` stubs.
@@ -244,6 +248,7 @@ pub const C_FN_SLOTS: u64 = 64;
 /// Bulk-trap stub slots pre-emitted for unimplemented imports.
 /// Each slot is assigned to one symbol name at bind time.
 pub const BULK_SLOTS: u64 = 512;
+pub const HOST_BLOCK_SLOTS: u64 = 64;
 
 /// Emit one direct stub. `host_fn` is the address of
 /// `hle_direct_entry`.
@@ -434,6 +439,8 @@ pub struct BridgeCore {
     pub guest_imp_calls: u64,
     /// Bulk-trap slot assignments: slot index to symbol name.
     bulk_stub_names: Vec<String>,
+    host_block_calls: Vec<(u64, [u64; 4])>,
+    next_host_block: u64,
     /// Bulk-trap hits by symbol name: the worklist for real
     /// implementations, ordered by actual use.
     pub bulk_trap_hits: HashMap<String, u64>,
@@ -483,6 +490,9 @@ impl BridgeCore {
         }
         for i in 0..BULK_SLOTS {
             emit(kind::BULK_TRAP, i);
+        }
+        for i in 0..HOST_BLOCK_SLOTS {
+            emit(kind::HOST_BLOCK, i);
         }
         let shim_addr = stub_bytes.len() as u64;
         let shim_words = [
@@ -562,6 +572,8 @@ impl BridgeCore {
             calls: 0,
             guest_imp_calls: 0,
             bulk_stub_names: Vec::new(),
+            host_block_calls: Vec::new(),
+            next_host_block: 0,
             bulk_trap_hits: HashMap::new(),
             bulk_data_slots: HashMap::new(),
         };
@@ -696,6 +708,12 @@ impl BridgeCore {
             kind::C_FN => 6 + runtime_fn::COUNT as usize + index as usize,
             kind::BULK_TRAP => {
                 6 + runtime_fn::COUNT as usize + C_FN_SLOTS as usize + index as usize
+            }
+            kind::HOST_BLOCK => {
+                6 + runtime_fn::COUNT as usize
+                    + C_FN_SLOTS as usize
+                    + BULK_SLOTS as usize
+                    + index as usize
             }
             _ => 0,
         };
@@ -1745,6 +1763,38 @@ impl BridgeCore {
         }
         Ok(dst)
     }
+
+    /// A host block guest code can call: its invoke pointer is
+    /// a HOST_BLOCK trap stub, so calling it records the first
+    /// four integer arguments (x1-x4) for the host. Returns
+    /// (block address, host block index). Slots recycle after
+    /// HOST_BLOCK_SLOTS blocks; recorded calls are consumed
+    /// synchronously by the creator, so reuse is safe.
+    pub fn make_host_block(&mut self) -> (u64, u64) {
+        let index = self.next_host_block % HOST_BLOCK_SLOTS;
+        self.next_host_block += 1;
+        self.host_block_calls.retain(|(i, _)| *i != index);
+        let mut descriptor = [0u8; 16];
+        descriptor[8..16].copy_from_slice(&32u64.to_le_bytes());
+        let descriptor_addr = self.data_slot(&descriptor);
+        let aligned = (self.guest_object_next + 15) & !15;
+        self.guest_object_next = aligned + 32;
+        let addr = self.guest_object_base + aligned as u64;
+        self.write_u64(addr, self.global_block_isa);
+        // BLOCK_IS_GLOBAL (1<<28); no copy/dispose, no signature.
+        self.write_u64(addr + 8, 1 << 28);
+        self.write_u64(addr + 16, self.stub_addr(kind::HOST_BLOCK, index));
+        self.write_u64(addr + 24, descriptor_addr);
+        self.guest_object_addrs.insert(addr);
+        (addr, index)
+    }
+
+    /// The arguments recorded for a host block call, consuming
+    /// the record.
+    pub fn take_host_block_call(&mut self, index: u64) -> Option<[u64; 4]> {
+        let position = self.host_block_calls.iter().position(|(i, _)| *i == index)?;
+        Some(self.host_block_calls.remove(position).1)
+    }
 }
 
 /// Registers a guest IMP returns: x0, x1 (pair returns), and
@@ -1885,6 +1935,11 @@ impl DirectBridge {
                 if let Err(e) = c_fns.call_c_fn(core, index, gate) {
                     self.fatal(gate, format!("C function {index}: {e}"));
                 }
+            }
+            kind::HOST_BLOCK => {
+                let args = [gate.x[1], gate.x[2], gate.x[3], gate.x[4]];
+                self.core.host_block_calls.push((gate.index, args));
+                gate.x[0] = 0;
             }
             kind::BULK_TRAP => {
                 // Unimplemented import: record the hit under its

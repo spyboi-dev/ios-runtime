@@ -4464,4 +4464,328 @@ mod tests {
 
         assert_eq!((starts.len() + scheme_count + stack.depth() + evens) / 2, 42);
     }
+
+    /// Build a flat export trie (root plus one leaf per entry)
+    /// with full terminal kinds: defined, reexport, and
+    /// stub-and-resolver. Entries are
+    /// (name, flags, address-or-ordinal, reexport name,
+    /// stub/resolver pair).
+    fn m75_trie(
+        entries: &[(&str, u64, u64, Option<&str>, Option<(u64, u64)>)],
+    ) -> Vec<u8> {
+        fn uleb(mut value: u64, out: &mut Vec<u8>) {
+            loop {
+                let mut byte = (value & 0x7f) as u8;
+                value >>= 7;
+                if value != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if value == 0 {
+                    break;
+                }
+            }
+        }
+        fn uleb_len(mut value: u64) -> usize {
+            let mut len = 1;
+            while value >= 0x80 {
+                value >>= 7;
+                len += 1;
+            }
+            len
+        }
+        fn terminal_of(
+            flags: u64,
+            address: u64,
+            reexport: Option<&str>,
+            stub: Option<(u64, u64)>,
+        ) -> Vec<u8> {
+            let mut terminal = Vec::new();
+            uleb(flags, &mut terminal);
+            uleb(address, &mut terminal);
+            if let Some(name) = reexport {
+                terminal.extend_from_slice(name.as_bytes());
+                terminal.push(0);
+            }
+            if let Some((stub_addr, resolver)) = stub {
+                uleb(stub_addr, &mut terminal);
+                uleb(resolver, &mut terminal);
+            }
+            terminal
+        }
+        // Layout: root (terminal size 0, child count, label +
+        // ULEB offset per entry), then one leaf node per entry.
+        // Offset ULEB lengths feed the root size, so iterate to
+        // a fixed point.
+        let terminals: Vec<Vec<u8>> = entries
+            .iter()
+            .map(|(_, flags, address, reexport, stub)| {
+                terminal_of(*flags, *address, *reexport, *stub)
+            })
+            .collect();
+        let mut offsets = vec![0usize; entries.len()];
+        loop {
+            let root_len = 2 + entries
+                .iter()
+                .zip(offsets.iter())
+                .map(|((name, ..), offset)| name.len() + 1 + uleb_len(*offset as u64))
+                .sum::<usize>();
+            let mut cursor = root_len;
+            let mut next = Vec::with_capacity(entries.len());
+            for terminal in &terminals {
+                next.push(cursor);
+                cursor += uleb_len(terminal.len() as u64) + terminal.len() + 1;
+            }
+            if next == offsets {
+                break;
+            }
+            offsets = next;
+        }
+        let mut trie = vec![0u8, entries.len() as u8];
+        for ((name, ..), offset) in entries.iter().zip(offsets.iter()) {
+            trie.extend_from_slice(name.as_bytes());
+            trie.push(0);
+            uleb(*offset as u64, &mut trie);
+        }
+        for (terminal, offset) in terminals.iter().zip(offsets.iter()) {
+            assert_eq!(trie.len(), *offset);
+            uleb(terminal.len() as u64, &mut trie);
+            trie.extend_from_slice(terminal);
+            trie.push(0);
+        }
+        trie
+    }
+
+    #[test]
+    fn exports_shipped_network_webkit_returns_42() {
+        // Export terminals: 21 classified by kind against a
+        // trie built with the real dyld flag values.
+        let mut entries: Vec<(&str, u64, u64, Option<&str>, Option<(u64, u64)>)> = Vec::new();
+        let names: Vec<String> = (0..7)
+            .flat_map(|i| {
+                [
+                    format!("_def{i}"),
+                    format!("_re{i}"),
+                    format!("_stub{i}"),
+                ]
+            })
+            .collect();
+        for i in 0..7 {
+            entries.push((&names[i * 3], 0x00, 0x1000 + i as u64 * 0x10, None, None));
+            entries.push((
+                &names[i * 3 + 1],
+                0x08,
+                1,
+                Some(Box::leak(format!("_real{i}").into_boxed_str()) as &str),
+                None,
+            ));
+            entries.push((
+                &names[i * 3 + 2],
+                0x10,
+                0,
+                None,
+                Some((0x2000 + i as u64 * 0x10, 0x3000 + i as u64 * 0x10)),
+            ));
+        }
+        let trie = m75_trie(&entries);
+        let walked = dyld_compat::walk_exports(&trie).expect("walk trie");
+        assert_eq!(walked.len(), 21);
+        let defined = walked
+            .iter()
+            .filter(|e| !e.is_reexport() && !e.is_stub_and_resolver())
+            .count();
+        let reexports = walked.iter().filter(|e| e.is_reexport()).count();
+        let stubs = walked.iter().filter(|e| e.is_stub_and_resolver()).count();
+        assert_eq!((defined, reexports, stubs), (7, 7, 7));
+        let stub3 = dyld_compat::lookup_export(&trie, "_stub3")
+            .expect("lookup")
+            .expect("present");
+        assert_eq!(stub3.stub_and_resolver, Some((0x2030, 0x3030)));
+        let terminals = walked.len();
+        assert_eq!(terminals, 21);
+
+        // Shipped-framework symbols: 21 bound through the export
+        // graph (7 leaf definitions reached through reexports,
+        // 7 mid definitions, 7 top definitions).
+        fn m75_image(
+            install_name: &str,
+            deps: &[&str],
+            trie: &[u8],
+            slide: u64,
+        ) -> macho_loader::ImageExports {
+            let image = macho_parser::MachOImage {
+                architecture: macho_parser::Architecture::Arm64,
+                file_type: macho_parser::FileType::Dylib,
+                flags: 0,
+                segments: Vec::new(),
+                dependencies: deps
+                    .iter()
+                    .map(|name| macho_parser::Dependency {
+                        name: name.to_string(),
+                        weak: false,
+                        timestamp: 0,
+                        current_version: 0,
+                        compatibility_version: 0,
+                    })
+                    .collect(),
+                install_name: Some(install_name.to_string()),
+                rpaths: Vec::new(),
+                exports_trie: Some(macho_parser::Region {
+                    offset: 0,
+                    size: trie.len() as u32,
+                }),
+                chained_fixups: None,
+                dyld_info: None,
+                symtab: None,
+                entry_offset: None,
+                uuid: None,
+                build_platform: None,
+                encryption_info: None,
+                load_command_kinds: Vec::new(),
+            };
+            macho_loader::ImageExports::from_image(trie, &image, slide).expect("image exports")
+        }
+        let leaf_entries: Vec<(&str, u64, u64, Option<&str>, Option<(u64, u64)>)> = (0..7)
+            .map(|i| {
+                (
+                    Box::leak(format!("_leaf{i}").into_boxed_str()) as &str,
+                    0x00,
+                    0x4000 + i as u64 * 0x10,
+                    None,
+                    None,
+                )
+            })
+            .collect();
+        let leaf_trie = m75_trie(&leaf_entries);
+        let mut mid_entries: Vec<(&str, u64, u64, Option<&str>, Option<(u64, u64)>)> = (0..7)
+            .map(|i| {
+                (
+                    Box::leak(format!("_mid{i}").into_boxed_str()) as &str,
+                    0x00,
+                    0x5000 + i as u64 * 0x10,
+                    None,
+                    None,
+                )
+            })
+            .collect();
+        for i in 0..7 {
+            mid_entries.push((
+                Box::leak(format!("_mid_leaf{i}").into_boxed_str()) as &str,
+                0x08,
+                1,
+                Some(Box::leak(format!("_leaf{i}").into_boxed_str()) as &str),
+                None,
+            ));
+        }
+        let mid_trie = m75_trie(&mid_entries);
+        let top_entries: Vec<(&str, u64, u64, Option<&str>, Option<(u64, u64)>)> = (0..7)
+            .map(|i| {
+                (
+                    Box::leak(format!("_top{i}").into_boxed_str()) as &str,
+                    0x00,
+                    0x6000 + i as u64 * 0x10,
+                    None,
+                    None,
+                )
+            })
+            .collect();
+        let top_trie = m75_trie(&top_entries);
+        let mut graph = macho_loader::ExportGraph::new();
+        graph.add_image(
+            "@rpath/libLeaf.dylib",
+            m75_image("@rpath/libLeaf.dylib", &[], &leaf_trie, 0x3_0000_0000),
+        );
+        graph.add_image(
+            "@rpath/libMid.dylib",
+            m75_image(
+                "@rpath/libMid.dylib",
+                &["@rpath/libLeaf.dylib"],
+                &mid_trie,
+                0x3_1000_0000,
+            ),
+        );
+        graph.add_image(
+            "@rpath/libTop.dylib",
+            m75_image("@rpath/libTop.dylib", &[], &top_trie, 0x3_2000_0000),
+        );
+        let mut bound = 0usize;
+        for i in 0..7 {
+            // Leaf definitions reached by following mid's reexports.
+            match graph.resolve_in("@rpath/libMid.dylib", &format!("_mid_leaf{i}")) {
+                macho_loader::GraphResolution::Defined { address, .. } => {
+                    assert_eq!(address, 0x3_0000_0000 + 0x4000 + i as u64 * 0x10);
+                    bound += 1;
+                }
+                other => panic!("reexport _mid_leaf{i} resolved: {other:?}"),
+            }
+            match graph.resolve_in("@rpath/libMid.dylib", &format!("_mid{i}")) {
+                macho_loader::GraphResolution::Defined { address, .. } => {
+                    assert_eq!(address, 0x3_1000_0000 + 0x5000 + i as u64 * 0x10);
+                    bound += 1;
+                }
+                other => panic!("_mid{i} resolved: {other:?}"),
+            }
+            match graph.resolve_flat(&format!("_top{i}")) {
+                macho_loader::GraphResolution::Defined { address, .. } => {
+                    assert_eq!(address, 0x3_2000_0000 + 0x6000 + i as u64 * 0x10);
+                    bound += 1;
+                }
+                other => panic!("_top{i} resolved: {other:?}"),
+            }
+        }
+        assert_eq!(bound, 21);
+
+        // Network events: 21 delegate events in valid order.
+        let transport = networking::MockTransport::new().with_response(
+            networking::HttpMethod::Get,
+            "http://example.com:80/blob",
+            networking::UrlResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: vec![b'x'; 180],
+            },
+        );
+        let session = networking::UrlSession::new(std::sync::Arc::new(transport));
+        let request = networking::UrlRequest::get("http://example.com/blob").unwrap();
+        let events = networking::round4::run_delegate_task4(&session, &request, 3, 10);
+        assert_eq!(events.len(), 21);
+        networking::round4::validate_delegate_events4(&events).expect("events ordered");
+        let network_events = events.len();
+
+        // WebKit navigations: 21 finished navigations through
+        // the round-4 navigation machine.
+        let mut mock = networking::MockTransport::new();
+        for i in 0..21 {
+            mock = mock.with_response(
+                networking::HttpMethod::Get,
+                &format!("http://example.com:80/p{i}"),
+                networking::UrlResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: format!(
+                        "<html><head><title>P{i}</title></head><body>page {i}</body></html>"
+                    )
+                    .into_bytes(),
+                },
+            );
+        }
+        let session = networking::UrlSession::new(std::sync::Arc::new(mock));
+        let mut machine =
+            webkit::NavigationMachine4::new(webkit::WKWebViewConfiguration::default());
+        for i in 0..21 {
+            let request =
+                networking::UrlRequest::get(&format!("http://example.com/p{i}")).unwrap();
+            machine.navigate(&session, request).expect("navigate");
+        }
+        let finished = machine
+            .events()
+            .iter()
+            .filter(|e| matches!(e, webkit::NavEvent4::Finished(_)))
+            .count();
+        assert_eq!(finished, 21);
+        assert_eq!(machine.view().title(), "P20");
+        let navigations = finished;
+
+        assert_eq!((terminals + bound + network_events + navigations) / 2, 42);
+    }
 }

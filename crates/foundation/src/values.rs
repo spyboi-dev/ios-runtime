@@ -37,17 +37,38 @@ fn pow10(exp: u32) -> Option<i128> {
 pub struct NSDecimalNumber {
     pub mantissa: i128,
     pub exponent: i32,
+    /// The not-a-number value (+notANumber); mantissa and
+    /// exponent are meaningless when set.
+    pub nan: bool,
 }
 
 impl NSDecimalNumber {
     pub fn new(mantissa: i128, exponent: i32) -> Self {
-        Self { mantissa, exponent }.normalized()
+        Self {
+            mantissa,
+            exponent,
+            nan: false,
+        }
+        .normalized()
+    }
+
+    pub fn not_a_number() -> Self {
+        Self {
+            mantissa: 0,
+            exponent: 0,
+            nan: true,
+        }
+    }
+
+    pub fn is_nan(&self) -> bool {
+        self.nan
     }
 
     pub fn zero() -> Self {
         Self {
             mantissa: 0,
             exponent: 0,
+            nan: false,
         }
     }
 
@@ -55,6 +76,7 @@ impl NSDecimalNumber {
         Self {
             mantissa: 1,
             exponent: 0,
+            nan: false,
         }
     }
 
@@ -62,10 +84,14 @@ impl NSDecimalNumber {
         Self {
             mantissa: value as i128,
             exponent: 0,
+            nan: false,
         }
     }
 
     fn normalized(mut self) -> Self {
+        if self.nan {
+            return self;
+        }
         if self.mantissa == 0 {
             self.exponent = 0;
             return self;
@@ -121,10 +147,18 @@ impl NSDecimalNumber {
             .parse()
             .map_err(|_| ValueError::InvalidString(s.to_string()))?;
         let mantissa = if neg { -mantissa } else { mantissa };
-        Ok(Self { mantissa, exponent }.normalized())
+        Ok(Self {
+            mantissa,
+            exponent,
+            nan: false,
+        }
+        .normalized())
     }
 
     pub fn to_string(&self) -> String {
+        if self.nan {
+            return "NaN".to_string();
+        }
         if self.mantissa == 0 {
             return "0".to_string();
         }
@@ -146,24 +180,39 @@ impl NSDecimalNumber {
     }
 
     pub fn double_value(&self) -> f64 {
+        if self.nan {
+            return f64::NAN;
+        }
         self.mantissa as f64 * 10f64.powi(self.exponent)
     }
 
     pub fn add(&self, other: &Self) -> Result<Self, ValueError> {
+        if self.nan || other.nan {
+            return Ok(Self::not_a_number());
+        }
         let (a, b, exp) = align(*self, *other)?;
         let mantissa = a.checked_add(b).ok_or(ValueError::Overflow)?;
-        Ok(Self { mantissa, exponent: exp }.normalized())
+        Ok(Self {
+            mantissa,
+            exponent: exp,
+            nan: false,
+        }
+        .normalized())
     }
 
     pub fn subtract(&self, other: &Self) -> Result<Self, ValueError> {
         let neg = Self {
             mantissa: other.mantissa.checked_neg().ok_or(ValueError::Overflow)?,
             exponent: other.exponent,
+            nan: other.nan,
         };
         self.add(&neg)
     }
 
     pub fn multiply(&self, other: &Self) -> Result<Self, ValueError> {
+        if self.nan || other.nan {
+            return Ok(Self::not_a_number());
+        }
         let mantissa = self
             .mantissa
             .checked_mul(other.mantissa)
@@ -172,11 +221,19 @@ impl NSDecimalNumber {
             .exponent
             .checked_add(other.exponent)
             .ok_or(ValueError::Overflow)?;
-        Ok(Self { mantissa, exponent }.normalized())
+        Ok(Self {
+            mantissa,
+            exponent,
+            nan: false,
+        }
+        .normalized())
     }
 
     /// Divide with 10 fractional digits of precision.
     pub fn divide(&self, other: &Self) -> Result<Self, ValueError> {
+        if self.nan || other.nan {
+            return Ok(Self::not_a_number());
+        }
         if other.mantissa == 0 {
             return Err(ValueError::Overflow);
         }
@@ -190,10 +247,22 @@ impl NSDecimalNumber {
             .checked_sub(other.exponent)
             .and_then(|e| e.checked_sub(10))
             .ok_or(ValueError::Overflow)?;
-        Ok(Self { mantissa, exponent }.normalized())
+        Ok(Self {
+            mantissa,
+            exponent,
+            nan: false,
+        }
+        .normalized())
     }
 
     pub fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        match (self.nan, other.nan) {
+            (true, true) => return std::cmp::Ordering::Equal,
+            (true, false) => return std::cmp::Ordering::Greater,
+            (false, true) => return std::cmp::Ordering::Less,
+            (false, false) => {}
+        }
+        // NSDecimalNumber compare continues below.
         match self.subtract(other) {
             Ok(diff) => diff.mantissa.cmp(&0),
             Err(_) => self.double_value().partial_cmp(&other.double_value()).unwrap(),

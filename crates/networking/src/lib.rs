@@ -38,6 +38,7 @@ pub mod nw;
 pub mod path;
 pub mod round2;
 pub mod round3;
+pub mod round4;
 pub mod stream;
 
 pub use round2::{
@@ -385,6 +386,9 @@ pub enum HttpMethod {
     Post,
     Put,
     Delete,
+    Head,
+    Patch,
+    Options,
 }
 
 impl HttpMethod {
@@ -394,6 +398,9 @@ impl HttpMethod {
             Self::Post => "POST",
             Self::Put => "PUT",
             Self::Delete => "DELETE",
+            Self::Head => "HEAD",
+            Self::Patch => "PATCH",
+            Self::Options => "OPTIONS",
         }
     }
 }

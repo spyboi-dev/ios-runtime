@@ -15,10 +15,12 @@ coregraphics = { path = "../coregraphics" }
 ipa-loader = { path = "../ipa-loader" }
 api-registry = { path = "../api-registry" }
 foundation = { path = "../foundation" }
+networking = { path = "../networking" }
 objc-runtime = { path = "../objc-runtime" }
 app-environment = { path = "../app-environment" }
 dyld-compat = { path = "../dyld-compat" }
 macho-loader = { path = "../macho-loader" }
+macho-parser = { path = "../macho-parser" }
 native-executor = { path = "../native-executor" }
 guest-memory = { path = "../guest-memory" }
 libc = "0.2"

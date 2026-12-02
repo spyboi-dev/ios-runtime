@@ -34,6 +34,14 @@ impl CollectionOperator {
     }
 }
 
+fn capitalize_key(key: &str) -> String {
+    let mut chars = key.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
 fn int_or_double(v: f64) -> FoundationValue {
     if v.fract() == 0.0 && v.abs() < 9.0e15 {
         FoundationValue::Int(v as i64)
@@ -45,14 +53,17 @@ fn int_or_double(v: f64) -> FoundationValue {
 impl FoundationRuntime {
     /// `valueForKey:`: the value for `key` on a dictionary, or a
     /// new array of each element's value for `key` on an array.
-    /// A missing dictionary key reads as nil.
+    /// A missing dictionary key reads as nil. On other objects
+    /// the key resolves through the accessor methods KVC
+    /// searches (`<key>`, `get<Key>`, `is<Key>`); a key with no
+    /// accessor is an unknown-key error.
     pub fn value_for_key(
         &mut self,
         object: ObjectId,
         key: &str,
     ) -> Result<FoundationValue, FoundationError> {
-        match self.object_class_name(object)? {
-            "NSDictionary" => {
+        match self.object_class_name(object)?.as_str() {
+            "NSDictionary" | "NSMutableDictionary" if !key.starts_with('@') => {
                 let key_id = self.nsstring(key);
                 match self.nsdictionary_object_for_key(object, key_id)? {
                     Some(value) => Ok(FoundationValue::Object(value)),
@@ -67,12 +78,10 @@ impl FoundationRuntime {
                     let value = self.value_for_key(element, key)?;
                     match value {
                         FoundationValue::Object(id) => values.push(id),
-                        FoundationValue::Null => {
-                            return Err(FoundationError::InvalidArgument {
-                                call: "valueForKey:",
-                                value: format!("element {i} has no value for key {key}"),
-                            })
-                        }
+                        FoundationValue::Null => values.push(self.nsnull()),
+                        FoundationValue::Int(v) => values.push(self.nsnumber_int(v)),
+                        FoundationValue::Double(v) => values.push(self.nsnumber_double(v)),
+                        FoundationValue::Bool(v) => values.push(self.nsnumber_bool(v)),
                         other => {
                             return Err(FoundationError::TypeMismatch {
                                 expected: "object value",
@@ -83,10 +92,116 @@ impl FoundationRuntime {
                 }
                 Ok(FoundationValue::Object(self.nsarray(&values)))
             }
-            actual => Err(FoundationError::TypeMismatch {
-                expected: "NSDictionary or NSArray",
-                value: actual.to_string(),
-            }),
+            _ => {
+                // Accessor search: <key>, get<Key>, is<Key>.
+                let class = self.object_class_name(object)?;
+                let capitalized = capitalize_key(key);
+                for selector in [
+                    key.to_string(),
+                    format!("get{capitalized}"),
+                    format!("is{capitalized}"),
+                ] {
+                    match self.send_message(&class, &selector, object, &[]) {
+                        Ok(value) => return Ok(value),
+                        Err(FoundationError::NoMethod { .. }) => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(FoundationError::Cocoa {
+                    domain: "NSUnknownKeyException".to_string(),
+                    code: 0,
+                    description: format!(
+                        "[{class} valueForUndefinedKey:]: this class is not key value coding-compliant for the key {key}."
+                    ),
+                })
+            }
+        }
+    }
+
+    /// `setValue:forKey:`: on a mutable dictionary sets or
+    /// removes the key; on an array forwards to each element;
+    /// elsewhere invokes the `set<Key>:` accessor.
+    pub fn set_value_for_key(
+        &mut self,
+        object: ObjectId,
+        value: FoundationValue,
+        key: &str,
+    ) -> Result<(), FoundationError> {
+        match self.object_class_name(object)?.as_str() {
+            "NSMutableDictionary" => {
+                let key_id = self.nsstring(key);
+                match value {
+                    FoundationValue::Object(id) => {
+                        self.nsmutabledictionary_set_object_for_key(object, id, key_id)
+                    }
+                    FoundationValue::Null => {
+                        self.nsmutabledictionary_remove_object_for_key(object, key_id)
+                    }
+                    other => {
+                        let boxed = self.box_scalar(other);
+                        self.nsmutabledictionary_set_object_for_key(object, boxed, key_id)
+                    }
+                }
+            }
+            "NSArray" | "NSMutableArray" => {
+                let count = self.nsarray_count(object)?;
+                for i in 0..count {
+                    let element = self.nsarray_object_at(object, i)?;
+                    self.set_value_for_key(element, value.clone(), key)?;
+                }
+                Ok(())
+            }
+            _ => {
+                let class = self.object_class_name(object)?;
+                let selector = format!("set{}:", capitalize_key(key));
+                match self.send_message(&class, &selector, object, &[value]) {
+                    Ok(_) => Ok(()),
+                    Err(FoundationError::NoMethod { .. }) => Err(FoundationError::Cocoa {
+                        domain: "NSUnknownKeyException".to_string(),
+                        code: 0,
+                        description: format!(
+                            "[{class} setValue:forUndefinedKey:]: this class is not key value coding-compliant for the key {key}."
+                        ),
+                    }),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    }
+
+    /// `setValue:forKeyPath:`: walk to the parent object and
+    /// set the last component.
+    pub fn set_value_for_key_path(
+        &mut self,
+        object: ObjectId,
+        value: FoundationValue,
+        path: &str,
+    ) -> Result<(), FoundationError> {
+        match path.rfind('.') {
+            Some(at) => {
+                let parent = self.value_for_key_path(object, &path[..at])?;
+                match parent {
+                    FoundationValue::Object(id) => {
+                        self.set_value_for_key(id, value, &path[at + 1..])
+                    }
+                    other => Err(FoundationError::TypeMismatch {
+                        expected: "object",
+                        value: format!("{other:?}"),
+                    }),
+                }
+            }
+            None => self.set_value_for_key(object, value, path),
+        }
+    }
+
+    fn box_scalar(&mut self, value: FoundationValue) -> ObjectId {
+        match value {
+            FoundationValue::Object(id) => id,
+            FoundationValue::Int(v) => self.nsnumber_int(v),
+            FoundationValue::Double(v) => self.nsnumber_double(v),
+            FoundationValue::Bool(v) => self.nsnumber_bool(v),
+            FoundationValue::String(s) => self.nsstring(&s),
+            _ => self.nsnull(),
         }
     }
 

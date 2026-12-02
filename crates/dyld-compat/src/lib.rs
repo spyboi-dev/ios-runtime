@@ -57,9 +57,11 @@ pub const DYLD_CHAINED_IMPORT: u32 = 1;
 pub const DYLD_CHAINED_IMPORT_ADDEND: u32 = 2;
 pub const DYLD_CHAINED_IMPORT_ADDEND64: u32 = 3;
 
+// Export terminal flag bits, per dyld's ExportTrie.h. The low two
+// bits are the symbol kind (regular 0, thread-local 1, absolute 2).
 pub const EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION: u64 = 0x04;
-pub const EXPORT_SYMBOL_FLAGS_REEXPORT: u64 = 0x10;
-pub const EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER: u64 = 0x20;
+pub const EXPORT_SYMBOL_FLAGS_REEXPORT: u64 = 0x08;
+pub const EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER: u64 = 0x10;
 
 const MAX_TRIE_DEPTH: usize = 256;
 const MAX_TRIE_NODES: usize = 100_000;
@@ -224,6 +226,14 @@ pub struct ExportSymbol {
 impl ExportSymbol {
     pub fn is_weak(&self) -> bool {
         self.flags & EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION != 0
+    }
+
+    pub fn is_reexport(&self) -> bool {
+        self.flags & EXPORT_SYMBOL_FLAGS_REEXPORT != 0
+    }
+
+    pub fn is_stub_and_resolver(&self) -> bool {
+        self.flags & EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER != 0
     }
 }
 
@@ -1162,7 +1172,7 @@ impl DependencyGraph {
                         value: slide,
                     },
                 )?;
-                if export.flags & EXPORT_SYMBOL_FLAGS_REEXPORT != 0 {
+                if export.is_reexport() {
                     match &export.reexport {
                         Some(target) => match self.resolve_symbol(target) {
                             Ok(resolved) => {
@@ -1605,26 +1615,115 @@ mod tests {
 
     #[test]
     fn trie_reexport_with_stub_and_resolver_reads_fields_in_order() {
-        // Terminal: flags 0x30 (REEXPORT | STUB_AND_RESOLVER),
-        // address 0, import name, stub 0x100, resolver 0x200.
-        // The stub/resolver fields follow the import name, so a
-        // walker that does not advance past the name reads garbage.
+        // Terminal: flags 0x18 (REEXPORT 0x08 | STUB_AND_RESOLVER
+        // 0x10, the dyld ExportTrie.h values), address 0, import
+        // name, stub 0x100, resolver 0x200. The stub/resolver
+        // fields follow the import name, so a walker that does not
+        // advance past the name reads garbage.
         let mut trie: Vec<u8> = vec![0, 1];
         trie.extend_from_slice(b"_get_answer\0");
         trie.push(15); // child node offset
         let terminal: Vec<u8> = vec![
-            18, 0x30, 0x00, b'_', b'g', b'e', b't', b'_', b'a', b'n', b's', b'w', b'e', b'r',
+            18, 0x18, 0x00, b'_', b'g', b'e', b't', b'_', b'a', b'n', b's', b'w', b'e', b'r',
             0x00, 0x80, 0x02, 0x80, 0x04,
         ];
         trie.extend_from_slice(&terminal);
         trie.push(0); // child count
         let found = lookup_export(&trie, "_get_answer").unwrap().unwrap();
-        assert_eq!(found.flags, 0x30);
+        assert_eq!(found.flags, 0x18);
+        assert!(found.is_reexport());
+        assert!(found.is_stub_and_resolver());
         assert_eq!(found.reexport.as_deref(), Some("_get_answer"));
         assert_eq!(found.stub_and_resolver, Some((0x100, 0x200)));
         let walked = walk_exports(&trie).unwrap();
         assert_eq!(walked.len(), 1);
         assert_eq!(walked[0].stub_and_resolver, Some((0x100, 0x200)));
+    }
+
+    #[test]
+    fn export_flag_constants_match_dyld_values() {
+        // dyld ExportTrie.h: WEAK_DEFINITION 0x04, REEXPORT 0x08,
+        // STUB_AND_RESOLVER 0x10. An earlier revision of this crate
+        // held 0x10/0x20, which misclassified every real reexport
+        // and stub-and-resolver terminal. macho-parser carries the
+        // same values; the two crates must agree.
+        assert_eq!(EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION, 0x04);
+        assert_eq!(EXPORT_SYMBOL_FLAGS_REEXPORT, 0x08);
+        assert_eq!(EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER, 0x10);
+        assert_eq!(
+            EXPORT_SYMBOL_FLAGS_REEXPORT,
+            macho_parser::round2::EXPORT_SYMBOL_FLAGS_REEXPORT
+        );
+        assert_eq!(
+            EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER,
+            macho_parser::round2::EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER
+        );
+        assert_eq!(
+            EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION,
+            macho_parser::round2::EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION
+        );
+    }
+
+    #[test]
+    fn trie_stub_and_resolver_only_reads_stub_fields() {
+        // Terminal: flags 0x10 (STUB_AND_RESOLVER alone), address 0,
+        // stub 0x100, resolver 0x200. With the old 0x10-as-REEXPORT
+        // value this terminal was misread as a reexport and the
+        // stub bytes were parsed as a C string, which fails.
+        let mut trie: Vec<u8> = vec![0, 1];
+        trie.extend_from_slice(b"_lazy\0");
+        trie.push(9); // child node offset
+        // Terminal bytes: flags, address, stub uleb, resolver uleb.
+        let terminal: Vec<u8> = vec![6, 0x10, 0x00, 0x80, 0x02, 0x80, 0x04];
+        trie.extend_from_slice(&terminal);
+        trie.push(0); // child count
+        let found = lookup_export(&trie, "_lazy").unwrap().unwrap();
+        assert_eq!(found.flags, 0x10);
+        assert!(found.is_stub_and_resolver());
+        assert!(!found.is_reexport());
+        assert_eq!(found.reexport, None);
+        assert_eq!(found.stub_and_resolver, Some((0x100, 0x200)));
+        let walked = walk_exports(&trie).unwrap();
+        assert_eq!(walked.len(), 1);
+        assert_eq!(walked[0].stub_and_resolver, Some((0x100, 0x200)));
+    }
+
+    #[test]
+    fn trie_reexport_only_reads_import_name() {
+        // Terminal: flags 0x08 (REEXPORT alone), address 0, import
+        // name "_real". No stub/resolver fields follow.
+        let mut trie: Vec<u8> = vec![0, 1];
+        trie.extend_from_slice(b"_alias\0");
+        trie.push(10); // child node offset
+        let terminal: Vec<u8> = vec![8, 0x08, 0x00, b'_', b'r', b'e', b'a', b'l', 0x00];
+        trie.extend_from_slice(&terminal);
+        trie.push(0); // child count
+        let found = lookup_export(&trie, "_alias").unwrap().unwrap();
+        assert_eq!(found.flags, 0x08);
+        assert!(found.is_reexport());
+        assert!(!found.is_stub_and_resolver());
+        assert_eq!(found.reexport.as_deref(), Some("_real"));
+        assert_eq!(found.stub_and_resolver, None);
+    }
+
+    #[test]
+    fn trie_weak_reexport_sets_both_bits() {
+        // Terminal: flags 0x0C (WEAK_DEFINITION | REEXPORT),
+        // address 0x40, import name "_weak_impl".
+        let mut trie: Vec<u8> = vec![0, 1];
+        trie.extend_from_slice(b"_weak\0");
+        trie.push(9); // child node offset
+        let terminal: Vec<u8> = vec![
+            13, 0x0C, 0x40, b'_', b'w', b'e', b'a', b'k', b'_', b'i', b'm', b'p', b'l', 0x00,
+        ];
+        trie.extend_from_slice(&terminal);
+        trie.push(0); // child count
+        let found = lookup_export(&trie, "_weak").unwrap().unwrap();
+        assert!(found.is_weak());
+        assert!(found.is_reexport());
+        assert!(!found.is_stub_and_resolver());
+        assert_eq!(found.address, 0x40);
+        assert_eq!(found.reexport.as_deref(), Some("_weak_impl"));
     }
 
     #[test]
