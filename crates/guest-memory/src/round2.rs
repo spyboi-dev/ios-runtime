@@ -252,6 +252,12 @@ impl HeapArena {
         self.blocks.len()
     }
 
+    /// The block table as (address, size, live) triples in
+    /// address order, for fragmentation accounting.
+    pub fn blocks(&self) -> &[(u64, u64, bool)] {
+        &self.blocks
+    }
+
     pub fn live_count(&self) -> usize {
         self.blocks.iter().filter(|b| b.2).count()
     }

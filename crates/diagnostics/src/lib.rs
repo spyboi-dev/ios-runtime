@@ -5,6 +5,7 @@ pub mod leaks;
 pub mod metrics;
 pub mod profiling;
 pub mod round2;
+pub mod round3;
 pub mod symbolication;
 
 pub use crash::{CrashReport, CrashReporter, StackFrame};

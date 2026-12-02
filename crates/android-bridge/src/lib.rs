@@ -4788,4 +4788,153 @@ mod tests {
 
         assert_eq!((terminals + bound + network_events + navigations) / 2, 42);
     }
+
+    #[test]
+    fn combine_coredata_diagnostics_memory_returns_42() {
+        // Combine emissions: 21 values released by the demand
+        // gate against exactly 21 units of demand.
+        let subject = combine::PassthroughSubject::<i32>::new();
+        let gate = combine::round4::DemandGate4::new(subject.erase_to_any_publisher());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_sink = seen.clone();
+        let _c = gate.sink(move |v| seen_sink.lock().unwrap().push(v));
+        for v in 0..21 {
+            subject.send(v);
+        }
+        assert_eq!(gate.delivered_count(), 0);
+        assert_eq!(gate.request(combine::round4::Demand4::max(21)), 21);
+        let emissions = seen.lock().unwrap().len();
+        assert_eq!(emissions, 21);
+        assert_eq!(gate.outstanding_demand(), combine::round4::Demand4::None);
+
+        // CoreData changes: 7 deletes + 7 updates + 7 inserts
+        // between two fetched snapshots.
+        let model = persistence::ManagedObjectModel {
+            entities: vec![persistence::Entity {
+                name: "Note".to_string(),
+                attributes: vec![
+                    persistence::Attribute {
+                        name: "title".to_string(),
+                        ty: persistence::AttributeType::String,
+                        optional: false,
+                    },
+                    persistence::Attribute {
+                        name: "answer".to_string(),
+                        ty: persistence::AttributeType::Integer,
+                        optional: false,
+                    },
+                ],
+                relationships: vec![],
+            }],
+        };
+        let mut ctx = persistence::ManagedObjectContext::new(model);
+        let note = |title: &str, answer: i64| {
+            std::collections::HashMap::from([
+                (
+                    "title".to_string(),
+                    persistence::Value::String(title.to_string()),
+                ),
+                (
+                    "answer".to_string(),
+                    persistence::Value::Integer(answer),
+                ),
+            ])
+        };
+        let mut ids = Vec::new();
+        for i in 0..21 {
+            ids.push(ctx.insert("Note", note(&format!("n{i}"), i)).unwrap());
+        }
+        let request = persistence::FetchRequest {
+            entity: "Note".to_string(),
+            predicate: None,
+            filter: None,
+            limit: None,
+        };
+        let old_sections = vec![persistence::FetchedResultsSection {
+            name: String::new(),
+            object_ids: ids.clone(),
+        }];
+        let old_values = persistence::round4::values_by_id4(&ctx, &request).unwrap();
+        for id in &ids[..7] {
+            ctx.delete("Note", *id).unwrap();
+        }
+        for (n, id) in ids[7..14].iter().enumerate() {
+            ctx.update(
+                "Note",
+                *id,
+                std::collections::HashMap::from([(
+                    "answer".to_string(),
+                    persistence::Value::Integer(100 + n as i64),
+                )]),
+            )
+            .unwrap();
+        }
+        let mut new_ids: Vec<u64> = ids[7..].to_vec();
+        for i in 0..7 {
+            new_ids.push(ctx.insert("Note", note(&format!("x{i}"), 200 + i)).unwrap());
+        }
+        let new_sections = vec![persistence::FetchedResultsSection {
+            name: String::new(),
+            object_ids: new_ids,
+        }];
+        let new_values = persistence::round4::values_by_id4(&ctx, &request).unwrap();
+        let diff = persistence::round4::diff_fetched4(
+            &old_sections,
+            &new_sections,
+            &old_values,
+            &new_values,
+        );
+        assert_eq!(diff.deletes(), 7);
+        assert_eq!(diff.updates(), 7);
+        assert_eq!(diff.inserts(), 7);
+        assert_eq!(diff.moves(), 0);
+        assert!(persistence::round4::diff_reconciles4(
+            &old_sections,
+            &new_sections,
+            &diff
+        ));
+        let coredata_changes = diff.total_object_changes();
+        assert_eq!(coredata_changes, 21);
+
+        // Diagnostics events: 21 hang intervals detected over
+        // the signpost stream.
+        let mut log = diagnostics::SignpostLog::new();
+        for i in 0..21u64 {
+            log.begin(diagnostics::SignpostId(i), "runloop", i * 1000)
+                .unwrap();
+            log.end(diagnostics::SignpostId(i), i * 1000 + 900).unwrap();
+        }
+        let hangs = diagnostics::round3::detect_hangs3(log.completed_intervals(), 250);
+        assert_eq!(hangs.len(), 21);
+        assert!(hangs
+            .iter()
+            .all(|h| h.kind == diagnostics::round3::HangKind3::LongInterval));
+        let diagnostics_events = hangs.len();
+
+        // Memory mappings: 21 adjacent mappings coalesced
+        // into one.
+        let mut memory = guest_memory::GuestMemory::new();
+        let base = 0x7000_0000u64;
+        for i in 0..21u64 {
+            memory
+                .map(
+                    base + i * guest_memory::PAGE_SIZE,
+                    guest_memory::PAGE_SIZE,
+                    guest_memory::PROT_READ | guest_memory::PROT_WRITE,
+                    "heap",
+                )
+                .unwrap();
+        }
+        assert_eq!(memory.mappings().len(), 21);
+        let report = guest_memory::round3::coalesce_mappings3(&mut memory);
+        assert_eq!(report.before, 21);
+        assert_eq!(report.merges, 20);
+        assert_eq!(report.after, 1);
+        let memory_mappings = report.before;
+
+        assert_eq!(
+            (emissions + coredata_changes + diagnostics_events + memory_mappings) / 2,
+            42
+        );
+    }
 }
