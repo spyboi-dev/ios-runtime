@@ -11,6 +11,7 @@ pub mod round3;
 pub mod round4;
 pub mod round5;
 pub mod round6;
+pub mod round7;
 
 pub use round2::{ExportResolver, FixupApplier, SegmentValidator};
 pub use round3::{
@@ -40,6 +41,9 @@ pub enum LoaderError {
     /// The named images depend on each other in a cycle and
     /// cannot be ordered for loading.
     DependencyCycle(Vec<String>),
+    /// Symbol-table or deployment metadata that does not
+    /// validate against the image bytes.
+    InvalidMetadata(String),
     NotImplemented(&'static str),
 }
 
@@ -59,6 +63,7 @@ impl fmt::Display for LoaderError {
             Self::DependencyCycle(names) => {
                 write!(f, "dependency cycle among: {}", names.join(", "))
             }
+            Self::InvalidMetadata(m) => write!(f, "invalid image metadata: {m}"),
             Self::NotImplemented(m) => write!(f, "not implemented: {m}"),
         }
     }

@@ -7134,4 +7134,208 @@ mod tests {
             42
         );
     }
+
+    /// Milestone 91 integration proof: 21 parsed symbols
+    /// + 21 authorization transitions + 21 fetch change
+    /// entries + 21 gesture events = 84, halved to 42.
+    #[test]
+    fn symbols_authorizations_changes_gestures_return_42() {
+        use app_environment::round7::{
+            NotificationAuthorization7, NotificationOptions7, NotificationStatus7,
+            PromptOutcome7,
+        };
+        use macho_loader::round7::{parse_symbol_table7, SymbolKind7};
+        use macho_parser::{MachOParser, Parser};
+        use photos::round4::AssetFingerprint4;
+        use photos::round7::{apply_change_details7, change_details7};
+        use photos::{MediaSubtype, MediaType};
+        use swiftui::round7::{
+            GestureArena7, GestureState7, Recognizer7, RecognizerKind7, TouchEvent7,
+            TouchPhase7,
+        };
+
+        // 21 symbols: 7 defined, 7 undefined, 7 stab debug
+        // entries in one LC_SYMTAB.
+        let mut entries: Vec<(String, u8, u8, u16, u64)> = Vec::new();
+        for i in 0..7u64 {
+            entries.push((format!("_defined{i}"), 0x0e | 0x01, 1, 0, 0x1000 + i * 16));
+        }
+        for i in 0..7u64 {
+            entries.push((format!("_undef{i}"), 0x00 | 0x01, 0, 0, 0));
+        }
+        for (i, stab) in [0x20u8, 0x24, 0x26, 0x28, 0x2e, 0x4e, 0x44].iter().enumerate() {
+            entries.push((format!("_stab{i}"), *stab, 1, 0, 0x2000 + i as u64));
+        }
+        let mut strings: Vec<u8> = vec![0];
+        let mut offsets: Vec<u32> = Vec::new();
+        for (name, ..) in &entries {
+            offsets.push(strings.len() as u32);
+            strings.extend_from_slice(name.as_bytes());
+            strings.push(0);
+        }
+        // Header + LC_SYMTAB + LC_SEGMENT_64 with 1 section.
+        let symtab_cmdsize = 24u32;
+        let segment_cmdsize = 72 + 80u32;
+        let sizeofcmds = symtab_cmdsize + segment_cmdsize;
+        let symoff = 32 + sizeofcmds as usize;
+        let stroff = symoff + entries.len() * 16;
+        let mut bytes: Vec<u8> = Vec::new();
+        let push32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+        push32(&mut bytes, 0xfeed_facf);
+        push32(&mut bytes, 0x0100_000c);
+        push32(&mut bytes, 0);
+        push32(&mut bytes, 2);
+        push32(&mut bytes, 2);
+        push32(&mut bytes, sizeofcmds);
+        push32(&mut bytes, 0);
+        push32(&mut bytes, 0);
+        push32(&mut bytes, 0x2);
+        push32(&mut bytes, symtab_cmdsize);
+        push32(&mut bytes, symoff as u32);
+        push32(&mut bytes, entries.len() as u32);
+        push32(&mut bytes, stroff as u32);
+        push32(&mut bytes, strings.len() as u32);
+        push32(&mut bytes, 0x19);
+        push32(&mut bytes, segment_cmdsize);
+        let mut segname = [0u8; 16];
+        segname[..6].copy_from_slice(b"__TEXT");
+        bytes.extend_from_slice(&segname);
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&0x4000u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        push32(&mut bytes, 5);
+        push32(&mut bytes, 5);
+        push32(&mut bytes, 1);
+        push32(&mut bytes, 0);
+        let mut sectname = [0u8; 16];
+        sectname[..6].copy_from_slice(b"__text");
+        bytes.extend_from_slice(&sectname);
+        bytes.extend_from_slice(&segname);
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        push32(&mut bytes, 0);
+        push32(&mut bytes, 0);
+        push32(&mut bytes, 0);
+        push32(&mut bytes, 0);
+        push32(&mut bytes, 0);
+        push32(&mut bytes, 0);
+        push32(&mut bytes, 0);
+        push32(&mut bytes, 0);
+        for (index, (_, n_type, n_sect, n_desc, n_value)) in entries.iter().enumerate() {
+            push32(&mut bytes, offsets[index]);
+            bytes.push(*n_type);
+            bytes.push(*n_sect);
+            bytes.extend_from_slice(&n_desc.to_le_bytes());
+            bytes.extend_from_slice(&n_value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&strings);
+        let image = Parser::parse(&bytes).unwrap();
+        let table = parse_symbol_table7(&bytes, &image).unwrap();
+        assert_eq!(table.entries.len(), 21);
+        assert_eq!(table.defined_count7(), 7);
+        assert_eq!(table.stab_count7(), 7);
+        assert_eq!(
+            table.lookup7("_defined3").unwrap().kind,
+            SymbolKind7::Section
+        );
+        let symbols = table.entries.len() as u64;
+        assert_eq!(symbols, 21);
+
+        // 21 authorization transitions: 7 centers each
+        // grant provisionally, upgrade, and revoke.
+        let mut transitions = 0u64;
+        for _ in 0..7 {
+            let mut center = NotificationAuthorization7::new(false);
+            assert_eq!(
+                center.request7(
+                    NotificationOptions7::provisional_only(),
+                    PromptOutcome7::Deny,
+                    100
+                ),
+                NotificationStatus7::Provisional
+            );
+            assert!(center.upgrade_from_provisional7(PromptOutcome7::GrantFull, 200));
+            assert_eq!(center.status(), NotificationStatus7::Authorized);
+            center.revoke7(300);
+            assert_eq!(center.status(), NotificationStatus7::Denied);
+            transitions += center.transitions().len() as u64;
+        }
+        assert_eq!(transitions, 21);
+
+        // 21 change entries: 5 removed, 5 inserted,
+        // 5 changed, 6 moved, reconstructing the after
+        // order exactly.
+        let fingerprint = |id: u64, favorite: bool| AssetFingerprint4 {
+            id,
+            media_type: MediaType::Image,
+            media_subtype: MediaSubtype::None,
+            width: 100,
+            height: 100,
+            creation_date_bits: (id as f64).to_bits(),
+            is_favorite: favorite,
+            is_hidden: false,
+            image_checksum: id * 7,
+        };
+        let before: Vec<AssetFingerprint4> =
+            (1..=30u64).map(|id| fingerprint(id, false)).collect();
+        let mut after: Vec<AssetFingerprint4> = Vec::new();
+        for id in 1..=5u64 {
+            after.push(fingerprint(id, true));
+        }
+        for id in 12..=25u64 {
+            after.push(fingerprint(id, false));
+        }
+        for id in 101..=105u64 {
+            after.push(fingerprint(id, false));
+        }
+        for id in 6..=11u64 {
+            after.push(fingerprint(id, false));
+        }
+        let details = change_details7(&before, &after, true);
+        assert!(details.has_incremental_changes);
+        assert_eq!(details.removed_indexes.len(), 5);
+        assert_eq!(details.inserted_indexes.len(), 5);
+        assert_eq!(details.changed_indexes.len(), 5);
+        assert_eq!(details.moves.len(), 6);
+        let before_ids: Vec<u64> = before.iter().map(|f| f.id).collect();
+        let after_ids: Vec<u64> = after.iter().map(|f| f.id).collect();
+        assert_eq!(
+            apply_change_details7(&before_ids, &after_ids, &details),
+            after_ids
+        );
+        let changes = details.total_entries7() as u64;
+        assert_eq!(changes, 21);
+
+        // 21 gesture events: 7 drag sequences, each
+        // Began + Changed + Ended.
+        let mut gesture_events = 0u64;
+        for _ in 0..7 {
+            let mut arena = GestureArena7::new(vec![Recognizer7::new(
+                "drag",
+                RecognizerKind7::Drag { min_distance: 10.0 },
+            )]);
+            let mut states = Vec::new();
+            for touch in [
+                TouchEvent7::new(0, TouchPhase7::Began, 0.0, 0.0),
+                TouchEvent7::new(16, TouchPhase7::Moved, 20.0, 0.0),
+                TouchEvent7::new(32, TouchPhase7::Moved, 30.0, 0.0),
+                TouchEvent7::new(48, TouchPhase7::Ended, 30.0, 0.0),
+            ] {
+                states.extend(arena.process7(touch).into_iter().map(|e| e.state));
+            }
+            assert_eq!(
+                states,
+                vec![
+                    GestureState7::Began,
+                    GestureState7::Changed,
+                    GestureState7::Ended
+                ]
+            );
+            gesture_events += states.len() as u64;
+        }
+        assert_eq!(gesture_events, 21);
+
+        assert_eq!((symbols + transitions + changes + gesture_events) / 2, 42);
+    }
 }
