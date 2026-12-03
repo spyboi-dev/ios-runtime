@@ -7338,4 +7338,181 @@ mod tests {
 
         assert_eq!((symbols + transitions + changes + gesture_events) / 2, 42);
     }
+
+    #[test]
+    fn priorities_scopes_retries_frames_return_42() {
+        use combine::round4::{Demand4, Event4};
+        use combine::round8::{BackoffPolicy8, RetryAction8, RetryBackoff8};
+        use diagnostics::round7::{
+            format_frame7, BinaryImage7, CrashSymbolicator7, Dsym7, SymbolEntry7,
+        };
+        use diagnostics::{CrashReport, StackFrame};
+        use networking::round8::{
+            decode_priority_frame8, encode_priority_frame8, PriorityManager8, PriorityUpdate8,
+        };
+        use webkit::round8::ServiceWorkerRegistry8;
+
+        // 21 priority updates: seven streams open under
+        // the root, seven move under stream 3, seven move
+        // back to the root with a new weight.
+        let mut manager = PriorityManager8::new();
+        let streams = [3u32, 5, 7, 9, 11, 13, 15];
+        for id in streams {
+            manager
+                .apply_update8(&PriorityUpdate8 {
+                    stream_id: id,
+                    dependency: 0,
+                    weight: 16,
+                    exclusive: false,
+                })
+                .unwrap();
+        }
+        for id in [5u32, 7, 9, 11, 13, 15, 17] {
+            manager
+                .apply_update8(&PriorityUpdate8 {
+                    stream_id: id,
+                    dependency: 3,
+                    weight: 32,
+                    exclusive: false,
+                })
+                .unwrap();
+        }
+        assert_eq!(manager.parent8(17), Some(3));
+        for id in streams {
+            manager
+                .apply_update8(&PriorityUpdate8 {
+                    stream_id: id,
+                    dependency: 0,
+                    weight: 64,
+                    exclusive: false,
+                })
+                .unwrap();
+        }
+        let priority_updates = manager.applied_updates8();
+        assert_eq!(priority_updates, 21);
+        assert_eq!(manager.generation8(), 21);
+        assert_eq!(manager.weight8(3), Some(64));
+        let frame = encode_priority_frame8(&PriorityUpdate8 {
+            stream_id: 3,
+            dependency: 0,
+            weight: 64,
+            exclusive: false,
+        })
+        .unwrap();
+        assert_eq!(decode_priority_frame8(&frame).unwrap().stream_id, 3);
+        manager.activate_stream8(3).unwrap();
+        manager.set_pending8(3, 100).unwrap();
+        assert_eq!(manager.allocation8(40), vec![(3, 40)]);
+
+        // 21 scope matches: seven admin pages, seven app
+        // pages, seven other pages, each matched to the
+        // longest active scope.
+        let mut registry = ServiceWorkerRegistry8::new();
+        registry
+            .register8("https://example.com/sw.js", None, None, 1)
+            .unwrap();
+        registry
+            .register8("https://example.com/app/sw.js", None, None, 2)
+            .unwrap();
+        registry
+            .register8("https://example.com/app/admin/sw.js", None, None, 3)
+            .unwrap();
+        let mut scope_matches = 0u64;
+        for i in 0..7 {
+            let admin = registry
+                .match_scope8(&format!("https://example.com/app/admin/page{i}"))
+                .unwrap();
+            assert_eq!(admin.scope, "https://example.com/app/admin/");
+            let app = registry
+                .match_scope8(&format!("https://example.com/app/page{i}"))
+                .unwrap();
+            assert_eq!(app.scope, "https://example.com/app/");
+            let root = registry
+                .match_scope8(&format!("https://example.com/other{i}"))
+                .unwrap();
+            assert_eq!(root.scope, "https://example.com/");
+            scope_matches += 3;
+        }
+        assert_eq!(scope_matches, 21);
+        assert_eq!(registry.scope_matches8(), 21);
+
+        // 21 retry attempts: twenty retryable failures
+        // each schedule the next attempt 10 ms later, and
+        // the twenty-first attempt succeeds.
+        let policy = BackoffPolicy8::new8(10, 1000, 10, 20, 0, 7, None);
+        let mut retry: RetryBackoff8<u32, String> =
+            RetryBackoff8::new8(policy, |_| true);
+        retry.request8(Demand4::Unlimited);
+        assert_eq!(retry.start8(0), RetryAction8::StartAttempt { attempt: 1 });
+        let mut now = 0u64;
+        for attempt in 1..=20u32 {
+            let (events, action) =
+                retry.push8(Event4::Failure("boom".to_string()), now);
+            assert!(events.is_empty());
+            assert_eq!(action, RetryAction8::None);
+            assert_eq!(retry.next_retry_at8(), Some(now + 10));
+            let (events, action) = retry.advance8(now + 10);
+            assert!(events.is_empty());
+            assert_eq!(
+                action,
+                RetryAction8::StartAttempt {
+                    attempt: attempt + 1
+                }
+            );
+            now += 10;
+        }
+        let retry_attempts = retry.attempts_started8() as u64;
+        assert_eq!(retry_attempts, 21);
+        assert_eq!(retry.retries_scheduled8(), 20);
+        assert_eq!(retry.failures_seen8(), 20);
+        let (events, _) = retry.push8(Event4::Value(42), now);
+        assert_eq!(events, vec![Event4::Value(42)]);
+        let (events, _) = retry.push8(Event4::Finished, now);
+        assert_eq!(events, vec![Event4::Finished]);
+        assert!(retry.is_done8());
+
+        // 21 symbolicated frames: one image slid by
+        // 0x4000, twenty-one symbols, every frame sixteen
+        // bytes into its function.
+        let uuid = [7u8; 16];
+        let preferred = 0x1_0000_0000u64;
+        let load = preferred + 0x4000;
+        let mut symbolicator = CrashSymbolicator7::new7();
+        symbolicator.add_image7(BinaryImage7::new7(
+            "MyApp",
+            uuid,
+            preferred,
+            load,
+            0x1_0000,
+            "arm64",
+        ));
+        let symbols: Vec<SymbolEntry7> = (0..21u64)
+            .map(|i| {
+                SymbolEntry7::new7(
+                    preferred + i * 0x100,
+                    0x80,
+                    &format!("fn{i}"),
+                    Some("main.m".to_string()),
+                    Some(i as u32 + 1),
+                )
+            })
+            .collect();
+        symbolicator.add_dsym7(Dsym7::new7(uuid, "arm64", symbols));
+        let frames: Vec<StackFrame> = (0..21u64)
+            .map(|i| StackFrame::new(load + i * 0x100 + 0x10))
+            .collect();
+        let report = CrashReport::new("EXC_BAD_ACCESS", 1, frames);
+        let symbolicated = symbolicator.symbolicate_report7(&report);
+        assert_eq!(symbolicated.resolved, 21);
+        assert_eq!(symbolicated.unresolved, 0);
+        assert_eq!(symbolicated.top_symbol.as_deref(), Some("fn0"));
+        assert!(format_frame7(&symbolicated.frames[3]).contains("fn3 + 16"));
+        let symbolicated_frames = symbolicated.resolved as u64;
+        assert_eq!(symbolicated_frames, 21);
+
+        assert_eq!(
+            (priority_updates + scope_matches + retry_attempts + symbolicated_frames) / 2,
+            42
+        );
+    }
 }
