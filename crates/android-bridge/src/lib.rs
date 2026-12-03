@@ -6961,4 +6961,177 @@ mod tests {
 
         assert_eq!((pdf_operators + replicated + argument_entries + metadata_groups) / 2, 42);
     }
+
+    #[test]
+    fn kevent64_forwarding_witnesses_tries_return_42() {
+        use darwin_kernel::events::{EV_ADD, EVFILT_TIMER};
+        use darwin_kernel::round8::Kevent64Batch8;
+        use darwin_kernel::round8::Kevent64;
+        use dyld_compat::round4::ReexportTrieBuilder4;
+        use dyld_compat::round7::{Resolution7, ResolverImage7, TrieResolver7};
+        use objc_runtime::round7::{ChainOutcome7, ForwardChain7};
+        use objc_runtime::{ObjCMethod, ObjCRuntime};
+        use swift_runtime::round8::{
+            build_pwt8, pwt_layout8, ProtocolDesc8, PwtProvided8, Requirement8,
+        };
+
+        // 21 kevent64 events: 21 timers with periods
+        // 1..=21 ms, all delivered at 21 ms through the
+        // kevent64 layer.
+        let mut batch = Kevent64Batch8::new();
+        let changes: Vec<Kevent64> = (1..=21u64)
+            .map(|id| Kevent64 {
+                ident: id,
+                filter: EVFILT_TIMER,
+                flags: EV_ADD,
+                fflags: 0,
+                data: id as i64,
+                udata: 0,
+                ext: [id, 0],
+            })
+            .collect();
+        let out = batch
+            .kevent64_8(&changes, 64, 0, 0, &|_| false, &|_| false)
+            .unwrap();
+        assert!(out.is_empty());
+        let out = batch
+            .kevent64_8(&[], 64, 0, 21_000_000, &|_| false, &|_| false)
+            .unwrap();
+        let kevent64_events = out.len() as u64;
+        assert_eq!(kevent64_events, 21);
+        assert!(out.iter().all(|e| e.ext[0] == e.ident));
+
+        // 21 forwarded messages: 7 selectors forwarded
+        // through a target provider on each of 3 proxy
+        // classes.
+        let mut runtime = ObjCRuntime::new();
+        runtime.register_class("Real90", None);
+        for i in 0..7u64 {
+            runtime
+                .add_method(
+                    "Real90",
+                    ObjCMethod {
+                        name: format!("f{i}"),
+                        types: "v@:".to_string(),
+                        imp: 0x2000 + i,
+                        sel_ptr: 0,
+                    },
+                )
+                .unwrap();
+        }
+        let mut chain = ForwardChain7::new();
+        let mut forwarded = 0u64;
+        for proxy in ["ProxyA90", "ProxyB90", "ProxyC90"] {
+            runtime.register_class(proxy, None);
+            chain.register_target_provider7(
+                proxy,
+                Box::new(|_| Some(("Real90".to_string(), 90))),
+            );
+            for i in 0..7u64 {
+                let (outcome, trace) = chain
+                    .dispatch7(&mut runtime, proxy, 1, &format!("f{i}"), vec![])
+                    .unwrap();
+                assert_eq!(trace.outcome, "target");
+                match outcome {
+                    ChainOutcome7::Method { method, .. } => {
+                        assert_eq!(method.imp, 0x2000 + i);
+                    }
+                    other => panic!("expected method, got {other:?}"),
+                }
+                forwarded += 1;
+            }
+        }
+        assert_eq!(forwarded, 21);
+        assert_eq!(chain.stats().target_redirects, 21);
+
+        // 21 witness entries: a protocol with 7 associated
+        // types, 7 associated conformances, and 7 methods
+        // builds a table whose 21 requirement witnesses
+        // all read back.
+        let mut requirements = Vec::new();
+        let mut provided = PwtProvided8::default();
+        for i in 0..7 {
+            requirements.push(Requirement8::AssociatedType {
+                name: format!("T{i}"),
+            });
+            provided.assoc_types.insert(format!("T{i}"), 0x100 + i);
+        }
+        for i in 0..7 {
+            requirements.push(Requirement8::AssociatedConformance {
+                assoc_type: format!("T{i}"),
+                protocol: "Equatable".to_string(),
+            });
+            provided
+                .assoc_confs
+                .insert((format!("T{i}"), "Equatable".to_string()), 0x200 + i);
+        }
+        for i in 0..7 {
+            requirements.push(Requirement8::Method {
+                name: format!("m{i}()"),
+            });
+            provided.methods.insert(format!("m{i}()"), 0x300 + i);
+        }
+        let desc = ProtocolDesc8 {
+            name: "Wide90".to_string(),
+            requirements,
+        };
+        assert_eq!(pwt_layout8(&desc).word_count, 22);
+        let pwt = build_pwt8(&desc, 0xD0, &provided).unwrap();
+        let mut witness_entries = 0u64;
+        for index in 0..21 {
+            let (_, word) = pwt.witness8(index).unwrap();
+            assert_ne!(word, 0);
+            witness_entries += 1;
+        }
+        assert_eq!(witness_entries, 21);
+
+        // 21 trie resolutions: 21 symbols defined in C,
+        // reexported by B, resolved from A through two
+        // ordinal hops each.
+        let mut c_builder = ReexportTrieBuilder4::new();
+        let mut b_builder = ReexportTrieBuilder4::new();
+        let mut a_builder = ReexportTrieBuilder4::new();
+        for i in 0..21u64 {
+            c_builder.add(&format!("_s{i}"), 0, 0x9000 + i);
+            b_builder.add_reexport(&format!("_s{i}"), 1, "");
+            a_builder.add_reexport(&format!("_s{i}"), 1, "");
+        }
+        let resolver = TrieResolver7::new(vec![
+            ResolverImage7 {
+                name: "A90".to_string(),
+                trie: a_builder.build(),
+                deps: vec![1],
+            },
+            ResolverImage7 {
+                name: "B90".to_string(),
+                trie: b_builder.build(),
+                deps: vec![2],
+            },
+            ResolverImage7 {
+                name: "C90".to_string(),
+                trie: c_builder.build(),
+                deps: vec![],
+            },
+        ]);
+        let mut trie_resolutions = 0u64;
+        for i in 0..21u64 {
+            let resolved = resolver.resolve7(0, &format!("_s{i}"), false).unwrap();
+            assert_eq!(
+                resolved.resolution,
+                Resolution7::Definition {
+                    image: 2,
+                    address: 0x9000 + i,
+                    weak: false
+                }
+            );
+            assert_eq!(resolved.hops.len(), 3);
+            trie_resolutions += 1;
+        }
+        assert_eq!(trie_resolutions, 21);
+
+        assert_eq!(
+            (kevent64_events + forwarded + witness_entries + trie_resolutions) / 2,
+            42
+        );
+    }
 }
