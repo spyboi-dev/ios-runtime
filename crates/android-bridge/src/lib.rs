@@ -7515,4 +7515,146 @@ mod tests {
             42
         );
     }
+
+    #[test]
+    fn xrefs_dashes_commands_variants_return_42() {
+        use avfoundation::round6::{HlsMaster6, HlsVariant6};
+        use avfoundation::round8::{AbrSelector8, BandwidthEstimator8, PickReason8};
+        use coreanimation::round8::{dash_pattern8, DashAnimation8};
+        use coregraphics::round9::{
+            assemble_pdf9, validate_pdf9, AssemblyObject9, XrefEntry9,
+        };
+        use metal_compat::round7::{IndirectBindings7, IndirectCommand7, IndirectCommandBuffer7};
+        use metal_compat::round9::{compact_icb9, execute_compacted9};
+
+        // 21 xref entries: a catalog plus eighteen
+        // compressed objects, object 0, and the object
+        // stream itself.
+        let mut objects = vec![AssemblyObject9 {
+            number: 1,
+            body: b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            compress: false,
+        }];
+        for number in 2..=19u32 {
+            objects.push(AssemblyObject9 {
+                number,
+                body: format!("<< /Type /Page /Index {number} >>").into_bytes(),
+                compress: true,
+            });
+        }
+        let assembled = assemble_pdf9(&objects, 1, None, Some([9u8; 16])).unwrap();
+        assert_eq!(assembled.compressed_objects, 18);
+        let parsed = validate_pdf9(&assembled.bytes).unwrap();
+        assert_eq!(parsed.root, 1);
+        assert!(matches!(
+            parsed.entries[&19],
+            XrefEntry9::Compressed { index: 17, .. }
+        ));
+        let xref_entries = parsed.entries.len() as u64;
+        assert_eq!(xref_entries, 21);
+        assert_eq!(assembled.xref_entries as u64, 21);
+
+        // 21 dash phases: a 0-to-10 phase animation sampled
+        // every tenth of a second over two seconds.
+        let pattern = dash_pattern8(&[6.0, 4.0]).unwrap();
+        let animation = DashAnimation8 {
+            from: 0.0,
+            to: 10.0,
+            duration: 2.0,
+            autoreverses: false,
+            repeat_count: 1.0,
+            speed: 1.0,
+        };
+        let mut phases: Vec<f32> = Vec::new();
+        for i in 0..21 {
+            phases.push(animation.phase_at8(i as f64 * 0.1).unwrap());
+        }
+        assert_eq!(phases.len(), 21);
+        assert_eq!(phases[0], 0.0);
+        assert_eq!(phases[20], 10.0);
+        let distinct = {
+            let mut sorted = phases.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            sorted.dedup();
+            sorted.len()
+        };
+        assert_eq!(distinct, 21);
+        let sampled = animation.sample8(&pattern, 20.0, 1.0).unwrap();
+        assert_eq!(sampled[0].start, 0.0);
+        assert_eq!(sampled[0].end, 1.0);
+        let dash_phases = phases.len() as u64;
+
+        // 21 indirect commands encoded sparsely, compacted,
+        // and executed with unchanged statistics.
+        let mut buffer = IndirectCommandBuffer7::new(32).unwrap();
+        for i in 0..21usize {
+            buffer
+                .encode(
+                    i * 3 % 32,
+                    IndirectCommand7::Draw {
+                        vertex_start: 0,
+                        vertex_count: 3,
+                        instance_count: 1,
+                        base_instance: 0,
+                    },
+                )
+                .unwrap();
+        }
+        let compacted = compact_icb9(&buffer).unwrap();
+        assert_eq!(compacted.kept, 21);
+        assert_eq!(compacted.removed, 11);
+        let bindings = IndirectBindings7 {
+            vertex_buffer_bytes: 8192,
+            vertex_stride: 16,
+            index_buffer_bytes: 0,
+            index_size: 2,
+            max_threads_per_threadgroup: 256,
+        };
+        let stats = execute_compacted9(&buffer, &compacted, &bindings).unwrap();
+        assert_eq!(stats.draws, 21);
+        assert_eq!(stats.vertices, 63);
+        let indirect_commands = compacted.kept as u64;
+
+        // 21 variant picks: startup plus twenty decisions
+        // under a rich estimate, climbing to the top
+        // variant through the up-switch hysteresis.
+        let variant = |bandwidth: u64, w: u32, h: u32| HlsVariant6 {
+            bandwidth,
+            average_bandwidth: None,
+            resolution: Some((w, h)),
+            codecs: "avc1.640028,mp4a.40.2".to_string(),
+            uri: format!("v{bandwidth}.m3u8"),
+            audio_group: None,
+            frame_rate: None,
+        };
+        let master = HlsMaster6 {
+            version: 6,
+            variants: vec![
+                variant(400_000, 640, 360),
+                variant(1_000_000, 854, 480),
+                variant(2_500_000, 1280, 720),
+                variant(5_000_000, 1920, 1080),
+            ],
+            audio: Vec::new(),
+        };
+        let mut estimator = BandwidthEstimator8::new8(0.5).unwrap();
+        estimator.record_segment8(2_500_000, 1.0).unwrap();
+        let mut selector = AbrSelector8::new8(&master).unwrap();
+        let first = selector.select8(estimator.estimate_bps8());
+        assert_eq!(first.reason, PickReason8::Startup);
+        let mut last = first;
+        for _ in 0..20 {
+            estimator.record_segment8(2_500_000, 1.0).unwrap();
+            last = selector.select8(estimator.estimate_bps8());
+        }
+        assert_eq!(selector.picks, 21);
+        assert_eq!(last.index, 3);
+        let variant_picks = selector.picks;
+        assert_eq!(variant_picks, 21);
+
+        assert_eq!(
+            (xref_entries + dash_phases + indirect_commands + variant_picks) / 2,
+            42
+        );
+    }
 }
