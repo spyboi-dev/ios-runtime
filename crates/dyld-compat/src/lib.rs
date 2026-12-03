@@ -44,6 +44,7 @@ pub mod round4;
 pub mod round5;
 pub mod round6;
 pub mod round7;
+pub mod round8;
 
 use arm64e::{Arm64eFixup, PtrauthInfo, PtrauthPolicy};
 pub use classic::{apply_dyld_info_fixups, ClassicBindReport, ClassicFixup};

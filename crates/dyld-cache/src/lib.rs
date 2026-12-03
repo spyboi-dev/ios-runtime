@@ -41,6 +41,7 @@ pub mod round2;
 pub mod round3;
 pub mod round4;
 pub mod round5;
+pub mod round6;
 
 use dyld_compat::{lookup_export, DyldError};
 use macho_parser::{MachOError, MachOImage, MachOParser, Parser};

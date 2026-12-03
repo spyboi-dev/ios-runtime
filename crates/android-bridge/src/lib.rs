@@ -7657,4 +7657,103 @@ mod tests {
             42
         );
     }
+
+    #[test]
+    fn coalesced_promotions_specializations_walks_return_42() {
+        use darwin_kernel::events::{Kevent, EV_ADD, EV_CLEAR, EVFILT_READ};
+        use darwin_kernel::round9::coalesce_kevents9;
+        use dyld_compat::round4::ReexportTrieBuilder4;
+        use dyld_compat::round7::ResolverImage7;
+        use dyld_compat::round8::audit_reexports8;
+        use objc_runtime::round8::{MethodCache8, HOT_THRESHOLD8};
+        use objc_runtime::{ObjCMethod, ObjCRuntime};
+        use swift_runtime::round9::{SpecCache9, TypeArg9};
+
+        // 21 coalesced events: 21 duplicate pairs merge
+        // to 21 changelist entries.
+        let mut changes = Vec::new();
+        for i in 0..21u64 {
+            changes.push(Kevent::new(100 + i, EVFILT_READ, EV_ADD));
+            changes.push(Kevent::new(100 + i, EVFILT_READ, EV_ADD | EV_CLEAR));
+        }
+        let coalesced = coalesce_kevents9(&changes);
+        assert_eq!(coalesced.events.len(), 21);
+        assert_eq!(coalesced.stats.merged, 21);
+        let coalesced_events = coalesced.events.len() as u64;
+
+        // 21 cache promotions: 21 selectors each hit past
+        // the hot threshold.
+        let mut runtime = ObjCRuntime::new();
+        runtime.register_class("Promo", None);
+        for i in 0..21u64 {
+            runtime
+                .add_method(
+                    "Promo",
+                    ObjCMethod {
+                        name: format!("p{i}"),
+                        types: "v@:".to_string(),
+                        imp: 0x1000 + i,
+                        sel_ptr: 0x2000 + i,
+                    },
+                )
+                .unwrap();
+        }
+        let mut cache = MethodCache8::new8();
+        for i in 0..21 {
+            for _ in 0..=HOT_THRESHOLD8 {
+                let found = cache.lookup8(&runtime, "Promo", &format!("p{i}")).unwrap();
+                assert_eq!(found.imp, 0x1000 + i as u64);
+            }
+        }
+        assert_eq!(cache.stats8().promotions, 21);
+        let cache_promotions = cache.stats8().promotions;
+
+        // 21 specializations: 21 distinct witness-keyed
+        // entries.
+        let mut specs = SpecCache9::new9(64);
+        for i in 0..21u64 {
+            let (_, hit) = specs.specialize9(
+                "generic",
+                &[TypeArg9 {
+                    nominal: "T".to_string(),
+                    metadata: i,
+                }],
+                &[1000 + i],
+            );
+            assert!(!hit);
+        }
+        assert_eq!(specs.stats9().entries, 21);
+        let specializations = specs.stats9().entries as u64;
+
+        // 21 trie walks: 21 one-hop reexports resolve.
+        let mut lib_builder = ReexportTrieBuilder4::new();
+        let mut main_builder = ReexportTrieBuilder4::new();
+        for i in 0..21 {
+            lib_builder.add(&format!("_s{i}"), 0, 0x1000 + i as u64);
+            main_builder.add_reexport(&format!("_s{i}"), 1, "");
+        }
+        let images = vec![
+            ResolverImage7 {
+                name: "main".to_string(),
+                trie: main_builder.build(),
+                deps: vec![1],
+            },
+            ResolverImage7 {
+                name: "lib".to_string(),
+                trie: lib_builder.build(),
+                deps: vec![],
+            },
+        ];
+        let audit = audit_reexports8(&images).unwrap();
+        assert_eq!(audit.resolved, 21);
+        assert_eq!(audit.total_hops, 21);
+        assert!(audit.cycles.is_empty());
+        assert!(audit.dangling.is_empty());
+        let trie_walks = audit.resolved as u64;
+
+        assert_eq!(
+            (coalesced_events + cache_promotions + specializations + trie_walks) / 2,
+            42
+        );
+    }
 }
