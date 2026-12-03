@@ -8087,4 +8087,118 @@ mod tests {
 
         assert_eq!((timeouts + tagged + conformances + binds) / 2, 42);
     }
+
+    #[test]
+    fn notes_transitions_changes_preferences_return_42() {
+        use app_environment::round9::{SceneCoordinator9, SceneEvent9, SceneFocusPolicy9};
+        use app_environment::scenes::SceneRole;
+        use macho_loader::round9::parse_notes9;
+        use photos::round9::{CoalesceConfig9, Move9, ObserverHub9, RawChangeEvent9};
+        use swiftui::round9::{
+            evaluate_propagation9, Node9, Observer9, PreferenceReducer9, PropagationConfig9,
+        };
+
+        // 21 LC_NOTE commands, each with a one-byte payload.
+        let note_count = 21usize;
+        let payload_base = 32 + note_count * 40;
+        let mut image = Vec::new();
+        let push32 = |out: &mut Vec<u8>, value: u32| out.extend_from_slice(&value.to_le_bytes());
+        let push64 = |out: &mut Vec<u8>, value: u64| out.extend_from_slice(&value.to_le_bytes());
+        push32(&mut image, 0xfeed_facf);
+        push32(&mut image, 0x0100_000c);
+        push32(&mut image, 0);
+        push32(&mut image, 6);
+        push32(&mut image, note_count as u32);
+        push32(&mut image, (note_count * 40) as u32);
+        push32(&mut image, 0);
+        push32(&mut image, 0);
+        for index in 0..note_count {
+            push32(&mut image, 0x31);
+            push32(&mut image, 40);
+            let owner = format!("note{index}");
+            let mut owner_field = [0u8; 16];
+            owner_field[..owner.len()].copy_from_slice(owner.as_bytes());
+            image.extend_from_slice(&owner_field);
+            push64(&mut image, (payload_base + index) as u64);
+            push64(&mut image, 1);
+        }
+        image.extend((0..note_count).map(|index| index as u8));
+        let note_report = parse_notes9(&image).expect("notes parse");
+        assert!(note_report.is_clean9(), "{:?}", note_report.issues);
+        let notes = note_report.notes.len() as u64;
+        assert_eq!(notes, 21);
+        assert_eq!(note_report.total_payload_bytes, 21);
+
+        // Three scenes, seven accepted steps each.
+        let mut coordinator = SceneCoordinator9::with_policy9(SceneFocusPolicy9::MultiWindow9);
+        let steps = [
+            SceneEvent9::Connect9,
+            SceneEvent9::DidBecomeActive9,
+            SceneEvent9::WillResignActive9,
+            SceneEvent9::DidEnterBackground9,
+            SceneEvent9::WillEnterForeground9,
+            SceneEvent9::DidBecomeActive9,
+            SceneEvent9::WillResignActive9,
+        ];
+        for _ in 0..3 {
+            let scene = coordinator.create_scene9(SceneRole::WindowApplication, "Default");
+            for step in steps {
+                coordinator.transition9(&scene, step).unwrap();
+            }
+        }
+        let transitions = coordinator.accepted_transition_count9();
+        assert_eq!(transitions, 21);
+        assert_eq!(coordinator.refused_transition_count9(), 0);
+
+        // A photo burst that coalesces to 21 net entries.
+        let mut events = Vec::new();
+        for id in 1..=12u64 {
+            events.push(RawChangeEvent9::Inserted(id));
+        }
+        for id in 20..=24u64 {
+            events.push(RawChangeEvent9::Removed(id));
+        }
+        for id in 30..=32u64 {
+            events.push(RawChangeEvent9::Changed(id));
+        }
+        events.push(RawChangeEvent9::Moved(Move9 {
+            id: 40,
+            from_index: 0,
+            to_index: 9,
+        }));
+        events.push(RawChangeEvent9::Inserted(99));
+        events.push(RawChangeEvent9::Removed(99));
+        events.push(RawChangeEvent9::Changed(1));
+        let mut hub = ObserverHub9::new9(CoalesceConfig9::new9(250, 2_000));
+        let observer = hub.register9();
+        for (step, event) in events.iter().enumerate() {
+            hub.ingest_event9(event, step as i64);
+        }
+        let delivery = hub.flush9(observer, 1_000).unwrap().unwrap();
+        let changes = delivery.entry_count9() as u64;
+        assert_eq!(changes, 21);
+        assert_eq!(hub.total_delivered_entries9(), 21);
+
+        // Three sections of seven preference emissions.
+        let mut root = Node9::new9("root", "VStack");
+        for section in 0..3 {
+            let mut node = Node9::new9(&format!("Section{section}"), "VStack");
+            for leaf in 0..7 {
+                node = node.child9(
+                    Node9::new9(&format!("Leaf{leaf}"), "Text")
+                        .pref9("score", (section + 1) as f64),
+                );
+            }
+            root = root.child9(node);
+        }
+        let config = PropagationConfig9::new9()
+            .reducer9("score", PreferenceReducer9::Sum)
+            .observer9(Observer9::new9("root").pref9("score"));
+        let report = evaluate_propagation9(&root, &config);
+        let preferences = report.preference_count9() as u64;
+        assert_eq!(preferences, 21);
+        assert_eq!(report.root_preference9("score"), Some(42.0));
+
+        assert_eq!((notes + transitions + changes + preferences) / 2, 42);
+    }
 }
