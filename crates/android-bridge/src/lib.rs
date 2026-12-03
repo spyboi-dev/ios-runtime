@@ -6865,4 +6865,100 @@ mod tests {
 
         assert_eq!((qpack_entries + messages + inserts + pressure_events) / 2, 42);
     }
+
+    #[test]
+    fn pdf_replicator_arguments_metadata_returns_42() {
+        // 21 PDF operators: a content stream with graphics
+        // state, path painting, text, an XObject, and a
+        // shading, validated operator by operator.
+        let stream = b"q 1 0 0 1 10 20 cm /GS0 gs 1 0 0 rg 0 0 100 50 re W n \
+            10 10 m 90 10 l 90 40 l h f BT /F1 12 Tf 10 20 Td (Hi) Tj \
+            [(A) -10 (B)] TJ ET /Im1 Do /Sh1 sh Q";
+        let parsed = coregraphics::round8::parse_pdf_content_stream8(stream).unwrap();
+        let pdf_operators = parsed.operations.len() as u64;
+        assert_eq!(pdf_operators, 21);
+        assert_eq!(parsed.stats.painting_ops, 2);
+        assert_eq!(parsed.stats.text_show_ops, 2);
+        assert_eq!(parsed.stats.xobject_ops, 1);
+
+        // 21 replicated instances: a replicator plan with 21
+        // delayed, translated instances.
+        let layer = coreanimation::CALayer::new(
+            coreanimation::LayerId(1),
+            "src",
+            coregraphics::CGRect::new(0.0, 0.0, 10.0, 10.0),
+        );
+        let mut replicator = coreanimation::CAReplicatorLayer::new(layer);
+        replicator.set_instance_count(21).unwrap();
+        replicator.instance_delay = 0.05;
+        replicator.instance_transform = coreanimation::translation_transform(4.0, 0.0);
+        let plan = coreanimation::round7::plan_replicator7(&replicator, 1.0).unwrap();
+        let replicated = plan.instances.len() as u64;
+        assert_eq!(replicated, 21);
+        assert_eq!(plan.instances[20].frame.x(), 80.0);
+        assert_eq!(plan.active_at7(0.55).len(), 12);
+
+        // 21 argument entries: 10 buffers, 8 textures, and 3
+        // samplers bound in a tier-2 argument buffer.
+        let mut fields = Vec::new();
+        for i in 0..10 {
+            fields.push((
+                format!("buf{i}"),
+                metal_compat::round8::FieldKind8::Buffer { length: 256 },
+            ));
+        }
+        for i in 0..8 {
+            fields.push((format!("tex{i}"), metal_compat::round8::FieldKind8::Texture));
+        }
+        for i in 0..3 {
+            fields.push((format!("sam{i}"), metal_compat::round8::FieldKind8::Sampler));
+        }
+        let schema = metal_compat::round8::Schema8::new(fields).unwrap();
+        let mut arguments = metal_compat::round8::ArgumentBuffer8::new(
+            metal_compat::round6::ArgumentTier6::Tier2,
+            schema,
+        )
+        .unwrap();
+        for i in 0..10 {
+            arguments
+                .set_field8(
+                    &format!("buf{i}"),
+                    metal_compat::round8::Value8::Buffer { id: 100 + i, offset: 16 * i, length: 64 },
+                )
+                .unwrap();
+        }
+        for i in 0..8 {
+            arguments
+                .set_field8(&format!("tex{i}"), metal_compat::round8::Value8::Texture { id: 200 + i })
+                .unwrap();
+        }
+        for i in 0..3 {
+            arguments
+                .set_field8(&format!("sam{i}"), metal_compat::round8::Value8::Sampler { id: 300 + i })
+                .unwrap();
+        }
+        let argument_entries = arguments.entry_count8() as u64;
+        assert_eq!(argument_entries, 21);
+        assert_eq!(arguments.collect_resources8().len(), 21);
+
+        // 21 metadata groups: 21 separated timed samples,
+        // each its own group.
+        let samples: Vec<avfoundation::round7::MetadataSample7> = (0..21)
+            .map(|i| avfoundation::round7::MetadataSample7 {
+                pts: i as f64 * 2.0,
+                duration: 1.0,
+                payload: avfoundation::round7::encode_metadata_entry7(
+                    "idx",
+                    "eng",
+                    &avfoundation::round7::MetadataValue7::Integer(i),
+                ),
+            })
+            .collect();
+        let groups = avfoundation::round7::extract_metadata_groups7(&samples).unwrap();
+        let metadata_groups = groups.len() as u64;
+        assert_eq!(metadata_groups, 21);
+        assert_eq!(groups[20].entries[0].value, avfoundation::round7::MetadataValue7::Integer(20));
+
+        assert_eq!((pdf_operators + replicated + argument_entries + metadata_groups) / 2, 42);
+    }
 }
