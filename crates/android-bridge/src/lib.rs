@@ -6481,4 +6481,135 @@ mod tests {
 
         assert_eq!((pdf_objects + particles + stencil_ops + segments) / 2, 42);
     }
+
+    #[test]
+    fn kevents_methods_witnesses_fixups_return_42() {
+        use darwin_kernel::events::{Kevent, EV_ADD, EVFILT_TIMER};
+        use darwin_kernel::round7::FilterBatch7;
+        use dyld_compat::arm64e::PtrauthPolicy;
+        use dyld_compat::round6::{apply_chains6, validate_starts6};
+        use objc_runtime::round6::ImpCache6;
+        use objc_runtime::{ObjCMethod, ObjCRuntime};
+        use swift_runtime::round7::{
+            enum_copy7, enum_destroy7, enum_init7, BoxLedger7, EnumCase7, EnumLayout7,
+        };
+        use swift_runtime::ValueWitnessTable;
+
+        // 21 kevent deliveries: 21 timers with periods
+        // 1..=21 ms, all delivered at 21 ms.
+        let mut batch = FilterBatch7::new();
+        let changes: Vec<Kevent> = (1..=21u64)
+            .map(|id| Kevent {
+                ident: id,
+                filter: EVFILT_TIMER,
+                flags: EV_ADD,
+                fflags: 0,
+                data: id as i64,
+                udata: 0,
+            })
+            .collect();
+        let applied = batch.apply_changelist7(&changes, 0);
+        assert!(applied.iter().all(|e| e.flags & darwin_kernel::events::EV_ERROR == 0));
+        let deliveries = batch.poll7(21_000_000, &|_| false, &|_| false).len() as u64;
+        assert_eq!(deliveries, 21);
+
+        // 21 method resolutions: 7 selectors resolved on
+        // each of 3 classes in a chain through the
+        // generation-keyed IMP cache.
+        let mut runtime = ObjCRuntime::new();
+        runtime.register_class("Root86", None);
+        runtime.register_class("Mid86", Some("Root86"));
+        runtime.register_class("Leaf86", Some("Mid86"));
+        for i in 0..7u64 {
+            runtime
+                .add_method(
+                    "Root86",
+                    ObjCMethod {
+                        name: format!("m{i}"),
+                        types: "v@:".to_string(),
+                        imp: 0x1000 + i,
+                        sel_ptr: 0,
+                    },
+                )
+                .unwrap();
+        }
+        let mut cache = ImpCache6::new();
+        let mut resolutions = 0u64;
+        for class in ["Root86", "Mid86", "Leaf86"] {
+            for i in 0..7u64 {
+                let imp = cache
+                    .resolve6(&runtime, class, &format!("m{i}"))
+                    .expect("selector resolves");
+                assert_eq!(imp, 0x1000 + i);
+                resolutions += 1;
+            }
+        }
+        assert_eq!(resolutions, 21);
+
+        // 21 witness operations: 7 rounds of init + copy +
+        // destroy on an indirect enum case.
+        let layout = EnumLayout7 {
+            cases: vec![
+                EnumCase7 {
+                    name: "none".to_string(),
+                    payload: vec![],
+                    indirect: false,
+                },
+                EnumCase7 {
+                    name: "small".to_string(),
+                    payload: vec![1, 2, 3, 4],
+                    indirect: false,
+                },
+                EnumCase7 {
+                    name: "boxed".to_string(),
+                    payload: vec![7; 16],
+                    indirect: true,
+                },
+            ],
+            payload_vwt: ValueWitnessTable {
+                size: 16,
+                stride: 16,
+                alignment: 8,
+                flags: 0,
+                extra_inhabitant_count: 0,
+            },
+        };
+        let mut ledger = BoxLedger7::new();
+        let mut witness_ops = 0u64;
+        for _ in 0..7 {
+            let mut original = enum_init7(&layout, &mut ledger, 2).unwrap();
+            witness_ops += 1;
+            let mut copy = enum_copy7(&mut ledger, &original).unwrap();
+            witness_ops += 1;
+            enum_destroy7(&mut ledger, &mut copy);
+            witness_ops += 1;
+            enum_destroy7(&mut ledger, &mut original);
+        }
+        assert_eq!(witness_ops, 21);
+        assert_eq!(ledger.allocated, 7);
+        assert_eq!(ledger.deallocated, 7);
+
+        // 21 fixup applications: one 4K page carrying a
+        // chain of 21 rebases.
+        let report = validate_starts6(0x1000, 1, &[0]).unwrap();
+        let mut page = vec![0u8; 0x1000];
+        for i in 0..21usize {
+            let next = if i < 20 { 1u64 } else { 0 };
+            let word = (0x1000 + (i as u64) * 8) | (next << 51);
+            page[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        let applied = apply_chains6(
+            &report,
+            &mut page,
+            0x4000,
+            &[],
+            &|_, _| None,
+            &PtrauthPolicy::permissive(),
+        )
+        .unwrap();
+        let fixups = applied.rebased as u64;
+        assert_eq!(fixups, 21);
+
+        assert_eq!((deliveries + resolutions + witness_ops + fixups) / 2, 42);
+    }
 }
