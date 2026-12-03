@@ -7861,4 +7861,84 @@ mod tests {
             42
         );
     }
+
+    #[test]
+    fn evictions_decisions_replays_samples_return_42() {
+        use combine::round4::{Demand4, Event4};
+        use combine::round9::ShareReplay9;
+        use diagnostics::round8::{HangDetector8, MainSample8, ThreadState8};
+        use networking::round6::HeaderField6;
+        use networking::round7::QpackTable7;
+        use networking::round9::{insert_guarded9, ReferenceTracker9};
+        use webkit::round9::{NavAction9, NavPolicy9, NavType9};
+
+        // 21 evictions: a 200-byte table holds five
+        // 35-byte entries; each further guarded insert
+        // evicts exactly the oldest entry.
+        let mut table = QpackTable7::new(200);
+        let tracker = ReferenceTracker9::new();
+        let mut evictions = 0u64;
+        for i in 0..26 {
+            let plan = insert_guarded9(
+                &mut table,
+                &tracker,
+                HeaderField6::new(&format!("n{i}"), "v"),
+            )
+            .unwrap();
+            evictions += plan.steps.len() as u64;
+        }
+        assert_eq!(evictions, 21);
+        assert_eq!(table.len(), 5);
+
+        // 21 policy decisions: seven navigations through
+        // each of three shapes.
+        let mut policy = NavPolicy9::new();
+        policy.cancel_hosts = vec!["blocked.example".to_string()];
+        for i in 0..7 {
+            let plain = NavAction9::new(
+                &format!("https://site{i}.example/page"),
+                NavType9::LinkActivated,
+            );
+            policy.decide9(&plain, false);
+            let blocked = NavAction9::new("https://blocked.example/x", NavType9::LinkActivated);
+            policy.decide9(&blocked, false);
+            let external = NavAction9::new("mailto:a@b.example", NavType9::LinkActivated);
+            policy.decide9(&external, false);
+        }
+        assert_eq!(policy.decisions9(), 21);
+        let decisions = policy.decisions9() as u64;
+
+        // 21 replays: 21 values flow to the first
+        // subscriber, then a late subscriber replays
+        // all 21 from the buffer.
+        let mut share: ShareReplay9<i32, String> = ShareReplay9::new(21);
+        let (first, _) = share.subscribe9();
+        share.request9(first, Demand4::unlimited());
+        for value in 0..21 {
+            share.upstream9(Event4::Value(value));
+        }
+        let (late, _) = share.subscribe9();
+        let replayed = share.request9(late, Demand4::unlimited());
+        assert_eq!(replayed.len(), 21);
+        assert_eq!(share.replayed_values9(), 21);
+        let replays = share.replayed_values9();
+
+        // 21 hang samples: 21 busy samples spanning
+        // 300 ms close into one hang report.
+        let mut detector = HangDetector8::new(250);
+        for i in 0..21u64 {
+            detector
+                .sample8(MainSample8 {
+                    at_ms: i * 15,
+                    state: ThreadState8::Running,
+                    top_frame: "spin".to_string(),
+                })
+                .unwrap();
+        }
+        let report = detector.finish8(400).unwrap();
+        assert_eq!(report.samples, 21);
+        let samples = report.samples as u64;
+
+        assert_eq!((evictions + decisions + replays + samples) / 2, 42);
+    }
 }
