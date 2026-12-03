@@ -8016,4 +8016,75 @@ mod tests {
 
         assert_eq!((hint_entries + samples + blocks + segments) / 2, 42);
     }
+
+    #[test]
+    fn timeouts_tagged_conformances_binds_return_42() {
+        use darwin_kernel::events::{Kevent, EV_ADD, EVFILT_READ};
+        use darwin_kernel::round10::{WaitOutcome10, WaitQueue10};
+        use dyld_compat::round9::{plan_binds9, Image9, Import9};
+        use objc_runtime::round9::{decode_small_int9, encode_small_int9};
+        use swift_runtime::round10::ConformanceCache10;
+
+        // 21 timeouts: 21 zero-timeout waits on an empty
+        // queue each expire.
+        let mut queue = WaitQueue10::new();
+        queue.apply_change10(&Kevent::new(1, EVFILT_READ, EV_ADD));
+        let mut timeouts = 0u64;
+        for _ in 0..21 {
+            if queue.wait10(0, Some(0), 4) == WaitOutcome10::Timeout {
+                timeouts += 1;
+            }
+        }
+        assert_eq!(timeouts, 21);
+
+        // 21 tagged pointers: 21 small integers encode and
+        // decode back to themselves.
+        let mut tagged = 0u64;
+        for value in -10i64..=10 {
+            let pointer = encode_small_int9(value).unwrap();
+            assert_eq!(decode_small_int9(pointer), Some(value));
+            tagged += 1;
+        }
+        assert_eq!(tagged, 21);
+
+        // 21 conformances: 21 registered conformances each
+        // look up to their witness table.
+        let mut cache = ConformanceCache10::new();
+        for i in 0..21u64 {
+            cache.register10(i, 7, 1000 + i);
+        }
+        let mut conformances = 0u64;
+        for i in 0..21u64 {
+            assert_eq!(cache.lookup10(i, 7), Some(1000 + i));
+            conformances += 1;
+        }
+        assert_eq!(conformances, 21);
+
+        // 21 ordinal binds: 21 imports against one library
+        // all bind.
+        let exports: Vec<(String, u64)> = (0..21)
+            .map(|i| (format!("sym{i}"), 0x2000 + i as u64 * 4))
+            .collect();
+        let images = vec![
+            Image9::new("main", &[]),
+            Image9 {
+                name: "libA".into(),
+                exports: exports.into_iter().collect(),
+            },
+        ];
+        let imports: Vec<Import9> = (0..21)
+            .map(|i| Import9 {
+                name: format!("sym{i}"),
+                ordinal: 1,
+                weak: false,
+                addend: 0,
+            })
+            .collect();
+        let plan = plan_binds9(&images, 0, &imports);
+        assert_eq!(plan.binds.len(), 21);
+        assert!(plan.unresolved.is_empty());
+        let binds = plan.binds.len() as u64;
+
+        assert_eq!((timeouts + tagged + conformances + binds) / 2, 42);
+    }
 }

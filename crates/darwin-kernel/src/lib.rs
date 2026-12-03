@@ -30,6 +30,7 @@ pub mod round6;
 pub mod round7;
 pub mod round8;
 pub mod round9;
+pub mod round10;
 pub mod sandbox;
 pub mod securityd;
 pub mod sources;
