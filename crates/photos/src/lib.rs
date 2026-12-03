@@ -18,6 +18,7 @@ pub mod round2;
 pub mod round3;
 pub mod round4;
 pub mod round5;
+pub mod round6;
 pub mod shared;
 
 pub use round4::{

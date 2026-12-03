@@ -6612,4 +6612,103 @@ mod tests {
 
         assert_eq!((deliveries + resolutions + witness_ops + fixups) / 2, 42);
     }
+
+    #[test]
+    fn entitlements_tasks_buckets_identities_return_42() {
+        use app_environment::round6::{BgConditions6, BgScheduler6, BgTaskRequest6};
+        use health_ml::round6::collect_statistics6;
+        use health_ml::types::HKUnit;
+        use health_ml::{HKHealthStore, HKQuantitySample, HKQuantityType};
+        use ipa_loader::extensions::Entitlements;
+        use ipa_loader::round6::merge_entitlements6;
+        use macho_loader::round6::{encode_der_entitlements6, parse_der_entitlements6, DerValue6};
+        use swiftui::round6::diff_for_each6;
+
+        // 21 entitlement entries: a profile granting 21
+        // keys, a binary claiming all 21 in DER form, every
+        // claim covered by the merge.
+        let mut profile_plist = String::from("<plist><dict>");
+        let mut binary_entries: Vec<(String, DerValue6)> = Vec::new();
+        for i in 0..21 {
+            profile_plist.push_str(&format!(
+                "<key>com.example.entitlement-{i}</key><string>value-{i}</string>"
+            ));
+            binary_entries.push((
+                format!("com.example.entitlement-{i}"),
+                DerValue6::Text(format!("value-{i}")),
+            ));
+        }
+        profile_plist.push_str("</dict></plist>");
+        let profile = Entitlements::parse(&profile_plist).unwrap();
+        let binary =
+            parse_der_entitlements6(&encode_der_entitlements6(&binary_entries)).unwrap();
+        let merged = merge_entitlements6(&profile, &binary);
+        let entitlements = merged.granted.len() as u64;
+        assert_eq!(entitlements, 21);
+        assert!(merged.excess.is_empty());
+
+        // 21 scheduled tasks: 21 registered identifiers,
+        // 21 submissions, all due and launched.
+        let mut scheduler = BgScheduler6::new();
+        for i in 0..21 {
+            let id = format!("com.example.task-{i}");
+            assert!(scheduler.register6(&id));
+            scheduler
+                .submit6(BgTaskRequest6::app_refresh(&id, 1_000 + i as i64))
+                .unwrap();
+        }
+        let report = scheduler.run_due6(2_000, &BgConditions6::all());
+        let tasks = report.launched.len() as u64;
+        assert_eq!(tasks, 21);
+        assert_eq!(scheduler.launched_count6(), 21);
+
+        // 21 statistics buckets: one step sample in each
+        // of 21 hourly anchored buckets.
+        let mut store = HKHealthStore::new();
+        store.request_authorization(&[HKQuantityType::StepCount]);
+        for i in 0..21i64 {
+            store
+                .save_sample(
+                    HKQuantitySample::new(
+                        HKQuantityType::StepCount,
+                        100.0 + i as f64,
+                        "count",
+                        i * 3600 + 60,
+                        i * 3600 + 120,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        let collection = collect_statistics6(
+            &store,
+            HKQuantityType::StepCount,
+            HKUnit::Count,
+            0,
+            3600,
+            0,
+            21 * 3600,
+        )
+        .unwrap();
+        let buckets = collection
+            .buckets
+            .iter()
+            .filter(|b| b.count == 1)
+            .count() as u64;
+        assert_eq!(buckets, 21);
+        assert_eq!(collection.total_count6(), 21);
+
+        // 21 view identities: a ForEach update that keeps
+        // all 21 ids, reversing their order, so every
+        // identity survives as kept or moved.
+        let old_ids: Vec<String> = (0..21).map(|i| format!("row-{i}")).collect();
+        let new_ids: Vec<String> = old_ids.iter().rev().cloned().collect();
+        let diff = diff_for_each6(&old_ids, &new_ids).unwrap();
+        let identities = diff.surviving_count6() as u64;
+        assert_eq!(identities, 21);
+        assert!(diff.inserted.is_empty());
+        assert!(diff.deleted.is_empty());
+
+        assert_eq!((entitlements + tasks + buckets + identities) / 2, 42);
+    }
 }

@@ -15,6 +15,7 @@ pub mod round2;
 pub mod round3;
 pub mod round4;
 pub mod round5;
+pub mod round6;
 
 pub use round4::{
     group_media4, query_media4, sort_items4, MediaGroup4, MediaGroupKey4, MediaPredicate4,
