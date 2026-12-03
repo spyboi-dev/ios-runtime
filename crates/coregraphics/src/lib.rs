@@ -16,6 +16,7 @@ pub mod round3;
 pub mod round4;
 pub mod round5;
 pub mod round6;
+pub mod round7;
 pub mod shading;
 pub mod text;
 

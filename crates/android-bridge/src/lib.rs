@@ -6381,4 +6381,104 @@ mod tests {
             42
         );
     }
+
+    #[test]
+    fn pdfs_particles_stencils_playlists_return_42() {
+        use avfoundation::round6::{HlsMedia6, HlsPlaylistType6, HlsSegment6};
+        use coreanimation::round6::{EmitterCell6, EmitterShape6, EmitterSim6};
+        use coregraphics::round7::{validate_pdf7, PdfPaint7, PdfWriter7};
+        use coregraphics::{CGColor, CGImage, CGPath, CGPoint, CGRect};
+        use metal_compat::round7::{
+            Compare7, DepthStencilBuffer7, DepthStencilState7, Fragment7, StencilFace7,
+            StencilOp7,
+        };
+
+        // 21 PDF objects: catalog, page tree, font, Info,
+        // 7 pages with content streams, and 3 image
+        // XObjects make 4 + 14 + 3 = 21.
+        let mut writer = PdfWriter7::new();
+        writer.set_info("Milestone 85", "ios-runtime", "bridge proof");
+        for shade in [255u8, 128, 0] {
+            writer.add_image(
+                CGImage::new(1, 1, vec![shade, shade, shade, 255]).unwrap(),
+            );
+        }
+        for page in 0..7 {
+            writer
+                .begin_page(CGRect::new(0.0, 0.0, 612.0, 792.0))
+                .unwrap();
+            writer.set_fill_color(CGColor::red()).unwrap();
+            let mut path = CGPath::new();
+            path.move_to(CGPoint::new(10.0, 10.0));
+            path.add_line_to(CGPoint::new(100.0, 10.0));
+            path.add_quad_curve_to(CGPoint::new(100.0, 100.0), CGPoint::new(10.0, 100.0));
+            path.close();
+            writer.paint_path(&path, PdfPaint7::Fill).unwrap();
+            writer
+                .draw_image(page % 3, CGRect::new(200.0, 200.0, 40.0, 40.0))
+                .unwrap();
+            writer.end_page().unwrap();
+        }
+        let pdf = writer.finish().unwrap();
+        let report = validate_pdf7(&pdf).unwrap();
+        assert_eq!(report.objects, 21);
+        assert_eq!(report.pages, 7);
+        let pdf_objects = report.objects as u64;
+
+        // 21 particles: a 21-per-second emitter with a 10 s
+        // lifetime holds exactly 21 after one second.
+        let mut sim = EmitterSim6::new(
+            85,
+            (0.0, 0.0),
+            EmitterShape6::Point,
+            vec![EmitterCell6::new("proof", 21.0, 10.0, 0.0)],
+            100,
+        )
+        .unwrap();
+        sim.step(1.0).unwrap();
+        let particles = sim.stats().alive as u64;
+        assert_eq!(particles, 21);
+
+        // 21 stencil ops: 21 fragments through an enabled
+        // stencil test with a Replace pass op.
+        let mut buffer = DepthStencilBuffer7::new(8, 1, 1.0, 0).unwrap();
+        let mut state = DepthStencilState7::new(Compare7::Less);
+        state.stencil_enabled = true;
+        state.front_face = StencilFace7::new(Compare7::Always, StencilOp7::Replace);
+        let fragments: Vec<Fragment7> = (0..21)
+            .map(|i| Fragment7 {
+                x: i % 8,
+                y: 0,
+                depth: 0.5,
+                stencil_reference: 7,
+                front_facing: true,
+                depth_derivative: 0.0,
+            })
+            .collect();
+        let stats = buffer.apply_batch(&state, &fragments).unwrap();
+        assert_eq!(stats.stencil_ops_applied, 21);
+        let stencil_ops = stats.stencil_ops_applied;
+
+        // 21 playlist segments: a VOD media playlist rendered
+        // and parsed back.
+        let media = HlsMedia6 {
+            version: 6,
+            media_sequence: 0,
+            playlist_type: Some(HlsPlaylistType6::Vod),
+            segments: (0..21)
+                .map(|i| HlsSegment6 {
+                    duration: 6.0,
+                    uri: format!("seg{i}.ts"),
+                    discontinuity: false,
+                    program_date_time: None,
+                })
+                .collect(),
+            endlist: true,
+        };
+        let parsed = HlsMedia6::parse(&media.render()).unwrap();
+        let segments = parsed.segments.len() as u64;
+        assert_eq!(segments, 21);
+
+        assert_eq!((pdf_objects + particles + stencil_ops + segments) / 2, 42);
+    }
 }

@@ -17,6 +17,7 @@ pub mod round2;
 pub mod round3;
 pub mod round4;
 pub mod round5;
+pub mod round6;
 pub mod scroll;
 pub mod shape;
 pub mod spring;
