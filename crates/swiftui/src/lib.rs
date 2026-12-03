@@ -17,6 +17,7 @@ pub mod round4;
 pub mod round5;
 pub mod round6;
 pub mod round7;
+pub mod round8;
 
 pub use round4::{
     diff_views5, env_diff5, flatten_views5, layout_stack5, merge_transactions5,

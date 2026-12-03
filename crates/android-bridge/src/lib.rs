@@ -7756,4 +7756,109 @@ mod tests {
             42
         );
     }
+
+    #[test]
+    fn starts_transfers_versions_detents_return_42() {
+        use app_environment::round8::{
+            BgDecision8, BgTransferScheduler8, Conditions8, TransferSpec8,
+        };
+        use macho_loader::round7::SymbolTable7;
+        use macho_loader::round8::FunctionIndex8;
+        use photos::round8::{select_resource_version8, versions_for_asset8, ResourceRequest8};
+        use photos::{MediaSubtype, MediaType, PHAsset};
+        use swiftui::round8::{Detent8, DetentSelector8, DragOutcome8};
+
+        // 21 function starts: 21 starts each resolve to
+        // themselves and contain a mid-function address.
+        let base = 0x1_0000_0000u64;
+        let starts: Vec<u64> = (0..21u64).map(|i| base + i * 0x100).collect();
+        let symbols = SymbolTable7::default();
+        let index = FunctionIndex8::from_parts8(base, starts.clone(), Vec::new(), &symbols, None);
+        assert_eq!(index.resolved_start_count8(), 21);
+        let mid: Vec<u64> = starts.iter().map(|s| s + 0x10).collect();
+        assert_eq!(index.count_resolved8(&mid), 21);
+        let function_starts = index.resolved_start_count8() as u64;
+
+        // 21 transfers: 21 submitted downloads all start
+        // across ticks under a concurrency cap of 4.
+        let mut scheduler = BgTransferScheduler8::new(4);
+        for i in 0..21 {
+            scheduler
+                .submit8(TransferSpec8::download(&format!("t{i}"), 1000), 0)
+                .unwrap();
+        }
+        let mut now = 0i64;
+        for _ in 0..20 {
+            if scheduler.transfers_ever_started8() == 21 {
+                break;
+            }
+            now += 1;
+            let decisions = scheduler.tick8(Conditions8::good(now));
+            for decision in decisions {
+                if let BgDecision8::Started(id) = decision {
+                    assert!(scheduler.progress8(&id, 1000, now).unwrap());
+                }
+            }
+        }
+        assert_eq!(scheduler.transfers_ever_started8(), 21);
+        let transfers = scheduler.transfers_ever_started8() as u64;
+
+        // 21 resource versions: 7 assets under display,
+        // edit, and offline-export requests each select a
+        // version.
+        let mut selections = 0u64;
+        for i in 0..7u64 {
+            let asset = PHAsset {
+                id: 100 + i,
+                media_type: MediaType::Image,
+                media_subtype: MediaSubtype::None,
+                width: 4032,
+                height: 3024,
+                creation_date: 1_700_000_000.0 + i as f64,
+                image: None,
+                is_favorite: false,
+                is_hidden: false,
+            };
+            let versions = versions_for_asset8(&asset, true, Some("editor"), true);
+            for request in [
+                ResourceRequest8::display8(),
+                ResourceRequest8::edit8(Some("editor")),
+                ResourceRequest8::export8().without_network8(),
+            ] {
+                let selection = select_resource_version8(&versions, &request).unwrap();
+                assert!(selection.chosen.byte_size > 0);
+                selections += 1;
+            }
+        }
+        assert_eq!(selections, 21);
+        let resource_versions = selections;
+
+        // 21 detents: 21 selections land on a detent,
+        // alternating programmatic selects and drags.
+        let mut selector = DetentSelector8::new8(
+            vec![Detent8::Fraction(0.25), Detent8::Medium, Detent8::Large],
+            800.0,
+            40.0,
+        );
+        let cycle = [Detent8::Medium, Detent8::Large, Detent8::Fraction(0.25)];
+        for i in 0..21 {
+            if i % 2 == 0 {
+                assert!(selector.select8(cycle[i % 3]));
+            } else {
+                let height = cycle[i % 3].resolved_height8(800.0, 40.0);
+                assert!(matches!(
+                    selector.drag_to8(height, 0.0),
+                    DragOutcome8::Selected(_)
+                ));
+            }
+        }
+        assert_eq!(selector.successful_selections8(), 21);
+        assert!(!selector.is_dismissed8());
+        let detents = selector.successful_selections8() as u64;
+
+        assert_eq!(
+            (function_starts + transfers + resource_versions + detents) / 2,
+            42
+        );
+    }
 }

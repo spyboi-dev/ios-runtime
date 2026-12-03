@@ -18,6 +18,7 @@ pub mod round4;
 pub mod round5;
 pub mod round6;
 pub mod round7;
+pub mod round8;
 pub mod scenes;
 
 pub use round4::{

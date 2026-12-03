@@ -12,6 +12,7 @@ pub mod round4;
 pub mod round5;
 pub mod round6;
 pub mod round7;
+pub mod round8;
 
 pub use round2::{ExportResolver, FixupApplier, SegmentValidator};
 pub use round3::{
