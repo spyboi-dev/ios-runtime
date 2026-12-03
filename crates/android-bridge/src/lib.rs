@@ -7941,4 +7941,79 @@ mod tests {
 
         assert_eq!((evictions + decisions + replays + samples) / 2, 42);
     }
+
+    #[test]
+    fn hints_samples_blocks_segments_return_42() {
+        use avfoundation::round9::parse_ll_media9;
+        use coreanimation::round9::{
+            sample_tree9, AnimLayer9, LayerValues9,
+        };
+        use coregraphics::round10::{
+            build_linearized10, decode_hint_stream10, parse_linearization10, LinearPage10,
+        };
+        use metal_compat::round10::{decode_bc_image10, BcFormat10};
+
+        // 21 hint entries: a 21-page linearized PDF
+        // decodes 21 page hint entries from its hint
+        // stream.
+        let pages: Vec<LinearPage10> = (0..21)
+            .map(|i| LinearPage10 {
+                content: format!("BT (page {i}) Tj ET").into_bytes(),
+                shared_refs: vec![],
+            })
+            .collect();
+        let pdf = build_linearized10(&pages, &[]).unwrap();
+        let dict = parse_linearization10(&pdf).unwrap();
+        let hint_bytes =
+            &pdf[dict.hint_offset as usize..(dict.hint_offset + dict.hint_length) as usize];
+        let physical = vec![2u32; 21];
+        let (page_hints, _) = decode_hint_stream10(hint_bytes, &physical).unwrap();
+        assert_eq!(page_hints.pages.len(), 21);
+        let hint_entries = page_hints.pages.len() as u64;
+
+        // 21 samples: sampling a 21-layer presentation
+        // tree at one time yields 21 samples.
+        let mut root = AnimLayer9::new(
+            "root",
+            (400.0, 400.0),
+            LayerValues9::new(1.0, (0.0, 0.0), 1.0),
+        );
+        for i in 0..20 {
+            root.children.push(AnimLayer9::new(
+                &format!("child{i}"),
+                (50.0, 50.0),
+                LayerValues9::new(0.5, (10.0, 10.0), 1.0),
+            ));
+        }
+        let samples = sample_tree9(&root, 0.0);
+        assert_eq!(samples.len(), 21);
+        let samples = samples.len() as u64;
+
+        // 21 blocks: an 84x4 BC1 image decodes 21
+        // blocks (84*4 pixels / 16 texels per block).
+        let mut block = [0u8; 8];
+        block[0..2].copy_from_slice(&0xF800u16.to_le_bytes());
+        block[2..4].copy_from_slice(&0x001Fu16.to_le_bytes());
+        let mut data = Vec::new();
+        for _ in 0..21 {
+            data.extend_from_slice(&block);
+        }
+        let pixels = decode_bc_image10(BcFormat10::Bc1, &data, 84, 4).unwrap();
+        assert_eq!(pixels.len() / 16, 21);
+        let blocks = (pixels.len() / 16) as u64;
+
+        // 21 segments: a low-latency playlist with 21
+        // segments parses to 21 segment entries.
+        let mut playlist = String::from(
+            "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PART-INF:PART-TARGET=1.0\n",
+        );
+        for i in 0..21 {
+            playlist.push_str(&format!("#EXTINF:4.0,\nseg{i}.m4s\n"));
+        }
+        let media = parse_ll_media9(&playlist).unwrap();
+        assert_eq!(media.segments.len(), 21);
+        let segments = media.segments.len() as u64;
+
+        assert_eq!((hint_entries + samples + blocks + segments) / 2, 42);
+    }
 }
