@@ -24,6 +24,7 @@ pub mod round3;
 pub mod round4;
 pub mod round5;
 pub mod round6;
+pub mod round7;
 
 pub use cloudkit_container::{CloudKitEvent, NSPersistentCloudKitContainer};
 pub use descriptions::{NSAttributeDescription, NSEntityDescription, NSRelationshipDescription};

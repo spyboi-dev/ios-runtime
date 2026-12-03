@@ -6711,4 +6711,158 @@ mod tests {
 
         assert_eq!((entitlements + tasks + buckets + identities) / 2, 42);
     }
+
+    #[test]
+    fn qpack_messages_inserts_pressure_return_42() {
+        use diagnostics::round4::PressureLevel4;
+        use diagnostics::round6::{PressureAction6, PressureEscalator6};
+        use networking::round6::HeaderField6;
+        use networking::round7::{QpackDecoder7, QpackDecode7, QpackEncoder7};
+        use persistence::round7::{import_graph7, ImportRow7, LinkTarget7};
+        use persistence::{
+            Attribute, AttributeType, DeleteRule, Entity, ManagedObjectContext,
+            ManagedObjectModel, Relationship, Value,
+        };
+        use std::collections::HashMap;
+        use webkit::round7::{
+            clone_graphs_equal7, deserialize_clone7, serialize_clone7, CloneBuilder7, CloneNode7,
+        };
+
+        // 21 QPACK entries: 21 fields inserted into the
+        // encoder's dynamic table, replayed into the
+        // decoder, then referenced by one field section
+        // that decodes back to all 21.
+        let mut encoder = QpackEncoder7::new(4096, 100);
+        let mut decoder = QpackDecoder7::new(4096, 100);
+        let mut encoder_stream = encoder.set_capacity(4096).unwrap();
+        let mut fields: Vec<HeaderField6> = Vec::new();
+        for i in 0..21 {
+            let field = HeaderField6::new(&format!("x-field-{i}"), &format!("value-{i}"));
+            encoder_stream.extend(encoder.insert(field.clone()).unwrap());
+            fields.push(field);
+        }
+        let increments = decoder.process_encoder_stream(&encoder_stream).unwrap();
+        encoder.process_decoder_stream(&increments).unwrap();
+        let qpack_entries = decoder.table().insert_count();
+        assert_eq!(qpack_entries, 21);
+        let section = encoder.encode_section(0, &fields);
+        match decoder.decode_section(0, &section.section).unwrap() {
+            QpackDecode7::Decoded(decoded) => assert_eq!(decoded, fields),
+            other => panic!("expected decoded section, got {other:?}"),
+        }
+
+        // 21 bridge messages: 21 structured-clone
+        // message graphs serialized and deserialized,
+        // each comparing equal to what was sent.
+        let mut messages = 0u64;
+        for i in 0..21u32 {
+            let mut builder = CloneBuilder7::new();
+            let seq = builder.add(CloneNode7::Number(i as f64));
+            let text = builder.add(CloneNode7::Str(format!("message-{i}")));
+            let payload = builder.add(CloneNode7::Bytes(vec![i as u8, 0xff, 0x00]));
+            let root = builder.add(CloneNode7::Object(vec![
+                ("seq".to_string(), seq),
+                ("text".to_string(), text),
+                ("payload".to_string(), payload),
+            ]));
+            let graph = builder.build(root);
+            let wire = serialize_clone7(&graph).unwrap();
+            let received = deserialize_clone7(&wire).unwrap();
+            assert!(clone_graphs_equal7(&graph, &received));
+            messages += 1;
+        }
+        assert_eq!(messages, 21);
+
+        // 21 batch inserts: one graph import of 7
+        // authors and 14 books linked to them by
+        // temporary keys.
+        let model = ManagedObjectModel {
+            entities: vec![
+                Entity {
+                    name: "Author".to_string(),
+                    attributes: vec![Attribute {
+                        name: "name".to_string(),
+                        ty: AttributeType::String,
+                        optional: false,
+                    }],
+                    relationships: vec![Relationship {
+                        name: "books".to_string(),
+                        target_entity: "Book".to_string(),
+                        to_many: true,
+                        inverse: Some("author".to_string()),
+                        delete_rule: DeleteRule::Nullify,
+                    }],
+                },
+                Entity {
+                    name: "Book".to_string(),
+                    attributes: vec![Attribute {
+                        name: "title".to_string(),
+                        ty: AttributeType::String,
+                        optional: false,
+                    }],
+                    relationships: vec![Relationship {
+                        name: "author".to_string(),
+                        target_entity: "Author".to_string(),
+                        to_many: false,
+                        inverse: Some("books".to_string()),
+                        delete_rule: DeleteRule::Nullify,
+                    }],
+                },
+            ],
+        };
+        let mut ctx = ManagedObjectContext::new(model);
+        let mut rows: Vec<ImportRow7> = Vec::new();
+        for i in 0..7 {
+            rows.push(ImportRow7::new(
+                &format!("author-{i}"),
+                "Author",
+                HashMap::from([(
+                    "name".to_string(),
+                    Value::String(format!("Author {i}")),
+                )]),
+            ));
+        }
+        for i in 0..14 {
+            rows.push(
+                ImportRow7::new(
+                    &format!("book-{i}"),
+                    "Book",
+                    HashMap::from([(
+                        "title".to_string(),
+                        Value::String(format!("Book {i}")),
+                    )]),
+                )
+                .link(
+                    "author",
+                    vec![LinkTarget7::Temp(format!("author-{}", i % 7))],
+                ),
+            );
+        }
+        let report = import_graph7(&mut ctx, rows).unwrap();
+        let inserts = report.inserted as u64;
+        assert_eq!(inserts, 21);
+        assert_eq!(report.links_made, 14);
+        assert_eq!(report.id_map.len(), 21);
+
+        // 21 pressure events: 21 warning posts spaced
+        // past the coalesce window, each delivered as
+        // its own event driving a purge.
+        let mut escalator = PressureEscalator6::new(50, 3, 1_000, 500);
+        escalator.resident_mut().add_resident("images", 1_000);
+        escalator.resident_mut().add_purgeable("images", 100, true);
+        let mut purges = 0u64;
+        for i in 0..21u64 {
+            escalator.post(PressureLevel4::Warning, i * 100);
+            for action in escalator.poll(i * 100 + 50) {
+                if matches!(action, PressureAction6::Purge { .. }) {
+                    purges += 1;
+                }
+            }
+        }
+        let pressure_events = escalator.delivered_events();
+        assert_eq!(pressure_events, 21);
+        assert_eq!(purges, 21);
+
+        assert_eq!((qpack_entries + messages + inserts + pressure_events) / 2, 42);
+    }
 }
