@@ -8347,4 +8347,94 @@ mod tests {
 
         assert_eq!((structures + keyframes + blits + tracks) / 2, 42);
     }
+
+    #[test]
+    fn timers_enumerations_metadata_binds_return_42() {
+        use darwin_kernel::round11::{Timer11, TimerCoalescer11};
+        use dyld_compat::round10::{LazyBinder10, LazyStub10};
+        use objc_runtime::round10::{
+            count_by_enumerating10, EnumState10, FastCollection10,
+        };
+        use std::collections::HashMap;
+        use swift_runtime::round11::MetadataCache11;
+
+        // 21 timers: 21 one-shot timers inside one
+        // leeway window all fire in a single wakeup.
+        let mut coalescer = TimerCoalescer11::new();
+        for ident in 0..21u64 {
+            coalescer
+                .add11(Timer11 {
+                    ident,
+                    deadline: 100 + ident as i64,
+                    period: 0,
+                    leeway: 100,
+                })
+                .unwrap();
+        }
+        let batches = coalescer.advance11(200);
+        assert_eq!(batches.len(), 1);
+        let timers = batches[0].len() as u64;
+        assert_eq!(timers, 21);
+
+        // 21 enumerations: a 21-item collection drains
+        // in three batches of 7 with no mutation.
+        let collection = FastCollection10::new((0..21).collect::<Vec<i32>>());
+        let mut state = EnumState10::new();
+        let mut enumerations = 0u64;
+        loop {
+            let batch = count_by_enumerating10(&collection, &mut state, 7).unwrap();
+            if batch.is_empty() {
+                break;
+            }
+            enumerations += batch.len() as u64;
+        }
+        assert_eq!(enumerations, 21);
+
+        // 21 metadata: 21 generic instantiations each
+        // realize once, then serve from cache.
+        let mut cache = MetadataCache11::new();
+        for i in 0..21 {
+            let arg = format!("T{i}");
+            cache.register11("Box", &[&arg], 8, 8);
+        }
+        let mut metadata = 0u64;
+        for i in 0..21 {
+            let arg = format!("T{i}");
+            cache.access11("Box", &[&arg]).unwrap();
+            cache.access11("Box", &[&arg]).unwrap();
+            metadata += 1;
+        }
+        assert_eq!(metadata, 21);
+        assert_eq!(cache.stats().realizations, 21);
+        assert_eq!(cache.stats().cache_hits, 21);
+
+        // 21 lazy binds: 21 stubs resolve on first call
+        // in call order.
+        let mut binder = LazyBinder10::new();
+        let mut symbols: HashMap<(i64, String), u64> = HashMap::new();
+        for i in 0..21u64 {
+            let name = format!("sym{i}");
+            binder.add_stub10(
+                &format!("stub{i}"),
+                LazyStub10 {
+                    name: name.clone(),
+                    ordinal: 1,
+                    addend: 0,
+                    weak: false,
+                    owner: "app".into(),
+                },
+            );
+            symbols.insert((1, name), 0x1000 + i * 0x10);
+        }
+        let mut binds = 0u64;
+        for i in 0..21u64 {
+            let address = binder.call10(&format!("stub{i}"), &symbols).unwrap();
+            assert_eq!(address, 0x1000 + i * 0x10);
+            binds += 1;
+        }
+        assert_eq!(binds, 21);
+        assert_eq!(binder.stats().resolutions, 21);
+
+        assert_eq!((timers + enumerations + metadata + binds) / 2, 42);
+    }
 }
