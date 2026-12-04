@@ -38,13 +38,13 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "android-bridge"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "api-registry",
  "app-environment",
  "app-extensions",
  "avfoundation",
- "combine 0.100.0",
+ "combine 0.101.0",
  "core-motion",
  "coreanimation",
  "coregraphics",
@@ -83,11 +83,11 @@ dependencies = [
 
 [[package]]
 name = "api-registry"
-version = "0.100.0"
+version = "0.101.0"
 
 [[package]]
 name = "app-environment"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "avfoundation",
  "coregraphics",
@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "app-extensions"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "networking",
  "persistence",
@@ -148,7 +148,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "avfoundation"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "foundation",
 ]
@@ -414,7 +414,7 @@ checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
 
 [[package]]
 name = "combine"
-version = "0.100.0"
+version = "0.101.0"
 
 [[package]]
 name = "combine"
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "core-motion"
-version = "0.100.0"
+version = "0.101.0"
 
 [[package]]
 name = "core_maths"
@@ -450,7 +450,7 @@ dependencies = [
 
 [[package]]
 name = "coreanimation"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "coregraphics",
  "metal-compat",
@@ -458,7 +458,7 @@ dependencies = [
 
 [[package]]
 name = "coregraphics"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "fontdue",
  "image",
@@ -496,7 +496,7 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "darwin-kernel"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "foundation",
  "guest-memory",
@@ -529,7 +529,7 @@ checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
 name = "diagnostics"
-version = "0.100.0"
+version = "0.101.0"
 
 [[package]]
 name = "displaydoc"
@@ -550,7 +550,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "dyld-cache"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "dyld-compat",
  "guest-memory",
@@ -563,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "dyld-compat"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "macho-parser",
  "test-fixtures",
@@ -727,7 +727,7 @@ dependencies = [
 
 [[package]]
 name = "foundation"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "libc",
  "objc-runtime",
@@ -821,7 +821,7 @@ dependencies = [
 
 [[package]]
 name = "guest-memory"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "libc",
  "macho-parser",
@@ -888,7 +888,7 @@ dependencies = [
 
 [[package]]
 name = "health-ml"
-version = "0.100.0"
+version = "0.101.0"
 
 [[package]]
 name = "heck"
@@ -1026,7 +1026,7 @@ checksum = "4275b20e6057cd7733fd8df8a5a31701e4fe44497dad0f3fa0e1c4fb971506be"
 
 [[package]]
 name = "ipa-audit"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "android-bridge",
  "api-registry",
@@ -1035,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "ipa-loader"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "app-environment",
  "coregraphics",
@@ -1066,7 +1066,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "javascriptcore"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "boa_engine",
  "guest-memory",
@@ -1194,14 +1194,14 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "macho-inspector"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "macho-parser",
 ]
 
 [[package]]
 name = "macho-loader"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "guest-memory",
  "macho-parser",
@@ -1209,11 +1209,11 @@ dependencies = [
 
 [[package]]
 name = "macho-parser"
-version = "0.100.0"
+version = "0.101.0"
 
 [[package]]
 name = "media-frameworks"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "avfoundation",
  "coregraphics",
@@ -1221,7 +1221,7 @@ dependencies = [
 
 [[package]]
 name = "media-player"
-version = "0.100.0"
+version = "0.101.0"
 
 [[package]]
 name = "memchr"
@@ -1231,7 +1231,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "metal-compat"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "ash",
  "avfoundation",
@@ -1278,7 +1278,7 @@ dependencies = [
 
 [[package]]
 name = "more-frameworks"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "guest-memory",
  "native-executor",
@@ -1286,7 +1286,7 @@ dependencies = [
 
 [[package]]
 name = "more-services"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "coregraphics",
  "uikit",
@@ -1304,7 +1304,7 @@ dependencies = [
 
 [[package]]
 name = "native-executor"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "dyld-compat",
  "guest-memory",
@@ -1315,7 +1315,7 @@ dependencies = [
 
 [[package]]
 name = "networking"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "bytes",
  "h2",
@@ -1394,7 +1394,7 @@ dependencies = [
 
 [[package]]
 name = "objc-runtime"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "app-extensions",
  "coregraphics",
@@ -1449,7 +1449,7 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "persistence"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "app-environment",
  "guest-memory",
@@ -1503,7 +1503,7 @@ dependencies = [
 
 [[package]]
 name = "photos"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "image",
 ]
@@ -1674,7 +1674,7 @@ dependencies = [
 
 [[package]]
 name = "runtime-core"
-version = "0.100.0"
+version = "0.101.0"
 
 [[package]]
 name = "rusqlite"
@@ -1834,7 +1834,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "small-frameworks"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "guest-memory",
  "ipa-loader",
@@ -1877,7 +1877,7 @@ dependencies = [
 
 [[package]]
 name = "spotlight-icloud"
-version = "0.100.0"
+version = "0.101.0"
 
 [[package]]
 name = "stable_deref_trait"
@@ -1893,7 +1893,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "storekit"
-version = "0.100.0"
+version = "0.101.0"
 
 [[package]]
 name = "strum"
@@ -1924,7 +1924,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "swift-runtime"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "app-environment",
  "coregraphics",
@@ -1935,9 +1935,9 @@ dependencies = [
 
 [[package]]
 name = "swiftui"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
- "combine 0.100.0",
+ "combine 0.101.0",
  "coregraphics",
  "darwin-kernel",
  "guest-memory",
@@ -1984,7 +1984,7 @@ dependencies = [
 
 [[package]]
 name = "system-services"
-version = "0.100.0"
+version = "0.101.0"
 
 [[package]]
 name = "tag_ptr"
@@ -2000,7 +2000,7 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "test-fixtures"
-version = "0.100.0"
+version = "0.101.0"
 
 [[package]]
 name = "thin-vec"
@@ -2188,7 +2188,7 @@ dependencies = [
 
 [[package]]
 name = "uikit"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "coreanimation",
  "coregraphics",
@@ -2309,7 +2309,7 @@ dependencies = [
 
 [[package]]
 name = "webkit"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "coregraphics",
  "guest-memory",

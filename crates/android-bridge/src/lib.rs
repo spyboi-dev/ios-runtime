@@ -8266,4 +8266,85 @@ mod tests {
 
         assert_eq!((updates + messages + throttles + intervals) / 2, 42);
     }
+
+    #[test]
+    fn structures_keyframes_blits_tracks_return_42() {
+        use avfoundation::round10::{
+            select_tracks10, MediaTrack10, SubtitleMode10, TrackKind10, TrackPrefs10,
+        };
+        use coreanimation::round10::{sample_keyframes10, KeyframePacing10};
+        use coregraphics::round11::{validate_struct_tree11, StructElem11};
+        use metal_compat::round11::plan_buffer_copy11;
+        use std::collections::HashMap;
+
+        // 21 structure entries: a Document with 20 paragraph
+        // children validates to 21 elements.
+        let mut doc = StructElem11::new11("Document");
+        for i in 0..20u32 {
+            doc = doc.elem11(StructElem11::new11("P").mcid11(0, i));
+        }
+        let report = validate_struct_tree11(&doc, &HashMap::new()).unwrap();
+        assert_eq!(report.elements, 21);
+        assert_eq!(report.mcids, 20);
+        let structures = report.elements as u64;
+
+        // 21 keyframes: sampling a 21-value linear keyframe
+        // animation at each key time returns each value.
+        let values: Vec<f64> = (0..21).map(|i| i as f64).collect();
+        let times: Vec<f64> = (0..21).map(|i| i as f64 / 20.0).collect();
+        let mut keyframes = 0u64;
+        for i in 0..21usize {
+            let v =
+                sample_keyframes10(&values, &times, KeyframePacing10::Linear, times[i]).unwrap();
+            assert!((v - i as f64).abs() < 1e-9);
+            keyframes += 1;
+        }
+        assert_eq!(keyframes, 21);
+
+        // 21 blits: 21 aligned buffer copies of 64 bytes
+        // each plan cleanly.
+        let mut blits = 0u64;
+        for i in 0..21usize {
+            let plan = plan_buffer_copy11(4096, 4096, i * 64, i * 64, 64).unwrap();
+            assert_eq!(plan.bytes, 64);
+            blits += 1;
+        }
+        assert_eq!(blits, 21);
+
+        // 21 tracks: a 21-track audio catalog where each
+        // language preference selects its own track.
+        let langs = [
+            "en", "hi", "fr", "de", "es", "pt", "it", "ja", "ko", "zh", "ar", "ru", "nl",
+            "sv", "pl", "tr", "vi", "th", "id", "uk", "cs",
+        ];
+        let catalog: Vec<MediaTrack10> = langs
+            .iter()
+            .enumerate()
+            .map(|(i, lang)| MediaTrack10 {
+                id: i as u32 + 1,
+                kind: TrackKind10::Audio,
+                language: Some(lang.to_string()),
+                characteristics: Vec::new(),
+                channels: 2,
+                bitrate: 128_000,
+                is_default: false,
+                enabled: true,
+            })
+            .collect();
+        let mut tracks = 0u64;
+        for (i, lang) in langs.iter().enumerate() {
+            let prefs = TrackPrefs10 {
+                preferred_languages: vec![lang.to_string()],
+                subtitle_mode: SubtitleMode10::Off,
+                wants_accessibility: false,
+                max_channels: 0,
+            };
+            let sel = select_tracks10(&catalog, &prefs).unwrap();
+            assert_eq!(sel.audio, Some(i as u32 + 1));
+            tracks += 1;
+        }
+        assert_eq!(tracks, 21);
+
+        assert_eq!((structures + keyframes + blits + tracks) / 2, 42);
+    }
 }
