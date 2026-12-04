@@ -8672,4 +8672,133 @@ mod tests {
 
         assert_eq!((groups + springs + threadgroups + switches) / 2, 42);
     }
+
+    #[test]
+    fn notifications_swizzles_thunks_fixups_return_42() {
+        use darwin_kernel::round12::{MachNotify12, NOTIFY_DEAD_NAME12};
+        use dyld_compat::arm64e::{
+            encode_auth_rebase, encode_bind, encode_rebase, PtrauthKey, PtrauthPolicy,
+        };
+        use dyld_compat::round11::{apply_auth_chains11, PageStart11};
+        use objc_runtime::round11::{ClassMethods11, Method11, SwizzleGuard11};
+        use swift_runtime::round12::{
+            Conformance12, Protocol12, Requirement12, ThunkCache12, ThunkSource12,
+        };
+
+        // 21 notifications: 21 ports arm a dead-name
+        // request, then lose their receive rights.
+        let mut mach = MachNotify12::new12();
+        for port in 1..=21u32 {
+            mach.allocate12(port, 8).unwrap();
+            mach.add_send12(port, 1).unwrap();
+            mach.request12(port, NOTIFY_DEAD_NAME12, 900, 0).unwrap();
+        }
+        for port in 1..=21u32 {
+            mach.destroy_receive12(port).unwrap();
+        }
+        let notifications = mach.deliveries12().len() as u64;
+        assert_eq!(notifications, 21);
+
+        // 21 swizzles: 21 classes exchange their two
+        // methods.
+        let mut swizzles = 0u64;
+        for i in 0..21u64 {
+            let mut guard = SwizzleGuard11::new11();
+            guard
+                .add_class11(ClassMethods11 {
+                    name: "C".to_string(),
+                    superclass: None,
+                    methods: vec![
+                        Method11 {
+                            selector: "a".to_string(),
+                            imp: 100 + i,
+                        },
+                        Method11 {
+                            selector: "b".to_string(),
+                            imp: 200 + i,
+                        },
+                    ],
+                    class_methods: Vec::new(),
+                })
+                .unwrap();
+            let plan = guard.exchange11("C", "a", "C", "b", false, false).unwrap();
+            assert_eq!(guard.imp11("C", "a", false), Some(200 + i));
+            assert_eq!(guard.imp11("C", "b", false), Some(100 + i));
+            assert_eq!(plan.invalidated.len(), 2);
+            swizzles += 1;
+        }
+        assert_eq!(swizzles, 21);
+
+        // 21 thunks: one conformance witnesses 21
+        // requirements; each dispatch resolves.
+        let mut cache = ThunkCache12::new12();
+        let requirements: Vec<String> = (0..21).map(|i| format!("req{i}")).collect();
+        cache.register_protocol12(Protocol12 {
+            name: "P".to_string(),
+            requirements: requirements
+                .iter()
+                .map(|name| Requirement12 {
+                    name: name.clone(),
+                    has_default: false,
+                })
+                .collect(),
+        });
+        cache
+            .register_conformance12(Conformance12 {
+                id: 1,
+                type_name: "T".to_string(),
+                protocol: "P".to_string(),
+                witnesses: requirements
+                    .iter()
+                    .enumerate()
+                    .map(|(i, requirement)| (requirement.clone(), 1000 + i as u64))
+                    .collect(),
+            })
+            .unwrap();
+        let mut thunks = 0u64;
+        for (i, requirement) in requirements.iter().enumerate() {
+            let thunk = cache.dispatch12(1, requirement).unwrap();
+            assert_eq!(thunk.id, 1000 + i as u64);
+            assert_eq!(thunk.source, ThunkSource12::Witness);
+            thunks += 1;
+        }
+        assert_eq!(thunks, 21);
+
+        // 21 fixups: one page chain of 21 entries
+        // (rebases, binds, authenticated rebases)
+        // plans, applies, and verifies.
+        let mut page = vec![0u8; 4096];
+        for i in 0..21usize {
+            let next = if i == 20 { 0 } else { 1 };
+            let raw = match i % 3 {
+                0 => encode_rebase(0x1000 + i as u64 * 8, next),
+                1 => encode_bind(0, i as i64, next),
+                _ => encode_auth_rebase(
+                    0x200 + i as u32 * 8,
+                    PtrauthKey::Ia,
+                    i as u16,
+                    true,
+                    next,
+                ),
+            };
+            page[i * 8..i * 8 + 8].copy_from_slice(&raw.to_le_bytes());
+        }
+        let mut pages = vec![page];
+        let report = apply_auth_chains11(
+            &mut pages,
+            &[PageStart11::Offset(0)],
+            &[],
+            &[0x1_0000_0000],
+            0x100,
+            0x1_0000_0000,
+            &[(0x5000, 0)],
+            &PtrauthPolicy::permissive(),
+        )
+        .unwrap();
+        assert_eq!(report.total, 21);
+        assert_eq!(report.verified, 7);
+        let fixups = report.total as u64;
+
+        assert_eq!((notifications + swizzles + thunks + fixups) / 2, 42);
+    }
 }
