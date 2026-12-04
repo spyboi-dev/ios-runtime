@@ -8801,4 +8801,89 @@ mod tests {
 
         assert_eq!((notifications + swizzles + thunks + fixups) / 2, 42);
     }
+
+    #[test]
+    fn trie_edges_donations_bursts_preferences_return_42() {
+        use app_environment::round11::{Donation11, DonationPolicy11, DonationRanker11};
+        use macho_loader::round11::{
+            build_exports_trie11, lookup_trie11, trie_stats11, TrieExport11,
+        };
+        use photos::round11::{select_burst11, BurstFrame11, BurstPolicy11};
+        use swiftui::round11::{
+            reduce_preferences11, PrefNode11, PrefValue11, PreferenceKeyDef11,
+            ReduceKind11,
+        };
+
+        // 21 trie edges: 21 exports with distinct first
+        // bytes compress to 21 single-byte edges, and
+        // the trie resolves them back.
+        let exports: Vec<TrieExport11> = (0..21u8)
+            .map(|i| {
+                let name = ((b'a' + i) as char).to_string();
+                TrieExport11::new11(&name, 0x1000 + i as u64)
+            })
+            .collect();
+        let trie = build_exports_trie11(&exports).unwrap();
+        let stats = trie_stats11(&trie).unwrap();
+        assert_eq!(stats.terminals, 21);
+        let edges = stats.edges as u64;
+        let hit = lookup_trie11(&trie, "u").unwrap().unwrap();
+        assert_eq!(hit.lookup_name11("u"), "u");
+        assert_eq!(
+            hit.target,
+            macho_loader::round11::TrieExportTarget11::Address(0x1000 + 20)
+        );
+
+        // 21 donations: 21 shortcuts rank under a
+        // policy whose cap and limit admit all of them.
+        let mut ranker = DonationRanker11::new11();
+        for i in 0..21 {
+            ranker.donate11(Donation11::new11(
+                &format!("shortcut{i}"),
+                "OrderIntent",
+                0.5,
+                1_000_000,
+            ));
+        }
+        let policy = DonationPolicy11 {
+            half_life_secs: 7.0 * 86_400.0,
+            max_age_secs: 90 * 86_400,
+            per_intent_cap: 21,
+            limit: 21,
+        };
+        let donations = ranker.rank11(1_000_000, &policy).len() as u64;
+
+        // 21 bursts: 21 frames spaced past the duplicate
+        // window all survive selection.
+        let frames: Vec<BurstFrame11> = (0..21u64)
+            .map(|i| {
+                let mut frame = BurstFrame11::new11(i + 1, i as f64 * 3.0, i * 0x9e37);
+                frame.sharpness = 0.9;
+                frame.exposure = 0.9;
+                frame.face_score = 0.9;
+                frame
+            })
+            .collect();
+        let selection = select_burst11(&frames, &BurstPolicy11::standard11());
+        assert!(selection.delete_suggested.is_empty());
+        let bursts = selection.keep.len() as u64;
+
+        // 21 preferences: 21 children contribute one
+        // tag each to a concat key.
+        let mut root = PrefNode11::new11("root");
+        for i in 0..21 {
+            root = root.child11(
+                PrefNode11::new11(&format!("child{i}"))
+                    .contribute11("tags", PrefValue11::Text(format!("tag{i}"))),
+            );
+        }
+        let keys = [PreferenceKeyDef11::new11("tags", ReduceKind11::Concat)];
+        let report = reduce_preferences11(&root, &keys);
+        let preferences = match report.value11("tags") {
+            Some(PrefValue11::List(tags)) => tags.len() as u64,
+            other => panic!("expected tag list, got {other:?}"),
+        };
+
+        assert_eq!((edges + donations + bursts + preferences) / 2, 42);
+    }
 }
