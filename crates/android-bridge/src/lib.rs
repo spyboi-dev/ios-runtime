@@ -8584,4 +8584,92 @@ mod tests {
 
         assert_eq!((evictions + decisions + debounces + conflicts) / 2, 42);
     }
+
+    #[test]
+    fn groups_springs_threadgroups_switches_return_42() {
+        use avfoundation::round11::{Variant11, VariantSwitcher11};
+        use coreanimation::round11::Spring11;
+        use coregraphics::round12::{
+            visible_groups12, OcBaseState12, OcConfig12, OcGroup12,
+        };
+        use metal_compat::round12::{
+            negotiate_threadgroup12, Size3_12, ThreadgroupLimits12,
+        };
+
+        // 21 content groups: all 21 declared groups are
+        // visible under the default configuration.
+        let config = OcConfig12 {
+            groups: (0..21)
+                .map(|i| OcGroup12::new12(&format!("Group{i}"), true))
+                .collect(),
+            base_state: OcBaseState12::Unchanged,
+            on_list: Vec::new(),
+            off_list: Vec::new(),
+        };
+        let groups = visible_groups12(&config).unwrap().len() as u64;
+        assert_eq!(groups, 21);
+
+        // 21 springs: 21 springs of rising stiffness each
+        // settle within tolerance of the target.
+        let mut springs = 0u64;
+        for i in 0..21 {
+            let spring = Spring11 {
+                mass: 1.0,
+                stiffness: 50.0 + i as f64 * 10.0,
+                damping: 10.0,
+                initial_velocity: 0.0,
+                from: 0.0,
+                to: 1.0,
+            };
+            let settled = spring.settling_time11(0.001, 30.0).unwrap();
+            let t = settled.expect("spring settles");
+            assert!((spring.sample11(t + 1.0).unwrap() - 1.0).abs() < 0.002);
+            springs += 1;
+        }
+        assert_eq!(springs, 21);
+
+        // 21 threadgroups: 21 threadgroup requests negotiate
+        // to valid configurations.
+        let limits = ThreadgroupLimits12 {
+            max_total_threads: 1024,
+            thread_execution_width: 32,
+            max_threadgroup_memory: 32768,
+            max_threads_per_core: 2048,
+            max_memory_per_core: 65536,
+        };
+        let mut threadgroups = 0u64;
+        for i in 0..21u32 {
+            let negotiated = negotiate_threadgroup12(
+                Size3_12::new12(32 + i * 16, 4, 1),
+                &limits,
+                true,
+                1024,
+                0,
+            )
+            .unwrap();
+            assert!(negotiated.total_threads <= 1024);
+            assert!(negotiated.threadgroups_per_core >= 1);
+            threadgroups += 1;
+        }
+        assert_eq!(threadgroups, 21);
+
+        // 21 switches: a 22-rung ladder under strong throughput
+        // switches up one rung per sample pair, 21 times.
+        let ladder: Vec<Variant11> = (0..22u64)
+            .map(|i| Variant11 {
+                bandwidth: 100_000 * (i + 1),
+                width: 640,
+                height: 100 + i as u32,
+            })
+            .collect();
+        let mut switcher = VariantSwitcher11::new11(ladder).unwrap();
+        for _ in 0..42 {
+            switcher.sample11(10_000_000.0).unwrap();
+        }
+        let switches = switcher.switches;
+        assert_eq!(switches, 21);
+        assert_eq!(switcher.current11().bandwidth, 2_200_000);
+
+        assert_eq!((groups + springs + threadgroups + switches) / 2, 42);
+    }
 }
