@@ -9125,4 +9125,106 @@ mod tests {
 
         assert_eq!((trailers + buckets + containers + rebases) / 2, 42);
     }
+
+    #[test]
+    fn platforms_reloads_resources_overrides_return_42() {
+        use app_environment::round12::{CoordinatedReload12, WidgetReloadCoordinator12};
+        use app_environment::round8::ReloadOrigin8;
+        use macho_loader::round12::{
+            select_image_candidate12, Arch12, ImageCandidate12,
+        };
+        use macho_loader::round7::DeploymentTarget7;
+        use photos::round5::ResourceType5;
+        use photos::round8::{ResourceRequest8, ResourceVersion8};
+        use photos::round12::{
+            RequestPriority12, ResourceScheduler12, SchedulerPolicy12,
+        };
+        use swiftui::round12::EnvGraph12;
+
+        // 21 platforms: 21 slice candidates are examined
+        // for the iOS target; exactly one fits.
+        let mut candidates = Vec::new();
+        for i in 0..21u32 {
+            let platform = (i % 14) + 1;
+            candidates.push(
+                ImageCandidate12::new12(&format!("slice{i}"), Arch12::Arm64, platform)
+                    .versions12((15, 0, 0), (18, 0, 0)),
+            );
+        }
+        let selection = select_image_candidate12(
+            &candidates,
+            &DeploymentTarget7::ios_runtime7(),
+            false,
+        );
+        let platforms = selection.examined as u64;
+        assert_eq!(platforms, 21);
+        assert!(selection.winner.is_some());
+
+        // 21 reloads: 21 spaced app reloads for one kind
+        // all grant against its budget.
+        let mut coordinator = WidgetReloadCoordinator12::new12(50, 0);
+        coordinator.register_kind12("weather", 50, vec![]);
+        let mut reloads = 0u64;
+        for i in 0..21i64 {
+            let decision = coordinator
+                .request_reload12("weather", None, i * 100, 0.9, ReloadOrigin8::App)
+                .unwrap();
+            assert_eq!(decision, CoordinatedReload12::Granted);
+            reloads += 1;
+        }
+        assert_eq!(reloads, 21);
+        assert_eq!(coordinator.charged_total12(), 21);
+
+        // 21 resources: 21 local asset resources enqueue
+        // and all deliver in one tick.
+        let mut scheduler = ResourceScheduler12::new12(SchedulerPolicy12::standard12());
+        for i in 0..21u64 {
+            let version = ResourceVersion8::new8(
+                ResourceType5::Photo,
+                "public.jpeg",
+                1024,
+                100,
+                100,
+                true,
+                false,
+                None,
+            );
+            scheduler
+                .enqueue12(
+                    i + 1,
+                    i + 1,
+                    &[version],
+                    &ResourceRequest8::display8(),
+                    RequestPriority12::Visible,
+                    0.0,
+                    None,
+                )
+                .unwrap();
+        }
+        // Local jobs complete under a concurrency cap,
+        // so tick until every delivery has landed.
+        let mut tick_at = 0.0;
+        while scheduler.completed_count12() < 21 && tick_at < 100.0 {
+            scheduler.tick12(tick_at, 1.0);
+            tick_at += 1.0;
+        }
+        let resources = scheduler.completed_count12() as u64;
+        assert_eq!(resources, 21);
+
+        // 21 overrides: 21 environment overrides down a
+        // chain, each resolving at the leaf.
+        let mut graph = EnvGraph12::new12();
+        graph.set_default12("colorScheme", "light");
+        let root = graph.add_node12(None, "Root");
+        let mut leaf = root;
+        for i in 0..21 {
+            leaf = graph.add_node12(Some(leaf), &format!("Node{i}"));
+            graph.set_override12(leaf, "colorScheme", "dark");
+        }
+        let overrides = graph.override_count12() as u64;
+        assert_eq!(overrides, 21);
+        assert_eq!(graph.resolve12(leaf, "colorScheme").as_deref(), Some("dark"));
+
+        assert_eq!((platforms + reloads + resources + overrides) / 2, 42);
+    }
 }
