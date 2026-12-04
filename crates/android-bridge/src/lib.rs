@@ -9011,4 +9011,118 @@ mod tests {
 
         assert_eq!((annotations + masks + blends + loops) / 2, 42);
     }
+
+    #[test]
+    fn trailers_buckets_containers_rebases_return_42() {
+        use darwin_kernel::round13::{
+            encode_trailer13, trailer_offset13, TrailerExpectation13, TrailerValidator13,
+            TRAILER_SEQNO_13,
+        };
+        use dyld_compat::round12::{
+            apply_rebase_plan12, plan_rebase_opcodes12, SegmentInfo12,
+        };
+        use objc_runtime::round12::VersionedImpCache12;
+        use objc_runtime::{ObjCMethod, ObjCRuntime};
+        use swift_runtime::round13::{
+            ExistentialContainer13, ProtocolConstraint13, StorageDecision13, ValueDesc13,
+        };
+
+        // 21 trailers: 21 Mach messages with strictly increasing
+        // sequence numbers all validate on one port.
+        let expectation = TrailerExpectation13 {
+            requested_mask: TRAILER_SEQNO_13,
+            required_mask: TRAILER_SEQNO_13,
+            ..Default::default()
+        };
+        let mut validator = TrailerValidator13::new13();
+        let mut trailers = 0u64;
+        for seqno in 1..=21u32 {
+            let message = b"ping";
+            let mut buffer = vec![0u8; trailer_offset13(message.len())];
+            buffer[..message.len()].copy_from_slice(message);
+            buffer.extend_from_slice(
+                &encode_trailer13(TRAILER_SEQNO_13, seqno, [0; 2], [0; 8], 0, 0).unwrap(),
+            );
+            validator
+                .validate13(7, message.len(), &buffer, TRAILER_SEQNO_13, &expectation)
+                .unwrap();
+            trailers += 1;
+        }
+        assert_eq!(trailers, 21);
+        assert_eq!(validator.stats.accepted, 21);
+
+        // 21 buckets: 21 selectors each fill a versioned bucket and
+        // then hit it.
+        let mut runtime = ObjCRuntime::default();
+        runtime.register_class("Widget", None);
+        for i in 0..21 {
+            runtime
+                .add_method(
+                    "Widget",
+                    ObjCMethod {
+                        name: format!("action{i}"),
+                        types: "v@:".to_string(),
+                        imp: 0x1000 + i,
+                        sel_ptr: 0,
+                    },
+                )
+                .unwrap();
+        }
+        let mut cache = VersionedImpCache12::new12();
+        let mut buckets = 0u64;
+        for i in 0..21 {
+            let selector = format!("action{i}");
+            let first = cache.resolve12(&runtime, "Widget", &selector);
+            let second = cache.resolve12(&runtime, "Widget", &selector);
+            assert_eq!(first, second);
+            assert!(second.is_some());
+            buckets += 1;
+        }
+        assert_eq!(buckets, 21);
+        assert_eq!(cache.stats.hits, 21);
+
+        // 21 containers: 21 small values each live inline in an opaque
+        // existential with a valid projection.
+        let mut containers = 0u64;
+        for i in 0..21 {
+            let container = ExistentialContainer13::new13(
+                ProtocolConstraint13::Opaque,
+                &["Drawable"],
+                ValueDesc13::new13(&format!("Point{i}"), 16, 8),
+                0,
+            )
+            .unwrap();
+            assert_eq!(container.storage13(), StorageDecision13::Inline);
+            assert!(container.projection_valid13(&container.open13()));
+            containers += 1;
+        }
+        assert_eq!(containers, 21);
+
+        // 21 rebases: one ULEB-times opcode plans 21 slots and the
+        // plan slides each exactly once.
+        let segments = vec![SegmentInfo12 {
+            name: "__DATA".to_string(),
+            vmaddr: 0x1_0000,
+            vmsize: 21 * 8,
+            fileoff: 0,
+            filesize: 21 * 8,
+        }];
+        let stream: Vec<u8> = vec![0x11, 0x20, 0x00, 0x60, 21, 0x00];
+        let plan = plan_rebase_opcodes12(&stream, &segments).unwrap();
+        assert_eq!(plan.slots.len(), 21);
+        let mut bytes = vec![0u8; 21 * 8];
+        for i in 0..21 {
+            bytes[i * 8..i * 8 + 8]
+                .copy_from_slice(&(0x1_0000u64 + (i as u64) * 8).to_le_bytes());
+        }
+        let report = apply_rebase_plan12(&plan, &mut bytes, &segments, 0x4000).unwrap();
+        let rebases = report.rebased as u64;
+        assert_eq!(rebases, 21);
+        assert_eq!(
+            u64::from_le_bytes(bytes[20 * 8..21 * 8].try_into().unwrap()),
+            0x1_4000 + 20 * 8
+        );
+
+        assert_eq!((trailers + buckets + containers + rebases) / 2, 42);
+    }
 }
