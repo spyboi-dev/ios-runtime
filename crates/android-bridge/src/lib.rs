@@ -8886,4 +8886,66 @@ mod tests {
 
         assert_eq!((edges + donations + bursts + preferences) / 2, 42);
     }
+
+    #[test]
+    fn updates_evictions_zips_groups_return_42() {
+        use combine::round12::{Zip12, ZipEvent12};
+        use networking::round12::HpackSizeGate12;
+        use persistence::round12::UndoGroups12;
+        use webkit::round12::BackForwardList12;
+
+        // 21 table updates: 21 header blocks each
+        // signal one dynamic table size update.
+        let mut gate = HpackSizeGate12::new12(4096);
+        for i in 0..21usize {
+            gate.begin_block12();
+            gate.apply_size_update12(4096 - i * 16).unwrap();
+            gate.mark_field12();
+        }
+        let updates = gate.updates_applied12();
+
+        // 21 evictions: 42 navigations into a list
+        // capped at 21 items evict the oldest 21.
+        let mut list = BackForwardList12::new12(21);
+        for i in 0..42 {
+            list.navigate12(&format!("page{i}"));
+        }
+        assert_eq!(list.len12(), 21);
+        let evictions = list.evicted12();
+
+        // 21 zips: 21 values per side pair into 21
+        // pairs under matching demand.
+        let mut zip = Zip12::<u64, u64>::new12();
+        zip.add_demand12(21);
+        let mut pairs = 0u64;
+        for i in 0..21u64 {
+            pairs += zip
+                .send_left12(i)
+                .iter()
+                .filter(|e| matches!(e, ZipEvent12::Pair(..)))
+                .count() as u64;
+            pairs += zip
+                .send_right12(i * 10)
+                .iter()
+                .filter(|e| matches!(e, ZipEvent12::Pair(..)))
+                .count() as u64;
+        }
+        assert_eq!(pairs, 21);
+
+        // 21 undo groups: 21 groups of one action
+        // each, all undone.
+        let mut undo = UndoGroups12::new12(0);
+        for i in 0..21 {
+            undo.begin_group12();
+            undo.perform12(&format!("key{i}"), Some("v".to_string()));
+            undo.end_group12();
+        }
+        let mut groups = 0u64;
+        while undo.undo12().is_some() {
+            groups += 1;
+        }
+        assert_eq!(groups, 21);
+
+        assert_eq!((updates + evictions + pairs + groups) / 2, 42);
+    }
 }
