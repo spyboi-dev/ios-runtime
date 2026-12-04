@@ -14,6 +14,7 @@ pub mod round8;
 pub mod round9;
 pub mod round10;
 pub mod round11;
+pub mod round12;
 pub mod symbolication;
 
 pub use crash::{CrashReport, CrashReporter, StackFrame};

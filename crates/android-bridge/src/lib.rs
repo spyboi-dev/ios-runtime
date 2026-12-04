@@ -9227,4 +9227,76 @@ mod tests {
 
         assert_eq!((platforms + reloads + resources + overrides) / 2, 42);
     }
+
+    #[test]
+    fn streams_navigations_demands_merges_return_42() {
+        use combine::round13::{Demand13, DemandLedger13};
+        use networking::round13::PriorityTree13;
+        use persistence::round13::{
+            merge_object13, MergePolicy13, PropertyConflict13,
+        };
+        use webkit::round13::{
+            NavigationAction13, NavigationPolicy13, NavigationType13, PolicyDecision13,
+        };
+
+        // 21 streams: 21 streams join the priority tree
+        // under the root; every one gets a share.
+        let mut tree = PriorityTree13::new();
+        for i in 0..21u32 {
+            tree.set_priority(3 + i * 2, 0, 16, false).unwrap();
+        }
+        let streams = tree.len() as u64;
+        assert_eq!(streams, 21);
+        assert_eq!(tree.shares().len(), 22);
+
+        // 21 navigations: 21 https main-frame link
+        // navigations are all allowed by policy.
+        let policy = NavigationPolicy13::new();
+        let mut navigations = 0u64;
+        for i in 0..21 {
+            let action = NavigationAction13 {
+                url: format!("https://example.com/page{i}"),
+                navigation_type: NavigationType13::LinkActivated,
+                main_frame: true,
+                new_window: false,
+                user_gesture: true,
+                mime_type: Some("text/html".into()),
+            };
+            assert_eq!(policy.decide(&action).0, PolicyDecision13::Allow);
+            navigations += 1;
+        }
+        assert_eq!(navigations, 21);
+
+        // 21 demands: 21 units of demand are requested
+        // and spent by 21 emissions.
+        let mut ledger = DemandLedger13::new();
+        ledger.request(Demand13::Finite(21)).unwrap();
+        let mut demands = 0u64;
+        for _ in 0..21 {
+            ledger.emit().unwrap();
+            demands += 1;
+        }
+        assert_eq!(demands, 21);
+        assert_eq!(ledger.outstanding(), Demand13::Finite(0));
+        assert_eq!(ledger.emitted(), 21);
+
+        // 21 merges: 21 conflicting properties merge
+        // under the store-trump policy.
+        let conflicts: Vec<PropertyConflict13> = (0..21)
+            .map(|i| PropertyConflict13 {
+                object_id: "obj".into(),
+                property: format!("prop{i}"),
+                context_value: Some("mine".into()),
+                store_value: Some("theirs".into()),
+                base_value: Some("old".into()),
+            })
+            .collect();
+        let merged =
+            merge_object13(MergePolicy13::MergeByPropertyStoreTrump, &conflicts).unwrap();
+        let merges = merged.len() as u64;
+        assert_eq!(merges, 21);
+        assert!(merged.values().all(|v| v.as_deref() == Some("theirs")));
+
+        assert_eq!((streams + navigations + demands + merges) / 2, 42);
+    }
 }
