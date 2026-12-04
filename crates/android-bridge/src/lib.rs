@@ -8201,4 +8201,69 @@ mod tests {
 
         assert_eq!((notes + transitions + changes + preferences) / 2, 42);
     }
+
+    #[test]
+    fn updates_messages_throttles_intervals_return_42() {
+        use combine::round10::Throttle10;
+        use diagnostics::round9::SignpostAggregator9;
+        use networking::round10::FlowControl10;
+        use webkit::round10::{MessageBody10, ScriptMessageRouter10};
+
+        // 21 window updates on one stream.
+        let mut flow = FlowControl10::new();
+        flow.open_stream10(1, 0, 16, false).unwrap();
+        flow.send_data10(1, 65_535).unwrap();
+        for _ in 0..21 {
+            flow.window_update10(1, 100).unwrap();
+            flow.window_update10(0, 100).unwrap();
+            flow.send_data10(1, 100).unwrap();
+        }
+        let updates = flow.update_count10() / 2;
+        assert_eq!(updates, 21);
+
+        // 21 script messages delivered to one handler.
+        let mut router = ScriptMessageRouter10::new();
+        router.register10("bridge", "page", false, false).unwrap();
+        for i in 0..21 {
+            router
+                .post_message10(
+                    "bridge",
+                    "page",
+                    true,
+                    &MessageBody10::Number(i as f64),
+                    i,
+                    100,
+                )
+                .unwrap();
+        }
+        let messages = router.delivered10("bridge");
+        assert_eq!(messages, 21);
+
+        // 21 throttled emissions across 21 windows.
+        let mut throttle = Throttle10::new(100, false);
+        throttle.request10(100);
+        let mut throttles = 0u64;
+        for window in 0..21i64 {
+            let at = window * 100;
+            if throttle.send10(window, at).is_some() {
+                throttles += 1;
+            }
+            if throttle.tick10(at + 100).is_some() {
+                throttles += 1;
+            }
+        }
+        assert_eq!(throttles, 21);
+        assert_eq!(throttle.emitted_count10(), 21);
+
+        // 21 signpost intervals under one name.
+        let mut signposts = SignpostAggregator9::new();
+        for id in 0..21u64 {
+            signposts.begin9("frame", "ui", id, 1000).unwrap();
+            signposts.end9("frame", "ui", id, 1010).unwrap();
+        }
+        let intervals = signposts.stats9("frame", "ui").unwrap().count as u64;
+        assert_eq!(intervals, 21);
+
+        assert_eq!((updates + messages + throttles + intervals) / 2, 42);
+    }
 }

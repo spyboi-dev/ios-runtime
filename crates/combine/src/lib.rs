@@ -23,6 +23,7 @@ pub mod round6;
 pub mod round7;
 pub mod round8;
 pub mod round9;
+pub mod round10;
 
 /// A subscription handle. Cancelling sets the flag and runs the
 /// upstream cancel, so the chain stops delivering.
