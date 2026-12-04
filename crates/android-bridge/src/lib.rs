@@ -8948,4 +8948,67 @@ mod tests {
 
         assert_eq!((updates + evictions + pairs + groups) / 2, 42);
     }
+
+    #[test]
+    fn annotations_masks_blends_loops_return_42() {
+        use avfoundation::round12::PlayerLooper12;
+        use coreanimation::round12::{composite_mask12, count_opaque12, AlphaMap12};
+        use coregraphics::round13::{
+            generate_appearance13, Annotation13, AnnotFlags13, AnnotSubtype13,
+        };
+        use metal_compat::round13::{blend_pixel13, BlendState13};
+
+        // 21 annotations: 21 square annotations each
+        // generate a rectangular appearance stream.
+        let mut annotations = 0u64;
+        for i in 0..21 {
+            let mut annot = Annotation13::new(
+                AnnotSubtype13::Square,
+                [i as f64, 0.0, i as f64 + 40.0, 30.0],
+            );
+            annot.flags = AnnotFlags13 {
+                print: true,
+                ..AnnotFlags13::default()
+            };
+            annot.border_width = 1.0;
+            annot.stroke = Some([1.0, 0.0, 0.0]);
+            annot.fill = Some([0.0, 0.0, 1.0]);
+            let appearance = generate_appearance13(&annot).unwrap();
+            if appearance.stream.contains(" re") {
+                annotations += 1;
+            }
+        }
+        assert_eq!(annotations, 21);
+
+        // 21 masks: a 21x1 content row masked at half
+        // alpha keeps all 21 pixels at the threshold.
+        let content = AlphaMap12::solid12(21, 1, 1.0).unwrap();
+        let mask = AlphaMap12::solid12(21, 1, 0.5).unwrap();
+        let out = composite_mask12(&content, &mask, (0, 0));
+        let masks = count_opaque12(&out, 0.5) as u64;
+        assert_eq!(masks, 21);
+
+        // 21 blends: 21 opaque source colors over blue
+        // each come through with alpha 1.
+        let state = BlendState13::source_over13();
+        let mut blends = 0u64;
+        for i in 0..21 {
+            let src = [i as f64 / 21.0, 0.0, 0.0, 1.0];
+            let out = blend_pixel13(&state, src, [0.0, 0.0, 1.0, 1.0], [0.0; 4]);
+            if out[0] == src[0] && out[3] == 1.0 {
+                blends += 1;
+            }
+        }
+        assert_eq!(blends, 21);
+
+        // 21 loops: 21.5 seconds of a 1-second item
+        // crosses 21 loop boundaries.
+        let mut looper = PlayerLooper12::new12(1.0, -1).unwrap();
+        looper.play12();
+        let loops = looper.advance12(21.5).unwrap();
+        assert_eq!(loops, 21);
+        assert_eq!(looper.position, 0.5);
+
+        assert_eq!((annotations + masks + blends + loops) / 2, 42);
+    }
 }
