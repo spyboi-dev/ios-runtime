@@ -8513,4 +8513,75 @@ mod tests {
 
         assert_eq!((atom_entries + coordinations + edits + anchors) / 2, 42);
     }
+
+    #[test]
+    fn evictions_decisions_debounces_conflicts_return_42() {
+        use combine::round11::Debounce11;
+        use networking::round11::{QpackInsert11, QpackTable11};
+        use persistence::round11::{BatchRecord11, BatchStore11, ConflictPolicy11};
+        use webkit::round11::{NavDecision11, NavFrame11, NavPolicy11, NavRule11};
+
+        // 21 evictions: a QPACK table holding one
+        // 40-byte entry evicts the previous entry on
+        // each of the next 21 inserts.
+        let mut table = QpackTable11::new11(40);
+        let mut evictions = 0u64;
+        for i in 0..22 {
+            let name = format!("h{i:02}");
+            match table.insert11(&name, "12345") {
+                QpackInsert11::Inserted { evicted } => {
+                    evictions += evicted.len() as u64;
+                }
+                other => panic!("insert {i} refused: {other:?}"),
+            }
+        }
+        assert_eq!(evictions, 21);
+        assert_eq!(table.evicted_total11(), 21);
+
+        // 21 decisions: every navigation is decided by
+        // the external-host rule.
+        let mut policy = NavPolicy11::new11(NavDecision11::Allow);
+        let mut external = NavRule11::new11("external", NavDecision11::OpenExternal);
+        external.host_suffix = Some("example.com".into());
+        policy.add_rule11(external);
+        let mut decisions = 0u64;
+        for i in 0..21 {
+            let outcome =
+                policy.decide11(&format!("https://www.example.com/{i}"), NavFrame11::Main);
+            assert_eq!(outcome.decision, NavDecision11::OpenExternal);
+            assert_eq!(outcome.rule.as_deref(), Some("external"));
+            decisions += 1;
+        }
+        assert_eq!(decisions, 21);
+
+        // 21 debounces: 21 values, each followed by a
+        // quiet period, emit 21 times.
+        let mut debounce = Debounce11::new11(100, false, 0);
+        debounce.request11(21);
+        let mut debounces = 0u64;
+        for i in 0..21i64 {
+            assert_eq!(debounce.send11(i, i * 200), None);
+            assert_eq!(debounce.poll11(i * 200 + 100), Some(i));
+            debounces += 1;
+        }
+        assert_eq!(debounces, 21);
+
+        // 21 conflicts: re-inserting 21 existing keys
+        // under Skip reports 21 conflicts.
+        let mut store = BatchStore11::new11();
+        let preload: Vec<BatchRecord11> = (0..21)
+            .map(|i| BatchRecord11::new11(&format!("k{i}"), &[("v", Some("1"))]))
+            .collect();
+        let outcome = store.insert_batch11(&preload, ConflictPolicy11::Skip);
+        assert_eq!(outcome.inserted.len(), 21);
+        let again: Vec<BatchRecord11> = (0..21)
+            .map(|i| BatchRecord11::new11(&format!("k{i}"), &[("v", Some("2"))]))
+            .collect();
+        let outcome = store.insert_batch11(&again, ConflictPolicy11::Skip);
+        let conflicts = outcome.conflicts.len() as u64;
+        assert_eq!(conflicts, 21);
+        assert_eq!(outcome.skipped.len(), 21);
+
+        assert_eq!((evictions + decisions + debounces + conflicts) / 2, 42);
+    }
 }
