@@ -8437,4 +8437,80 @@ mod tests {
 
         assert_eq!((timers + enumerations + metadata + binds) / 2, 42);
     }
+
+    #[test]
+    fn atoms_coordinations_edits_anchors_return_42() {
+        use app_environment::round10::{AccessOutcome10, FileCoordinator10};
+        use macho_loader::round10::{validate_atoms10, AtomEntry10};
+        use photos::editing::EditTransform;
+        use photos::round10::UndoEditSession10;
+        use photos::UIImage;
+        use swiftui::round10::{ScrollItem10, ScrollTracker10};
+
+        // 21 atom entries: a sorted, non-overlapping atom
+        // table validates clean.
+        let atoms: Vec<AtomEntry10> = (0..21u64)
+            .map(|i| AtomEntry10::new10(i as usize, 0x1000 + i * 0x40, 0x40, 0))
+            .collect();
+        let issues = validate_atoms10(&atoms, None, Some(0x1000 + 21 * 0x40));
+        assert!(issues.is_empty(), "{issues:?}");
+        let atom_entries = atoms.len() as u64;
+        assert_eq!(atom_entries, 21);
+
+        // 21 coordinations: 21 coordinated reads of one
+        // document each run to completion.
+        let mut coordinator = FileCoordinator10::new();
+        coordinator
+            .add_document10("file:///notes.txt", b"hello")
+            .unwrap();
+        let mut coordinations = 0u64;
+        for _ in 0..21 {
+            let outcome = coordinator
+                .coordinated_read10("file:///notes.txt", "reader", false)
+                .unwrap();
+            assert!(matches!(outcome, AccessOutcome10::Completed10(_)));
+            coordinations += 1;
+        }
+        assert_eq!(coordinations, 21);
+
+        // 21 edits: 21 flips stack as 21 undoable layers,
+        // and 21 undos return to the original pixels.
+        let mut pixels = Vec::new();
+        for i in 0..8u8 {
+            pixels.extend_from_slice(&[i * 30, 255 - i * 30, i * 10, 255]);
+        }
+        let original = UIImage::new(4, 2, pixels).unwrap();
+        let mut session = UndoEditSession10::new10(original.clone());
+        let mut edits = 0u64;
+        for _ in 0..21 {
+            session
+                .push10("com.example.editor", &[EditTransform::FlipHorizontal])
+                .unwrap();
+            edits += 1;
+        }
+        assert_eq!(edits, 21);
+        for _ in 0..21 {
+            session.undo10("com.example.editor").unwrap();
+        }
+        assert_eq!(session.current10().pixels, original.pixels);
+
+        // 21 anchors: scrolling to each of 21 items in
+        // turn anchors on that item.
+        let items: Vec<ScrollItem10> = (0..21)
+            .map(|i| ScrollItem10::new10(&format!("item{i}"), 100.0))
+            .collect();
+        let mut tracker = ScrollTracker10::new10(100.0, items);
+        let mut anchors = 0u64;
+        for i in 0..21 {
+            tracker
+                .scroll_to_item10(&format!("item{i}"), 0.0, 0.0)
+                .unwrap();
+            let anchor = tracker.anchor10().unwrap();
+            assert_eq!(anchor.item_index, i);
+            anchors += 1;
+        }
+        assert_eq!(anchors, 21);
+
+        assert_eq!((atom_entries + coordinations + edits + anchors) / 2, 42);
+    }
 }
