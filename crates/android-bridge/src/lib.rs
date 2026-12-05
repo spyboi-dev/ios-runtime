@@ -9472,4 +9472,64 @@ mod tests {
 
         assert_eq!((rights + swizzles + witnesses_count + fixups) / 2, 42);
     }
+
+    #[test]
+    fn starts_expirations_changes_preferences_return_42() {
+        use app_environment::round13::{BackgroundTasks13, BgEvent13};
+        use macho_loader::round13::decode_function_starts13;
+        use photos::round13::{coalesce_changes13, LibraryChange13};
+        use swiftui::round13::{reduce_preference13, PrefNode13};
+        use std::collections::BTreeMap;
+
+        // 21 starts: a function-starts stream with 21
+        // deltas decodes to 21 function offsets.
+        let mut stream = Vec::new();
+        for _ in 0..21 {
+            stream.push(0x20u8);
+        }
+        stream.push(0);
+        let starts = decode_function_starts13(&stream, 0x1000).unwrap();
+        assert_eq!(starts.len(), 21);
+        assert_eq!(starts[20], 21 * 0x20);
+
+        // 21 expirations: 21 assertions each fire their
+        // expiration warning at the lead point.
+        let mut bg = BackgroundTasks13::new(5);
+        for i in 0..21 {
+            bg.begin13(&format!("task{i}"), 0, 100);
+        }
+        let events = bg.tick13(95);
+        let expirations = events
+            .iter()
+            .filter(|e| matches!(e, BgEvent13::ExpirationWarning { .. }))
+            .count() as u64;
+        assert_eq!(expirations, 21);
+        assert_eq!(bg.live_count13(), 21);
+
+        // 21 changes: 21 inserted assets survive
+        // coalescing against an empty snapshot.
+        let burst: Vec<LibraryChange13> =
+            (0..21u64).map(|id| LibraryChange13::Inserted { id }).collect();
+        let changes = coalesce_changes13(&[], &burst);
+        assert_eq!(changes.inserted.len(), 21);
+        assert!(changes.removed.is_empty() && changes.changed.is_empty());
+
+        // 21 preferences: 21 leaf contributions of 1 each
+        // reduce to 21 at the root.
+        let leaves: Vec<PrefNode13> = (0..21u64)
+            .map(|i| PrefNode13 {
+                id: 100 + i,
+                values: BTreeMap::from([("count".to_string(), 1i64)]),
+                children: vec![],
+            })
+            .collect();
+        let root = PrefNode13 { id: 1, values: BTreeMap::new(), children: leaves };
+        let preferences = reduce_preference13(&root, "count", 0, &|a, b| a + b) as u64;
+        assert_eq!(preferences, 21);
+
+        assert_eq!(
+            (starts.len() as u64 + expirations + changes.inserted.len() as u64 + preferences) / 2,
+            42
+        );
+    }
 }
