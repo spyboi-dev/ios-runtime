@@ -9880,4 +9880,78 @@ mod tests {
 
         assert_eq!((notes_count + intents + adjustments + priorities) / 2, 42);
     }
+
+    #[test]
+    fn windows_workers_futures_batches_return_42() {
+        use combine::round15::{Future15, FutureOutcome15, FuturePoll15};
+        use networking::round15::QuicCongestion15;
+        use persistence::round15::{BatchFetcher15, FetchRequest15, FetchRow15};
+        use webkit::round15::ServiceWorkerRegistry15;
+
+        // 21 windows: 21 acknowledged packets each
+        // grow the congestion window once.
+        let mut cc = QuicCongestion15::new(1200);
+        for pn in 1..=21u64 {
+            cc.on_send(1200).unwrap();
+            cc.on_ack(1200, pn, 50.0);
+        }
+        let windows = cc.window_increases;
+        assert_eq!(windows, 21);
+        assert!(cc.window() > 12_000);
+
+        // 21 workers: 21 scopes each activate one
+        // service worker.
+        let mut registry = ServiceWorkerRegistry15::new();
+        for i in 0..21 {
+            let scope = format!("https://example.com/app{i}/");
+            let script = format!("https://example.com/app{i}/sw.js");
+            let id = registry.register(&scope, &script).unwrap();
+            registry.finish_install(id, true).unwrap();
+        }
+        let workers = registry.active_count() as u64;
+        assert_eq!(workers, 21);
+        assert_eq!(registry.activations, 21);
+
+        // 21 futures: 21 promises resolve and map
+        // to ready values.
+        let mut futures = 0u64;
+        for i in 0..21i64 {
+            let (promise, future) = Future15::pair();
+            let mapped = future.map(|v| v + 1);
+            assert!(promise.resolve(i));
+            assert_eq!(
+                mapped.poll(),
+                FuturePoll15::Ready(FutureOutcome15::Value(i + 1))
+            );
+            futures += 1;
+        }
+        assert_eq!(futures, 21);
+
+        // 21 batches: 210 rows in batches of 10
+        // fire 21 faults when every batch is read.
+        let rows: Vec<FetchRow15> = (0..210u64)
+            .map(|i| FetchRow15 {
+                id: i,
+                sort_key: i as i64,
+                value: i as i64,
+            })
+            .collect();
+        let mut fetch = BatchFetcher15::new(
+            rows,
+            FetchRequest15 {
+                fetch_offset: 0,
+                fetch_limit: 0,
+                batch_size: 10,
+                ascending: true,
+            },
+        );
+        for batch in 0..21usize {
+            fetch.access_at(batch * 10).unwrap();
+        }
+        let batches = fetch.faults_fired;
+        assert_eq!(batches, 21);
+        assert_eq!(fetch.rows_materialized, 210);
+
+        assert_eq!((windows + workers + futures + batches) / 2, 42);
+    }
 }
