@@ -9954,4 +9954,135 @@ mod tests {
 
         assert_eq!((windows + workers + futures + batches) / 2, 42);
     }
+
+    #[test]
+    fn groups_borders_structures_mixes_return_42() {
+        use avfoundation::round15::{mix_tracks15, AudioTrack15, MixerConfig15};
+        use coreanimation::round15::{
+            render_layer_border15, Color15, CornerRadii15, LayerStyle15,
+        };
+        use coregraphics::round16::{
+            render_transparency_group16, Blend16, GroupElement16, Pixel16, Rect16,
+            TransparencyGroup16,
+        };
+        use metal_compat::round16::{AccelerationStructure16, Triangle16, Vec3_16};
+
+        // 21 groups: 21 nested transparency groups each
+        // contribute one visible pixel.
+        let mut group = TransparencyGroup16::new("group20", 1.0)
+            .unwrap()
+            .element(GroupElement16 {
+                rect: Rect16::new(20.0, 0.0, 1.0, 1.0).unwrap(),
+                color: Pixel16::new(1.0, 0.0, 0.0, 1.0).unwrap(),
+                blend: Blend16::Normal,
+            });
+        for i in (0..20).rev() {
+            group = TransparencyGroup16::new(&format!("group{i}"), 1.0)
+                .unwrap()
+                .element(GroupElement16 {
+                    rect: Rect16::new(i as f64, 0.0, 1.0, 1.0).unwrap(),
+                    color: Pixel16::new(1.0, 0.0, 0.0, 1.0).unwrap(),
+                    blend: Blend16::Normal,
+                })
+                .group(group);
+        }
+        let backdrop = vec![Pixel16::new(0.0, 0.0, 0.0, 1.0).unwrap(); 21];
+        let rendered = render_transparency_group16(&group, &backdrop, 21, 1).unwrap();
+        let groups = rendered.visible_groups as u64;
+        assert_eq!(groups, 21);
+        assert_eq!(rendered.pixels_changed, 21);
+
+        // 21 borders: 21 layer styles each render a
+        // visible inside border.
+        let mut borders = 0u64;
+        for i in 0..21 {
+            let layer = render_layer_border15(&LayerStyle15 {
+                width: 16,
+                height: 16,
+                background: Color15::new(0.0, 0.0, 1.0, 1.0).unwrap(),
+                border_color: Color15::new(1.0, 0.0, 0.0, 1.0).unwrap(),
+                border_width: 2.0,
+                radii: CornerRadii15::uniform((i % 5) as f64),
+                opacity: 1.0,
+                corner_exponent: 2.0,
+            })
+            .unwrap();
+            if layer.border_pixels > 0 {
+                borders += 1;
+            }
+        }
+        assert_eq!(borders, 21);
+
+        // 21 structures: 21 BVHs each return a ray hit
+        // for their own primitive.
+        let mut structures = 0u64;
+        for i in 0..21u32 {
+            let x = i as f64 * 3.0;
+            let structure = AccelerationStructure16::build16(
+                vec![Triangle16 {
+                    vertices: [
+                        Vec3_16::new(x, 0.0, 0.0).unwrap(),
+                        Vec3_16::new(x + 1.0, 0.0, 0.0).unwrap(),
+                        Vec3_16::new(x, 1.0, 0.0).unwrap(),
+                    ],
+                    primitive_id: i + 1,
+                    mask: 1,
+                }],
+                1,
+            )
+            .unwrap();
+            let hit = structure
+                .intersect16(
+                    Vec3_16::new(x + 0.25, 0.25, -1.0).unwrap(),
+                    Vec3_16::new(0.0, 0.0, 1.0).unwrap(),
+                    10.0,
+                    1,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(hit.primitive_id, i + 1);
+            structures += 1;
+        }
+        assert_eq!(structures, 21);
+
+        // 21 mixes: 21 voice/music mixes each duck
+        // the music once.
+        let config = MixerConfig15 {
+            sample_rate: 48_000,
+            duck_threshold: 0.2,
+            duck_gain: 0.25,
+            attack_seconds: 0.0,
+            release_seconds: 0.0,
+            limiter_ceiling: 0.9,
+        };
+        let mut mixes = 0u64;
+        for _ in 0..21 {
+            let mixed = mix_tracks15(
+                &[
+                    AudioTrack15 {
+                        id: "voice".into(),
+                        samples: vec![0.8; 64],
+                        gain: 1.0,
+                        pan: 0.0,
+                        duckable: false,
+                    },
+                    AudioTrack15 {
+                        id: "music".into(),
+                        samples: vec![0.5; 64],
+                        gain: 1.0,
+                        pan: 0.0,
+                        duckable: true,
+                    },
+                ],
+                &config,
+            )
+            .unwrap();
+            assert_eq!(mixed.duck_events, 1);
+            assert!(mixed.ducked_samples > 0);
+            mixes += 1;
+        }
+        assert_eq!(mixes, 21);
+
+        assert_eq!((groups + borders + structures + mixes) / 2, 42);
+    }
 }
