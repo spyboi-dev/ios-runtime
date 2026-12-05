@@ -9800,4 +9800,84 @@ mod tests {
 
         assert_eq!((queued + categories + opaques + interposed) / 2, 42);
     }
+
+    #[test]
+    fn notes_intents_adjustments_priorities_return_42() {
+        use app_environment::round14::{HandleOutcome14, IntentHandler14, Resolution14};
+        use macho_loader::round14::{parse_notes14, LC_NOTE14, NOTE_CMD_SIZE14};
+        use photos::round14::{apply_adjustment_batch14, BatchOutcome14, EditableAsset14, FormatVersion14};
+        use swiftui::round14::{distribute_space14, LayoutChild14};
+
+        // 21 notes: 21 LC_NOTE commands parse strictly.
+        let mut cmds = Vec::new();
+        for i in 0..21u64 {
+            cmds.extend_from_slice(&LC_NOTE14.to_le_bytes());
+            cmds.extend_from_slice(&(NOTE_CMD_SIZE14 as u32).to_le_bytes());
+            let mut owner = [0u8; 16];
+            let name = format!("owner{i}");
+            owner[..name.len()].copy_from_slice(name.as_bytes());
+            cmds.extend_from_slice(&owner);
+            cmds.extend_from_slice(&(i * 16).to_le_bytes());
+            cmds.extend_from_slice(&16u64.to_le_bytes());
+        }
+        let notes = parse_notes14(&cmds, 4096).unwrap();
+        let notes_count = notes.len() as u64;
+        assert_eq!(notes_count, 21);
+
+        // 21 intents: 21 resolved intents handle
+        // successfully and donate.
+        let mut intents = 0u64;
+        for i in 0..21 {
+            let mut intent = IntentHandler14::new14(
+                "SendMessage",
+                vec![
+                    ("recipient".into(), Resolution14::Ready(format!("user{i}"))),
+                    ("body".into(), Resolution14::Ready("hi".into())),
+                ],
+            );
+            assert_eq!(
+                intent.handle14(HandleOutcome14::Success),
+                Ok(HandleOutcome14::Success)
+            );
+            intents += intent.donations as u64;
+        }
+        assert_eq!(intents, 21);
+
+        // 21 adjustments: one editor's adjustment applies
+        // to 21 unedited assets.
+        let mut assets: Vec<EditableAsset14> = (0..21u64)
+            .map(|i| EditableAsset14::new14(i, (100, 100)))
+            .collect();
+        let outcomes = apply_adjustment_batch14(
+            &mut assets,
+            "com.example.filters",
+            FormatVersion14 { major: 2, minor: 1 },
+            &[7, 7, 7],
+        );
+        let adjustments = outcomes
+            .iter()
+            .filter(|o| **o == BatchOutcome14::Edited)
+            .count() as u64;
+        assert_eq!(adjustments, 21);
+        assert!(assets
+            .iter()
+            .all(|a| a.adjustment.as_ref().unwrap().payload == vec![7, 7, 7]));
+
+        // 21 priorities: 21 children with distinct
+        // priorities each receive their ideal size.
+        let children: Vec<LayoutChild14> = (0..21)
+            .map(|i| LayoutChild14 {
+                min: 5.0,
+                ideal: 10.0,
+                max: 10.0,
+                priority: i as f64,
+            })
+            .collect();
+        let result = distribute_space14(&children, 210.0);
+        let priorities = result.ideal_count as u64;
+        assert_eq!(priorities, 21);
+        assert!(!result.overflowed);
+
+        assert_eq!((notes_count + intents + adjustments + priorities) / 2, 42);
+    }
 }
