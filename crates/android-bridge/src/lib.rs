@@ -9299,4 +9299,98 @@ mod tests {
 
         assert_eq!((streams + navigations + demands + merges) / 2, 42);
     }
+
+    #[test]
+    fn elements_keyframes_commands_interstitials_return_42() {
+        use avfoundation::round13::{
+            schedule_interstitials13, Cue13, Interstitial13, Located13,
+        };
+        use coreanimation::round13::{KeyframePath13, PathMode13, Pt13};
+        use coregraphics::round14::{build_structure_tree14, StructElem14};
+        use metal_compat::round14::{IcbCommand14, IndirectCommandBuffer14};
+
+        // 21 elements: a Document with 20 content children in
+        // reading order.
+        let mut elems = vec![StructElem14::new(1, "Document", None, 0)];
+        for i in 0..20u32 {
+            elems.push(
+                StructElem14::new(2 + i, "P", Some(1), i).content(i / 10, i % 10),
+            );
+        }
+        let tree = build_structure_tree14(&elems).unwrap();
+        let elements = tree.reading_order14().len() as u64;
+        assert_eq!(elements, 21);
+        assert_eq!(tree.content_order14().len(), 20);
+
+        // 21 keyframes: 21 paced samples around a closed square.
+        let path = KeyframePath13::new(
+            vec![
+                Pt13::new(0.0, 0.0),
+                Pt13::new(10.0, 0.0),
+                Pt13::new(10.0, 10.0),
+                Pt13::new(0.0, 10.0),
+            ],
+            vec![0.0, 0.25, 0.5, 1.0],
+            PathMode13::Paced,
+            true,
+        )
+        .unwrap();
+        let samples = path.samples13(21).unwrap();
+        let keyframes = samples.len() as u64;
+        assert_eq!(keyframes, 21);
+        assert_eq!(samples[0].position, Pt13::new(0.0, 0.0));
+
+        // 21 commands: 21 draws encoded and executed from an
+        // indirect command buffer.
+        let mut icb = IndirectCommandBuffer14::new(32).unwrap();
+        for i in 0..21 {
+            icb.encode14(
+                i,
+                IcbCommand14::Draw {
+                    vertex_count: 3,
+                    instance_count: 1,
+                    pipeline: 1,
+                },
+            )
+            .unwrap();
+        }
+        let exec = icb.execute14(0, 32).unwrap();
+        let commands = exec.executed as u64;
+        assert_eq!(commands, 21);
+        assert_eq!(exec.vertices, 63);
+
+        // 21 interstitials: a pre-roll plus 20 mid-rolls over a
+        // 210-second item.
+        let mut ads = vec![Interstitial13 {
+            id: "pre".into(),
+            start: 0.0,
+            duration: 5.0,
+            resume_offset: None,
+            cue: Cue13::Pre,
+            skippable: false,
+        }];
+        for i in 0..20u32 {
+            ads.push(Interstitial13 {
+                id: format!("mid{i}"),
+                start: 10.0 * (i as f64 + 1.0),
+                duration: 5.0,
+                resume_offset: None,
+                cue: Cue13::Mid,
+                skippable: true,
+            });
+        }
+        let schedule = schedule_interstitials13(210.0, &ads).unwrap();
+        let interstitials = schedule.events.len() as u64;
+        assert_eq!(interstitials, 21);
+        assert_eq!(schedule.presentation_duration13(), 315.0);
+        assert_eq!(
+            schedule.locate13(2.0).unwrap(),
+            Located13::Interstitial {
+                id: "pre".into(),
+                offset: 2.0
+            }
+        );
+
+        assert_eq!((elements + keyframes + commands + interstitials) / 2, 42);
+    }
 }
