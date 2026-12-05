@@ -9532,4 +9532,84 @@ mod tests {
             42
         );
     }
+
+    #[test]
+    fn streams_cookies_retries_checkpoints_return_42() {
+        use combine::round14::{Retryable14, RetryPolicy14};
+        use networking::round14::{H3Direction14, H3Mux14};
+        use persistence::round14::{CheckpointMode14, WalCheckpoint14};
+        use webkit::round14::{Cookie14, CookieJar14, CookieRequest14, SameSite14};
+
+        // 21 streams: 21 bidirectional streams open
+        // under the peer's limit.
+        let mut mux = H3Mux14::new(32, 0);
+        for _ in 0..21 {
+            mux.open(H3Direction14::Bidirectional).unwrap();
+        }
+        let streams = mux.open_count() as u64;
+        assert_eq!(streams, 21);
+        assert_eq!(mux.bidi_credit_left(), 11);
+
+        // 21 cookies: 21 first-party cookies are
+        // all sent for a matching request.
+        let mut jar = CookieJar14::new();
+        for i in 0..21 {
+            jar.set(
+                Cookie14 {
+                    name: format!("c{i}"),
+                    value: "v".to_string(),
+                    domain: "example.com".to_string(),
+                    host_only: false,
+                    path: "/".to_string(),
+                    secure: true,
+                    http_only: false,
+                    same_site: SameSite14::Lax,
+                    partition: None,
+                    expires_at_ms: None,
+                },
+                "example.com",
+                true,
+            )
+            .unwrap();
+        }
+        let request = CookieRequest14 {
+            host: "example.com".to_string(),
+            path: "/".to_string(),
+            secure_transport: true,
+            top_level_site: "example.com".to_string(),
+            top_level_navigation: false,
+            safe_method: true,
+        };
+        let cookies = jar.cookies_for(&request, 0).len() as u64;
+        assert_eq!(cookies, 21);
+
+        // 21 retries: a 21-attempt budget grants
+        // 21 delays before refusing.
+        let policy = RetryPolicy14::new(10, 1_000, 21, 7);
+        let mut retries = 0u64;
+        let mut elapsed = 0u64;
+        loop {
+            match policy.next_delay(retries as u32, elapsed, Retryable14::Transient) {
+                Ok(delay) => {
+                    elapsed += delay;
+                    retries += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        assert_eq!(retries, 21);
+
+        // 21 checkpoints: 21 committed frames all
+        // checkpoint into the database.
+        let mut wal = WalCheckpoint14::new();
+        for i in 0..21 {
+            wal.append_frame(100, i == 20);
+        }
+        let report = wal.checkpoint(CheckpointMode14::Full);
+        let checkpoints = report.checkpointed_frames;
+        assert_eq!(checkpoints, 21);
+        assert_eq!(report.wal_frames, 21);
+
+        assert_eq!((streams + cookies + retries + checkpoints) / 2, 42);
+    }
 }
