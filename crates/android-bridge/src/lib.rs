@@ -9393,4 +9393,83 @@ mod tests {
 
         assert_eq!((elements + keyframes + commands + interstitials) / 2, 42);
     }
+
+    #[test]
+    fn rights_swizzles_witnesses_fixups_return_42() {
+        use darwin_kernel::round14::{Disposition14, PortSpace14};
+        use dyld_compat::round13::{sign13, verify_chain13, PacKey13};
+        use objc_runtime::round13::MethodTable13;
+        use swift_runtime::round14::{PwtRegistry14, ReqKind14, Requirement14};
+
+        // 21 rights: 21 send rights made from one receive right
+        // and transferred to a second task.
+        let mut ports = PortSpace14::new14();
+        let recv = ports.allocate_receive14(1);
+        for _ in 0..21 {
+            ports
+                .transfer14(1, recv, Disposition14::MakeSend, 2)
+                .unwrap();
+        }
+        let rights = ports.stats.transfers;
+        assert_eq!(rights, 21);
+        let port = ports.port_of14(1, recv).unwrap();
+        assert_eq!(ports.send_refs14(port), 21);
+
+        // 21 swizzles: 21 classes each exchange two methods.
+        let mut table = MethodTable13::new13();
+        for i in 0..21u64 {
+            let class = format!("C{i}");
+            table.add_class13(&class, None);
+            table.add_method13(&class, "a", 100 + i);
+            table.add_method13(&class, "b", 200 + i);
+            table.exchange13(&class, "a", "b").unwrap();
+        }
+        let swizzles = table.stats.committed;
+        assert_eq!(swizzles, 21);
+        assert_eq!(table.dispatch13("C7", "a"), Some(207));
+        assert_eq!(table.dispatch13("C7", "b"), Some(107));
+
+        // 21 witnesses: a protocol with 21 requirements, each
+        // dispatched once through its witness table.
+        let mut registry = PwtRegistry14::new14();
+        let requirements: Vec<Requirement14> = (0..21)
+            .map(|i| Requirement14 {
+                name: format!("r{i}"),
+                kind: ReqKind14::Method,
+            })
+            .collect();
+        registry.register_protocol14("P", &[], requirements);
+        let witnesses: Vec<(String, u64)> = (0..21)
+            .map(|i| (format!("r{i}"), 1000 + i as u64))
+            .collect();
+        let witness_refs: Vec<(&str, u64)> =
+            witnesses.iter().map(|(n, w)| (n.as_str(), *w)).collect();
+        registry.register_conformance14("T", "P", &witness_refs, &[]);
+        let table = registry.build_pwt14("T", "P").unwrap();
+        let mut witnesses_count = 0u64;
+        for i in 0..21 {
+            assert_eq!(
+                registry.dispatch14(&table, &format!("r{i}")),
+                Some(1000 + i as u64)
+            );
+            witnesses_count += 1;
+        }
+        assert_eq!(witnesses_count, 21);
+        assert_eq!(registry.stats.dispatches, 21);
+
+        // 21 fixups: 21 authenticated chained pointers verify
+        // at their slots after signing.
+        let mut slots: Vec<(u64, u64)> = Vec::new();
+        for i in 0..21u64 {
+            let slot = 0x8000 + i * 8;
+            let word = sign13(0x2000 + i * 0x100, PacKey13::Ia, i as u16, true, 1, false, slot);
+            slots.push((slot, word));
+        }
+        let report = verify_chain13(&slots, &[true; 21], 0);
+        let fixups = report.authenticated as u64;
+        assert_eq!(fixups, 21);
+        assert!(report.faults.is_empty());
+
+        assert_eq!((rights + swizzles + witnesses_count + fixups) / 2, 42);
+    }
 }
