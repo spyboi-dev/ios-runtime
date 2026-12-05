@@ -10085,4 +10085,131 @@ mod tests {
 
         assert_eq!((groups + borders + structures + mixes) / 2, 42);
     }
+
+    #[test]
+    fn exceptions_accessors_bridges_versions_return_42() {
+        use darwin_kernel::round16::{
+            ExceptionAction16, ExceptionBehavior16, ExceptionKind16, ExceptionPorts16,
+            ExceptionScope16,
+        };
+        use dyld_compat::round15::{
+            SymbolDef15, SymbolRef15, SymbolVersion15, Version15, VersionRef15,
+        };
+        use objc_runtime::round15::{
+            PropertyDescriptor15, PropertyInstance15, PropertyKind15, PropertySynthesis15,
+            StoredValue15,
+        };
+        use swift_runtime::round16::{
+            utf16_to_utf8_16, utf8_to_utf16_16, LoneSurrogatePolicy16, StringBridge16,
+        };
+
+        // 21 exceptions: 21 raised exceptions each deliver
+        // to the host port and resume.
+        let mut ports = ExceptionPorts16::new16();
+        ports
+            .register16(
+                ExceptionScope16::Host,
+                None,
+                None,
+                ExceptionKind16::all_mask16(),
+                ExceptionBehavior16::State,
+                0,
+                99,
+            )
+            .unwrap();
+        let kinds = [
+            ExceptionKind16::BadAccess,
+            ExceptionKind16::BadInstruction,
+            ExceptionKind16::Arithmetic,
+            ExceptionKind16::Emulation,
+            ExceptionKind16::Software,
+            ExceptionKind16::Breakpoint,
+            ExceptionKind16::Syscall,
+            ExceptionKind16::MachSyscall,
+            ExceptionKind16::RpcAlert,
+            ExceptionKind16::Crash,
+            ExceptionKind16::Resource,
+            ExceptionKind16::Guard,
+            ExceptionKind16::CorpseNotify,
+        ];
+        let mut exceptions = 0u64;
+        for i in 0..21u64 {
+            let delivery = ports
+                .raise16(1, 1, kinds[(i as usize) % kinds.len()], i as i64, 0, 0)
+                .unwrap();
+            assert_eq!(delivery.port, 99);
+            ports
+                .complete16(delivery.id, ExceptionAction16::Resume)
+                .unwrap();
+            exceptions += 1;
+        }
+        assert_eq!(exceptions, 21);
+        assert_eq!(ports.stats16().resumed, 21);
+
+        // 21 accessors: 21 synthesized properties each
+        // round-trip a value through setter and getter.
+        let descriptors: Vec<PropertyDescriptor15> = (0..21)
+            .map(|i| PropertyDescriptor15::new15(&format!("p{i}"), PropertyKind15::Int64))
+            .collect();
+        let layout = PropertySynthesis15::synthesize15("Proof", 8, descriptors).unwrap();
+        assert_eq!(layout.properties.len(), 21);
+        let mut instance = PropertyInstance15::new15(layout);
+        let mut accessors = 0u64;
+        for i in 0..21i64 {
+            let name = format!("p{i}");
+            instance
+                .setter15(&name, StoredValue15::Scalar(i * 7))
+                .unwrap();
+            assert_eq!(
+                instance.getter15(&name).unwrap(),
+                Some(StoredValue15::Scalar(i * 7))
+            );
+            accessors += 1;
+        }
+        assert_eq!(accessors, 21);
+
+        // 21 bridges: 21 strings each bridge UTF-8 to
+        // UTF-16 and back unchanged.
+        let mut bridge = StringBridge16::new16();
+        let mut bridges = 0u64;
+        for i in 0..21 {
+            let text = format!("bridge-{i}-héllo-😀");
+            let id = bridge.make16(text.as_bytes()).unwrap();
+            let units = utf8_to_utf16_16(&bridge.bytes16(id).unwrap()).unwrap();
+            let (back, replacements) =
+                utf16_to_utf8_16(&units, LoneSurrogatePolicy16::Refuse).unwrap();
+            assert_eq!(back, text.as_bytes());
+            assert_eq!(replacements, 0);
+            bridges += 1;
+        }
+        assert_eq!(bridges, 21);
+
+        // 21 versions: 21 versioned symbols each resolve
+        // to their default definition.
+        let mut table = SymbolVersion15::new15();
+        for i in 0..21 {
+            table
+                .add_definition15(SymbolDef15 {
+                    symbol: format!("_s{i}"),
+                    version: Version15::new15(1, i, 0),
+                    is_default: true,
+                    compatible_from: None,
+                })
+                .unwrap();
+        }
+        let mut versions = 0u64;
+        for i in 0..21u32 {
+            let resolution = table
+                .resolve15(&SymbolRef15 {
+                    symbol: format!("_s{i}"),
+                    requirement: VersionRef15::Unversioned,
+                })
+                .unwrap();
+            assert_eq!(resolution.bound_version, Version15::new15(1, i, 0));
+            versions += 1;
+        }
+        assert_eq!(versions, 21);
+
+        assert_eq!((exceptions + accessors + bridges + versions) / 2, 42);
+    }
 }
