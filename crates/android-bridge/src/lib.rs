@@ -10212,4 +10212,112 @@ mod tests {
 
         assert_eq!((exceptions + accessors + bridges + versions) / 2, 42);
     }
+
+    #[test]
+    fn uuids_activities_shares_effects_return_42() {
+        use app_environment::round15::{DismissalPolicy15, LiveActivities15};
+        use macho_loader::round15::{format_uuid15, parse_uuid_str15, Uuid15};
+        use photos::round15::{ShareRole15, SharedAlbum15};
+        use swiftui::round15::{Frame15, MatchedGeometry15, MatchedProperty15, MatchedView15};
+
+        // 21 uuids: 21 version-4 UUIDs each round-trip
+        // through canonical text unchanged.
+        let mut uuids = 0u64;
+        for i in 0..21u8 {
+            let mut bytes = [i; 16];
+            bytes[6] = 0x40 | (i & 0x0f);
+            bytes[8] = 0x80 | (i & 0x3f);
+            let uuid = Uuid15(bytes);
+            let text = format_uuid15(uuid);
+            assert_eq!(parse_uuid_str15(&text).unwrap(), uuid);
+            assert_eq!(uuid.version15(), 4);
+            assert_eq!(uuid.variant15(), 2);
+            uuids += 1;
+        }
+        assert_eq!(uuids, 21);
+
+        // 21 activities: 21 Live Activities each start,
+        // update once, end, and dismiss.
+        let mut activities = LiveActivities15::new15();
+        let mut activity_count = 0u64;
+        for i in 0..21u64 {
+            let id = format!("activity{i}");
+            activities
+                .start15(&id, "delivery", vec![i as u8], i as u32, None, i)
+                .unwrap();
+            assert_eq!(activities.live_count15(), 1);
+            activities
+                .update15(&id, vec![i as u8, 1], i as u32 + 1, None)
+                .unwrap();
+            assert_eq!(activities.get15(&id).unwrap().updates, 1);
+            activities
+                .end15(&id, None, DismissalPolicy15::Immediate, i + 1)
+                .unwrap();
+            assert_eq!(activities.tick15(i + 1), 1);
+            activity_count += 1;
+        }
+        assert_eq!(activity_count, 21);
+        assert_eq!(activities.live_count15(), 0);
+
+        // 21 shares: an accepted contributor adds 21
+        // assets to one shared album.
+        let mut album = SharedAlbum15::new15("album", "Trip", "owner");
+        album
+            .invite15("owner", "friend", ShareRole15::Contributor)
+            .unwrap();
+        album.accept15("friend").unwrap();
+        let mut shares = 0u64;
+        for i in 0..21u64 {
+            album.add_asset15("friend", 100 + i).unwrap();
+            shares += 1;
+        }
+        assert_eq!(shares, 21);
+        assert_eq!(album.assets.len(), 21);
+        assert!(album.assets.iter().all(|a| a.contributor == "friend"));
+
+        // 21 effects: 21 matched-geometry destinations
+        // each resolve halfway between source and own
+        // frame.
+        let mut effects = MatchedGeometry15::new15();
+        let mut effect_count = 0u64;
+        for i in 0..21 {
+            let id = format!("view{i}");
+            let source = MatchedView15 {
+                id: id.clone(),
+                namespace: "hero".into(),
+                frame: Frame15 {
+                    x: i as f64,
+                    y: 0.0,
+                    width: 10.0,
+                    height: 10.0,
+                },
+                is_source: true,
+                properties: MatchedProperty15::Frame,
+            };
+            let destination = MatchedView15 {
+                id,
+                namespace: "hero".into(),
+                frame: Frame15 {
+                    x: i as f64 + 20.0,
+                    y: 40.0,
+                    width: 30.0,
+                    height: 50.0,
+                },
+                is_source: false,
+                properties: MatchedProperty15::Frame,
+            };
+            effects.register15(source).unwrap();
+            effects.register15(destination.clone()).unwrap();
+            let resolved = effects.resolve15(&destination, 0.5);
+            assert_eq!(resolved.x, i as f64 + 10.0);
+            assert_eq!(resolved.y, 20.0);
+            assert_eq!(resolved.width, 20.0);
+            assert_eq!(resolved.height, 30.0);
+            effect_count += 1;
+        }
+        assert_eq!(effect_count, 21);
+        assert_eq!(effects.matched_count15(), 21);
+
+        assert_eq!((uuids + activity_count + shares + effect_count) / 2, 42);
+    }
 }
