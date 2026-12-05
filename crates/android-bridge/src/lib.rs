@@ -9688,4 +9688,116 @@ mod tests {
 
         assert_eq!((groups_count + springs_count + threadgroups + switches) / 2, 42);
     }
+
+    #[test]
+    fn queues_categories_opaques_interposes_return_42() {
+        use darwin_kernel::round15::{MachQueues15, Message15, SendOutcome15};
+        use dyld_compat::round14::{BindSite14, Interpose14, InterposeTable14};
+        use objc_runtime::round14::CategoryOrder14;
+        use std::collections::HashMap;
+        use swift_runtime::round15::{OpaqueRegistry15, UnderlyingType15};
+
+        // 21 queues: a port with a 21-message limit accepts
+        // 21 sends.
+        let mut queues = MachQueues15::new15();
+        queues.create_port15(1, 21, 1_000_000, 1_000);
+        let mut queued = 0u64;
+        for id in 1..=21u64 {
+            let outcome = queues.send15(
+                1,
+                7,
+                Message15 {
+                    id,
+                    bytes: 100,
+                    urgent: false,
+                    reply_port: None,
+                },
+                0,
+                0,
+            );
+            assert_eq!(outcome, SendOutcome15::Queued);
+            queued += 1;
+        }
+        assert_eq!(queues.depth15(1), Some(21));
+        assert_eq!(queued, 21);
+
+        // 21 categories: 21 categories each define one
+        // selector, and every selector resolves to its
+        // category.
+        let mut table = CategoryOrder14::new14();
+        table.add_class14("Widget", None, vec![], vec![]);
+        let mut categories = 0u64;
+        for i in 0..21u64 {
+            table
+                .add_category14(
+                    "Widget",
+                    &format!("Cat{i}"),
+                    vec![(format!("sel{i}"), 1000 + i)],
+                    vec![],
+                )
+                .unwrap();
+        }
+        for i in 0..21u64 {
+            let resolved = table
+                .resolve14("Widget", &format!("sel{i}"), false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(resolved.imp, 1000 + i);
+            categories += 1;
+        }
+        assert_eq!(categories, 21);
+
+        // 21 opaques: 21 opaque values project through
+        // their protocol witness.
+        let mut registry = OpaqueRegistry15::new15();
+        registry
+            .register15(
+                "SomeView",
+                vec![UnderlyingType15 {
+                    name: "Text".into(),
+                    size: 16,
+                    stride: 16,
+                    alignment: 8,
+                    extra_inhabitants: 0,
+                    pod: true,
+                }],
+                vec![("View".into(), 7)],
+            )
+            .unwrap();
+        let mut opaques = 0u64;
+        for payload in 0..21u64 {
+            let value = registry.make_value15("SomeView", 0, payload).unwrap();
+            assert_eq!(registry.project15(&value, "View").unwrap(), 7);
+            opaques += 1;
+        }
+        assert_eq!(opaques, 21);
+
+        // 21 interposes: 21 interposed symbols rewrite 21
+        // binds.
+        let mut interposes = InterposeTable14::new14();
+        let mut binds = Vec::new();
+        for i in 0..21u64 {
+            interposes.add14(Interpose14 {
+                replacement: 9000 + i,
+                replacee_symbol: format!("sym{i}"),
+                interposer_image: "libHook".into(),
+                from_inserted_library: true,
+            });
+            binds.push(BindSite14 {
+                image: "app".into(),
+                symbol: format!("sym{i}"),
+                resolved: 1000 + i,
+            });
+        }
+        let report = interposes.apply14(&binds, &HashMap::new());
+        let interposed = report.interposed_count as u64;
+        assert_eq!(interposed, 21);
+        assert!(report
+            .rewritten
+            .iter()
+            .enumerate()
+            .all(|(i, bind)| bind.resolved == 9000 + i as u64));
+
+        assert_eq!((queued + categories + opaques + interposed) / 2, 42);
+    }
 }

@@ -50,6 +50,7 @@ pub mod round10;
 pub mod round11;
 pub mod round12;
 pub mod round13;
+pub mod round14;
 
 use arm64e::{Arm64eFixup, PtrauthInfo, PtrauthPolicy};
 pub use classic::{apply_dyld_info_fixups, ClassicBindReport, ClassicFixup};
