@@ -9612,4 +9612,80 @@ mod tests {
 
         assert_eq!((streams + cookies + retries + checkpoints) / 2, 42);
     }
+
+    #[test]
+    fn oc_groups_spring_retargets_compute_groups_abr_switches_return_42() {
+        use avfoundation::round14::{AbrController14, Variant14};
+        use coreanimation::round14::Spring14;
+        use coregraphics::round15::{OcGroup15, OcState15, OcUse15};
+        use metal_compat::round15::{plan_compute15, ComputeKernel15};
+
+        // 21 groups: 21 default-on optional content groups are
+        // visible for viewing.
+        let groups: Vec<OcGroup15> = (0..21)
+            .map(|i| OcGroup15::new(&format!("group{i}"), true))
+            .collect();
+        let oc = OcState15::new(groups).unwrap();
+        let groups_count = oc.visible_count15(OcUse15::View, 1.0).unwrap() as u64;
+        assert_eq!(groups_count, 21);
+
+        // 21 springs: 21 springs retarget while preserving
+        // their velocities.
+        let mut springs_count = 0u64;
+        for i in 0..21 {
+            let mut spring = Spring14::new(1.0, 80.0, 6.0, 0.0, i as f64, 10.0).unwrap();
+            spring.advance14(0.01).unwrap();
+            let velocity = spring.velocity;
+            assert_eq!(spring.retarget14(-10.0).unwrap(), velocity);
+            assert_eq!(spring.velocity, velocity);
+            springs_count += 1;
+        }
+        assert_eq!(springs_count, 21);
+
+        // 21 threadgroups: a 1344-thread grid in 64-thread
+        // groups launches 21 threadgroups.
+        let plan = plan_compute15(&ComputeKernel15::default(), [1344, 1, 1]).unwrap();
+        let threadgroups = plan.total_groups;
+        assert_eq!(threadgroups, 21);
+        assert_eq!(plan.wasted_threads, 0);
+
+        // 21 switches: alternating buffer starvation and
+        // healthy throughput drives 21 ABR switches.
+        let variants = vec![
+            Variant14 {
+                id: "low".into(),
+                bitrate: 400_000,
+                width: 640,
+                height: 360,
+                codec: "avc".into(),
+            },
+            Variant14 {
+                id: "mid".into(),
+                bitrate: 1_200_000,
+                width: 1280,
+                height: 720,
+                codec: "avc".into(),
+            },
+            Variant14 {
+                id: "high".into(),
+                bitrate: 4_000_000,
+                width: 1920,
+                height: 1080,
+                codec: "avc".into(),
+            },
+        ];
+        let mut abr = AbrController14::new(variants, 4.0, None, None).unwrap();
+        abr.observe_download14(1_000_000, 1.0).unwrap();
+        let mut segments = 0;
+        while abr.stats14().1 < 21 && segments < 500 {
+            let buffer = if segments % 8 < 4 { 20.0 } else { 1.0 };
+            abr.decide14(buffer).unwrap();
+            segments += 1;
+        }
+        let switches = abr.stats14().1;
+        assert_eq!(switches, 21);
+        assert!(abr.stats14().2 > 0 && abr.stats14().3 > 0);
+
+        assert_eq!((groups_count + springs_count + threadgroups + switches) / 2, 42);
+    }
 }
