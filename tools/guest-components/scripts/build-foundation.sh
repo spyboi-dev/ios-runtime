@@ -14,7 +14,14 @@ cd swift-corelibs-foundation
 git rev-parse HEAD
 
 # SwiftPM resolve first so dependency pins are visible in logs.
-swift package resolve
+# The swift-foundation manifest occasionally hits the type-check time limit
+# on shared runners; retrying is the known workaround.
+for attempt in 1 2 3 4 5; do
+  if swift package resolve; then break; fi
+  echo "resolve attempt $attempt failed; retrying"
+  sleep 10
+  [ "$attempt" = 5 ] && exit 1
+done
 
 # Build the Foundation product for generic iOS. SwiftPM packages build via
 # xcodebuild schemes named after products/targets.
