@@ -96,6 +96,7 @@ jobs:
           python3 proof/verify_bind.py out/fixture/SwiftFixture-guest out/guest-image | tee out/bind-proof.txt
 
       - name: Package artifacts
+        if: always()
         working-directory: tools/guest-components
         run: |
           tar czf guest-image.tar.gz -C out guest-image manifest.json

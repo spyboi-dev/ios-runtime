@@ -25,6 +25,26 @@ N_TYPE = 0x0E
 
 def parse_macho(path):
     data = open(path, 'rb').read()
+    # Fat binaries (arm64 + arm64e slices) are common for runtime libs;
+    # select the arm64 slice and parse it as thin.
+    if data[:4] in (b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf'):
+        is64 = data[:4] == b'\xca\xfe\xba\xbf'
+        narch = struct.unpack_from('>I', data, 4)[0]
+        off = 8
+        picked = None
+        for _ in range(narch):
+            if is64:
+                cputype, _sub, offset, size = struct.unpack_from('>IIQQ', data, off)
+                off += 32
+            else:
+                cputype, _sub, offset, size = struct.unpack_from('>IIII', data, off)
+                off += 20
+            if cputype == 0x0100000C:  # CPU_TYPE_ARM64
+                picked = (offset, size)
+                break
+        if picked is None:
+            return None
+        data = data[picked[0]:picked[0] + picked[1]]
     if data[:4] != b'\xcf\xfa\xed\xfe':
         return None
     ncmds = struct.unpack_from('<I', data, 16)[0]

@@ -8,6 +8,13 @@ mkdir -p "$IMG/usr/lib/swift" "$IMG/usr/lib" "$IMG/usr/share/icu" \
   "$IMG/System/Library/Frameworks/SwiftUI.framework"
 
 cp "$OUT/swift-runtime"/*.dylib "$IMG/usr/lib/swift/" 2>/dev/null || true
+# Runtime dylibs may be fat (arm64 + arm64e); the guest runtime is
+# arm64-only, so thin them to the arm64 slice.
+for f in "$IMG/usr/lib/swift"/*.dylib; do
+  if lipo -info "$f" 2>/dev/null | grep -q "fat file"; then
+    lipo -thin arm64 "$f" -output "$f.thin" && mv "$f.thin" "$f"
+  fi
+done
 cp "$OUT/swift-runtime/PROVENANCE.txt" "$IMG/usr/lib/swift/" 2>/dev/null || true
 cp "$OUT/foundation/libswiftFoundation.dylib" "$IMG/usr/lib/swift/"
 for lib in libz.1.dylib libsqlite3.dylib libiconv.2.dylib libxml2.2.dylib \
