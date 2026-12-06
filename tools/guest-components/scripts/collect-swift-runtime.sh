@@ -7,8 +7,16 @@ set -euo pipefail
 OUT="${OUT:-$PWD/out}"
 mkdir -p "$OUT/swift-runtime"
 TOOLCHAIN="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain"
-SWIFT_LIB="$TOOLCHAIN/usr/lib/swift/iphoneos"
+# Xcode 26 moved the iphoneos runtime libs; discover the directory that
+# actually contains libswiftCore.dylib instead of assuming the old path.
+SWIFT_LIB="$(find "$(xcode-select -p)" -name libswiftCore.dylib -path '*iphoneos*' 2>/dev/null | head -1 | xargs dirname)"
+if [ -z "$SWIFT_LIB" ] || [ ! -d "$SWIFT_LIB" ]; then
+  echo "libswiftCore.dylib not found under $(xcode-select -p)"
+  find "$(xcode-select -p)" -name 'libswiftCore*' 2>/dev/null | head -20
+  exit 1
+fi
 echo "toolchain: $TOOLCHAIN"
+echo "swift runtime dir: $SWIFT_LIB"
 swift --version
 xcodebuild -version
 
@@ -47,6 +55,9 @@ for lib in $LIBS; do
   fi
 done
 echo "collected: $(ls "$OUT/swift-runtime" | wc -l) libs, missing: $missing"
+for core in libswiftCore.dylib libswift_Concurrency.dylib; do
+  [ -f "$OUT/swift-runtime/$core" ] || { echo "FAIL: core runtime lib $core not collected"; exit 1; }
+done
 ls -lh "$OUT/swift-runtime" | head -40
 # Record provenance
 {

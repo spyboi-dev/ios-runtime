@@ -23,7 +23,14 @@ fi
 
 # Licenses
 mkdir -p "$IMG/usr/share/licenses"
-[ -d "$SRC/swift-corelibs-foundation" ] && cp "$SRC/swift-corelibs-foundation/LICENSE.txt" "$IMG/usr/share/licenses/swift-corelibs-foundation.txt" 2>/dev/null || true
+[ -f "$SRC/swift-foundation/LICENSE.txt" ] && cp "$SRC/swift-foundation/LICENSE.txt" "$IMG/usr/share/licenses/swift-foundation.txt" || true
+for co in swift-foundation-icu swift-collections swift-syntax; do
+  d="$PWD/foundation-shim/.build/checkouts/$co"
+  [ -d "$d" ] || continue
+  for f in "$d"/LICENSE*; do
+    [ -f "$f" ] && cp "$f" "$IMG/usr/share/licenses/$co.txt" && break
+  done
+done
 [ -d "$SRC/OpenSwiftUI" ] && cp "$SRC/OpenSwiftUI/LICENSE" "$IMG/usr/share/licenses/OpenSwiftUI.txt" 2>/dev/null || true
 
 # Manifest with sha256
@@ -37,7 +44,7 @@ for root, _, files in os.walk(img):
         rel = os.path.relpath(p, img)
         h = hashlib.sha256(open(p, 'rb').read()).hexdigest()
         entries.append({"path": "/" + rel, "bytes": os.path.getsize(p), "sha256": h})
-manifest = {"target": "arm64-apple-ios16.5", "files": entries,
+manifest = {"target": "arm64-apple-ios (C libraries 16.5, Foundation 18.0)", "files": entries,
             "required_guest_deps_not_in_image": [
                 "/usr/lib/libSystem.B.dylib (host Darwin bridge)",
                 "/usr/lib/libobjc.A.dylib (guest ObjC runtime, P1)",

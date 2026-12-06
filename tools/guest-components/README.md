@@ -1,7 +1,8 @@
 # Guest components (P2)
 
 Open-source guest components for the iOS Runtime guest image, built for
-`arm64-apple-ios16.5`. Part of the silike-logic adoption
+`arm64-apple-ios` (C libraries at 16.5, Foundation at 18.0, its upstream
+minimum). Part of the silike-logic adoption
 (`docs/reference/silike-logic.md`): frameworks as guest Mach-O dylibs,
 open-source reuse, app-driven gates.
 
@@ -25,7 +26,7 @@ artifacts, never committed. Sources, scripts, pins and manifests live here.
 | libiconv | 1.17 | LGPL-2.1+ | `libiconv.2.dylib` |
 | sqlite | 3.47.2 | Public Domain | `libsqlite3.dylib` |
 | zlib | 1.3.1 | zlib | `libz.1.dylib` |
-| OpenSwiftUI | 0.18.0 (0.26.0 needs swift-tools 6.3) | MIT | assessment + build attempt |
+| OpenSwiftUI | 0.18.0 (0.26.0 needs swift-tools 6.3) | MIT | assessment; build held (see below) |
 
 Full pins: `pins.json`.
 
@@ -37,19 +38,33 @@ use to embed the runtime). Building the stdlib from source with
 provenance file in the image records the exact toolchain used.
 
 Foundation is built from source: swift-foundation's FoundationEssentials
-and FoundationInternationalization linked into one dynamic library whose
-module is named `Foundation` (see `foundation-shim/`). Essentials types
-carry `@_originallyDefinedIn(module: "Foundation")`, so guest symbols
-mangle as `$s10Foundation…`, matching what Xcode-compiled guest apps
-reference. swift-corelibs-foundation is not used: its Package.swift
-states it only builds for non-Darwin targets, and it pulls swift-foundation
-from branch main, whose manifest fails to type-check under Swift 6.2.3.
+and FoundationInternationalization sources compiled together as one
+module named `Foundation` (see `foundation-shim/`), the way the Darwin
+toolchain builds libswiftFoundation. A re-export shim does not work:
+Essentials types carry no `@_originallyDefinedIn`, so a separate-module
+build mangles symbols as `$s20FoundationEssentials…`, which guest apps
+never reference (verified: the shim build exported zero
+`$s10Foundation` symbols). The amalgamated module mangles them as
+`$s10Foundation…`, matching Xcode-compiled guest apps. Guest Foundation
+ships at minos 18.0 (upstream minimum); the guest loader must accept
+minos-18 dylibs for apps with lower minimums. swift-corelibs-foundation
+is not used: its Package.swift states it only builds for non-Darwin
+targets, and it pulls swift-foundation from branch main, whose manifest
+fails to type-check under Swift 6.2.3.
+
+OpenSwiftUI build is held: its content failed an execution-risk check
+on 2026-12-06, so building it needs explicit user approval first. Prior
+CI attempt (run 47630473321) failed at ComputeTargetDependencyGraph,
+exit 65; latest 0.26.0 also needs swift-tools 6.3. The product module
+is `OpenSwiftUI` while guest apps import `SwiftUI`, so shipping it as
+SwiftUI.framework needs the SPI overlay / module rename (P1/P3 wiring).
+`scripts/build-openswiftui.sh` stays ready to re-enable after approval.
 
 ## Layout
 
 - `scripts/` — build steps, run by the workflow in order.
 - `fixture/SwiftFixture.swift` — guest Swift fixture: JSON decode/serialize,
-  DateFormatter, Decimal. Expected output `RESULT 42 2026-12-06 56`.
+  ISO 8601 date formatting, Decimal. Expected output `RESULT 42 2026-12-06 56`.
 - `proof/verify_bind.py` — Mach-O bind proof: resolves the fixture's
   undefined symbols against the guest image, enumerates initializers.
 - CI artifact `guest-components`: `guest-image.tar.gz` (image + manifest),

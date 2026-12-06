@@ -19,16 +19,15 @@ func compute() -> String {
     let reencoded = try! JSONEncoder().encode(payload)
     precondition(reencoded.count > 0)
 
-    // DateFormatter with a fixed UTC date
+    // Fixed UTC date formatted with the ISO 8601 format style
+    // (FoundationInternationalization surface; DateFormatter is an ObjC
+    // Foundation class owned by the P1 guest Foundation, not this module)
     var cal = Calendar(identifier: .gregorian)
     cal.timeZone = TimeZone(secondsFromGMT: 0)!
     let date = cal.date(from: DateComponents(year: 2026, month: 12, day: 6))!
-    let fmt = DateFormatter()
-    fmt.calendar = cal
-    fmt.timeZone = TimeZone(secondsFromGMT: 0)
-    fmt.locale = Locale(identifier: "en_US_POSIX")
-    fmt.dateFormat = "yyyy-MM-dd"
-    let stamp = fmt.string(from: date)
+    let stamp = date.formatted(
+        Date.ISO8601FormatStyle(timeZone: TimeZone(secondsFromGMT: 0)!)
+            .year().month().day())
 
     // Decimal arithmetic
     let product = Decimal(7) * Decimal(8)

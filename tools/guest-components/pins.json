@@ -10,7 +10,7 @@
    "sha": "edfa17dd3623877a38967ae3edd356942fe4f655"
   },
   {
-   "build": "xcodebuild via foundation-shim package (module Foundation re-exporting FoundationEssentials + FoundationInternationalization), generic/platform=iOS",
+   "build": "xcodebuild via foundation-shim package: FoundationEssentials + FoundationInternationalization sources compiled as one module named Foundation (amalgamated, like the Darwin toolchain build), generic/platform=iOS. A re-export shim mangles symbols as $s20FoundationEssentials... (verified 0 $s10Foundation exports); the amalgamated module mangles as $s10Foundation..., matching Xcode-compiled guest apps. minos 18.0 (upstream minimum).",
    "license": "Apache-2.0",
    "name": "swift-foundation",
    "pin": "swift-6.2-RELEASE",
@@ -21,12 +21,28 @@
    "sha": "a1c611f6ecc0164b5a489f23013e5c637e9e5cd1"
   },
   {
-   "build": "SwiftPM dependency, builds _FoundationICU",
+   "build": "SwiftPM dependency of foundation-shim, builds _FoundationICU",
    "license": "Apache-2.0 (ICU license for ICU sources)",
    "name": "swift-foundation-icu",
-   "pin": "resolved by corelibs SwiftPM at swift-6.1-RELEASE",
+   "pin": "314c6208a0d75a8a9865d129322639bb0fe75dca",
    "products": [],
-   "repo": "https://github.com/swiftlang/swift-foundation-icu"
+   "repo": "https://github.com/apple/swift-foundation-icu"
+  },
+  {
+   "build": "SwiftPM dependency of foundation-shim (_RopeModule, OrderedCollections)",
+   "license": "Apache-2.0",
+   "name": "swift-collections",
+   "pin": "from 1.1.0",
+   "products": [],
+   "repo": "https://github.com/apple/swift-collections"
+  },
+  {
+   "build": "SwiftPM dependency of foundation-shim (FoundationMacros plugin)",
+   "license": "Apache-2.0",
+   "name": "swift-syntax",
+   "pin": "from 602.0.0",
+   "products": [],
+   "repo": "https://github.com/swiftlang/swift-syntax"
   },
   {
    "build": "collected from the pinned Xcode toolchain iphoneos runtime dir; these are the Swift project's own builds of the upstream swiftlang/swift source and are redistributable as Swift runtime libraries. A from-source stdlib build is tracked as follow-up (see README).",
@@ -116,7 +132,7 @@
    "repo": "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz"
   },
   {
-   "build": "xcodebuild SwiftPM, generic/platform=iOS. 0.18.0 uses swift-tools 6.1, builds under Swift 6.2; 0.26.0 requires swift-tools 6.3 (no released toolchain), recorded as blocker for latest.",
+   "build": "assessment only; build held. 0.18.0 uses swift-tools 6.1; 0.26.0 requires swift-tools 6.3 (no released toolchain). Prior CI build attempt (run 47630473321) failed at ComputeTargetDependencyGraph, exit 65. Further building held after OpenSwiftUI content failed an execution-risk check on 2026-12-06; needs explicit user approval.",
    "license": "MIT",
    "name": "OpenSwiftUI",
    "pin": "0.18.0",
@@ -126,6 +142,6 @@
    "repo": "https://github.com/OpenSwiftUIProject/OpenSwiftUI"
   }
  ],
- "target": "arm64-apple-ios16.5",
+ "target": "arm64-apple-ios (C libraries 16.5, Foundation 18.0)",
  "xcode": "26 (Swift 6.2.x) on macos-26 runner; script records exact swift --version"
 }

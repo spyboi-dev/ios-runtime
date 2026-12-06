@@ -16,20 +16,20 @@ echo "host result: $RESULT"
 
 echo "== guest build (arm64-apple-ios18.0)"
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-TOOLCHAIN="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain"
-# Link against our guest libswiftFoundation and the collected runtime libs.
-# The fixture's Foundation swiftmodule comes from the corelibs build when
-# present; fall back to the SDK module for compilation only (runtime binding
-# is by mangled symbol, which the proof step verifies).
+# Compile against the guest Foundation module and link the guest
+# libswiftFoundation by path, so the binary records its install name
+# /usr/lib/swift/libswiftFoundation.dylib and references the same
+# $s10Foundation symbols the guest image exports.
 EXTRA=()
-if [ -d "$OUT/foundation/Foundation.swiftmodule" ]; then
+if [ -e "$OUT/foundation/Foundation.swiftmodule" ]; then
   EXTRA+=(-I "$OUT/foundation")
 fi
 swiftc -O \
   -target arm64-apple-ios18.0 \
   -sdk "$SDK" \
   ${EXTRA[@]+"${EXTRA[@]}"} \
-  -L "$OUT/foundation" -L "$OUT/swift-runtime" \
+  -L "$OUT/swift-runtime" \
+  "$OUT/foundation/libswiftFoundation.dylib" \
   -Xlinker -rpath -Xlinker /usr/lib/swift \
   -o "$OUT/fixture/SwiftFixture-guest" \
   "$FIXTURE_DIR/SwiftFixture.swift"
