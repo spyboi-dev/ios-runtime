@@ -125,7 +125,9 @@ static inline NSRange NSMakeRange(NSUInteger location, NSUInteger length) {
 + (NSNumber *)numberWithUnsignedLong:(unsigned long)value;
 + (NSNumber *)numberWithLongLong:(long long)value;
 + (NSNumber *)numberWithFloat:(float)value;
++ (NSNumber *)numberWithUnsignedInteger:(NSUInteger)value;
 - (NSInteger)intValue;
+- (NSUInteger)unsignedIntegerValue;
 - (NSInteger)integerValue;
 - (long)longValue;
 - (unsigned long)unsignedLongValue;
@@ -210,6 +212,31 @@ static inline NSRange NSMakeRange(NSUInteger location, NSUInteger length) {
 
 @interface NSNull : NSObject
 + (NSNull *)null;
+@end
+
+@interface NSIndexPath : NSObject
++ (NSIndexPath *)indexPathWithIndex:(NSUInteger)index;
++ (NSIndexPath *)indexPathWithIndexes:(const NSUInteger *)indexes
+                               length:(NSUInteger)length;
++ (NSIndexPath *)indexPathForRow:(NSInteger)row inSection:(NSInteger)section;
++ (NSIndexPath *)indexPathForItem:(NSInteger)item inSection:(NSInteger)section;
+- (id)initWithIndexes:(const NSUInteger *)indexes length:(NSUInteger)length;
+- (NSUInteger)length;
+- (NSUInteger)indexAtPosition:(NSUInteger)position;
+- (NSInteger)section;
+- (NSInteger)row;
+- (NSInteger)item;
+- (NSIndexPath *)indexPathByAddingIndex:(NSUInteger)index;
+- (NSIndexPath *)indexPathByRemovingLastIndex;
+- (NSInteger)compare:(NSIndexPath *)other;
+- (BOOL)isEqual:(id)object;
+- (NSUInteger)hash;
+@end
+
+@interface NSValue : NSObject
++ (NSValue *)valueWithBytes:(const void *)value objCType:(const char *)type;
+- (void)getValue:(void *)value;
+- (const char *)objCType;
 @end
 
 @interface GuestFoundationInfo : NSObject

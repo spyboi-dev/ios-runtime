@@ -258,6 +258,22 @@ enum {
 @class NSBundle;
 @class UITraitCollection;
 @class UIWindowScene;
+@class UIScrollView;
+@class UINavigationBar;
+@class UIToolbar;
+@class UITabBar;
+@class UINavigationController;
+@class UITabBarController;
+@class UITableView;
+@class UITableViewCell;
+@class UICollectionView;
+@class UICollectionViewCell;
+@class UICollectionReusableView;
+@class UICollectionViewLayout;
+@class UICollectionViewFlowLayout;
+@class UICollectionViewLayoutAttributes;
+@class UILayoutGuide;
+@class NSIndexSet;
 
 // --- Host presentation bridge ---------------------------------
 //
@@ -308,6 +324,64 @@ void IOSGuestViewControllerSetView(id viewController, id view);
 void IOSGuestWindowSetRoot(id window, id viewController);
 void IOSGuestWindowMakeKeyAndVisible(id window);
 void IOSGuestWindowMakeKey(id window);
+
+// Slice 2: containers. View kinds 6 UIScrollView,
+// 7 UITableView, 8 UITableViewCell, 9 UICollectionView,
+// 10 UICollectionViewCell, 11 UICollectionReusableView,
+// 12 UINavigationBar, 13 UITabBar, 14 UIToolbar.
+void IOSGuestDrainPending(void);
+void IOSGuestNavPush(id nav, id viewController, NSInteger animated);
+void IOSGuestNavPop(id nav, NSInteger animated);
+void IOSGuestNavPopTo(id nav, id viewController, NSInteger animated);
+void IOSGuestNavPopToRoot(id nav, NSInteger animated);
+void IOSGuestNavSetStack(id nav, const id *viewControllers, NSInteger count,
+                         NSInteger animated);
+void IOSGuestNavSetBarHidden(id nav, NSInteger hidden, NSInteger animated);
+void IOSGuestNavSetToolbarHidden(id nav, NSInteger hidden, NSInteger animated);
+void IOSGuestNavLinkBar(id nav, id bar, id toolbar);
+void IOSGuestTabSetControllers(id tab, const id *viewControllers,
+                               NSInteger count, NSInteger animated);
+void IOSGuestTabSelect(id tab, NSInteger index);
+void IOSGuestTabLinkBar(id tab, id bar);
+void IOSGuestViewControllerSetTitle(id viewController, const char *utf8);
+void IOSGuestViewControllerSetTabItem(id viewController, const char *title,
+                                      const char *badge, NSInteger hasBadge);
+void IOSGuestViewControllerSetTabItemImage(id viewController, NSInteger selected,
+                                           const char *name, double pointSize,
+                                           double weight, NSInteger scale,
+                                           NSInteger kind, unsigned long token);
+void IOSGuestNavItemSetTitle(id viewController, const char *utf8,
+                             NSInteger hasTitle);
+void IOSGuestNavItemSetBackTitle(id viewController, const char *utf8,
+                                 NSInteger hasItem);
+void IOSGuestNavItemSetHidesBack(id viewController, NSInteger hides);
+void IOSGuestNavItemSetBarItem(id viewController, NSInteger side,
+                               const char *title, NSInteger systemItem,
+                               NSInteger style, id target, const char *action);
+void IOSGuestNavItemSetBarItemImage(id viewController, NSInteger side,
+                                    const char *name, double pointSize,
+                                    double weight, NSInteger scale,
+                                    NSInteger kind, unsigned long token);
+void IOSGuestNavItemClearBarItem(id viewController, NSInteger side);
+void IOSGuestTableCellRegister(id cell, id table, NSInteger section,
+                               NSInteger row);
+void IOSGuestTableCellUnregister(id cell);
+void IOSGuestCollectionCellRegister(id cell, id collection, NSInteger section,
+                                    NSInteger item);
+void IOSGuestCollectionCellUnregister(id cell);
+void IOSGuestScrollSetContentSize(id view, double width, double height);
+void IOSGuestScrollSetContentOffset(id view, double x, double y);
+CGRect IOSGuestViewSyncFrame(id view);
+void IOSGuestBarSetBarTintColor(id bar, double r, double g, double b,
+                                double a, NSInteger has);
+// Color travels packed (0xRRGGBBAA): the bridge gate carries
+// eight FP registers, so the draw call keeps six FP args.
+void IOSGuestStringDraw(const char *utf8, double x, double y, double width,
+                        double height, NSInteger inRect, double size,
+                        double weight, NSInteger italic, NSInteger mono,
+                        unsigned int rgba, NSInteger alignment);
+CGSize IOSGuestStringSize(const char *utf8, double size, double weight,
+                          NSInteger italic, NSInteger mono);
 NSInteger IOSGuestNamedImageSize(const char *name, double *width, double *height);
 unsigned long IOSGuestImageFromNSData(id data, double scale,
                                       double *width, double *height);
@@ -1024,6 +1098,10 @@ int UIApplicationMain(int argc, char **argv, NSString *principalClassName,
     id _target;
     SEL _action;
     UIView *_customView;
+    NSInteger _systemItem;
+    BOOL _systemItemSet;
+    UIViewController *_navOwner;
+    NSInteger _navSide;
 }
 - (id)initWithTitle:(NSString *)title style:(NSInteger)style
              target:(id)target action:(SEL)action;
@@ -1054,6 +1132,7 @@ int UIApplicationMain(int argc, char **argv, NSString *principalClassName,
     UIView *_titleView;
     BOOL _largeTitleDisplayModeSet;
     NSInteger _largeTitleDisplayMode;
+    UIViewController *_owner;
 }
 - (NSString *)title;
 - (void)setTitle:(NSString *)title;
@@ -1081,6 +1160,7 @@ int UIApplicationMain(int argc, char **argv, NSString *principalClassName,
 @public
     UIImage *_selectedImage;
     NSString *_badgeValue;
+    UIViewController *_owner;
 }
 - (id)initWithTitle:(NSString *)title image:(UIImage *)image tag:(NSInteger)tag;
 - (id)initWithTitle:(NSString *)title image:(UIImage *)image
@@ -1117,6 +1197,7 @@ int UIApplicationMain(int argc, char **argv, NSString *principalClassName,
     BOOL _editing;
     NSArray *_toolbarItems;
     NSString *_restorationIdentifier;
+    BOOL _guSuppressAppearanceForward;
 }
 - (id)initWithNibName:(NSString *)nibName bundle:(NSBundle *)bundle;
 - (UIView *)view;
@@ -1191,6 +1272,956 @@ int UIApplicationMain(int argc, char **argv, NSString *principalClassName,
 - (NSBundle *)nibBundle;
 - (void)beginAppearanceTransition:(BOOL)isAppearing animated:(BOOL)animated;
 - (void)endAppearanceTransition;
+@end
+
+// --- Slice 2: scroll, bars, containers ------------------------
+
+typedef enum {
+    UITableViewStylePlain = 0,
+    UITableViewStyleGrouped = 1,
+    UITableViewStyleInsetGrouped = 2
+} UITableViewStyle;
+
+typedef enum {
+    UITableViewCellStyleDefault = 0,
+    UITableViewCellStyleValue1 = 1,
+    UITableViewCellStyleValue2 = 2,
+    UITableViewCellStyleSubtitle = 3
+} UITableViewCellStyle;
+
+typedef enum {
+    UITableViewCellAccessoryNone = 0,
+    UITableViewCellAccessoryDisclosureIndicator = 1,
+    UITableViewCellAccessoryDetailDisclosureButton = 2,
+    UITableViewCellAccessoryCheckmark = 3,
+    UITableViewCellAccessoryDetailButton = 4
+} UITableViewCellAccessoryType;
+
+typedef enum {
+    UITableViewCellSeparatorStyleNone = 0,
+    UITableViewCellSeparatorStyleSingleLine = 1
+} UITableViewCellSeparatorStyle;
+
+typedef enum {
+    UITableViewCellSelectionStyleNone = 0,
+    UITableViewCellSelectionStyleBlue = 1,
+    UITableViewCellSelectionStyleGray = 2,
+    UITableViewCellSelectionStyleDefault = 3
+} UITableViewCellSelectionStyle;
+
+typedef enum {
+    UITableViewScrollPositionNone = 0,
+    UITableViewScrollPositionTop = 1,
+    UITableViewScrollPositionMiddle = 2,
+    UITableViewScrollPositionBottom = 3
+} UITableViewScrollPosition;
+
+typedef enum {
+    UITableViewRowAnimationFade = 0,
+    UITableViewRowAnimationRight = 1,
+    UITableViewRowAnimationLeft = 2,
+    UITableViewRowAnimationTop = 3,
+    UITableViewRowAnimationBottom = 4,
+    UITableViewRowAnimationNone = 5,
+    UITableViewRowAnimationMiddle = 6,
+    UITableViewRowAnimationAutomatic = 100
+} UITableViewRowAnimation;
+
+typedef enum {
+    UICollectionViewScrollDirectionVertical = 0,
+    UICollectionViewScrollDirectionHorizontal = 1
+} UICollectionViewScrollDirection;
+
+typedef enum {
+    UICollectionViewScrollPositionNone = 0,
+    UICollectionViewScrollPositionTop = 1,
+    UICollectionViewScrollPositionCenteredVertically = 2,
+    UICollectionViewScrollPositionBottom = 4,
+    UICollectionViewScrollPositionLeft = 8,
+    UICollectionViewScrollPositionCenteredHorizontally = 16,
+    UICollectionViewScrollPositionRight = 32
+} UICollectionViewScrollPosition;
+
+extern NSString *const UICollectionElementKindSectionHeader;
+extern NSString *const UICollectionElementKindSectionFooter;
+
+@interface UIScrollView : UIView {
+@public
+    CGPoint _contentOffset;
+    CGSize _contentSize;
+    UIEdgeInsets _contentInset;
+    UIEdgeInsets _adjustedContentInset;
+    BOOL _scrollEnabled;
+    BOOL _pagingEnabled;
+    BOOL _bounces;
+    BOOL _alwaysBounceVertical;
+    BOOL _alwaysBounceHorizontal;
+    BOOL _showsVerticalScrollIndicator;
+    BOOL _showsHorizontalScrollIndicator;
+    NSInteger _indicatorStyle;
+    CGFloat _decelerationRate;
+    id _delegate;
+    BOOL _dragging;
+    BOOL _tracking;
+    BOOL _decelerating;
+    CGFloat _minimumZoomScale;
+    CGFloat _maximumZoomScale;
+    CGFloat _zoomScale;
+    BOOL _bouncesZoom;
+    BOOL _delaysContentTouches;
+    BOOL _canCancelContentTouches;
+    NSInteger _keyboardDismissMode;
+    NSInteger _contentInsetAdjustmentBehavior;
+}
+- (CGPoint)contentOffset;
+- (void)setContentOffset:(CGPoint)offset;
+- (void)setContentOffset:(CGPoint)offset animated:(BOOL)animated;
+- (CGSize)contentSize;
+- (void)setContentSize:(CGSize)size;
+- (UIEdgeInsets)contentInset;
+- (void)setContentInset:(UIEdgeInsets)inset;
+- (UIEdgeInsets)adjustedContentInset;
+- (BOOL)isScrollEnabled;
+- (void)setScrollEnabled:(BOOL)enabled;
+- (BOOL)isPagingEnabled;
+- (void)setPagingEnabled:(BOOL)enabled;
+- (BOOL)bounces;
+- (void)setBounces:(BOOL)bounces;
+- (BOOL)alwaysBounceVertical;
+- (void)setAlwaysBounceVertical:(BOOL)always;
+- (BOOL)alwaysBounceHorizontal;
+- (void)setAlwaysBounceHorizontal:(BOOL)always;
+- (BOOL)showsVerticalScrollIndicator;
+- (void)setShowsVerticalScrollIndicator:(BOOL)shows;
+- (BOOL)showsHorizontalScrollIndicator;
+- (void)setShowsHorizontalScrollIndicator:(BOOL)shows;
+- (NSInteger)indicatorStyle;
+- (void)setIndicatorStyle:(NSInteger)style;
+- (CGFloat)decelerationRate;
+- (void)setDecelerationRate:(CGFloat)rate;
+- (id)delegate;
+- (void)setDelegate:(id)delegate;
+- (BOOL)isDragging;
+- (BOOL)isTracking;
+- (BOOL)isDecelerating;
+- (CGFloat)minimumZoomScale;
+- (void)setMinimumZoomScale:(CGFloat)scale;
+- (CGFloat)maximumZoomScale;
+- (void)setMaximumZoomScale:(CGFloat)scale;
+- (CGFloat)zoomScale;
+- (void)setZoomScale:(CGFloat)scale;
+- (void)setZoomScale:(CGFloat)scale animated:(BOOL)animated;
+- (BOOL)bouncesZoom;
+- (void)setBouncesZoom:(BOOL)bounces;
+- (BOOL)delaysContentTouches;
+- (void)setDelaysContentTouches:(BOOL)delays;
+- (BOOL)canCancelContentTouches;
+- (void)setCanCancelContentTouches:(BOOL)can;
+- (NSInteger)keyboardDismissMode;
+- (void)setKeyboardDismissMode:(NSInteger)mode;
+- (NSInteger)contentInsetAdjustmentBehavior;
+- (void)setContentInsetAdjustmentBehavior:(NSInteger)behavior;
+- (void)scrollRectToVisible:(CGRect)rect animated:(BOOL)animated;
+- (void)flashScrollIndicators;
+@end
+
+@interface UINavigationBar : UIView {
+@public
+    NSMutableArray *_items;
+    UIColor *_barTintColor;
+    NSDictionary *_titleTextAttributes;
+    NSDictionary *_largeTitleTextAttributes;
+    BOOL _prefersLargeTitles;
+    BOOL _isTranslucent;
+    UIImage *_shadowImage;
+    UIImage *_backgroundImage;
+    id _delegate;
+}
+- (NSArray *)items;
+- (void)setItems:(NSArray *)items;
+- (void)setItems:(NSArray *)items animated:(BOOL)animated;
+- (UINavigationItem *)topItem;
+- (UINavigationItem *)backItem;
+- (void)pushNavigationItem:(UINavigationItem *)item animated:(BOOL)animated;
+- (UINavigationItem *)popNavigationItemAnimated:(BOOL)animated;
+- (UIColor *)barTintColor;
+- (void)setBarTintColor:(UIColor *)color;
+- (NSDictionary *)titleTextAttributes;
+- (void)setTitleTextAttributes:(NSDictionary *)attributes;
+- (NSDictionary *)largeTitleTextAttributes;
+- (void)setLargeTitleTextAttributes:(NSDictionary *)attributes;
+- (BOOL)prefersLargeTitles;
+- (void)setPrefersLargeTitles:(BOOL)prefers;
+- (BOOL)isTranslucent;
+- (void)setTranslucent:(BOOL)translucent;
+- (UIImage *)shadowImage;
+- (void)setShadowImage:(UIImage *)image;
+- (UIImage *)backgroundImageForBarMetrics:(NSInteger)metrics;
+- (void)setBackgroundImage:(UIImage *)image forBarMetrics:(NSInteger)metrics;
+- (id)delegate;
+- (void)setDelegate:(id)delegate;
+@end
+
+@interface UIToolbar : UIView {
+@public
+    NSArray *_items;
+    UIColor *_barTintColor;
+    BOOL _isTranslucent;
+    UIImage *_shadowImage;
+    id _delegate;
+}
+- (NSArray *)items;
+- (void)setItems:(NSArray *)items;
+- (void)setItems:(NSArray *)items animated:(BOOL)animated;
+- (UIColor *)barTintColor;
+- (void)setBarTintColor:(UIColor *)color;
+- (BOOL)isTranslucent;
+- (void)setTranslucent:(BOOL)translucent;
+- (UIImage *)shadowImage;
+- (void)setShadowImage:(UIImage *)image;
+- (id)delegate;
+- (void)setDelegate:(id)delegate;
+@end
+
+@interface UITabBar : UIView {
+@public
+    NSArray *_items;
+    UITabBarItem *_selectedItem;
+    UIColor *_barTintColor;
+    UIColor *_unselectedItemTintColor;
+    BOOL _isTranslucent;
+    UIImage *_shadowImage;
+    UIImage *_backgroundImage;
+    id _delegate;
+}
+- (NSArray *)items;
+- (void)setItems:(NSArray *)items;
+- (void)setItems:(NSArray *)items animated:(BOOL)animated;
+- (UITabBarItem *)selectedItem;
+- (void)setSelectedItem:(UITabBarItem *)item;
+- (UIColor *)barTintColor;
+- (void)setBarTintColor:(UIColor *)color;
+- (UIColor *)unselectedItemTintColor;
+- (void)setUnselectedItemTintColor:(UIColor *)color;
+- (BOOL)isTranslucent;
+- (void)setTranslucent:(BOOL)translucent;
+- (UIImage *)shadowImage;
+- (void)setShadowImage:(UIImage *)image;
+- (UIImage *)backgroundImage;
+- (void)setBackgroundImage:(UIImage *)image;
+- (id)delegate;
+- (void)setDelegate:(id)delegate;
+@end
+
+@interface UINavigationController : UIViewController {
+@public
+    NSMutableArray *_viewControllers;
+    UINavigationBar *_navigationBar;
+    UIToolbar *_toolbar;
+    id _delegate;
+    BOOL _navigationBarHidden;
+    BOOL _toolbarHidden;
+    BOOL _hidesBarsOnSwipe;
+    BOOL _hidesBarsOnTap;
+    BOOL _hidesBarsWhenKeyboardAppears;
+    BOOL _hidesBarsWhenVerticallyCompact;
+}
+- (id)initWithRootViewController:(UIViewController *)rootViewController;
+- (id)initWithNavigationBarClass:(Class)navigationBarClass
+                    toolbarClass:(Class)toolbarClass;
+- (NSArray *)viewControllers;
+- (void)setViewControllers:(NSArray *)viewControllers;
+- (void)setViewControllers:(NSArray *)viewControllers animated:(BOOL)animated;
+- (UIViewController *)topViewController;
+- (UIViewController *)visibleViewController;
+- (void)pushViewController:(UIViewController *)viewController
+                  animated:(BOOL)animated;
+- (UIViewController *)popViewControllerAnimated:(BOOL)animated;
+- (NSArray *)popToRootViewControllerAnimated:(BOOL)animated;
+- (NSArray *)popToViewController:(UIViewController *)viewController
+                        animated:(BOOL)animated;
+- (UINavigationBar *)navigationBar;
+- (UIToolbar *)toolbar;
+- (id)delegate;
+- (void)setDelegate:(id)delegate;
+- (BOOL)isNavigationBarHidden;
+- (void)setNavigationBarHidden:(BOOL)hidden;
+- (void)setNavigationBarHidden:(BOOL)hidden animated:(BOOL)animated;
+- (BOOL)isToolbarHidden;
+- (void)setToolbarHidden:(BOOL)hidden;
+- (void)setToolbarHidden:(BOOL)hidden animated:(BOOL)animated;
+- (BOOL)hidesBarsOnSwipe;
+- (void)setHidesBarsOnSwipe:(BOOL)hides;
+- (BOOL)hidesBarsOnTap;
+- (void)setHidesBarsOnTap:(BOOL)hides;
+- (BOOL)hidesBarsWhenKeyboardAppears;
+- (void)setHidesBarsWhenKeyboardAppears:(BOOL)hides;
+- (BOOL)hidesBarsWhenVerticallyCompact;
+- (void)setHidesBarsWhenVerticallyCompact:(BOOL)hides;
+- (UIGestureRecognizer *)interactivePopGestureRecognizer;
+@end
+
+@interface UITabBarController : UIViewController {
+@public
+    NSMutableArray *_viewControllers;
+    NSInteger _selectedIndex;
+    UITabBar *_tabBar;
+    id _delegate;
+    NSArray *_customizableViewControllers;
+}
+- (NSArray *)viewControllers;
+- (void)setViewControllers:(NSArray *)viewControllers;
+- (void)setViewControllers:(NSArray *)viewControllers animated:(BOOL)animated;
+- (NSUInteger)selectedIndex;
+- (void)setSelectedIndex:(NSUInteger)index;
+- (UIViewController *)selectedViewController;
+- (void)setSelectedViewController:(UIViewController *)viewController;
+- (UITabBar *)tabBar;
+- (id)delegate;
+- (void)setDelegate:(id)delegate;
+- (NSArray *)customizableViewControllers;
+- (void)setCustomizableViewControllers:(NSArray *)viewControllers;
+- (UINavigationController *)moreNavigationController;
+@end
+
+@protocol NSObject
+- (BOOL)respondsToSelector:(SEL)aSelector;
+- (BOOL)isKindOfClass:(Class)aClass;
+@end
+
+@protocol UITableViewDataSource <NSObject>
+@required
+- (NSInteger)tableView:(UITableView *)tableView
+    numberOfRowsInSection:(NSInteger)section;
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath;
+@optional
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView;
+- (NSString *)tableView:(UITableView *)tableView
+    titleForHeaderInSection:(NSInteger)section;
+- (NSString *)tableView:(UITableView *)tableView
+    titleForFooterInSection:(NSInteger)section;
+- (BOOL)tableView:(UITableView *)tableView
+    canEditRowAtIndexPath:(NSIndexPath *)indexPath;
+- (BOOL)tableView:(UITableView *)tableView
+    canMoveRowAtIndexPath:(NSIndexPath *)indexPath;
+- (void)tableView:(UITableView *)tableView
+    commitEditingStyle:(NSInteger)editingStyle
+    forRowAtIndexPath:(NSIndexPath *)indexPath;
+- (void)tableView:(UITableView *)tableView
+    moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
+           toIndexPath:(NSIndexPath *)destinationIndexPath;
+@end
+
+@protocol UITableViewDelegate <NSObject>
+@optional
+- (void)tableView:(UITableView *)tableView
+    didSelectRowAtIndexPath:(NSIndexPath *)indexPath;
+- (void)tableView:(UITableView *)tableView
+    didDeselectRowAtIndexPath:(NSIndexPath *)indexPath;
+- (NSIndexPath *)tableView:(UITableView *)tableView
+    willSelectRowAtIndexPath:(NSIndexPath *)indexPath;
+- (NSIndexPath *)tableView:(UITableView *)tableView
+    willDeselectRowAtIndexPath:(NSIndexPath *)indexPath;
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForRowAtIndexPath:(NSIndexPath *)indexPath;
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForHeaderInSection:(NSInteger)section;
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForFooterInSection:(NSInteger)section;
+- (UIView *)tableView:(UITableView *)tableView
+    viewForHeaderInSection:(NSInteger)section;
+- (UIView *)tableView:(UITableView *)tableView
+    viewForFooterInSection:(NSInteger)section;
+- (void)tableView:(UITableView *)tableView
+    willDisplayCell:(UITableViewCell *)cell
+    forRowAtIndexPath:(NSIndexPath *)indexPath;
+- (void)tableView:(UITableView *)tableView
+    didEndDisplayingCell:(UITableViewCell *)cell
+    forRowAtIndexPath:(NSIndexPath *)indexPath;
+- (void)tableView:(UITableView *)tableView
+    accessoryButtonTappedForRowWithIndexPath:(NSIndexPath *)indexPath;
+- (NSInteger)tableView:(UITableView *)tableView
+    editingStyleForRowAtIndexPath:(NSIndexPath *)indexPath;
+@end
+
+@interface UITableViewCell : UIView {
+@public
+    NSInteger _style;
+    NSString *_reuseIdentifier;
+    UIView *_contentView;
+    UILabel *_textLabel;
+    UILabel *_detailTextLabel;
+    UIImageView *_imageView;
+    UIView *_backgroundView;
+    UIView *_selectedBackgroundView;
+    UIView *_accessoryView;
+    NSInteger _accessoryType;
+    NSInteger _selectionStyle;
+    BOOL _selected;
+    BOOL _highlighted;
+    BOOL _editing;
+    BOOL _showingDeleteConfirmation;
+    NSInteger _indentationLevel;
+    CGFloat _indentationWidth;
+    UIEdgeInsets _separatorInset;
+    UIView *_separatorView;
+    UILabel *_accessoryLabel;
+    BOOL _guRegistered;
+    UIColor *_guAppBackgroundColor;
+}
+- (id)initWithStyle:(UITableViewCellStyle)style
+    reuseIdentifier:(NSString *)reuseIdentifier;
+- (NSString *)reuseIdentifier;
+- (UIView *)contentView;
+- (UILabel *)textLabel;
+- (UILabel *)detailTextLabel;
+- (UIImageView *)imageView;
+- (UIView *)backgroundView;
+- (void)setBackgroundView:(UIView *)view;
+- (UIView *)selectedBackgroundView;
+- (void)setSelectedBackgroundView:(UIView *)view;
+- (UIView *)accessoryView;
+- (void)setAccessoryView:(UIView *)view;
+- (UITableViewCellAccessoryType)accessoryType;
+- (void)setAccessoryType:(UITableViewCellAccessoryType)type;
+- (UITableViewCellSelectionStyle)selectionStyle;
+- (void)setSelectionStyle:(UITableViewCellSelectionStyle)style;
+- (BOOL)isSelected;
+- (void)setSelected:(BOOL)selected;
+- (void)setSelected:(BOOL)selected animated:(BOOL)animated;
+- (BOOL)isHighlighted;
+- (void)setHighlighted:(BOOL)highlighted;
+- (void)setHighlighted:(BOOL)highlighted animated:(BOOL)animated;
+- (BOOL)isEditing;
+- (void)setEditing:(BOOL)editing animated:(BOOL)animated;
+- (BOOL)showingDeleteConfirmation;
+- (NSInteger)indentationLevel;
+- (void)setIndentationLevel:(NSInteger)level;
+- (CGFloat)indentationWidth;
+- (void)setIndentationWidth:(CGFloat)width;
+- (UIEdgeInsets)separatorInset;
+- (void)setSeparatorInset:(UIEdgeInsets)inset;
+- (void)prepareForReuse;
+@end
+
+@interface UITableView : UIScrollView {
+@public
+    NSInteger _style;
+    id _dataSource;
+    CGFloat _rowHeight;
+    CGFloat _estimatedRowHeight;
+    CGFloat _sectionHeaderHeight;
+    CGFloat _sectionFooterHeight;
+    CGFloat _estimatedSectionHeaderHeight;
+    CGFloat _estimatedSectionFooterHeight;
+    NSInteger _separatorStyle;
+    UIColor *_separatorColor;
+    UIEdgeInsets _separatorInset;
+    UIView *_tableHeaderView;
+    UIView *_tableFooterView;
+    UIView *_backgroundView;
+    BOOL _allowsSelection;
+    BOOL _allowsMultipleSelection;
+    BOOL _allowsSelectionDuringEditing;
+    BOOL _allowsMultipleSelectionDuringEditing;
+    BOOL _editing;
+    BOOL _remembersLastFocusedIndexPath;
+    NSMutableDictionary *_cellClasses;
+    NSMutableDictionary *_reusePools;
+    NSMutableArray *_visibleCells;
+    NSMutableArray *_visibleIndexPaths;
+    NSMutableArray *_sectionCounts;
+    NSMutableArray *_sectionHeaderViews;
+    NSMutableArray *_sectionFooterViews;
+    NSMutableArray *_sectionHeaderHeights;
+    NSMutableArray *_sectionFooterHeights;
+    NSMutableArray *_rowHeights;
+    NSMutableArray *_selectedIndexPaths;
+    NSMutableArray *_sectionOffsets;
+    NSInteger _updateDepth;
+    BOOL _needsReload;
+}
+- (id)initWithFrame:(CGRect)frame style:(UITableViewStyle)style;
+- (UITableViewStyle)style;
+- (id)dataSource;
+- (void)setDataSource:(id)dataSource;
+- (CGFloat)rowHeight;
+- (void)setRowHeight:(CGFloat)height;
+- (CGFloat)estimatedRowHeight;
+- (void)setEstimatedRowHeight:(CGFloat)height;
+- (CGFloat)sectionHeaderHeight;
+- (void)setSectionHeaderHeight:(CGFloat)height;
+- (CGFloat)sectionFooterHeight;
+- (void)setSectionFooterHeight:(CGFloat)height;
+- (CGFloat)estimatedSectionHeaderHeight;
+- (void)setEstimatedSectionHeaderHeight:(CGFloat)height;
+- (CGFloat)estimatedSectionFooterHeight;
+- (void)setEstimatedSectionFooterHeight:(CGFloat)height;
+- (UITableViewCellSeparatorStyle)separatorStyle;
+- (void)setSeparatorStyle:(UITableViewCellSeparatorStyle)style;
+- (UIColor *)separatorColor;
+- (void)setSeparatorColor:(UIColor *)color;
+- (UIEdgeInsets)separatorInset;
+- (void)setSeparatorInset:(UIEdgeInsets)inset;
+- (UIView *)tableHeaderView;
+- (void)setTableHeaderView:(UIView *)view;
+- (UIView *)tableFooterView;
+- (void)setTableFooterView:(UIView *)view;
+- (UIView *)backgroundView;
+- (void)setBackgroundView:(UIView *)view;
+- (BOOL)allowsSelection;
+- (void)setAllowsSelection:(BOOL)allows;
+- (BOOL)allowsMultipleSelection;
+- (void)setAllowsMultipleSelection:(BOOL)allows;
+- (BOOL)allowsSelectionDuringEditing;
+- (void)setAllowsSelectionDuringEditing:(BOOL)allows;
+- (BOOL)allowsMultipleSelectionDuringEditing;
+- (void)setAllowsMultipleSelectionDuringEditing:(BOOL)allows;
+- (BOOL)isEditing;
+- (void)setEditing:(BOOL)editing animated:(BOOL)animated;
+- (BOOL)remembersLastFocusedIndexPath;
+- (void)setRemembersLastFocusedIndexPath:(BOOL)remembers;
+- (void)reloadData;
+- (NSInteger)numberOfSections;
+- (NSInteger)numberOfRowsInSection:(NSInteger)section;
+- (CGRect)rectForSection:(NSInteger)section;
+- (CGRect)rectForHeaderInSection:(NSInteger)section;
+- (CGRect)rectForFooterInSection:(NSInteger)section;
+- (CGRect)rectForRowAtIndexPath:(NSIndexPath *)indexPath;
+- (NSIndexPath *)indexPathForRowAtPoint:(CGPoint)point;
+- (NSIndexPath *)indexPathForCell:(UITableViewCell *)cell;
+- (NSArray *)indexPathsForRowsInRect:(CGRect)rect;
+- (UITableViewCell *)cellForRowAtIndexPath:(NSIndexPath *)indexPath;
+- (NSArray *)visibleCells;
+- (NSArray *)indexPathsForVisibleRows;
+- (void)scrollToRowAtIndexPath:(NSIndexPath *)indexPath
+              atScrollPosition:(UITableViewScrollPosition)position
+                      animated:(BOOL)animated;
+- (void)registerClass:(Class)cellClass
+    forCellReuseIdentifier:(NSString *)identifier;
+- (void)registerNib:(id)nib forCellReuseIdentifier:(NSString *)identifier;
+- (UITableViewCell *)dequeueReusableCellWithIdentifier:(NSString *)identifier;
+- (UITableViewCell *)dequeueReusableCellWithIdentifier:(NSString *)identifier
+                                          forIndexPath:(NSIndexPath *)indexPath;
+- (void)selectRowAtIndexPath:(NSIndexPath *)indexPath
+                    animated:(BOOL)animated
+              scrollPosition:(UITableViewScrollPosition)position;
+- (void)deselectRowAtIndexPath:(NSIndexPath *)indexPath animated:(BOOL)animated;
+- (NSIndexPath *)indexPathForSelectedRow;
+- (NSArray *)indexPathsForSelectedRows;
+- (void)beginUpdates;
+- (void)endUpdates;
+- (void)insertSections:(NSIndexSet *)sections
+      withRowAnimation:(UITableViewRowAnimation)animation;
+- (void)deleteSections:(NSIndexSet *)sections
+      withRowAnimation:(UITableViewRowAnimation)animation;
+- (void)reloadSections:(NSIndexSet *)sections
+      withRowAnimation:(UITableViewRowAnimation)animation;
+- (void)moveSection:(NSInteger)section toSection:(NSInteger)newSection;
+- (void)insertRowsAtIndexPaths:(NSArray *)indexPaths
+              withRowAnimation:(UITableViewRowAnimation)animation;
+- (void)deleteRowsAtIndexPaths:(NSArray *)indexPaths
+              withRowAnimation:(UITableViewRowAnimation)animation;
+- (void)reloadRowsAtIndexPaths:(NSArray *)indexPaths
+              withRowAnimation:(UITableViewRowAnimation)animation;
+- (void)moveRowAtIndexPath:(NSIndexPath *)indexPath
+               toIndexPath:(NSIndexPath *)newIndexPath;
+@end
+
+@interface UICollectionReusableView : UIView {
+@public
+    NSString *_reuseIdentifier;
+    BOOL _guRegistered;
+}
+- (NSString *)reuseIdentifier;
+- (void)prepareForReuse;
+- (void)applyLayoutAttributes:(UICollectionViewLayoutAttributes *)attributes;
+@end
+
+@interface UICollectionViewCell : UICollectionReusableView {
+@public
+    UIView *_contentView;
+    UIView *_backgroundView;
+    UIView *_selectedBackgroundView;
+    BOOL _selected;
+    BOOL _highlighted;
+}
+- (UIView *)contentView;
+- (UIView *)backgroundView;
+- (void)setBackgroundView:(UIView *)view;
+- (UIView *)selectedBackgroundView;
+- (void)setSelectedBackgroundView:(UIView *)view;
+- (BOOL)isSelected;
+- (void)setSelected:(BOOL)selected;
+- (BOOL)isHighlighted;
+- (void)setHighlighted:(BOOL)highlighted;
+@end
+
+@interface UICollectionViewLayoutAttributes : NSObject {
+@public
+    CGRect _frame;
+    NSIndexPath *_indexPath;
+    NSString *_representedElementKind;
+    NSInteger _representedElementCategory;
+    CGFloat _alpha;
+    NSInteger _zIndex;
+    CGPoint _center;
+    CGSize _size;
+    BOOL _hidden;
+}
++ (UICollectionViewLayoutAttributes *)layoutAttributesForCellWithIndexPath:(NSIndexPath *)indexPath;
++ (UICollectionViewLayoutAttributes *)layoutAttributesForSupplementaryViewOfKind:(NSString *)kind
+                                                                     withIndexPath:(NSIndexPath *)indexPath;
+- (CGRect)frame;
+- (void)setFrame:(CGRect)frame;
+- (NSIndexPath *)indexPath;
+- (NSString *)representedElementKind;
+- (NSInteger)representedElementCategory;
+- (CGFloat)alpha;
+- (void)setAlpha:(CGFloat)alpha;
+- (NSInteger)zIndex;
+- (void)setZIndex:(NSInteger)zIndex;
+- (CGPoint)center;
+- (void)setCenter:(CGPoint)center;
+- (CGSize)size;
+- (void)setSize:(CGSize)size;
+- (BOOL)isHidden;
+- (void)setHidden:(BOOL)hidden;
+@end
+
+@interface UICollectionViewLayout : NSObject {
+@public
+    UICollectionView *_collectionView;
+}
+- (UICollectionView *)collectionView;
+- (void)prepareLayout;
+- (void)invalidateLayout;
+- (CGSize)collectionViewContentSize;
+- (UICollectionViewLayoutAttributes *)layoutAttributesForItemAtIndexPath:(NSIndexPath *)indexPath;
+- (UICollectionViewLayoutAttributes *)layoutAttributesForSupplementaryViewOfKind:(NSString *)kind
+                                                                     atIndexPath:(NSIndexPath *)indexPath;
+@end
+
+@interface UICollectionViewFlowLayout : UICollectionViewLayout {
+@public
+    CGFloat _minimumLineSpacing;
+    CGFloat _minimumInteritemSpacing;
+    CGSize _itemSize;
+    CGSize _estimatedItemSize;
+    UICollectionViewScrollDirection _scrollDirection;
+    CGSize _headerReferenceSize;
+    CGSize _footerReferenceSize;
+    UIEdgeInsets _sectionInset;
+    BOOL _sectionHeadersPinToVisibleBounds;
+    BOOL _sectionFootersPinToVisibleBounds;
+}
+- (CGFloat)minimumLineSpacing;
+- (void)setMinimumLineSpacing:(CGFloat)spacing;
+- (CGFloat)minimumInteritemSpacing;
+- (void)setMinimumInteritemSpacing:(CGFloat)spacing;
+- (CGSize)itemSize;
+- (void)setItemSize:(CGSize)size;
+- (CGSize)estimatedItemSize;
+- (void)setEstimatedItemSize:(CGSize)size;
+- (UICollectionViewScrollDirection)scrollDirection;
+- (void)setScrollDirection:(UICollectionViewScrollDirection)direction;
+- (CGSize)headerReferenceSize;
+- (void)setHeaderReferenceSize:(CGSize)size;
+- (CGSize)footerReferenceSize;
+- (void)setFooterReferenceSize:(CGSize)size;
+- (UIEdgeInsets)sectionInset;
+- (void)setSectionInset:(UIEdgeInsets)inset;
+- (BOOL)sectionHeadersPinToVisibleBounds;
+- (void)setSectionHeadersPinToVisibleBounds:(BOOL)pins;
+- (BOOL)sectionFootersPinToVisibleBounds;
+- (void)setSectionFootersPinToVisibleBounds:(BOOL)pins;
+@end
+
+@protocol UICollectionViewDataSource <NSObject>
+@required
+- (NSInteger)collectionView:(UICollectionView *)collectionView
+     numberOfItemsInSection:(NSInteger)section;
+- (UICollectionViewCell *)collectionView:(UICollectionView *)collectionView
+                  cellForItemAtIndexPath:(NSIndexPath *)indexPath;
+@optional
+- (NSInteger)numberOfSectionsInCollectionView:(UICollectionView *)collectionView;
+- (UICollectionReusableView *)collectionView:(UICollectionView *)collectionView
+    viewForSupplementaryElementOfKind:(NSString *)kind
+                          atIndexPath:(NSIndexPath *)indexPath;
+@end
+
+@protocol UICollectionViewDelegate <NSObject>
+@optional
+- (BOOL)collectionView:(UICollectionView *)collectionView
+    shouldSelectItemAtIndexPath:(NSIndexPath *)indexPath;
+- (BOOL)collectionView:(UICollectionView *)collectionView
+    shouldDeselectItemAtIndexPath:(NSIndexPath *)indexPath;
+- (void)collectionView:(UICollectionView *)collectionView
+    didSelectItemAtIndexPath:(NSIndexPath *)indexPath;
+- (void)collectionView:(UICollectionView *)collectionView
+    didDeselectItemAtIndexPath:(NSIndexPath *)indexPath;
+- (void)collectionView:(UICollectionView *)collectionView
+    willDisplayCell:(UICollectionViewCell *)cell
+    forItemAtIndexPath:(NSIndexPath *)indexPath;
+- (void)collectionView:(UICollectionView *)collectionView
+    didEndDisplayingCell:(UICollectionViewCell *)cell
+    forItemAtIndexPath:(NSIndexPath *)indexPath;
+- (BOOL)collectionView:(UICollectionView *)collectionView
+    shouldHighlightItemAtIndexPath:(NSIndexPath *)indexPath;
+- (void)collectionView:(UICollectionView *)collectionView
+    didHighlightItemAtIndexPath:(NSIndexPath *)indexPath;
+- (void)collectionView:(UICollectionView *)collectionView
+    didUnhighlightItemAtIndexPath:(NSIndexPath *)indexPath;
+@end
+
+@protocol UICollectionViewDelegateFlowLayout <UICollectionViewDelegate>
+@optional
+- (CGSize)collectionView:(UICollectionView *)collectionView
+                    layout:(UICollectionViewLayout *)layout
+    sizeForItemAtIndexPath:(NSIndexPath *)indexPath;
+- (UIEdgeInsets)collectionView:(UICollectionView *)collectionView
+                        layout:(UICollectionViewLayout *)layout
+        insetForSectionAtIndex:(NSInteger)section;
+- (CGFloat)collectionView:(UICollectionView *)collectionView
+                   layout:(UICollectionViewLayout *)layout
+    minimumLineSpacingForSectionAtIndex:(NSInteger)section;
+- (CGFloat)collectionView:(UICollectionView *)collectionView
+                   layout:(UICollectionViewLayout *)layout
+    minimumInteritemSpacingForSectionAtIndex:(NSInteger)section;
+- (CGSize)collectionView:(UICollectionView *)collectionView
+                  layout:(UICollectionViewLayout *)layout
+    referenceSizeForHeaderInSection:(NSInteger)section;
+- (CGSize)collectionView:(UICollectionView *)collectionView
+                  layout:(UICollectionViewLayout *)layout
+    referenceSizeForFooterInSection:(NSInteger)section;
+@end
+
+@interface UICollectionView : UIScrollView {
+@public
+    UICollectionViewLayout *_collectionViewLayout;
+    id _dataSource;
+    BOOL _allowsSelection;
+    BOOL _allowsMultipleSelection;
+    UIView *_backgroundView;
+    BOOL _prefetchingEnabled;
+    NSMutableDictionary *_cellClasses;
+    NSMutableDictionary *_supplementaryClasses;
+    NSMutableDictionary *_reusePools;
+    NSMutableArray *_visibleCells;
+    NSMutableArray *_visibleIndexPaths;
+    NSMutableArray *_sectionCounts;
+    NSMutableArray *_selectedIndexPaths;
+    NSMutableArray *_itemFrames;
+    NSMutableArray *_supplementaryViews;
+    BOOL _needsReload;
+}
+- (id)initWithFrame:(CGRect)frame
+    collectionViewLayout:(UICollectionViewLayout *)layout;
+- (UICollectionViewLayout *)collectionViewLayout;
+- (void)setCollectionViewLayout:(UICollectionViewLayout *)layout;
+- (void)setCollectionViewLayout:(UICollectionViewLayout *)layout
+                       animated:(BOOL)animated;
+- (id)dataSource;
+- (void)setDataSource:(id)dataSource;
+- (BOOL)allowsSelection;
+- (void)setAllowsSelection:(BOOL)allows;
+- (BOOL)allowsMultipleSelection;
+- (void)setAllowsMultipleSelection:(BOOL)allows;
+- (UIView *)backgroundView;
+- (void)setBackgroundView:(UIView *)view;
+- (BOOL)isPrefetchingEnabled;
+- (void)setPrefetchingEnabled:(BOOL)enabled;
+- (void)reloadData;
+- (NSInteger)numberOfSections;
+- (NSInteger)numberOfItemsInSection:(NSInteger)section;
+- (UICollectionViewCell *)cellForItemAtIndexPath:(NSIndexPath *)indexPath;
+- (NSIndexPath *)indexPathForCell:(UICollectionViewCell *)cell;
+- (NSArray *)visibleCells;
+- (NSArray *)indexPathsForVisibleItems;
+- (UICollectionViewLayoutAttributes *)layoutAttributesForItemAtIndexPath:(NSIndexPath *)indexPath;
+- (UICollectionViewLayoutAttributes *)layoutAttributesForSupplementaryElementOfKind:(NSString *)kind
+                                                                        atIndexPath:(NSIndexPath *)indexPath;
+- (void)registerClass:(Class)cellClass
+    forCellWithReuseIdentifier:(NSString *)identifier;
+- (void)registerNib:(id)nib forCellWithReuseIdentifier:(NSString *)identifier;
+- (void)registerClass:(Class)viewClass
+    forSupplementaryViewOfKind:(NSString *)kind
+           withReuseIdentifier:(NSString *)identifier;
+- (void)registerNib:(id)nib
+    forSupplementaryViewOfKind:(NSString *)kind
+           withReuseIdentifier:(NSString *)identifier;
+- (UICollectionViewCell *)dequeueReusableCellWithReuseIdentifier:(NSString *)identifier
+                                                    forIndexPath:(NSIndexPath *)indexPath;
+- (UICollectionReusableView *)dequeueReusableSupplementaryViewOfKind:(NSString *)kind
+                                                 withReuseIdentifier:(NSString *)identifier
+                                                        forIndexPath:(NSIndexPath *)indexPath;
+- (void)selectItemAtIndexPath:(NSIndexPath *)indexPath
+                     animated:(BOOL)animated
+               scrollPosition:(UICollectionViewScrollPosition)position;
+- (void)deselectItemAtIndexPath:(NSIndexPath *)indexPath animated:(BOOL)animated;
+- (NSArray *)indexPathsForSelectedItems;
+- (void)scrollToItemAtIndexPath:(NSIndexPath *)indexPath
+               atScrollPosition:(UICollectionViewScrollPosition)position
+                       animated:(BOOL)animated;
+- (void)insertSections:(NSIndexSet *)sections;
+- (void)deleteSections:(NSIndexSet *)sections;
+- (void)reloadSections:(NSIndexSet *)sections;
+- (void)moveSection:(NSInteger)section toSection:(NSInteger)newSection;
+- (void)insertItemsAtIndexPaths:(NSArray *)indexPaths;
+- (void)deleteItemsAtIndexPaths:(NSArray *)indexPaths;
+- (void)reloadItemsAtIndexPaths:(NSArray *)indexPaths;
+- (void)moveItemAtIndexPath:(NSIndexPath *)indexPath
+                toIndexPath:(NSIndexPath *)newIndexPath;
+- (void)performBatchUpdates:(void (^)(void))updates
+                 completion:(void (^)(BOOL finished))completion;
+@end
+
+@interface UITableViewController : UIViewController {
+@public
+    UITableView *_tableView;
+    NSInteger _tableStyle;
+    BOOL _clearsSelectionOnViewWillAppear;
+    BOOL _refreshControlSet;
+    id _refreshControl;
+}
+- (id)initWithStyle:(UITableViewStyle)style;
+- (UITableView *)tableView;
+- (void)setTableView:(UITableView *)tableView;
+- (BOOL)clearsSelectionOnViewWillAppear;
+- (void)setClearsSelectionOnViewWillAppear:(BOOL)clears;
+- (id)refreshControl;
+- (void)setRefreshControl:(id)control;
+@end
+
+@interface UICollectionViewController : UIViewController {
+@public
+    UICollectionView *_collectionView;
+    BOOL _clearsSelectionOnViewWillAppear;
+}
+- (id)initWithCollectionViewLayout:(UICollectionViewLayout *)layout;
+- (UICollectionView *)collectionView;
+- (void)setCollectionView:(UICollectionView *)collectionView;
+- (BOOL)clearsSelectionOnViewWillAppear;
+- (void)setClearsSelectionOnViewWillAppear:(BOOL)clears;
+@end
+
+// --- Auto Layout basics ---------------------------------------
+
+@interface NSLayoutAnchor : NSObject {
+@public
+    id _item;
+    NSInteger _attribute;
+}
+- (NSLayoutConstraint *)constraintEqualToAnchor:(NSLayoutAnchor *)anchor;
+- (NSLayoutConstraint *)constraintEqualToAnchor:(NSLayoutAnchor *)anchor
+                                       constant:(CGFloat)constant;
+- (NSLayoutConstraint *)constraintGreaterThanOrEqualToAnchor:(NSLayoutAnchor *)anchor;
+- (NSLayoutConstraint *)constraintGreaterThanOrEqualToAnchor:(NSLayoutAnchor *)anchor
+                                                    constant:(CGFloat)constant;
+- (NSLayoutConstraint *)constraintLessThanOrEqualToAnchor:(NSLayoutAnchor *)anchor;
+- (NSLayoutConstraint *)constraintLessThanOrEqualToAnchor:(NSLayoutAnchor *)anchor
+                                                 constant:(CGFloat)constant;
+- (NSLayoutConstraint *)constraintEqualToConstant:(CGFloat)constant;
+- (NSLayoutConstraint *)constraintGreaterThanOrEqualToConstant:(CGFloat)constant;
+- (NSLayoutConstraint *)constraintLessThanOrEqualToConstant:(CGFloat)constant;
+- (NSLayoutConstraint *)constraintEqualToAnchor:(NSLayoutAnchor *)anchor
+                                     multiplier:(CGFloat)multiplier;
+- (NSLayoutConstraint *)constraintEqualToAnchor:(NSLayoutAnchor *)anchor
+                                     multiplier:(CGFloat)multiplier
+                                       constant:(CGFloat)constant;
+- (NSLayoutConstraint *)constraintGreaterThanOrEqualToAnchor:(NSLayoutAnchor *)anchor
+                                                  multiplier:(CGFloat)multiplier
+                                                    constant:(CGFloat)constant;
+- (NSLayoutConstraint *)constraintLessThanOrEqualToAnchor:(NSLayoutAnchor *)anchor
+                                               multiplier:(CGFloat)multiplier
+                                                 constant:(CGFloat)constant;
+@end
+
+@interface NSLayoutConstraint : NSObject {
+@public
+    id _firstItem;
+    NSInteger _firstAttribute;
+    NSInteger _relation;
+    id _secondItem;
+    NSInteger _secondAttribute;
+    CGFloat _multiplier;
+    CGFloat _constant;
+    CGFloat _priority;
+    BOOL _active;
+    NSString *_identifier;
+}
++ (NSLayoutConstraint *)constraintWithItem:(id)view1
+                                 attribute:(NSInteger)attribute1
+                                 relatedBy:(NSInteger)relation
+                                    toItem:(id)view2
+                                 attribute:(NSInteger)attribute2
+                                multiplier:(CGFloat)multiplier
+                                  constant:(CGFloat)constant;
++ (void)activateConstraints:(NSArray *)constraints;
++ (void)deactivateConstraints:(NSArray *)constraints;
+- (id)firstItem;
+- (NSInteger)firstAttribute;
+- (NSInteger)relation;
+- (id)secondItem;
+- (NSInteger)secondAttribute;
+- (CGFloat)multiplier;
+- (CGFloat)constant;
+- (void)setConstant:(CGFloat)constant;
+- (CGFloat)priority;
+- (void)setPriority:(CGFloat)priority;
+- (BOOL)isActive;
+- (void)setActive:(BOOL)active;
+- (NSString *)identifier;
+- (void)setIdentifier:(NSString *)identifier;
+@end
+
+@interface UILayoutGuide : NSObject {
+@public
+    UIView *_owningView;
+    NSString *_identifier;
+}
+- (UIView *)owningView;
+- (CGRect)layoutFrame;
+- (NSString *)identifier;
+- (void)setIdentifier:(NSString *)identifier;
+- (NSLayoutAnchor *)leftAnchor;
+- (NSLayoutAnchor *)rightAnchor;
+- (NSLayoutAnchor *)topAnchor;
+- (NSLayoutAnchor *)bottomAnchor;
+- (NSLayoutAnchor *)leadingAnchor;
+- (NSLayoutAnchor *)trailingAnchor;
+- (NSLayoutAnchor *)widthAnchor;
+- (NSLayoutAnchor *)heightAnchor;
+- (NSLayoutAnchor *)centerXAnchor;
+- (NSLayoutAnchor *)centerYAnchor;
+@end
+
+@interface NSValue (GuestGeometry)
++ (NSValue *)valueWithCGRect:(CGRect)rect;
++ (NSValue *)valueWithCGPoint:(CGPoint)point;
++ (NSValue *)valueWithCGSize:(CGSize)size;
++ (NSValue *)valueWithUIEdgeInsets:(UIEdgeInsets)insets;
+- (CGRect)CGRectValue;
+- (CGPoint)CGPointValue;
+- (CGSize)CGSizeValue;
+- (UIEdgeInsets)UIEdgeInsetsValue;
+@end
+
+@interface UIView (GuestAnchors)
+- (NSLayoutAnchor *)leftAnchor;
+- (NSLayoutAnchor *)rightAnchor;
+- (NSLayoutAnchor *)topAnchor;
+- (NSLayoutAnchor *)bottomAnchor;
+- (NSLayoutAnchor *)leadingAnchor;
+- (NSLayoutAnchor *)trailingAnchor;
+- (NSLayoutAnchor *)widthAnchor;
+- (NSLayoutAnchor *)heightAnchor;
+- (NSLayoutAnchor *)centerXAnchor;
+- (NSLayoutAnchor *)centerYAnchor;
+- (NSLayoutAnchor *)firstBaselineAnchor;
+- (NSLayoutAnchor *)lastBaselineAnchor;
+- (UILayoutGuide *)safeAreaLayoutGuide;
 @end
 
 #endif

@@ -160,7 +160,11 @@ pub fn ensure_controller(rt: &mut UIKitRuntime, object: u64) -> Option<Controlle
     } else {
         return None;
     };
-    let view = new_view(rt, class);
+    // The backing view is a plain UIView; labeling it with
+    // the controller class makes bridge receivers resolve
+    // as controllers, so view messages miss the UIView
+    // chain.
+    let view = new_view(rt, "UIView");
     rt.controllers.insert(
         cid,
         UIViewController {

@@ -435,6 +435,10 @@ pub struct BridgeCore {
     /// subtracts these from the dispatch log to name the
     /// host-routed remainder.
     pub guest_imp_dispatches: Vec<(String, String)>,
+    /// Dispatches served by survey trap IMPs (receiver
+    /// class, selector), recorded by the dispatcher when
+    /// the IMP's defining class is a stub class.
+    pub trap_dispatches: Vec<(String, String)>,
     /// Dispatches that found no implementation: (class, selector).
     pub unknown_dispatches: Vec<(String, String)>,
     /// Typed trap messages (stack check, stub binder, ...).
@@ -458,7 +462,13 @@ pub struct BridgeCore {
 
 const STUB_REGION_BYTES: usize = 512 * 1024;
 const DATA_REGION_BYTES: usize = 4 * 1024 * 1024;
-const OBJECT_REGION_BYTES: usize = 256 * 1024;
+const OBJECT_REGION_BYTES: usize = 8 * 1024 * 1024;
+/// Bridge object slot stride. Guest code writes ivars
+/// directly on bridge objects it treats as guest views
+/// (a stub UITableView under guest UIKit), so slots carry
+/// zeroed padding beyond isa+handle: ivar writes land in
+/// the slot instead of corrupting the next object's isa.
+const OBJECT_SLOT_BYTES: usize = 1024;
 const GUEST_OBJECT_REGION_BYTES: usize = 1024 * 1024;
 const CALLBACK_STACK_BYTES: usize = 4 * 1024 * 1024;
 const CALLBACK_SLICE: u64 = 256 * 1024;
@@ -580,6 +590,7 @@ impl BridgeCore {
             fatal: None,
             dispatch_log: Vec::new(),
             guest_imp_dispatches: Vec::new(),
+            trap_dispatches: Vec::new(),
             unknown_dispatches: Vec::new(),
             traps: Vec::new(),
             calls: 0,
@@ -1369,7 +1380,7 @@ impl BridgeCore {
         }
         let class_addr = self.register_hle_class(class, Some("NSObject"));
         let aligned = (self.object_next + 15) & !15;
-        self.object_next = aligned + 16;
+        self.object_next = aligned + OBJECT_SLOT_BYTES;
         let addr = self.object_base + aligned as u64;
         self.write_u64(addr, class_addr);
         self.write_u64(addr + 8, handle);

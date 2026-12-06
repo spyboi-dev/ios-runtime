@@ -7146,7 +7146,11 @@ impl UIKitRuntime {
         // view; containers add their chrome.
         if self.class_inherits(class_name, "UIViewController") {
             let id = ControllerId(self.alloc_id());
-            let view = self.alloc_view(class_name)?;
+            // The backing view is a plain UIView; labeling it
+            // with the controller class makes bridge receivers
+            // resolve as controllers, so view messages
+            // (setFrame:, addSubview:) miss the UIView chain.
+            let view = self.alloc_view("UIView")?;
             self.controllers.insert(
                 id,
                 UIViewController {

@@ -1372,6 +1372,14 @@ static NSString *gs_formatted_string(NSString *format, va_list ap) {
     return (float)[self doubleValue];
 }
 
++ (NSNumber *)numberWithUnsignedInteger:(NSUInteger)value {
+    return [self numberWithDouble:(double)value];
+}
+
+- (NSUInteger)unsignedIntegerValue {
+    return (NSUInteger)[self doubleValue];
+}
+
 - (BOOL)isEqual:(id)other {
     if (other == self) {
         return YES;
@@ -2160,6 +2168,222 @@ static int gs_hex_value(unichar u) {
 
 - (NSString *)description {
     return @"<null>";
+}
+
+@end
+
+extern int gs_off_ip_indexes __asm__("_OBJC_IVAR_$_NSIndexPath._indexes");
+extern int gs_off_ip_length __asm__("_OBJC_IVAR_$_NSIndexPath._length");
+
+@implementation NSIndexPath {
+    NSUInteger *_indexes;
+    NSUInteger _length;
+}
+
+- (id)initWithIndexes:(const NSUInteger *)indexes length:(NSUInteger)length {
+    self = [super init];
+    if (!self) {
+        return self;
+    }
+    NSUInteger *copy = (NSUInteger *)0;
+    if (length > 0) {
+        copy = (NSUInteger *)gs_alloc(length * sizeof(NSUInteger));
+        if (!copy) {
+            return (id)0;
+        }
+        for (NSUInteger i = 0; i < length; i++) {
+            copy[i] = indexes[i];
+        }
+    }
+    *(NSUInteger **)((char *)self + gs_off_ip_indexes) = copy;
+    *(NSUInteger *)((char *)self + gs_off_ip_length) = length;
+    return self;
+}
+
++ (NSIndexPath *)indexPathWithIndexes:(const NSUInteger *)indexes
+                               length:(NSUInteger)length {
+    return [[self alloc] initWithIndexes:indexes length:length];
+}
+
++ (NSIndexPath *)indexPathWithIndex:(NSUInteger)index {
+    return [self indexPathWithIndexes:&index length:1];
+}
+
++ (NSIndexPath *)indexPathForRow:(NSInteger)row inSection:(NSInteger)section {
+    NSUInteger indexes[2] = {(NSUInteger)section, (NSUInteger)row};
+    return [self indexPathWithIndexes:indexes length:2];
+}
+
++ (NSIndexPath *)indexPathForItem:(NSInteger)item inSection:(NSInteger)section {
+    NSUInteger indexes[2] = {(NSUInteger)section, (NSUInteger)item};
+    return [self indexPathWithIndexes:indexes length:2];
+}
+
+- (NSUInteger)length {
+    return *(NSUInteger *)((char *)self + gs_off_ip_length);
+}
+
+- (NSUInteger)indexAtPosition:(NSUInteger)position {
+    if (position >= [self length]) {
+        return (NSUInteger)-1;
+    }
+    NSUInteger *indexes = *(NSUInteger **)((char *)self + gs_off_ip_indexes);
+    return indexes[position];
+}
+
+- (NSInteger)section {
+    return [self length] > 0 ? (NSInteger)[self indexAtPosition:0] : 0;
+}
+
+- (NSInteger)row {
+    return [self length] > 1 ? (NSInteger)[self indexAtPosition:1] : 0;
+}
+
+- (NSInteger)item {
+    return [self row];
+}
+
+- (NSIndexPath *)indexPathByAddingIndex:(NSUInteger)index {
+    NSUInteger length = [self length];
+    NSUInteger *indexes = *(NSUInteger **)((char *)self + gs_off_ip_indexes);
+    NSUInteger *grown = (NSUInteger *)gs_alloc((length + 1) * sizeof(NSUInteger));
+    if (!grown) {
+        return (NSIndexPath *)0;
+    }
+    for (NSUInteger i = 0; i < length; i++) {
+        grown[i] = indexes[i];
+    }
+    grown[length] = index;
+    return [NSIndexPath indexPathWithIndexes:grown length:length + 1];
+}
+
+- (NSIndexPath *)indexPathByRemovingLastIndex {
+    NSUInteger length = [self length];
+    if (length == 0) {
+        return self;
+    }
+    NSUInteger *indexes = *(NSUInteger **)((char *)self + gs_off_ip_indexes);
+    return [NSIndexPath indexPathWithIndexes:indexes length:length - 1];
+}
+
+- (NSInteger)compare:(NSIndexPath *)other {
+    NSUInteger mine = [self length];
+    NSUInteger theirs = other ? [other length] : 0;
+    NSUInteger shared = mine < theirs ? mine : theirs;
+    for (NSUInteger i = 0; i < shared; i++) {
+        NSUInteger a = [self indexAtPosition:i];
+        NSUInteger b = [other indexAtPosition:i];
+        if (a < b) {
+            return -1;
+        }
+        if (a > b) {
+            return 1;
+        }
+    }
+    if (mine < theirs) {
+        return -1;
+    }
+    if (mine > theirs) {
+        return 1;
+    }
+    return 0;
+}
+
+- (BOOL)isEqual:(id)object {
+    if (object == self) {
+        return YES;
+    }
+    if (!object || ![object isKindOfClass:[NSIndexPath class]]) {
+        return NO;
+    }
+    return [self compare:(NSIndexPath *)object] == 0;
+}
+
+- (NSUInteger)hash {
+    NSUInteger result = [self length] * 31;
+    NSUInteger *indexes = *(NSUInteger **)((char *)self + gs_off_ip_indexes);
+    for (NSUInteger i = 0; i < [self length]; i++) {
+        result = result * 31 + indexes[i];
+    }
+    return result;
+}
+
+- (id)copy {
+    NSUInteger *indexes = *(NSUInteger **)((char *)self + gs_off_ip_indexes);
+    return [NSIndexPath indexPathWithIndexes:indexes length:[self length]];
+}
+
+- (id)copyWithZone:(void *)zone {
+    return [self copy];
+}
+
+- (NSString *)description {
+    return [NSString stringWithFormat:@"<NSIndexPath: %lu indexes [%lu, %lu]>",
+            (unsigned long)[self length],
+            (unsigned long)[self indexAtPosition:0],
+            (unsigned long)[self indexAtPosition:1]];
+}
+
+@end
+
+extern int gs_off_val_bytes __asm__("_OBJC_IVAR_$_NSValue._bytes");
+extern int gs_off_val_size __asm__("_OBJC_IVAR_$_NSValue._size");
+extern int gs_off_val_type __asm__("_OBJC_IVAR_$_NSValue._type");
+
+@implementation NSValue {
+    void *_bytes;
+    NSUInteger _size;
+    const char *_type;
+}
+
++ (NSValue *)valueWithBytes:(const void *)value objCType:(const char *)type {
+    NSValue *result = [[self alloc] init];
+    if (!result) {
+        return (NSValue *)0;
+    }
+    NSUInteger size = 0;
+    if (type) {
+        // Sizes for the geometry encodings the guest uses:
+        // {CGRect={CGPoint=dd}{CGSize=dd}}, {CGPoint=dd},
+        // {CGSize=dd}, {UIEdgeInsets=dddd}.
+        NSUInteger doubles = 0;
+        for (NSUInteger i = 0; type[i]; i++) {
+            if (type[i] == 'd') {
+                doubles++;
+            }
+        }
+        size = doubles * sizeof(double);
+        if (size == 0) {
+            size = 8;
+        }
+    }
+    void *copy = gs_alloc(size > 0 ? size : 8);
+    if (!copy) {
+        return (NSValue *)0;
+    }
+    const unsigned char *source = (const unsigned char *)value;
+    unsigned char *dest = (unsigned char *)copy;
+    for (NSUInteger i = 0; i < size; i++) {
+        dest[i] = source[i];
+    }
+    *(void **)((char *)result + gs_off_val_bytes) = copy;
+    *(NSUInteger *)((char *)result + gs_off_val_size) = size;
+    *(const char **)((char *)result + gs_off_val_type) = type;
+    return result;
+}
+
+- (void)getValue:(void *)value {
+    void *bytes = *(void **)((char *)self + gs_off_val_bytes);
+    NSUInteger size = *(NSUInteger *)((char *)self + gs_off_val_size);
+    unsigned char *dest = (unsigned char *)value;
+    const unsigned char *source = (const unsigned char *)bytes;
+    for (NSUInteger i = 0; i < size; i++) {
+        dest[i] = source[i];
+    }
+}
+
+- (const char *)objCType {
+    return *(const char **)((char *)self + gs_off_val_type);
 }
 
 @end

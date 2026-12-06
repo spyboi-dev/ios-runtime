@@ -61,6 +61,38 @@ pub mod guest_fn {
     pub const WINDOW_MAKE_KEY: u32 = 304;
     pub const VIEW_SAFE_AREA_INSETS: u32 = 305;
     pub const VIEW_SET_TINT_COLOR: u32 = 306;
+    // Slice 2: containers.
+    pub const DRAIN_PENDING: u32 = 307;
+    pub const NAV_PUSH: u32 = 308;
+    pub const NAV_POP: u32 = 309;
+    pub const NAV_POP_TO: u32 = 310;
+    pub const NAV_POP_TO_ROOT: u32 = 311;
+    pub const NAV_SET_STACK: u32 = 312;
+    pub const NAV_SET_BAR_HIDDEN: u32 = 313;
+    pub const NAV_SET_TOOLBAR_HIDDEN: u32 = 314;
+    pub const NAV_LINK_BAR: u32 = 315;
+    pub const TAB_SET_CONTROLLERS: u32 = 316;
+    pub const TAB_SELECT: u32 = 317;
+    pub const TAB_LINK_BAR: u32 = 318;
+    pub const VC_SET_TITLE: u32 = 319;
+    pub const VC_SET_TAB_ITEM: u32 = 320;
+    pub const VC_SET_TAB_ITEM_IMAGE: u32 = 321;
+    pub const NAVITEM_SET_TITLE: u32 = 322;
+    pub const NAVITEM_SET_BACK_TITLE: u32 = 323;
+    pub const NAVITEM_SET_HIDES_BACK: u32 = 324;
+    pub const NAVITEM_SET_BAR_ITEM: u32 = 325;
+    pub const NAVITEM_SET_BAR_ITEM_IMAGE: u32 = 326;
+    pub const NAVITEM_CLEAR_BAR_ITEM: u32 = 327;
+    pub const TABLE_CELL_REGISTER: u32 = 328;
+    pub const TABLE_CELL_UNREGISTER: u32 = 329;
+    pub const COLLECTION_CELL_REGISTER: u32 = 330;
+    pub const COLLECTION_CELL_UNREGISTER: u32 = 331;
+    pub const SCROLL_SET_CONTENT_SIZE: u32 = 332;
+    pub const SCROLL_SET_CONTENT_OFFSET: u32 = 333;
+    pub const VIEW_SYNC_FRAME: u32 = 334;
+    pub const BAR_SET_BAR_TINT: u32 = 335;
+    pub const STRING_DRAW: u32 = 336;
+    pub const STRING_SIZE: u32 = 337;
 }
 
 /// Symbol name to bridge index, consulted by c_fn_for_symbol.
@@ -98,11 +130,46 @@ pub fn guest_fn_for_symbol(symbol: &str) -> Option<u32> {
         "_IOSGuestWindowMakeKey" => guest_fn::WINDOW_MAKE_KEY,
         "_IOSGuestViewSafeAreaInsets" => guest_fn::VIEW_SAFE_AREA_INSETS,
         "_IOSGuestViewSetTintColor" => guest_fn::VIEW_SET_TINT_COLOR,
+        "_IOSGuestDrainPending" => guest_fn::DRAIN_PENDING,
+        "_IOSGuestNavPush" => guest_fn::NAV_PUSH,
+        "_IOSGuestNavPop" => guest_fn::NAV_POP,
+        "_IOSGuestNavPopTo" => guest_fn::NAV_POP_TO,
+        "_IOSGuestNavPopToRoot" => guest_fn::NAV_POP_TO_ROOT,
+        "_IOSGuestNavSetStack" => guest_fn::NAV_SET_STACK,
+        "_IOSGuestNavSetBarHidden" => guest_fn::NAV_SET_BAR_HIDDEN,
+        "_IOSGuestNavSetToolbarHidden" => guest_fn::NAV_SET_TOOLBAR_HIDDEN,
+        "_IOSGuestNavLinkBar" => guest_fn::NAV_LINK_BAR,
+        "_IOSGuestTabSetControllers" => guest_fn::TAB_SET_CONTROLLERS,
+        "_IOSGuestTabSelect" => guest_fn::TAB_SELECT,
+        "_IOSGuestTabLinkBar" => guest_fn::TAB_LINK_BAR,
+        "_IOSGuestViewControllerSetTitle" => guest_fn::VC_SET_TITLE,
+        "_IOSGuestViewControllerSetTabItem" => guest_fn::VC_SET_TAB_ITEM,
+        "_IOSGuestViewControllerSetTabItemImage" => guest_fn::VC_SET_TAB_ITEM_IMAGE,
+        "_IOSGuestNavItemSetTitle" => guest_fn::NAVITEM_SET_TITLE,
+        "_IOSGuestNavItemSetBackTitle" => guest_fn::NAVITEM_SET_BACK_TITLE,
+        "_IOSGuestNavItemSetHidesBack" => guest_fn::NAVITEM_SET_HIDES_BACK,
+        "_IOSGuestNavItemSetBarItem" => guest_fn::NAVITEM_SET_BAR_ITEM,
+        "_IOSGuestNavItemSetBarItemImage" => guest_fn::NAVITEM_SET_BAR_ITEM_IMAGE,
+        "_IOSGuestNavItemClearBarItem" => guest_fn::NAVITEM_CLEAR_BAR_ITEM,
+        "_IOSGuestTableCellRegister" => guest_fn::TABLE_CELL_REGISTER,
+        "_IOSGuestTableCellUnregister" => guest_fn::TABLE_CELL_UNREGISTER,
+        "_IOSGuestCollectionCellRegister" => guest_fn::COLLECTION_CELL_REGISTER,
+        "_IOSGuestCollectionCellUnregister" => guest_fn::COLLECTION_CELL_UNREGISTER,
+        "_IOSGuestScrollSetContentSize" => guest_fn::SCROLL_SET_CONTENT_SIZE,
+        "_IOSGuestScrollSetContentOffset" => guest_fn::SCROLL_SET_CONTENT_OFFSET,
+        "_IOSGuestViewSyncFrame" => guest_fn::VIEW_SYNC_FRAME,
+        "_IOSGuestBarSetBarTintColor" => guest_fn::BAR_SET_BAR_TINT,
+        "_IOSGuestStringDraw" => guest_fn::STRING_DRAW,
+        "_IOSGuestStringSize" => guest_fn::STRING_SIZE,
         _ => return None,
     })
 }
 
 /// View kinds the guest dylib reports at creation.
+/// Container kinds mirror as plain host views: the guest
+/// object owns table/collection/bar behavior, the mirror
+/// only presents subviews and takes hit-tests. Bars rebind
+/// to the host setup bars through NAV_LINK_BAR/TAB_LINK_BAR.
 fn kind_class(kind: u64) -> &'static str {
     match kind {
         1 => "UILabel",
@@ -110,6 +177,10 @@ fn kind_class(kind: u64) -> &'static str {
         3 => "UIImageView",
         4 => "UIWindow",
         5 => "UIControl",
+        6 | 7 | 9 => "UIScrollView",
+        12 => "UINavigationBar",
+        13 => "UITabBar",
+        14 => "UIToolbar",
         _ => "UIView",
     }
 }
@@ -136,7 +207,45 @@ fn mirror(state: &mut HleState, core: &BridgeCore, addr: u64) -> Option<(u64, &'
     }
     let kind = state.guest_view_kinds.get(&addr).copied().unwrap_or(0);
     if let Some(handle) = state.guest_views.get(&addr).copied() {
-        return Some((handle, kind_class(kind)));
+        // The mirror's own host class wins over the recorded
+        // kind: a mirror created on demand (before the
+        // creation bridge ran) has no kind entry, and
+        // dispatching control selectors as UIView misses.
+        let class = match state.uikit.handle_class(handle).as_deref() {
+            Some("UIButton") => "UIButton",
+            Some("UILabel") => "UILabel",
+            Some("UIWindow") => "UIWindow",
+            Some("UIImageView") => "UIImageView",
+            Some("UIControl") => "UIControl",
+            Some("UISwitch") => "UISwitch",
+            Some("UISlider") => "UISlider",
+            Some("UITableView") => "UITableView",
+            Some("UICollectionView") => "UICollectionView",
+            Some("UIScrollView") => "UIScrollView",
+            Some("UITextField") => "UITextField",
+            Some("UITextView") => "UITextView",
+            Some("UINavigationBar") => "UINavigationBar",
+            Some("UITabBar") => "UITabBar",
+            Some("UIToolbar") => "UIToolbar",
+            _ => kind_class(kind),
+        };
+        return Some((handle, class));
+    }
+    // Host objects added into a guest hierarchy (a stub
+    // UITableView under a guest view) are their own mirror:
+    // the bridge handle is the host view itself.
+    if let Some((class, handle)) = core.lookup_object(addr) {
+        let class = match class.as_str() {
+            "UILabel" => "UILabel",
+            "UIButton" => "UIButton",
+            "UIWindow" => "UIWindow",
+            "UITableView" => "UITableView",
+            "UICollectionView" => "UICollectionView",
+            "UIScrollView" => "UIScrollView",
+            "UIImageView" => "UIImageView",
+            _ => "UIView",
+        };
+        return Some((handle, class));
     }
     let handle = guest_view_handle(state, core, addr);
     if handle == 0 {
@@ -247,6 +356,83 @@ fn cstr(core: &BridgeCore, addr: u64) -> String {
     core.read_cstr(addr).unwrap_or_default()
 }
 
+/// Guest controller addresses from a guest id array.
+fn guest_addr_array(core: &BridgeCore, addr: u64, count: u64) -> Vec<u64> {
+    let mut addrs = Vec::new();
+    for i in 0..count.min(1024) {
+        match core.read_u64(addr + i * 8) {
+            Ok(value) if value != 0 => addrs.push(value),
+            _ => break,
+        }
+    }
+    addrs
+}
+
+fn object_of(value: Result<DispatchValue, uikit::UIKitError>) -> u64 {
+    match value {
+        Ok(DispatchValue::Object(handle)) => handle,
+        _ => 0,
+    }
+}
+
+fn nav_item_handle(state: &mut HleState, vc_handle: u64) -> u64 {
+    object_of(
+        state
+            .uikit
+            .dispatch_value("UIViewController", "navigationItem", vc_handle, &[]),
+    )
+}
+
+fn tab_item_handle(state: &mut HleState, vc_handle: u64) -> u64 {
+    object_of(
+        state
+            .uikit
+            .dispatch_value("UIViewController", "tabBarItem", vc_handle, &[]),
+    )
+}
+
+/// Refresh the host navigation bar title when the guest
+/// controller is the visible top of its navigation stack:
+/// the bar snapshots titles at push/pop, so a later guest
+/// title change needs this push.
+fn sync_nav_bar_title(state: &mut HleState, vc_handle: u64) {
+    let cid = uikit::ControllerId(vc_handle as u32);
+    let Some(parent) = state.uikit.controller_ext(cid).parent else {
+        return;
+    };
+    let nav = uikit::NavigationControllerId(parent.0);
+    let is_top = state
+        .uikit
+        .nav_controllers
+        .get(&nav)
+        .and_then(|n| n.stack.last().copied())
+        == Some(cid);
+    if !is_top {
+        return;
+    }
+    let Some(bar) = state
+        .uikit
+        .wave2
+        .nav_ext
+        .get(&nav)
+        .and_then(|ext| ext.nav_bar)
+    else {
+        return;
+    };
+    let item = nav_item_handle(state, vc_handle);
+    let title = match state.uikit.dispatch_value("UINavigationItem", "title", item, &[]) {
+        Ok(DispatchValue::Text(text)) if !text.is_empty() => text,
+        _ => state.uikit.controller_ext(cid).title.clone(),
+    };
+    dispatch(
+        state,
+        "UINavigationBar",
+        "setTitle:",
+        bar.0 as u64,
+        &[DispatchArg::Text(title)],
+    );
+}
+
 /// Run one bridge C function. Arms that enter guest code
 /// (window rooting, presentation) take the state borrow only
 /// in short scopes, never across guest entry.
@@ -304,12 +490,243 @@ pub fn call_guest_fn(
             gate.x[0] = 0;
             return Ok(());
         }
+        guest_fn::DRAIN_PENDING => {
+            drain_uikit_pending(cell, core);
+            gate.x[0] = 0;
+            return Ok(());
+        }
+        guest_fn::NAV_PUSH => {
+            let (nav_addr, vc_addr, animated) = (x[0], x[1], x[2] != 0);
+            let nav_handle = guest_controller_handle(cell, core, nav_addr);
+            let vc_handle = guest_controller_handle(cell, core, vc_addr);
+            if vc_addr != 0 {
+                drive_guest_view_load(cell, core, vc_addr)?;
+            }
+            {
+                let mut state = cell.borrow_mut();
+                dispatch(
+                    &mut state,
+                    "UINavigationController",
+                    "pushViewController:animated:",
+                    nav_handle,
+                    &[DispatchArg::Object(vc_handle), DispatchArg::Bool(animated)],
+                );
+            }
+            gate.x[0] = 0;
+            return Ok(());
+        }
+        guest_fn::NAV_POP => {
+            let (nav_addr, animated) = (x[0], x[1] != 0);
+            let nav_handle = guest_controller_handle(cell, core, nav_addr);
+            {
+                let mut state = cell.borrow_mut();
+                dispatch(
+                    &mut state,
+                    "UINavigationController",
+                    "popViewControllerAnimated:",
+                    nav_handle,
+                    &[DispatchArg::Bool(animated)],
+                );
+            }
+            gate.x[0] = 0;
+            return Ok(());
+        }
+        guest_fn::NAV_POP_TO => {
+            let (nav_addr, vc_addr, animated) = (x[0], x[1], x[2] != 0);
+            let nav_handle = guest_controller_handle(cell, core, nav_addr);
+            let vc_handle = guest_controller_handle(cell, core, vc_addr);
+            {
+                let mut state = cell.borrow_mut();
+                dispatch(
+                    &mut state,
+                    "UINavigationController",
+                    "popToViewController:animated:",
+                    nav_handle,
+                    &[DispatchArg::Object(vc_handle), DispatchArg::Bool(animated)],
+                );
+            }
+            gate.x[0] = 0;
+            return Ok(());
+        }
+        guest_fn::NAV_POP_TO_ROOT => {
+            let (nav_addr, animated) = (x[0], x[1] != 0);
+            let nav_handle = guest_controller_handle(cell, core, nav_addr);
+            {
+                let mut state = cell.borrow_mut();
+                dispatch(
+                    &mut state,
+                    "UINavigationController",
+                    "popToRootViewControllerAnimated:",
+                    nav_handle,
+                    &[DispatchArg::Bool(animated)],
+                );
+            }
+            gate.x[0] = 0;
+            return Ok(());
+        }
+        guest_fn::NAV_SET_STACK => {
+            let (nav_addr, animated) = (x[0], x[3] != 0);
+            let nav_handle = guest_controller_handle(cell, core, nav_addr);
+            let addrs = guest_addr_array(core, x[1], x[2]);
+            let mut handles = Vec::new();
+            for addr in &addrs {
+                handles.push(guest_controller_handle(cell, core, *addr));
+            }
+            if let Some(top) = addrs.last() {
+                drive_guest_view_load(cell, core, *top)?;
+            }
+            {
+                let mut state = cell.borrow_mut();
+                dispatch(
+                    &mut state,
+                    "UINavigationController",
+                    "setViewControllers:animated:",
+                    nav_handle,
+                    &[DispatchArg::Objects(handles), DispatchArg::Bool(animated)],
+                );
+            }
+            gate.x[0] = 0;
+            return Ok(());
+        }
+        guest_fn::NAV_SET_BAR_HIDDEN => {
+            let (nav_addr, hidden, animated) = (x[0], x[1] != 0, x[2] != 0);
+            let nav_handle = guest_controller_handle(cell, core, nav_addr);
+            {
+                let mut state = cell.borrow_mut();
+                dispatch(
+                    &mut state,
+                    "UINavigationController",
+                    "setNavigationBarHidden:animated:",
+                    nav_handle,
+                    &[DispatchArg::Bool(hidden), DispatchArg::Bool(animated)],
+                );
+            }
+            gate.x[0] = 0;
+            return Ok(());
+        }
+        guest_fn::NAV_SET_TOOLBAR_HIDDEN => {
+            let (nav_addr, hidden, animated) = (x[0], x[1] != 0, x[2] != 0);
+            let nav_handle = guest_controller_handle(cell, core, nav_addr);
+            {
+                let mut state = cell.borrow_mut();
+                dispatch(
+                    &mut state,
+                    "UINavigationController",
+                    "setToolbarHidden:animated:",
+                    nav_handle,
+                    &[DispatchArg::Bool(hidden), DispatchArg::Bool(animated)],
+                );
+            }
+            gate.x[0] = 0;
+            return Ok(());
+        }
+        guest_fn::TAB_SET_CONTROLLERS => {
+            let (tab_addr, animated) = (x[0], x[3] != 0);
+            let tab_handle = guest_controller_handle(cell, core, tab_addr);
+            let addrs = guest_addr_array(core, x[1], x[2]);
+            let mut handles = Vec::new();
+            for addr in &addrs {
+                handles.push(guest_controller_handle(cell, core, *addr));
+            }
+            // The selected controller's view loads before the
+            // host attach so its content builds guest-side.
+            let selected = {
+                let state = cell.borrow();
+                state
+                    .uikit
+                    .tab_controllers
+                    .get(&uikit::TabBarControllerId(tab_handle as u32))
+                    .map(|t| t.selected_index)
+                    .unwrap_or(0)
+            };
+            if let Some(addr) = addrs.get(selected) {
+                drive_guest_view_load(cell, core, *addr)?;
+            }
+            {
+                let mut state = cell.borrow_mut();
+                dispatch(
+                    &mut state,
+                    "UITabBarController",
+                    "setViewControllers:animated:",
+                    tab_handle,
+                    &[DispatchArg::Objects(handles), DispatchArg::Bool(animated)],
+                );
+            }
+            gate.x[0] = 0;
+            return Ok(());
+        }
+        guest_fn::TAB_SELECT => {
+            let (tab_addr, index) = (x[0], x[1] as i64);
+            let tab_handle = guest_controller_handle(cell, core, tab_addr);
+            let target_addr = {
+                let state = cell.borrow();
+                let target = state
+                    .uikit
+                    .tab_controllers
+                    .get(&uikit::TabBarControllerId(tab_handle as u32))
+                    .and_then(|t| t.controllers.get(index.max(0) as usize).copied());
+                target.and_then(|cid| {
+                    crate::hle_dispatch::guest_controller_addr(&state, cid.0 as u64)
+                })
+            };
+            if let Some(addr) = target_addr {
+                drive_guest_view_load(cell, core, addr)?;
+            }
+            {
+                let mut state = cell.borrow_mut();
+                dispatch(
+                    &mut state,
+                    "UITabBarController",
+                    "setSelectedIndex:",
+                    tab_handle,
+                    &[DispatchArg::Int(index)],
+                );
+            }
+            gate.x[0] = 0;
+            return Ok(());
+        }
         guest_fn::VIEW_CONTROLLER_SET_VIEW => {
             let (vc_addr, view_addr) = (x[0], x[1]);
             let vc_handle = guest_controller_handle(cell, core, vc_addr);
             let mut state = cell.borrow_mut();
             let view_handle = mirror(&mut state, core, view_addr).map(|(h, _)| h).unwrap_or(0);
             if vc_handle != 0 {
+                // A container may already have attached a
+                // host-created placeholder view for this
+                // controller; the guest view takes its place
+                // in the hierarchy instead of orphaning the
+                // attachment.
+                let old_handle = match state
+                    .uikit
+                    .dispatch_value("UIViewController", "view", vc_handle, &[])
+                {
+                    Ok(DispatchValue::Object(handle)) => handle,
+                    _ => 0,
+                };
+                let old_place = if old_handle != 0 && old_handle != view_handle {
+                    state
+                        .uikit
+                        .view(uikit::ViewId(old_handle as u32))
+                        .ok()
+                        .and_then(|old| {
+                            old.superview.map(|superview| {
+                                let index = state
+                                    .uikit
+                                    .view(superview)
+                                    .map(|parent| {
+                                        parent
+                                            .subviews
+                                            .iter()
+                                            .position(|child| child.0 as u64 == old_handle)
+                                            .unwrap_or(parent.subviews.len())
+                                    })
+                                    .unwrap_or(0);
+                                (superview.0 as u64, index)
+                            })
+                        })
+                } else {
+                    None
+                };
                 dispatch(
                     &mut state,
                     "UIViewController",
@@ -317,6 +734,49 @@ pub fn call_guest_fn(
                     vc_handle,
                     &[DispatchArg::Object(view_handle)],
                 );
+                // Container chrome (bars, attached content)
+                // lives in the placeholder view; move it into
+                // the guest view so the hierarchy stays whole.
+                if old_handle != 0 && old_handle != view_handle && view_handle != 0 {
+                    let moved: Vec<u64> = state
+                        .uikit
+                        .view(uikit::ViewId(old_handle as u32))
+                        .map(|old| old.subviews.iter().map(|v| v.0 as u64).collect())
+                        .unwrap_or_default();
+                    for (index, child) in moved.iter().enumerate() {
+                        dispatch(
+                            &mut state,
+                            "UIView",
+                            "insertSubview:atIndex:",
+                            view_handle,
+                            &[
+                                DispatchArg::Object(*child),
+                                DispatchArg::Int(index as i64),
+                            ],
+                        );
+                    }
+                }
+                if let Some((superview, index)) = old_place {
+                    if view_handle != 0 {
+                        dispatch(
+                            &mut state,
+                            "UIView",
+                            "insertSubview:atIndex:",
+                            superview,
+                            &[
+                                DispatchArg::Object(view_handle),
+                                DispatchArg::Int(index as i64),
+                            ],
+                        );
+                    }
+                    dispatch(
+                        &mut state,
+                        "UIView",
+                        "removeFromSuperview",
+                        old_handle,
+                        &[],
+                    );
+                }
             }
             gate.x[0] = 0;
             return Ok(());
@@ -329,6 +789,11 @@ pub fn call_guest_fn(
         guest_fn::VIEW_CREATED => {
             let (addr, kind) = (x[0], x[1]);
             let class = kind_class(kind);
+            if addr != 0 {
+                // Record the kind even when an on-demand
+                // mirror already exists for this view.
+                state.guest_view_kinds.insert(addr, kind);
+            }
             if addr != 0 && !state.guest_views.contains_key(&addr) {
                 if let Ok(DispatchValue::Object(handle)) =
                     state.uikit.dispatch_class(class, "alloc", &[])
@@ -336,6 +801,18 @@ pub fn call_guest_fn(
                     dispatch(&mut state, class, "initWithFrame:", handle, &[rect_arg(gate)]);
                     state.guest_views.insert(addr, handle);
                     state.guest_view_kinds.insert(addr, kind);
+                    if kind == 4 {
+                        state.guest_window_addr = addr;
+                        state.guest_window_handle = handle;
+                    }
+                }
+            } else if addr != 0 {
+                // An on-demand mirror predates creation (a
+                // dispatch during kind detection created it
+                // with a zero frame); apply the creation
+                // frame now.
+                if let Some(handle) = state.guest_views.get(&addr).copied() {
+                    dispatch(&mut state, class, "initWithFrame:", handle, &[rect_arg(gate)]);
                     if kind == 4 {
                         state.guest_window_addr = addr;
                         state.guest_window_handle = handle;
@@ -718,6 +1195,429 @@ pub fn call_guest_fn(
             for (i, value) in values.iter().enumerate() {
                 gate.v[i] = value.to_bits() as u128;
             }
+            gate.x[0] = 0;
+            return Ok(());
+        }
+        guest_fn::NAV_LINK_BAR => {
+            // Rebind the guest bar addresses to the host
+            // setup bars so bar rendering and tap layout stay
+            // single-sourced on the host mirror.
+            drop(state);
+            let nav_handle = guest_controller_handle(cell, core, x[0]);
+            state = cell.borrow_mut();
+            let bar = object_of(state.uikit.dispatch_value(
+                "UINavigationController",
+                "navigationBar",
+                nav_handle,
+                &[],
+            ));
+            let toolbar = object_of(state.uikit.dispatch_value(
+                "UINavigationController",
+                "toolbar",
+                nav_handle,
+                &[],
+            ));
+            if x[1] != 0 && bar != 0 {
+                state.guest_views.insert(x[1], bar);
+                state.guest_view_kinds.insert(x[1], 12);
+            }
+            if x[2] != 0 && toolbar != 0 {
+                state.guest_views.insert(x[2], toolbar);
+                state.guest_view_kinds.insert(x[2], 14);
+            }
+        }
+        guest_fn::TAB_LINK_BAR => {
+            drop(state);
+            let tab_handle = guest_controller_handle(cell, core, x[0]);
+            state = cell.borrow_mut();
+            let bar = object_of(state.uikit.dispatch_value(
+                "UITabBarController",
+                "tabBar",
+                tab_handle,
+                &[],
+            ));
+            if x[1] != 0 && bar != 0 {
+                state.guest_views.insert(x[1], bar);
+                state.guest_view_kinds.insert(x[1], 13);
+            }
+        }
+        guest_fn::VC_SET_TITLE => {
+            drop(state);
+            let vc_handle = guest_controller_handle(cell, core, x[0]);
+            state = cell.borrow_mut();
+            let title = cstr(core, x[1]);
+            dispatch(
+                &mut state,
+                "UIViewController",
+                "setTitle:",
+                vc_handle,
+                &[DispatchArg::Text(title)],
+            );
+            sync_nav_bar_title(&mut state, vc_handle);
+        }
+        guest_fn::VC_SET_TAB_ITEM => {
+            drop(state);
+            let vc_handle = guest_controller_handle(cell, core, x[0]);
+            state = cell.borrow_mut();
+            let item = tab_item_handle(&mut state, vc_handle);
+            if item != 0 {
+                let title = cstr(core, x[1]);
+                dispatch(
+                    &mut state,
+                    "UITabBarItem",
+                    "setTitle:",
+                    item,
+                    &[DispatchArg::Text(title)],
+                );
+                let badge = if x[3] != 0 {
+                    DispatchArg::Text(cstr(core, x[2]))
+                } else {
+                    DispatchArg::Object(0)
+                };
+                dispatch(&mut state, "UITabBarItem", "setBadgeValue:", item, &[badge]);
+            }
+        }
+        guest_fn::VC_SET_TAB_ITEM_IMAGE => {
+            drop(state);
+            let vc_handle = guest_controller_handle(cell, core, x[0]);
+            state = cell.borrow_mut();
+            let item = tab_item_handle(&mut state, vc_handle);
+            if item != 0 {
+                let name = cstr(core, x[2]);
+                let image = image_handle(
+                    &mut state,
+                    x[4],
+                    &name,
+                    double_at(gate, 0),
+                    double_at(gate, 1),
+                    x[3] as i64,
+                    x[5],
+                );
+                let selector = if x[1] != 0 { "setSelectedImage:" } else { "setImage:" };
+                dispatch(
+                    &mut state,
+                    "UITabBarItem",
+                    selector,
+                    item,
+                    &[DispatchArg::Object(image)],
+                );
+            }
+        }
+        guest_fn::NAVITEM_SET_TITLE => {
+            drop(state);
+            let vc_handle = guest_controller_handle(cell, core, x[0]);
+            state = cell.borrow_mut();
+            let item = nav_item_handle(&mut state, vc_handle);
+            if item != 0 {
+                let title = if x[2] != 0 {
+                    DispatchArg::Text(cstr(core, x[1]))
+                } else {
+                    DispatchArg::Object(0)
+                };
+                dispatch(&mut state, "UINavigationItem", "setTitle:", item, &[title]);
+            }
+            sync_nav_bar_title(&mut state, vc_handle);
+        }
+        guest_fn::NAVITEM_SET_BACK_TITLE => {
+            drop(state);
+            let vc_handle = guest_controller_handle(cell, core, x[0]);
+            state = cell.borrow_mut();
+            let item = nav_item_handle(&mut state, vc_handle);
+            if item != 0 {
+                if x[2] != 0 {
+                    let back = object_of(
+                        state.uikit.dispatch_class("UIBarButtonItem", "alloc", &[]),
+                    );
+                    let back = object_of(state.uikit.dispatch_value(
+                        "UIBarButtonItem",
+                        "initWithTitle:style:target:action:",
+                        back,
+                        &[
+                            DispatchArg::Text(cstr(core, x[1])),
+                            DispatchArg::Int(0),
+                            DispatchArg::Object(0),
+                            DispatchArg::Text(String::new()),
+                        ],
+                    ));
+                    dispatch(
+                        &mut state,
+                        "UINavigationItem",
+                        "setBackBarButtonItem:",
+                        item,
+                        &[DispatchArg::Object(back)],
+                    );
+                } else {
+                    dispatch(
+                        &mut state,
+                        "UINavigationItem",
+                        "setBackBarButtonItem:",
+                        item,
+                        &[DispatchArg::Object(0)],
+                    );
+                }
+            }
+        }
+        guest_fn::NAVITEM_SET_HIDES_BACK => {
+            drop(state);
+            let vc_handle = guest_controller_handle(cell, core, x[0]);
+            state = cell.borrow_mut();
+            let item = nav_item_handle(&mut state, vc_handle);
+            if item != 0 {
+                dispatch(
+                    &mut state,
+                    "UINavigationItem",
+                    "setHidesBackButton:",
+                    item,
+                    &[DispatchArg::Bool(x[1] != 0)],
+                );
+            }
+        }
+        guest_fn::NAVITEM_SET_BAR_ITEM => {
+            drop(state);
+            let vc_handle = guest_controller_handle(cell, core, x[0]);
+            state = cell.borrow_mut();
+            let item = nav_item_handle(&mut state, vc_handle);
+            if item != 0 {
+                let system_item = x[3] as i64;
+                let alloc = object_of(
+                    state.uikit.dispatch_class("UIBarButtonItem", "alloc", &[]),
+                );
+                let bar_item = if system_item >= 0 {
+                    object_of(state.uikit.dispatch_value(
+                        "UIBarButtonItem",
+                        "initWithBarButtonSystemItem:target:action:",
+                        alloc,
+                        &[
+                            DispatchArg::Int(system_item),
+                            DispatchArg::Object(x[5]),
+                            DispatchArg::Text(cstr(core, x[6])),
+                        ],
+                    ))
+                } else {
+                    object_of(state.uikit.dispatch_value(
+                        "UIBarButtonItem",
+                        "initWithTitle:style:target:action:",
+                        alloc,
+                        &[
+                            DispatchArg::Text(cstr(core, x[2])),
+                            DispatchArg::Int(x[4] as i64),
+                            DispatchArg::Object(x[5]),
+                            DispatchArg::Text(cstr(core, x[6])),
+                        ],
+                    ))
+                };
+                let selector = if x[1] == 0 {
+                    "setLeftBarButtonItem:"
+                } else {
+                    "setRightBarButtonItem:"
+                };
+                dispatch(
+                    &mut state,
+                    "UINavigationItem",
+                    selector,
+                    item,
+                    &[DispatchArg::Object(bar_item)],
+                );
+            }
+        }
+        guest_fn::NAVITEM_SET_BAR_ITEM_IMAGE => {
+            drop(state);
+            let vc_handle = guest_controller_handle(cell, core, x[0]);
+            state = cell.borrow_mut();
+            let item = nav_item_handle(&mut state, vc_handle);
+            if item != 0 {
+                let getter = if x[1] == 0 { "leftBarButtonItem" } else { "rightBarButtonItem" };
+                let bar_item = object_of(
+                    state
+                        .uikit
+                        .dispatch_value("UINavigationItem", getter, item, &[]),
+                );
+                if bar_item != 0 {
+                    let name = cstr(core, x[2]);
+                    let image = image_handle(
+                        &mut state,
+                        x[4],
+                        &name,
+                        double_at(gate, 0),
+                        double_at(gate, 1),
+                        x[3] as i64,
+                        x[5],
+                    );
+                    dispatch(
+                        &mut state,
+                        "UIBarButtonItem",
+                        "setImage:",
+                        bar_item,
+                        &[DispatchArg::Object(image)],
+                    );
+                }
+            }
+        }
+        guest_fn::NAVITEM_CLEAR_BAR_ITEM => {
+            drop(state);
+            let vc_handle = guest_controller_handle(cell, core, x[0]);
+            state = cell.borrow_mut();
+            let item = nav_item_handle(&mut state, vc_handle);
+            if item != 0 {
+                let selector = if x[1] == 0 {
+                    "setLeftBarButtonItem:"
+                } else {
+                    "setRightBarButtonItem:"
+                };
+                dispatch(
+                    &mut state,
+                    "UINavigationItem",
+                    selector,
+                    item,
+                    &[DispatchArg::Object(0)],
+                );
+            }
+        }
+        guest_fn::TABLE_CELL_REGISTER => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                state
+                    .guest_cells
+                    .insert(handle, (x[1], x[2] as i64, x[3] as i64, false));
+            }
+        }
+        guest_fn::TABLE_CELL_UNREGISTER => {
+            if let Some(handle) = state.guest_views.get(&x[0]).copied() {
+                state.guest_cells.remove(&handle);
+            }
+        }
+        guest_fn::COLLECTION_CELL_REGISTER => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                state
+                    .guest_cells
+                    .insert(handle, (x[1], x[2] as i64, x[3] as i64, true));
+            }
+        }
+        guest_fn::COLLECTION_CELL_UNREGISTER => {
+            if let Some(handle) = state.guest_views.get(&x[0]).copied() {
+                state.guest_cells.remove(&handle);
+            }
+        }
+        guest_fn::SCROLL_SET_CONTENT_SIZE => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    "UIScrollView",
+                    "setContentSize:",
+                    handle,
+                    &[DispatchArg::Size(coregraphics::CGSize::new(
+                        double_at(gate, 0) as f32,
+                        double_at(gate, 1) as f32,
+                    ))],
+                );
+            }
+        }
+        guest_fn::SCROLL_SET_CONTENT_OFFSET => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    "UIScrollView",
+                    "setContentOffset:",
+                    handle,
+                    &[DispatchArg::Point(coregraphics::CGPoint::new(
+                        double_at(gate, 0) as f32,
+                        double_at(gate, 1) as f32,
+                    ))],
+                );
+            }
+        }
+        guest_fn::VIEW_SYNC_FRAME => {
+            let mut values = [0.0f64; 4];
+            if let Some((handle, class)) = mirror(&mut state, core, x[0]) {
+                if let Ok(DispatchValue::Rect(rect)) =
+                    state.uikit.dispatch_value(class, "frame", handle, &[])
+                {
+                    values = [
+                        rect.origin.x as f64,
+                        rect.origin.y as f64,
+                        rect.size.width as f64,
+                        rect.size.height as f64,
+                    ];
+                }
+            }
+            drop(state);
+            for (i, value) in values.iter().enumerate() {
+                gate.v[i] = value.to_bits() as u128;
+            }
+            gate.x[0] = 0;
+            return Ok(());
+        }
+        guest_fn::BAR_SET_BAR_TINT => {
+            if let Some((handle, class)) = mirror(&mut state, core, x[0]) {
+                let color = color_handle(&mut state, gate, x[1]);
+                dispatch(
+                    &mut state,
+                    class,
+                    "setBarTintColor:",
+                    handle,
+                    &[DispatchArg::Object(color)],
+                );
+            }
+        }
+        guest_fn::STRING_DRAW => {
+            // Integer args pack x0 utf8, x1 inRect, x2
+            // italic, x3 mono, x4 packed RGBA, x5
+            // alignment; FP args pack v0..v3 rect, v4
+            // size, v5 weight. The gate carries eight FP
+            // registers, so color travels packed.
+            let text = cstr(core, x[0]);
+            let cg_font = coregraphics::CGFont::styled(
+                "Helvetica",
+                double_at(gate, 4) as f32,
+                double_at(gate, 5) as f32,
+                x[2] != 0,
+                x[3] != 0,
+                false,
+            );
+            let packed = x[4] as u32;
+            let color = coregraphics::CGColor::new(
+                ((packed >> 24) & 0xff) as f32 / 255.0,
+                ((packed >> 16) & 0xff) as f32 / 255.0,
+                ((packed >> 8) & 0xff) as f32 / 255.0,
+                (packed & 0xff) as f32 / 255.0,
+            );
+            let origin = coregraphics::CGPoint::new(
+                double_at(gate, 0) as f32,
+                double_at(gate, 1) as f32,
+            );
+            let rect = if x[1] != 0 {
+                Some(coregraphics::CGRect::new(
+                    origin.x,
+                    origin.y,
+                    double_at(gate, 2) as f32,
+                    double_at(gate, 3) as f32,
+                ))
+            } else {
+                None
+            };
+            crate::hle_dispatch::guest_draw_string(
+                &mut state,
+                &text,
+                &cg_font,
+                color,
+                origin,
+                rect,
+                x[5] as i64,
+            );
+        }
+        guest_fn::STRING_SIZE => {
+            let text = cstr(core, x[0]);
+            let cg_font = coregraphics::CGFont::styled(
+                "Helvetica",
+                double_at(gate, 0) as f32,
+                double_at(gate, 1) as f32,
+                x[1] != 0,
+                x[2] != 0,
+                false,
+            );
+            let (w, h) = crate::hle_dispatch::guest_measure_string(&text, &cg_font);
+            drop(state);
+            gate.v[0] = w.to_bits() as u128;
+            gate.v[1] = h.to_bits() as u128;
             gate.x[0] = 0;
             return Ok(());
         }

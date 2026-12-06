@@ -74,14 +74,16 @@ fn display_text(session: &android_bridge::hle_dispatch::RealAppSession) -> Strin
 }
 
 fn print_census(name: &str, session: &android_bridge::hle_dispatch::RealAppSession) {
-    let traps = session.guest_imp_dispatches();
+    let traps = session.trap_dispatches();
+    let guest = session.guest_imp_dispatches();
     let host = session.host_dispatches();
     let unknown = session.unknown_dispatches();
     eprintln!("== census: {name}");
     eprintln!(
-        "dispatches {} total, {} guest IMP calls, {} trap selectors, {} host selectors, {} unknown",
+        "dispatches {} total, {} guest IMP calls, {} guest selectors, {} trap selectors, {} host selectors, {} unknown",
         session.dispatch_count(),
         session.guest_imp_calls(),
+        guest.len(),
         traps.len(),
         host.len(),
         unknown.len()
@@ -167,7 +169,14 @@ fn calculator_census() {
         print_census("iPhoneCalculator (pre-interaction)", &session);
         assert!(session.window_is_guest(), "calculator window is guest");
         let buttons = session.button_rects();
-        eprintln!("calculator buttons: {}", buttons.len());
+        eprintln!(
+            "calculator buttons: {} sample={:?} initial_display={:?} labels={:?} label_rects={:?}",
+            buttons.len(),
+            buttons.iter().take(4).collect::<Vec<_>>(),
+            display_text(&session),
+            session.ui_stats().label_texts,
+            session.label_rects()
+        );
         assert_eq!(buttons.len(), 22, "22 calculator buttons");
 
         tap_button(&mut session, "7");
@@ -242,6 +251,19 @@ fn uikit_fixture_census() {
             session.dispatch_count()
         );
         print_census("UIKitFixture (pre-interaction)", &session);
+        eprintln!(
+            "fixture ui: labels={:?} label_rects={:?} buttons={} subviews={} tables={} tabbars={}",
+            session.ui_stats().label_texts,
+            session
+                .label_rects()
+                .iter()
+                .map(|(t, ..)| t.clone())
+                .collect::<Vec<_>>(),
+            session.ui_stats().buttons,
+            session.ui_stats().subviews,
+            session.rects_of_class("UITableView").len(),
+            session.rects_of_class("UITabBar").len()
+        );
         assert!(session.window_is_guest(), "fixture window is guest");
         for title in ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"] {
             assert!(

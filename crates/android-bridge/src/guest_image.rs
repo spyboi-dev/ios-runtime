@@ -90,6 +90,43 @@ fn entries_from_erofs(bytes: Vec<u8>) -> Result<Vec<(String, Vec<u8>)>, BridgeEr
     Ok(out)
 }
 
+/// Survey stub class names recorded in the image root
+/// (`stub-classes.txt`, one class per line), empty when the
+/// image carries none. The dispatcher marks exactly these
+/// classes as stubs; real guest classes sharing a merged
+/// image (guest UIKit beside the UIKit stub remainder) stay
+/// unmarked.
+pub fn stub_class_names(root: &Path) -> Vec<String> {
+    let text = if root.is_file() {
+        let Ok(bytes) = std::fs::read(root) else {
+            return Vec::new();
+        };
+        if !erofs_reader::is_erofs(&bytes) {
+            return Vec::new();
+        }
+        let Ok(image) = erofs_reader::ErofsImage::open(bytes) else {
+            return Vec::new();
+        };
+        match image.read_file("stub-classes.txt") {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(_) => return Vec::new(),
+        }
+    } else {
+        match std::fs::read_to_string(root.join("stub-classes.txt")) {
+            Ok(text) => text,
+            Err(_) => return Vec::new(),
+        }
+    };
+    let mut names: Vec<String> = text
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// Every loadable guest dylib in the system image at `root`:
 /// a directory tree, or an EROFS image file when `root` is a
 /// regular file with the EROFS magic.
@@ -147,6 +184,16 @@ mod tests {
         );
         assert_eq!(entries[0].1, b"demo-binary");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn stub_class_names_from_directory() {
+        let root = std::env::temp_dir().join(format!("guest-image-stubs-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("stub-classes.txt"), "UIView\n\nMKMapView\nUIView\n").unwrap();
+        assert_eq!(stub_class_names(&root), vec!["MKMapView", "UIView"]);
+        std::fs::remove_dir_all(&root).ok();
+        assert!(stub_class_names(&root).is_empty());
     }
 
     #[test]

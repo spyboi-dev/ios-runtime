@@ -156,6 +156,11 @@ pub struct HleState {
     /// Guest view controller address to its UIKit controller
     /// handle: the HLE half of a guest controller.
     guest_controllers: HashMap<u64, u64>,
+    /// Guest table/collection cells by mirror view handle:
+    /// (table guest address, section, row or item,
+    /// is_collection). Touch delivery routes taps on these
+    /// mirrors into the guest table's selection entry.
+    pub(crate) guest_cells: HashMap<u64, (u64, i64, i64, bool)>,
     /// Classes registered from survey stub images (P3 guest
     /// system image). Their IMPs are census traps, so alloc
     /// keeps host allocation: a stub UIWindow must become a
@@ -285,6 +290,10 @@ struct BridgeTouch {
     control_view: Option<uikit::ViewId>,
     /// (table or collection, section, row, is_collection).
     cell_ref: Option<(uikit::ViewId, usize, usize, bool)>,
+    /// Guest table/collection cell under the touch:
+    /// (table guest address, section, row or item,
+    /// is_collection).
+    guest_cell: Option<(u64, i64, i64, bool)>,
     bar: Option<(uikit::ViewId, BarTap)>,
     alert: Option<(uikit::ControllerId, u64)>,
     scroll_started: bool,
@@ -304,6 +313,7 @@ impl HleState {
             guest_window_handle: 0,
             guest_view_kinds: HashMap::new(),
             guest_controllers: HashMap::new(),
+            guest_cells: HashMap::new(),
             stub_classes: HashSet::new(),
             superclass_cache: std::cell::RefCell::new(HashMap::new()),
             method_types_cache: std::cell::RefCell::new(HashMap::new()),
@@ -933,6 +943,26 @@ fn dispatch_call(
         if call.selector == "view" && is_guest_controller(core, call) {
             drive_guest_view_load(cell, core, call.object_addr)?;
         }
+        // Container ancestry lives host-side while nav/tab
+        // containers are host objects: resolve it through
+        // the host hierarchy instead of the guest parent
+        // ivars, which host containment never writes. Guest
+        // containers (guest UIKit slice 2) maintain guest
+        // parent ivars themselves, so a guest IMP for the
+        // selector wins over this interception.
+        if matches!(
+            call.selector.as_str(),
+            "navigationController" | "tabBarController" | "splitViewController"
+                | "parentViewController"
+        ) && is_guest_controller(core, call)
+            && core
+                .guest_imp(&call.class, &call.selector, false)
+                .is_none()
+        {
+            if let Some(result) = guest_container_ancestor(cell, core, call) {
+                return Ok(result);
+            }
+        }
         // A guest UIWindow (guest UIKit dylib) serves these
         // itself and bridges presentation to the host mirror;
         // the host special cases below are for bridge-object
@@ -955,38 +985,79 @@ fn dispatch_call(
         .super_class
         .clone()
         .unwrap_or_else(|| call.class.clone());
-    let mut class = start;
-    loop {
-        // Real guest IMPs read guest ivar layout, so they run
-        // only on guest receivers. A bridge object (host
-        // NSString from currentTitle, say) keeps host routing
-        // even when a guest dylib implements its class.
-        // Survey trap IMPs ignore the receiver layout and
-        // still fire on bridge objects for the census.
-        let bridge_receiver =
-            !call.is_class_method && core.lookup_object(call.object_addr).is_some();
-        let imp_allowed =
-            !bridge_receiver || cell.borrow().stub_classes.contains(&class);
-        if imp_allowed {
+    // Real guest IMPs read guest ivar layout, so they run
+    // only on guest receivers. A bridge object (host
+    // NSString from currentTitle, say) keeps host routing
+    // even when a guest dylib implements its class.
+    let bridge_receiver =
+        !call.is_class_method && core.lookup_object(call.object_addr).is_some();
+    // Phase 1: guest IMPs win over host routing for guest
+    // receivers and class methods, walking the whole chain
+    // first so a superclass IMP (UIView setFrame:) is not
+    // shadowed by host routing at a subclass step.
+    if !bridge_receiver {
+        let mut class = start.clone();
+        for _ in 0..256 {
             if let Some((imp, types)) = core
                 .guest_imp_in_class(&class, &call.selector, call.is_class_method)
                 .map(|m| (m.imp, m.types.clone()))
             {
+                if cell.borrow().stub_classes.contains(&class) {
+                    core.trap_dispatches
+                        .push((call.class.clone(), call.selector.clone()));
+                }
                 return call_guest_imp(core, call, imp, &types);
             }
-        }
-        let result = try_class(cell, core, &class, call);
-        match result {
-            Ok(result) => return Ok(result),
-            Err(BridgeError::UnknownSelector { .. }) => {
-                match core.superclass_name(&class).map(|s| s.to_string()) {
-                    Some(superclass) => class = superclass,
-                    None => return Err(unknown_selector(&call.class, &call.selector)),
-                }
+            match core.superclass_name(&class).map(|s| s.to_string()) {
+                Some(superclass) => class = superclass,
+                None => break,
             }
-            Err(e) => return Err(e),
         }
     }
+    // Phase 2: host routing walk (HLE registries, NSObject
+    // basics). Stub classes fall through here for the
+    // host-real selectors their traps exclude; mirrored
+    // guest views fall through for host-covered selectors
+    // the guest dylib does not implement (layout anchors).
+    {
+        let mut class = start.clone();
+        for _ in 0..256 {
+            let result = try_class(cell, core, &class, call);
+            match result {
+                Ok(result) => return Ok(result),
+                Err(BridgeError::UnknownSelector { .. }) => {
+                    match core.superclass_name(&class).map(|s| s.to_string()) {
+                        Some(superclass) => class = superclass,
+                        None => break,
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    // Phase 3: bridge receivers reach guest IMPs only when
+    // host routing covers nothing: survey traps record the
+    // census, and guest categories still apply.
+    if bridge_receiver {
+        let mut class = start.clone();
+        for _ in 0..256 {
+            if let Some((imp, types)) = core
+                .guest_imp_in_class(&class, &call.selector, call.is_class_method)
+                .map(|m| (m.imp, m.types.clone()))
+            {
+                if cell.borrow().stub_classes.contains(&class) {
+                    core.trap_dispatches
+                        .push((call.class.clone(), call.selector.clone()));
+                }
+                return call_guest_imp(core, call, imp, &types);
+            }
+            match core.superclass_name(&class).map(|s| s.to_string()) {
+                Some(superclass) => class = superclass,
+                None => break,
+            }
+        }
+    }
+    Err(unknown_selector(&call.class, &call.selector))
 }
 
 /// The guest address a dispatch result refers to.
@@ -1137,6 +1208,16 @@ fn is_guest_controller(core: &BridgeCore, call: &MsgCall) -> bool {
     false
 }
 
+/// The guest address of the view controller behind a host
+/// controller handle, when the controller is guest-backed.
+pub(crate) fn guest_controller_addr(state: &HleState, handle: u64) -> Option<u64> {
+    state
+        .guest_controllers
+        .iter()
+        .find(|(_, h)| **h == handle)
+        .map(|(addr, _)| *addr)
+}
+
 /// The UIKit controller handle hosting a guest view
 /// controller, created on first use.
 pub(crate) fn guest_controller_handle(
@@ -1149,6 +1230,13 @@ pub(crate) fn guest_controller_handle(
         if let Some(handle) = state.guest_controllers.get(&addr) {
             return *handle;
         }
+    }
+    // A host controller (tab/nav container from a stub
+    // class) is its own handle; creating a fresh host
+    // UIViewController for it would orphan its hierarchy.
+    if let Some((_, handle)) = core.lookup_object(addr) {
+        cell.borrow_mut().guest_controllers.insert(addr, handle);
+        return handle;
     }
     let guest_class = match core.resolve_receiver(addr) {
         Ok(objc_runtime::direct::ResolvedReceiver::GuestObject { class, .. }) => class,
@@ -1298,6 +1386,36 @@ pub(crate) fn drive_guest_view_load(
     state.guest_views_loading.remove(&addr);
     state.guest_views_loaded.insert(addr);
     Ok(())
+}
+
+/// Container ancestry for a guest controller, resolved
+/// through the host hierarchy: the host controller handle
+/// answers navigationController/tabBarController/
+/// splitViewController/parentViewController, and the
+/// result converts back to a guest or bridge address.
+/// `None` falls through to the guest IMP (nil ancestry).
+fn guest_container_ancestor(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    call: &MsgCall,
+) -> Option<MsgSendResult> {
+    let handle = guest_controller_handle(cell, core, call.object_addr);
+    if handle == 0 {
+        return None;
+    }
+    let mut state = cell.borrow_mut();
+    let result = state
+        .uikit
+        .dispatch_value("UIViewController", &call.selector, handle, &[])
+        .ok()?;
+    match result {
+        DispatchValue::Object(ancestor) if ancestor != 0 => {
+            Some(MsgSendResult::Value(addr_for_handle(
+                &mut state, core, ancestor,
+            )))
+        }
+        _ => None,
+    }
 }
 
 /// `setRootViewController:` with a guest controller: host it,
@@ -1567,6 +1685,14 @@ fn responds_to(state: &HleState, core: &BridgeCore, call: &MsgCall, selector: &s
     if BASICS.contains(&selector) {
         return true;
     }
+    // For guest receivers of guest classes, IMP presence is
+    // the truth: host dispatch answers unknown for guest
+    // classes without an IMP, so registry listings (which
+    // include protocol methods under unrelated classes) must
+    // not claim the selector. Bridge receivers keep host
+    // registry semantics.
+    let bridge_receiver =
+        !call.is_class_method && core.lookup_object(call.object_addr).is_some();
     let mut class = Some(call.class.clone());
     while let Some(name) = class {
         if core
@@ -1574,6 +1700,10 @@ fn responds_to(state: &HleState, core: &BridgeCore, call: &MsgCall, selector: &s
             .is_some()
         {
             return true;
+        }
+        if core.is_guest_class(&name) && !bridge_receiver {
+            class = core.superclass_name(&name).map(|s| s.to_string());
+            continue;
         }
         for registry in [&state.uikit.objc, &state.foundation.objc] {
             if let Some(class_id) = registry.class_id(&name) {
@@ -1630,8 +1760,23 @@ fn try_class(
     // to the superclass. Survey stub classes are partial:
     // selectors the stub excludes are host-real, so the walk
     // falls through to host routing at this step instead.
-    let is_stub = cell.borrow().stub_classes.contains(class);
-    if core.is_guest_class(class) && !is_stub {
+    // Bridge receivers (host objects of guest-implemented
+    // classes, e.g. a host UILabel under guest UIKit) also
+    // fall through: their behavior lives host-side.
+    let (is_stub, guest_mirrored) = {
+        let state = cell.borrow();
+        let mirrored = !call.is_class_method
+            && state.is_uikit_class(class)
+            && (state.guest_views.contains_key(&call.object_addr)
+                || state.guest_controllers.contains_key(&call.object_addr)
+                || is_guest_controller(core, call)
+                || (is_guest_receiver(core, call)
+                    && guest_class_inherits(core, &call.class, "UIView")));
+        (state.stub_classes.contains(class), mirrored)
+    };
+    let bridge_receiver =
+        !call.is_class_method && core.lookup_object(call.object_addr).is_some();
+    if core.is_guest_class(class) && !is_stub && !bridge_receiver && !guest_mirrored {
         return Err(unknown_selector(&call.class, &call.selector));
     }
     // NSObject basics run before registry routing: the UIKit
@@ -1933,6 +2078,43 @@ fn guest_string_value(core: &mut BridgeCore, addr: u64) -> Option<String> {
     core.read_cstr(ret.x0).ok()
 }
 
+/// Element addresses of a guest NSArray/NSMutableArray
+/// served by a guest dylib, read through its count and
+/// objectAtIndex: IMPs (leaf storage reads).
+fn guest_array_elements(core: &mut BridgeCore, addr: u64) -> Option<Vec<u64>> {
+    let class = match core.resolve_receiver(addr) {
+        Ok(objc_runtime::direct::ResolvedReceiver::GuestObject { class, .. }) => class,
+        _ => return None,
+    };
+    if class != "NSArray" && class != "NSMutableArray" {
+        return None;
+    }
+    let count_imp = core.guest_imp(&class, "count", false)?.imp;
+    let count_sel = core.intern_selector("count");
+    let empty = MsgSendArgs {
+        ints: [0; 6],
+        floats: [0; 8],
+        stack: [0; 8],
+    };
+    let count = core
+        .call_guest_method(count_imp, addr, count_sel, &empty, 0)
+        .ok()?
+        .x0;
+    if count > 4096 {
+        return None;
+    }
+    let at_imp = core.guest_imp(&class, "objectAtIndex:", false)?.imp;
+    let at_sel = core.intern_selector("objectAtIndex:");
+    let mut elements = Vec::new();
+    for index in 0..count {
+        let mut args = empty.clone();
+        args.ints[0] = index;
+        let ret = core.call_guest_method(at_imp, addr, at_sel, &args, 0).ok()?;
+        elements.push(ret.x0);
+    }
+    Some(elements)
+}
+
 fn dispatch_object_arg(state: &mut HleState, core: &mut BridgeCore, addr: u64) -> DispatchArg {
     if addr == 0 {
         return DispatchArg::Object(0);
@@ -1954,6 +2136,38 @@ fn dispatch_object_arg(state: &mut HleState, core: &mut BridgeCore, addr: u64) -
             if class == "NSString" || class == "NSMutableString" {
                 if let Some(value) = guest_string_value(core, addr) {
                     return DispatchArg::Text(value);
+                }
+            }
+            if class == "NSArray" || class == "NSMutableArray" {
+                if let Some(elements) = guest_array_elements(core, addr) {
+                    let converted: Vec<DispatchArg> = elements
+                        .iter()
+                        .map(|element| dispatch_object_arg(state, core, *element))
+                        .collect();
+                    if converted
+                        .iter()
+                        .all(|arg| matches!(arg, DispatchArg::Text(_)))
+                    {
+                        return DispatchArg::Texts(
+                            converted
+                                .into_iter()
+                                .map(|arg| match arg {
+                                    DispatchArg::Text(text) => text,
+                                    _ => String::new(),
+                                })
+                                .collect(),
+                        );
+                    }
+                    return DispatchArg::Objects(
+                        converted
+                            .into_iter()
+                            .map(|arg| match arg {
+                                DispatchArg::Object(handle) => handle,
+                                DispatchArg::Guest(addr) => addr,
+                                _ => 0,
+                            })
+                            .collect(),
+                    );
                 }
             }
             if guest_class_inherits(core, &class, "UIViewController") {
@@ -3271,7 +3485,22 @@ fn uikit_dispatch(
         }
     }
     let types = uikit_method_types(state, class, &call.selector);
-    let result = if call.is_class_method {
+    // Guest UIKit hierarchy notifications sent to host
+    // mirror views: detach maps to the host removal, the
+    // will/did-move notifications are no-ops host-side.
+    let result = if !call.is_class_method && call.selector == "gu_detachFromSuperview" {
+        let handle = resolve_uikit_handle(state, core, call);
+        state
+            .uikit
+            .dispatch_value(class, "removeFromSuperview", handle, &args)
+    } else if !call.is_class_method
+        && matches!(
+            call.selector.as_str(),
+            "willMoveToSuperview:" | "didMoveToSuperview"
+        )
+    {
+        Ok(DispatchValue::Void)
+    } else if call.is_class_method {
         state.uikit.dispatch_class(class, &call.selector, &args)
     } else {
         let handle = resolve_uikit_handle(state, core, call);
@@ -10607,7 +10836,7 @@ fn call_c_fn(
             return ui_application_main(cell, core, gate);
         }
         crate::guest_uikit::guest_fn::VIEW_CREATED
-            ..=crate::guest_uikit::guest_fn::VIEW_SET_TINT_COLOR => {
+            ..=crate::guest_uikit::guest_fn::STRING_SIZE => {
             return crate::guest_uikit::call_guest_fn(cell, core, index, gate);
         }
         // GCD runs synchronously on the calling path: blocks
@@ -14106,6 +14335,52 @@ fn measure_lines(lines: &[DrawLine]) -> (f64, f64) {
     (width as f64, height as f64)
 }
 
+/// Guest UIKit NSString drawing bridge: draw `text` into the
+/// current graphics context (the guest drawRect: cache)
+/// with a host font built from the guest font parameters.
+pub(crate) fn guest_draw_string(
+    state: &mut HleState,
+    text: &str,
+    font: &coregraphics::CGFont,
+    color: coregraphics::CGColor,
+    origin: coregraphics::CGPoint,
+    rect: Option<coregraphics::CGRect>,
+    alignment: i64,
+) {
+    let runs = vec![uikit::AttrRun {
+        text: text.to_string(),
+        font: None,
+        color: None,
+    }];
+    let (max_width, clip_bottom) = match rect {
+        Some(rect) => (Some(rect.size.width), Some(rect.origin.y + rect.size.height)),
+        None => (None, None),
+    };
+    let lines = layout_draw_lines(&runs, font, color, max_width, false, 0.0);
+    draw_lines_into(
+        state,
+        &lines,
+        origin,
+        rect.map(|r| r.size.width),
+        alignment,
+        clip_bottom,
+    );
+}
+
+/// Guest UIKit NSString measure bridge.
+pub(crate) fn guest_measure_string(
+    text: &str,
+    font: &coregraphics::CGFont,
+) -> (f64, f64) {
+    let runs = vec![uikit::AttrRun {
+        text: text.to_string(),
+        font: None,
+        color: None,
+    }];
+    let lines = layout_draw_lines(&runs, font, coregraphics::CGColor::black(), None, false, 0.0);
+    measure_lines(&lines)
+}
+
 /// The UIKit drawing categories on NSString and
 /// NSAttributedString. Returns None for other selectors.
 fn string_drawing_interception(
@@ -14600,8 +14875,13 @@ fn resolve_hle_symbol(
         if let Some(&addr) = state.string_constants.get(name) {
             return Some(addr);
         }
+        // The symbol is an NSString *const variable: the GOT
+        // slot receives the variable's address and guest code
+        // loads through it, so hand back a slot holding the
+        // object address, not the object address itself.
         let id = state.foundation.nsstring(&value);
-        let addr = core.object_addr_for("NSString", id.0);
+        let object = core.object_addr_for("NSString", id.0);
+        let addr = core.data_slot(&object.to_le_bytes());
         state.string_constants.insert(name.to_string(), addr);
         return Some(addr);
     }
@@ -15722,6 +16002,12 @@ fn bridge_touch(
                 }
                 found
             };
+            let guest_cell = {
+                let state = cell.borrow();
+                chain
+                    .iter()
+                    .find_map(|view| state.guest_cells.get(&(view.0 as u64)).copied())
+            };
             let touch_handle = {
                 let state = cell.borrow();
                 state
@@ -15840,11 +16126,27 @@ fn bridge_touch(
                     gesture_cancelled_control: false,
                     control_view: control,
                     cell_ref,
+                    guest_cell,
                     bar,
                     alert,
                     scroll_started: false,
                     last_ms: now_ms,
                 });
+            }
+            if let Some((table_addr, section, row, is_collection)) = guest_cell {
+                let selector = if is_collection {
+                    "gu_highlightSection:item:highlighted:"
+                } else {
+                    "gu_highlightSection:row:highlighted:"
+                };
+                let _ = guest_call_full(
+                    cell,
+                    core,
+                    table_addr,
+                    selector,
+                    &[section as u64, row as u64, 1],
+                    &[],
+                );
             }
             deliver_touch_responder(cell, core, &chain, "touchesBegan:withEvent:", 0, point, touch_handle);
             presses += drain_uikit_pending(cell, core);
@@ -16108,8 +16410,26 @@ fn bridge_touch(
                 if let Some((bar_view, tap)) = &touch.bar {
                     match tap {
                         BarTap::NavBack(nav) => {
-                            let mut state = cell.borrow_mut();
-                            uikit::wave2::containers::nav_pop(&mut state.uikit, *nav, true);
+                            // Guest-backed nav controllers pop
+                            // through their guest IMP so the
+                            // guest stack stays authoritative.
+                            let guest_addr = {
+                                let state = cell.borrow();
+                                guest_controller_addr(&state, nav.0 as u64)
+                            };
+                            if let Some(addr) = guest_addr {
+                                let _ = guest_call_full(
+                                    cell,
+                                    core,
+                                    addr,
+                                    "popViewControllerAnimated:",
+                                    &[1],
+                                    &[],
+                                );
+                            } else {
+                                let mut state = cell.borrow_mut();
+                                uikit::wave2::containers::nav_pop(&mut state.uikit, *nav, true);
+                            }
                         }
                         BarTap::BarItem(handle) => {
                             if deliver_bar_item(cell, core, *bar_view, *handle) {
@@ -16117,13 +16437,28 @@ fn bridge_touch(
                             }
                         }
                         BarTap::TabItem(tab, index) => {
-                            let mut state = cell.borrow_mut();
-                            uikit::wave2::containers::tab_select(
-                                &mut state.uikit,
-                                *tab,
-                                *index,
-                                false,
-                            );
+                            let guest_addr = {
+                                let state = cell.borrow();
+                                guest_controller_addr(&state, tab.0 as u64)
+                            };
+                            if let Some(addr) = guest_addr {
+                                let _ = guest_call_full(
+                                    cell,
+                                    core,
+                                    addr,
+                                    "setSelectedIndex:",
+                                    &[*index as u64],
+                                    &[],
+                                );
+                            } else {
+                                let mut state = cell.borrow_mut();
+                                uikit::wave2::containers::tab_select(
+                                    &mut state.uikit,
+                                    *tab,
+                                    *index,
+                                    false,
+                                );
+                            }
                         }
                     }
                 }
@@ -16144,6 +16479,7 @@ fn bridge_touch(
                     .get(&control_view)
                     .map(|c| c.tracking)
                     .unwrap_or(false);
+
                 if tracking && !gesture_cancelled && !touch.scroll_started {
                     {
                         let mut state = cell.borrow_mut();
@@ -16426,6 +16762,36 @@ fn bridge_touch(
                 if let Some((table, s, r, is_collection)) = touch.cell_ref {
                     select_cell_tap(cell, core, table, s, r, is_collection);
                 }
+                if let Some((table_addr, section, row, is_collection)) = touch.guest_cell {
+                    let selector = if is_collection {
+                        "gu_tapSection:item:"
+                    } else {
+                        "gu_tapSection:row:"
+                    };
+                    let _ = guest_call_full(
+                        cell,
+                        core,
+                        table_addr,
+                        selector,
+                        &[section as u64, row as u64],
+                        &[],
+                    );
+                }
+            }
+            if let Some((table_addr, section, row, is_collection)) = touch.guest_cell {
+                let selector = if is_collection {
+                    "gu_highlightSection:item:highlighted:"
+                } else {
+                    "gu_highlightSection:row:highlighted:"
+                };
+                let _ = guest_call_full(
+                    cell,
+                    core,
+                    table_addr,
+                    selector,
+                    &[section as u64, row as u64, 0],
+                    &[],
+                );
             }
             {
                 let mut state = cell.borrow_mut();
@@ -17152,9 +17518,16 @@ pub fn launch_real_ipa_session_with_system(
     all_images.extend(shipped_images);
     let all_images = order_images(all_images);
     let mut graph = ExportGraph::new();
-    // Survey stub images export the census entry points;
-    // their classes are marked at registration so alloc
-    // keeps host allocation for them.
+    // Survey stub classes are marked at registration so
+    // alloc keeps host allocation for them. The image's
+    // stub-classes.txt names them exactly (merged images
+    // carry real guest classes beside stub remainders);
+    // images without the file fall back to marking classes
+    // from images exporting the census entry points.
+    let stub_file_names: Vec<String> = system_root_owned
+        .as_deref()
+        .map(crate::guest_image::stub_class_names)
+        .unwrap_or_default();
     let mut stub_images: HashSet<String> = HashSet::new();
     for shipped in &all_images {
         let exports = ImageExports::from_image(&shipped.file, &shipped.image, shipped.slide)
@@ -17279,7 +17652,8 @@ pub fn launch_real_ipa_session_with_system(
     // executable's subclasses.
     let mut categories_merged = 0usize;
     for shipped in &all_images {
-        let is_stub_image = stub_images.contains(&shipped.install_name);
+        let is_stub_image =
+            stub_file_names.is_empty() && stub_images.contains(&shipped.install_name);
         // Stub marking diffs guest registrations, not class
         // names: UIKit/Foundation stub classes overwrite HLE
         // class entries of the same name, so a name diff
@@ -17308,6 +17682,14 @@ pub fn launch_real_ipa_session_with_system(
         categories_merged += bridge
             .core
             .register_guest_categories(&shipped.image, shipped.slide)?;
+    }
+    if !stub_file_names.is_empty() {
+        let mut state_ref = state.borrow_mut();
+        for name in &stub_file_names {
+            if bridge.core.is_guest_class(name) {
+                state_ref.stub_classes.insert(name.clone());
+            }
+        }
     }
     bridge.core.register_guest_classes(image, slide)?;
     categories_merged += bridge.core.register_guest_categories(image, slide)?;
@@ -19289,6 +19671,25 @@ impl RealAppSession {
     /// far, (class, selector, count), most-used first.
     pub fn host_dispatches(&self) -> Vec<(String, String, u64)> {
         aggregate_dispatch_routes(&self.bridge.core).1
+    }
+
+    /// P3 census: dispatches served by survey trap IMPs
+    /// (stub classes only), (class, selector, count),
+    /// most-used first. This is the port worklist: selectors
+    /// no real implementation covers yet.
+    pub fn trap_dispatches(&self) -> Vec<(String, String, u64)> {
+        let mut counts: HashMap<(String, String), u64> = HashMap::new();
+        for (class, selector) in &self.bridge.core.trap_dispatches {
+            *counts
+                .entry((class.clone(), selector.clone()))
+                .or_insert(0) += 1;
+        }
+        let mut out: Vec<(String, String, u64)> = counts
+            .into_iter()
+            .map(|((class, selector), count)| (class, selector, count))
+            .collect();
+        out.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
+        out
     }
 
     /// Walk the guest window's view tree for verification.

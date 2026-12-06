@@ -330,10 +330,44 @@ static NSInteger gu_view_kind(UIView *view) {
     if ([view isKindOfClass:[UIControl class]]) {
         return 5;
     }
+    if ([view isKindOfClass:[UITableViewCell class]]) {
+        return 8;
+    }
+    if ([view isKindOfClass:[UICollectionViewCell class]]) {
+        return 10;
+    }
+    if ([view isKindOfClass:[UICollectionReusableView class]]) {
+        return 11;
+    }
+    if ([view isKindOfClass:[UITableView class]]) {
+        return 7;
+    }
+    if ([view isKindOfClass:[UICollectionView class]]) {
+        return 9;
+    }
+    if ([view isKindOfClass:[UINavigationBar class]]) {
+        return 12;
+    }
+    if ([view isKindOfClass:[UITabBar class]]) {
+        return 13;
+    }
+    if ([view isKindOfClass:[UIToolbar class]]) {
+        return 14;
+    }
+    if ([view isKindOfClass:[UIScrollView class]]) {
+        return 6;
+    }
     return 0;
 }
 
 static id gu_first_responder = nil;
+
+// Auto Layout solver (slice 2): linear per-axis solving for
+// equality constraints plus inequality clamps. Defined
+// after the UIView implementation.
+static void gu_solve_constraints(void);
+static void gu_install_constraint(NSLayoutConstraint *constraint);
+static void gu_uninstall_constraint(NSLayoutConstraint *constraint);
 
 // --- UIResponder ----------------------------------------------
 
@@ -462,6 +496,7 @@ static id gu_first_responder = nil;
         [self gu_autoresizeSubviewsFromSize:oldSize];
     }
     [self setNeedsLayout];
+    gu_solve_constraints();
 }
 
 - (CGRect)bounds {
@@ -796,6 +831,7 @@ static id gu_first_responder = nil;
 }
 
 - (void)layoutIfNeeded {
+    gu_solve_constraints();
     [self layoutSubviews];
     for (NSUInteger i = 0; i < [_subviews count]; i++) {
         [[_subviews objectAtIndex:i] layoutIfNeeded];
@@ -1036,6 +1072,9 @@ static id gu_first_responder = nil;
         _constraints = [NSMutableArray array];
     }
     [_constraints addObject:constraint];
+    constraint->_active = YES;
+    gu_install_constraint(constraint);
+    gu_solve_constraints();
 }
 
 - (void)addConstraints:(NSArray *)constraints {
@@ -1046,6 +1085,10 @@ static id gu_first_responder = nil;
 
 - (void)removeConstraint:(NSLayoutConstraint *)constraint {
     [_constraints removeObject:constraint];
+    if (constraint) {
+        constraint->_active = NO;
+        gu_uninstall_constraint(constraint);
+    }
 }
 
 - (void)removeConstraints:(NSArray *)constraints {
@@ -3531,6 +3574,31 @@ static UIImage *gu_image_copy(UIImage *source) {
 
 @implementation UIBarButtonItem
 
+- (void)gu_resync {
+    if (_navOwner) {
+        IOSGuestNavItemSetBarItem(
+            _navOwner, _navSide, _title ? [_title UTF8String] : "",
+            _systemItemSet ? _systemItem : -1, _style, _target,
+            _action ? (const char *)_action : "");
+        if (_image) {
+            IOSGuestNavItemSetBarItemImage(
+                _navOwner, _navSide, [_image->_name UTF8String],
+                _image->_pointSize, _image->_weight, _image->_symbolScale,
+                _image->_kind, _image->_hostToken);
+        }
+    }
+}
+
+- (void)setTitle:(NSString *)title {
+    [super setTitle:title];
+    [self gu_resync];
+}
+
+- (void)setImage:(UIImage *)image {
+    [super setImage:image];
+    [self gu_resync];
+}
+
 - (id)initWithTitle:(NSString *)title style:(NSInteger)style
              target:(id)target action:(SEL)action {
     self = [super init];
@@ -3565,7 +3633,8 @@ static UIImage *gu_image_copy(UIImage *source) {
     if (!self) {
         return nil;
     }
-    _style = systemItem;
+    _systemItem = systemItem;
+    _systemItemSet = YES;
     _target = target;
     _action = action;
     _enabled = YES;
@@ -3592,6 +3661,7 @@ static UIImage *gu_image_copy(UIImage *source) {
 
 - (void)setTarget:(id)target {
     _target = target;
+    [self gu_resync];
 }
 
 - (SEL)action {
@@ -3600,6 +3670,7 @@ static UIImage *gu_image_copy(UIImage *source) {
 
 - (void)setAction:(SEL)action {
     _action = action;
+    [self gu_resync];
 }
 
 - (UIView *)customView {
@@ -3612,6 +3683,32 @@ static UIImage *gu_image_copy(UIImage *source) {
 
 @end
 
+// Mirror one navigation bar button item (side 0 left,
+// 1 right) into the host navigation item.
+static void gu_sync_bar_button_item(UIViewController *owner, NSInteger side,
+                                    UIBarButtonItem *item) {
+    if (!owner) {
+        return;
+    }
+    if (!item) {
+        IOSGuestNavItemClearBarItem(owner, side);
+        return;
+    }
+    item->_navOwner = owner;
+    item->_navSide = side;
+    IOSGuestNavItemSetBarItem(
+        owner, side, item->_title ? [item->_title UTF8String] : "",
+        item->_systemItemSet ? item->_systemItem : -1, item->_style,
+        item->_target, item->_action ? (const char *)item->_action : "");
+    UIImage *image = item->_image;
+    if (image) {
+        IOSGuestNavItemSetBarItemImage(owner, side, [image->_name UTF8String],
+                                       image->_pointSize, image->_weight,
+                                       image->_symbolScale, image->_kind,
+                                       image->_hostToken);
+    }
+}
+
 @implementation UINavigationItem
 
 - (NSString *)title {
@@ -3620,6 +3717,10 @@ static UIImage *gu_image_copy(UIImage *source) {
 
 - (void)setTitle:(NSString *)title {
     _title = title;
+    if (_owner) {
+        IOSGuestNavItemSetTitle(_owner, title ? [title UTF8String] : "",
+                                title ? 1 : 0);
+    }
 }
 
 - (NSString *)prompt {
@@ -3636,6 +3737,9 @@ static UIImage *gu_image_copy(UIImage *source) {
 
 - (void)setHidesBackButton:(BOOL)hides {
     _hidesBackButton = hides;
+    if (_owner) {
+        IOSGuestNavItemSetHidesBack(_owner, hides ? 1 : 0);
+    }
 }
 
 - (UIBarButtonItem *)backBarButtonItem {
@@ -3644,6 +3748,11 @@ static UIImage *gu_image_copy(UIImage *source) {
 
 - (void)setBackBarButtonItem:(UIBarButtonItem *)item {
     _backBarButtonItem = item;
+    if (_owner) {
+        IOSGuestNavItemSetBackTitle(
+            _owner, item && item->_title ? [item->_title UTF8String] : "",
+            item ? 1 : 0);
+    }
 }
 
 - (UIBarButtonItem *)leftBarButtonItem {
@@ -3653,6 +3762,7 @@ static UIImage *gu_image_copy(UIImage *source) {
 - (void)setLeftBarButtonItem:(UIBarButtonItem *)item {
     _leftBarButtonItem = item;
     _leftBarButtonItems = item ? [NSArray arrayWithObject:item] : nil;
+    gu_sync_bar_button_item(_owner, 0, item);
 }
 
 - (UIBarButtonItem *)rightBarButtonItem {
@@ -3662,6 +3772,7 @@ static UIImage *gu_image_copy(UIImage *source) {
 - (void)setRightBarButtonItem:(UIBarButtonItem *)item {
     _rightBarButtonItem = item;
     _rightBarButtonItems = item ? [NSArray arrayWithObject:item] : nil;
+    gu_sync_bar_button_item(_owner, 1, item);
 }
 
 - (NSArray *)leftBarButtonItems {
@@ -3671,6 +3782,7 @@ static UIImage *gu_image_copy(UIImage *source) {
 - (void)setLeftBarButtonItems:(NSArray *)items {
     _leftBarButtonItems = items;
     _leftBarButtonItem = [items firstObject];
+    gu_sync_bar_button_item(_owner, 0, _leftBarButtonItem);
 }
 
 - (NSArray *)rightBarButtonItems {
@@ -3680,6 +3792,7 @@ static UIImage *gu_image_copy(UIImage *source) {
 - (void)setRightBarButtonItems:(NSArray *)items {
     _rightBarButtonItems = items;
     _rightBarButtonItem = [items firstObject];
+    gu_sync_bar_button_item(_owner, 1, _rightBarButtonItem);
 }
 
 - (UIView *)titleView {
@@ -3702,6 +3815,38 @@ static UIImage *gu_image_copy(UIImage *source) {
 @end
 
 @implementation UITabBarItem
+
+- (void)gu_syncToHost {
+    if (!_owner) {
+        return;
+    }
+    IOSGuestViewControllerSetTabItem(
+        _owner, _title ? [_title UTF8String] : "",
+        _badgeValue ? [_badgeValue UTF8String] : "", _badgeValue ? 1 : 0);
+    if (_image) {
+        IOSGuestViewControllerSetTabItemImage(
+            _owner, 0, [_image->_name UTF8String], _image->_pointSize,
+            _image->_weight, _image->_symbolScale, _image->_kind,
+            _image->_hostToken);
+    }
+    if (_selectedImage) {
+        IOSGuestViewControllerSetTabItemImage(
+            _owner, 1, [_selectedImage->_name UTF8String],
+            _selectedImage->_pointSize, _selectedImage->_weight,
+            _selectedImage->_symbolScale, _selectedImage->_kind,
+            _selectedImage->_hostToken);
+    }
+}
+
+- (void)setTitle:(NSString *)title {
+    [super setTitle:title];
+    [self gu_syncToHost];
+}
+
+- (void)setImage:(UIImage *)image {
+    [super setImage:image];
+    [self gu_syncToHost];
+}
 
 - (id)initWithTitle:(NSString *)title image:(UIImage *)image tag:(NSInteger)tag {
     self = [super init];
@@ -3730,6 +3875,7 @@ static UIImage *gu_image_copy(UIImage *source) {
 
 - (void)setSelectedImage:(UIImage *)image {
     _selectedImage = image;
+    [self gu_syncToHost];
 }
 
 - (NSString *)badgeValue {
@@ -3738,6 +3884,7 @@ static UIImage *gu_image_copy(UIImage *source) {
 
 - (void)setBadgeValue:(NSString *)value {
     _badgeValue = value;
+    [self gu_syncToHost];
 }
 
 @end
@@ -3807,6 +3954,11 @@ static UIImage *gu_image_copy(UIImage *source) {
 }
 
 - (void)gu_forwardAppearance:(BOOL)appearing did:(BOOL)did animated:(BOOL)animated {
+    // Containers let the host appearance cascade deliver to
+    // their children; forwarding here too would double-fire.
+    if (_guSuppressAppearanceForward) {
+        return;
+    }
     for (NSUInteger i = 0; i < [_childViewControllers count]; i++) {
         UIViewController *child = [_childViewControllers objectAtIndex:i];
         if (appearing && !did) {
@@ -3865,6 +4017,7 @@ static UIImage *gu_image_copy(UIImage *source) {
 
 - (void)setTitle:(NSString *)title {
     _title = title;
+    IOSGuestViewControllerSetTitle(self, title ? [title UTF8String] : "");
     if (_navigationItem && !_navigationItem->_title) {
         [_navigationItem setTitle:title];
     }
@@ -3986,12 +4139,24 @@ static UIImage *gu_image_copy(UIImage *source) {
 }
 
 - (id)navigationController {
-    // UINavigationController arrives with the containers
-    // slice; the parent walk lands there.
+    UIViewController *current = _parentViewController;
+    while (current) {
+        if ([current isKindOfClass:[UINavigationController class]]) {
+            return current;
+        }
+        current = current->_parentViewController;
+    }
     return nil;
 }
 
 - (id)tabBarController {
+    UIViewController *current = self;
+    while (current) {
+        if ([current isKindOfClass:[UITabBarController class]]) {
+            return current;
+        }
+        current = current->_parentViewController;
+    }
     return nil;
 }
 
@@ -4002,6 +4167,7 @@ static UIImage *gu_image_copy(UIImage *source) {
 - (UINavigationItem *)navigationItem {
     if (!_navigationItem) {
         _navigationItem = [[UINavigationItem alloc] init];
+        _navigationItem->_owner = self;
         [_navigationItem setTitle:_title];
     }
     return _navigationItem;
@@ -4012,12 +4178,18 @@ static UIImage *gu_image_copy(UIImage *source) {
         _tabBarItem = [[UITabBarItem alloc] initWithTitle:_title
                                                      image:nil
                                                        tag:0];
+        _tabBarItem->_owner = self;
+        [_tabBarItem gu_syncToHost];
     }
     return _tabBarItem;
 }
 
 - (void)setTabBarItem:(UITabBarItem *)item {
     _tabBarItem = item;
+    if (item) {
+        item->_owner = self;
+        [item gu_syncToHost];
+    }
 }
 
 - (void)didReceiveMemoryWarning {
@@ -4176,3 +4348,4412 @@ int UIApplicationMain(int argc, char **argv, NSString *principalClassName,
     return IOSGuestApplicationMain(argc, argv, principalClassName,
                                    delegateClassName);
 }
+
+// --- Slice 2: Auto Layout solver ------------------------------
+//
+// Linear per-axis solving: each view's x/width and y/height
+// come from equality constraints against known frames
+// (superview bounds, layout guides, siblings), with
+// intrinsic size filling an undetermined dimension and
+// inequality constraints clamping the result. Views solve
+// superview-first over a few passes so sibling chains
+// converge.
+
+static NSMutableArray *gu_active_constraints = nil;
+static BOOL gu_solving = NO;
+
+static void gu_install_constraint(NSLayoutConstraint *constraint) {
+    if (!gu_active_constraints) {
+        gu_active_constraints = [NSMutableArray array];
+    }
+    if (![gu_active_constraints containsObject:constraint]) {
+        [gu_active_constraints addObject:constraint];
+    }
+}
+
+static void gu_uninstall_constraint(NSLayoutConstraint *constraint) {
+    [gu_active_constraints removeObject:constraint];
+}
+
+// Attribute coefficients for a frame (x, y, w, h) plus the
+// item's layout margins. Returns the axis (0 x, 1 y) and
+// writes value = a0 + a1*p + a2*q where (p, q) is (x, w)
+// or (y, h).
+static NSInteger gu_attr_coeffs(NSInteger attribute, UIEdgeInsets margins,
+                                double *a0, double *a1, double *a2) {
+    *a0 = 0;
+    *a1 = 0;
+    *a2 = 0;
+    switch (attribute) {
+    case 1: // Left
+    case 5: // Leading
+        *a1 = 1;
+        return 0;
+    case 2: // Right
+    case 6: // Trailing
+        *a1 = 1;
+        *a2 = 1;
+        return 0;
+    case 7: // Width
+        *a2 = 1;
+        return 0;
+    case 9: // CenterX
+        *a1 = 1;
+        *a2 = 0.5;
+        return 0;
+    case 13: // LeftMargin
+    case 17: // LeadingMargin
+        *a0 = margins.left;
+        *a1 = 1;
+        return 0;
+    case 14: // RightMargin
+    case 18: // TrailingMargin
+        *a0 = -margins.right;
+        *a1 = 1;
+        *a2 = 1;
+        return 0;
+    case 19: // CenterXWithinMargins
+        *a0 = (margins.left - margins.right) / 2;
+        *a1 = 1;
+        *a2 = 0.5;
+        return 0;
+    case 3: // Top
+        *a1 = 1;
+        return 1;
+    case 4: // Bottom
+        *a1 = 1;
+        *a2 = 1;
+        return 1;
+    case 8: // Height
+        *a2 = 1;
+        return 1;
+    case 10: // CenterY
+        *a1 = 1;
+        *a2 = 0.5;
+        return 1;
+    case 15: // TopMargin
+        *a0 = margins.top;
+        *a1 = 1;
+        return 1;
+    case 16: // BottomMargin
+        *a0 = -margins.bottom;
+        *a1 = 1;
+        *a2 = 1;
+        return 1;
+    case 20: // CenterYWithinMargins
+        *a0 = (margins.top - margins.bottom) / 2;
+        *a1 = 1;
+        *a2 = 0.5;
+        return 1;
+    case 11: // LastBaseline
+    case 12: // FirstBaseline
+        *a0 = -2;
+        *a1 = 1;
+        *a2 = 1;
+        return 1;
+    default:
+        return -1;
+    }
+}
+
+// The frame of `item` expressed in `ancestor` coordinates
+// (ancestor nil: the item's superview coordinates).
+static CGRect gu_frame_in_ancestor(UIView *item, UIView *ancestor) {
+    CGRect frame = item->_frame;
+    UIView *current = item->_superview;
+    while (current && current != ancestor) {
+        frame.origin.x += current->_frame.origin.x;
+        frame.origin.y += current->_frame.origin.y;
+        current = current->_superview;
+    }
+    return frame;
+}
+
+// The current value of an attribute on a known item,
+// expressed in the solved view's superview coordinates.
+static double gu_attr_value(id item, NSInteger attribute, UIView *superview) {
+    CGRect frame;
+    UIEdgeInsets margins = UIEdgeInsetsMake(0, 0, 0, 0);
+    if ([item isKindOfClass:[UILayoutGuide class]]) {
+        UILayoutGuide *guide = (UILayoutGuide *)item;
+        frame = [guide layoutFrame];
+        if (guide->_owningView && guide->_owningView != superview) {
+            CGRect ownerFrame = gu_frame_in_ancestor(guide->_owningView, superview);
+            frame.origin.x += ownerFrame.origin.x;
+            frame.origin.y += ownerFrame.origin.y;
+        }
+    } else if ([item isKindOfClass:[UIView class]]) {
+        UIView *view = (UIView *)item;
+        margins = view->_layoutMargins;
+        if (view == superview) {
+            frame = CGRectMake(0, 0, view->_frame.size.width,
+                               view->_frame.size.height);
+        } else {
+            frame = gu_frame_in_ancestor(view, superview);
+        }
+    } else {
+        return 0;
+    }
+    double a0, a1, a2;
+    NSInteger axis = gu_attr_coeffs(attribute, margins, &a0, &a1, &a2);
+    if (axis == 0) {
+        return a0 + a1 * frame.origin.x + a2 * frame.size.width;
+    }
+    return a0 + a1 * frame.origin.y + a2 * frame.size.height;
+}
+
+static NSInteger gu_view_depth(UIView *view) {
+    NSInteger depth = 0;
+    UIView *current = view;
+    while (current && current->_superview) {
+        depth++;
+        current = current->_superview;
+    }
+    return depth;
+}
+
+// Solve one axis: equations a1*p + a2*q = rhs (equalities)
+// plus inequality clamps. p0/q0 are the current values;
+// intrinsic is the intrinsic size for q (-1 unknown).
+static void gu_solve_axis(double eq[8][3], NSInteger eqCount,
+                          double ineq[8][4], NSInteger ineqCount,
+                          double intrinsic, double *p, double *q) {
+    double p0 = *p;
+    double q0 = *q;
+    BOOL solved = NO;
+    // Two independent equalities determine both unknowns.
+    for (NSInteger i = 0; i < eqCount && !solved; i++) {
+        for (NSInteger j = i + 1; j < eqCount && !solved; j++) {
+            double det = eq[i][0] * eq[j][1] - eq[j][0] * eq[i][1];
+            if (det > 1e-9 || det < -1e-9) {
+                *p = (eq[i][2] * eq[j][1] - eq[j][2] * eq[i][1]) / det;
+                *q = (eq[i][0] * eq[j][2] - eq[j][0] * eq[i][2]) / det;
+                solved = YES;
+            }
+        }
+    }
+    if (!solved && eqCount > 0) {
+        // One equation: prefer keeping q (size) from the
+        // intrinsic size or current value, solve p; if the
+        // equation is size-only, solve q and keep p.
+        double a1 = eq[0][0];
+        double a2 = eq[0][1];
+        double rhs = eq[0][2];
+        if (a1 > 1e-9 || a1 < -1e-9) {
+            *q = intrinsic >= 0 ? intrinsic : q0;
+            *p = (rhs - a2 * (*q)) / a1;
+        } else if (a2 > 1e-9 || a2 < -1e-9) {
+            *q = rhs / a2;
+            *p = p0;
+        }
+        solved = YES;
+    }
+    if (!solved && intrinsic >= 0) {
+        *q = intrinsic;
+    }
+    // Inequality clamps: a1*p + a2*q R rhs (R: -1 <=, 1 >=).
+    for (NSInteger i = 0; i < ineqCount; i++) {
+        double a1 = ineq[i][0];
+        double a2 = ineq[i][1];
+        double rhs = ineq[i][2];
+        double relation = ineq[i][3];
+        double value = a1 * (*p) + a2 * (*q);
+        BOOL violated = relation > 0 ? value < rhs - 1e-9 : value > rhs + 1e-9;
+        if (!violated) {
+            continue;
+        }
+        if (a2 > 1e-9 || a2 < -1e-9) {
+            if ((a1 > -1e-9 && a1 < 1e-9)) {
+                *q = rhs / a2;
+                continue;
+            }
+        }
+        if (a1 > 1e-9 || a1 < -1e-9) {
+            *p = (rhs - a2 * (*q)) / a1;
+        }
+    }
+    if (*q < 0) {
+        *q = 0;
+    }
+}
+
+static void gu_solve_view(UIView *view) {
+    UIView *superview = view->_superview;
+    if (!superview) {
+        return;
+    }
+    double eqX[8][3];
+    double eqY[8][3];
+    double ineqX[8][4];
+    double ineqY[8][4];
+    NSInteger eqXCount = 0, eqYCount = 0, ineqXCount = 0, ineqYCount = 0;
+    BOOL any = NO;
+    for (NSUInteger i = 0; i < [gu_active_constraints count]; i++) {
+        NSLayoutConstraint *c = [gu_active_constraints objectAtIndex:i];
+        if (!c->_active) {
+            continue;
+        }
+        // Normalize so the solved view is on the left:
+        // attr(view) R multiplier * attr(other) + constant.
+        NSInteger viewAttr = 0;
+        double rhs = 0;
+        BOOL usable = NO;
+        if (c->_firstItem == view) {
+            viewAttr = c->_firstAttribute;
+            if (c->_secondItem) {
+                rhs = c->_multiplier *
+                          gu_attr_value(c->_secondItem, c->_secondAttribute,
+                                        superview) +
+                      c->_constant;
+            } else {
+                rhs = c->_constant;
+            }
+            usable = YES;
+        } else if (c->_secondItem == view && c->_multiplier != 0) {
+            viewAttr = c->_secondAttribute;
+            double other = gu_attr_value(c->_firstItem, c->_firstAttribute,
+                                         superview);
+            rhs = (other - c->_constant) / c->_multiplier;
+            usable = YES;
+        }
+        if (!usable) {
+            continue;
+        }
+        double a0, a1, a2;
+        NSInteger axis =
+            gu_attr_coeffs(viewAttr, view->_layoutMargins, &a0, &a1, &a2);
+        if (axis < 0) {
+            continue;
+        }
+        any = YES;
+        rhs -= a0;
+        if (c->_relation == 0) {
+            if (axis == 0 && eqXCount < 8) {
+                eqX[eqXCount][0] = a1;
+                eqX[eqXCount][1] = a2;
+                eqX[eqXCount][2] = rhs;
+                eqXCount++;
+            } else if (axis == 1 && eqYCount < 8) {
+                eqY[eqYCount][0] = a1;
+                eqY[eqYCount][1] = a2;
+                eqY[eqYCount][2] = rhs;
+                eqYCount++;
+            }
+        } else {
+            double relation = c->_relation > 0 ? 1 : -1;
+            if (axis == 0 && ineqXCount < 8) {
+                ineqX[ineqXCount][0] = a1;
+                ineqX[ineqXCount][1] = a2;
+                ineqX[ineqXCount][2] = rhs;
+                ineqX[ineqXCount][3] = relation;
+                ineqXCount++;
+            } else if (axis == 1 && ineqYCount < 8) {
+                ineqY[ineqYCount][0] = a1;
+                ineqY[ineqYCount][1] = a2;
+                ineqY[ineqYCount][2] = rhs;
+                ineqY[ineqYCount][3] = relation;
+                ineqYCount++;
+            }
+        }
+    }
+    if (!any) {
+        return;
+    }
+    CGSize intrinsic = [view intrinsicContentSize];
+    double x = view->_frame.origin.x;
+    double y = view->_frame.origin.y;
+    double w = view->_frame.size.width;
+    double h = view->_frame.size.height;
+    gu_solve_axis(eqX, eqXCount, ineqX, ineqXCount, intrinsic.width, &x, &w);
+    gu_solve_axis(eqY, eqYCount, ineqY, ineqYCount, intrinsic.height, &y, &h);
+    CGRect solved = CGRectMake(x, y, w, h);
+    if (!gu_rect_equal(view->_frame, solved)) {
+        [view setFrame:solved];
+    }
+}
+
+static void gu_solve_constraints(void) {
+    if (gu_solving || !gu_active_constraints ||
+        [gu_active_constraints count] == 0) {
+        return;
+    }
+    gu_solving = YES;
+    // Collect constrained views, shallowest first.
+    NSMutableArray *views = [NSMutableArray array];
+    for (NSUInteger i = 0; i < [gu_active_constraints count]; i++) {
+        NSLayoutConstraint *c = [gu_active_constraints objectAtIndex:i];
+        if (!c->_active) {
+            continue;
+        }
+        id items[2] = {c->_firstItem, c->_secondItem};
+        for (NSInteger k = 0; k < 2; k++) {
+            if ([items[k] isKindOfClass:[UIView class]] &&
+                ![views containsObject:items[k]]) {
+                [views addObject:items[k]];
+            }
+        }
+    }
+    for (NSInteger pass = 0; pass < 3; pass++) {
+        for (NSInteger depth = 0; depth <= 64; depth++) {
+            for (NSUInteger i = 0; i < [views count]; i++) {
+                UIView *view = [views objectAtIndex:i];
+                if (gu_view_depth(view) == depth) {
+                    gu_solve_view(view);
+                }
+            }
+        }
+    }
+    gu_solving = NO;
+}
+
+// --- NSLayoutAnchor / NSLayoutConstraint / UILayoutGuide -----
+
+@implementation NSLayoutAnchor
+
+- (id)gu_initWithItem:(id)item attribute:(NSInteger)attribute {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _item = item;
+    _attribute = attribute;
+    return self;
+}
+
+- (NSLayoutConstraint *)gu_constraintWithAnchor:(NSLayoutAnchor *)anchor
+                                       relation:(NSInteger)relation
+                                     multiplier:(CGFloat)multiplier
+                                       constant:(CGFloat)constant {
+    return [NSLayoutConstraint constraintWithItem:_item
+                                        attribute:_attribute
+                                        relatedBy:relation
+                                           toItem:anchor ? anchor->_item : nil
+                                        attribute:anchor ? anchor->_attribute : 0
+                                       multiplier:multiplier
+                                         constant:constant];
+}
+
+- (NSLayoutConstraint *)constraintEqualToAnchor:(NSLayoutAnchor *)anchor {
+    return [self gu_constraintWithAnchor:anchor relation:0 multiplier:1 constant:0];
+}
+
+- (NSLayoutConstraint *)constraintEqualToAnchor:(NSLayoutAnchor *)anchor
+                                       constant:(CGFloat)constant {
+    return [self gu_constraintWithAnchor:anchor relation:0 multiplier:1 constant:constant];
+}
+
+- (NSLayoutConstraint *)constraintGreaterThanOrEqualToAnchor:(NSLayoutAnchor *)anchor {
+    return [self gu_constraintWithAnchor:anchor relation:1 multiplier:1 constant:0];
+}
+
+- (NSLayoutConstraint *)constraintGreaterThanOrEqualToAnchor:(NSLayoutAnchor *)anchor
+                                                    constant:(CGFloat)constant {
+    return [self gu_constraintWithAnchor:anchor relation:1 multiplier:1 constant:constant];
+}
+
+- (NSLayoutConstraint *)constraintLessThanOrEqualToAnchor:(NSLayoutAnchor *)anchor {
+    return [self gu_constraintWithAnchor:anchor relation:-1 multiplier:1 constant:0];
+}
+
+- (NSLayoutConstraint *)constraintLessThanOrEqualToAnchor:(NSLayoutAnchor *)anchor
+                                                 constant:(CGFloat)constant {
+    return [self gu_constraintWithAnchor:anchor relation:-1 multiplier:1 constant:constant];
+}
+
+- (NSLayoutConstraint *)constraintEqualToConstant:(CGFloat)constant {
+    return [self gu_constraintWithAnchor:nil relation:0 multiplier:1 constant:constant];
+}
+
+- (NSLayoutConstraint *)constraintGreaterThanOrEqualToConstant:(CGFloat)constant {
+    return [self gu_constraintWithAnchor:nil relation:1 multiplier:1 constant:constant];
+}
+
+- (NSLayoutConstraint *)constraintLessThanOrEqualToConstant:(CGFloat)constant {
+    return [self gu_constraintWithAnchor:nil relation:-1 multiplier:1 constant:constant];
+}
+
+- (NSLayoutConstraint *)constraintEqualToAnchor:(NSLayoutAnchor *)anchor
+                                     multiplier:(CGFloat)multiplier {
+    return [self gu_constraintWithAnchor:anchor relation:0 multiplier:multiplier constant:0];
+}
+
+- (NSLayoutConstraint *)constraintEqualToAnchor:(NSLayoutAnchor *)anchor
+                                     multiplier:(CGFloat)multiplier
+                                       constant:(CGFloat)constant {
+    return [self gu_constraintWithAnchor:anchor relation:0 multiplier:multiplier constant:constant];
+}
+
+- (NSLayoutConstraint *)constraintGreaterThanOrEqualToAnchor:(NSLayoutAnchor *)anchor
+                                                  multiplier:(CGFloat)multiplier
+                                                    constant:(CGFloat)constant {
+    return [self gu_constraintWithAnchor:anchor relation:1 multiplier:multiplier constant:constant];
+}
+
+- (NSLayoutConstraint *)constraintLessThanOrEqualToAnchor:(NSLayoutAnchor *)anchor
+                                               multiplier:(CGFloat)multiplier
+                                                 constant:(CGFloat)constant {
+    return [self gu_constraintWithAnchor:anchor relation:-1 multiplier:multiplier constant:constant];
+}
+
+@end
+
+@implementation NSLayoutConstraint
+
++ (NSLayoutConstraint *)constraintWithItem:(id)view1
+                                 attribute:(NSInteger)attribute1
+                                 relatedBy:(NSInteger)relation
+                                    toItem:(id)view2
+                                 attribute:(NSInteger)attribute2
+                                multiplier:(CGFloat)multiplier
+                                  constant:(CGFloat)constant {
+    NSLayoutConstraint *constraint = [[self alloc] init];
+    if (!constraint) {
+        return nil;
+    }
+    constraint->_firstItem = view1;
+    constraint->_firstAttribute = attribute1;
+    constraint->_relation = relation;
+    constraint->_secondItem = view2;
+    constraint->_secondAttribute = attribute2;
+    constraint->_multiplier = multiplier;
+    constraint->_constant = constant;
+    constraint->_priority = 1000;
+    constraint->_active = NO;
+    return constraint;
+}
+
++ (void)activateConstraints:(NSArray *)constraints {
+    for (NSUInteger i = 0; i < [constraints count]; i++) {
+        NSLayoutConstraint *constraint = [constraints objectAtIndex:i];
+        constraint->_active = YES;
+        gu_install_constraint(constraint);
+    }
+    gu_solve_constraints();
+}
+
++ (void)deactivateConstraints:(NSArray *)constraints {
+    for (NSUInteger i = 0; i < [constraints count]; i++) {
+        NSLayoutConstraint *constraint = [constraints objectAtIndex:i];
+        constraint->_active = NO;
+        gu_uninstall_constraint(constraint);
+    }
+    gu_solve_constraints();
+}
+
+- (id)firstItem {
+    return _firstItem;
+}
+
+- (NSInteger)firstAttribute {
+    return _firstAttribute;
+}
+
+- (NSInteger)relation {
+    return _relation;
+}
+
+- (id)secondItem {
+    return _secondItem;
+}
+
+- (NSInteger)secondAttribute {
+    return _secondAttribute;
+}
+
+- (CGFloat)multiplier {
+    return _multiplier;
+}
+
+- (CGFloat)constant {
+    return _constant;
+}
+
+- (void)setConstant:(CGFloat)constant {
+    _constant = constant;
+    gu_solve_constraints();
+}
+
+- (CGFloat)priority {
+    return _priority;
+}
+
+- (void)setPriority:(CGFloat)priority {
+    _priority = priority;
+}
+
+- (BOOL)isActive {
+    return _active;
+}
+
+- (void)setActive:(BOOL)active {
+    _active = active;
+    if (active) {
+        gu_install_constraint(self);
+    } else {
+        gu_uninstall_constraint(self);
+    }
+    gu_solve_constraints();
+}
+
+- (NSString *)identifier {
+    return _identifier;
+}
+
+- (void)setIdentifier:(NSString *)identifier {
+    _identifier = identifier;
+}
+
+@end
+
+@implementation UILayoutGuide
+
+- (UIView *)owningView {
+    return _owningView;
+}
+
+- (CGRect)layoutFrame {
+    if (!_owningView) {
+        return CGRectMake(0, 0, 0, 0);
+    }
+    UIEdgeInsets insets = [_owningView safeAreaInsets];
+    CGRect bounds = [_owningView bounds];
+    return CGRectMake(bounds.origin.x + insets.left,
+                      bounds.origin.y + insets.top,
+                      bounds.size.width - insets.left - insets.right,
+                      bounds.size.height - insets.top - insets.bottom);
+}
+
+- (NSString *)identifier {
+    return _identifier;
+}
+
+- (void)setIdentifier:(NSString *)identifier {
+    _identifier = identifier;
+}
+
+- (NSLayoutAnchor *)gu_anchor:(NSInteger)attribute {
+    return [[NSLayoutAnchor alloc] gu_initWithItem:self attribute:attribute];
+}
+
+- (NSLayoutAnchor *)leftAnchor {
+    return [self gu_anchor:1];
+}
+
+- (NSLayoutAnchor *)rightAnchor {
+    return [self gu_anchor:2];
+}
+
+- (NSLayoutAnchor *)topAnchor {
+    return [self gu_anchor:3];
+}
+
+- (NSLayoutAnchor *)bottomAnchor {
+    return [self gu_anchor:4];
+}
+
+- (NSLayoutAnchor *)leadingAnchor {
+    return [self gu_anchor:5];
+}
+
+- (NSLayoutAnchor *)trailingAnchor {
+    return [self gu_anchor:6];
+}
+
+- (NSLayoutAnchor *)widthAnchor {
+    return [self gu_anchor:7];
+}
+
+- (NSLayoutAnchor *)heightAnchor {
+    return [self gu_anchor:8];
+}
+
+- (NSLayoutAnchor *)centerXAnchor {
+    return [self gu_anchor:9];
+}
+
+- (NSLayoutAnchor *)centerYAnchor {
+    return [self gu_anchor:10];
+}
+
+@end
+
+@implementation UIView (GuestAnchors)
+
+- (NSLayoutAnchor *)gu_anchor:(NSInteger)attribute {
+    return [[NSLayoutAnchor alloc] gu_initWithItem:self attribute:attribute];
+}
+
+- (NSLayoutAnchor *)leftAnchor {
+    return [self gu_anchor:1];
+}
+
+- (NSLayoutAnchor *)rightAnchor {
+    return [self gu_anchor:2];
+}
+
+- (NSLayoutAnchor *)topAnchor {
+    return [self gu_anchor:3];
+}
+
+- (NSLayoutAnchor *)bottomAnchor {
+    return [self gu_anchor:4];
+}
+
+- (NSLayoutAnchor *)leadingAnchor {
+    return [self gu_anchor:5];
+}
+
+- (NSLayoutAnchor *)trailingAnchor {
+    return [self gu_anchor:6];
+}
+
+- (NSLayoutAnchor *)widthAnchor {
+    return [self gu_anchor:7];
+}
+
+- (NSLayoutAnchor *)heightAnchor {
+    return [self gu_anchor:8];
+}
+
+- (NSLayoutAnchor *)centerXAnchor {
+    return [self gu_anchor:9];
+}
+
+- (NSLayoutAnchor *)centerYAnchor {
+    return [self gu_anchor:10];
+}
+
+- (NSLayoutAnchor *)firstBaselineAnchor {
+    return [self gu_anchor:12];
+}
+
+- (NSLayoutAnchor *)lastBaselineAnchor {
+    return [self gu_anchor:11];
+}
+
+- (UILayoutGuide *)safeAreaLayoutGuide {
+    UILayoutGuide *guide = [[UILayoutGuide alloc] init];
+    guide->_owningView = self;
+    return guide;
+}
+
+@end
+
+// --- UIScrollView ---------------------------------------------
+
+@implementation UIScrollView
+
+- (id)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) {
+        return nil;
+    }
+    _contentOffset = CGPointMake(0, 0);
+    _contentSize = CGSizeMake(0, 0);
+    _contentInset = UIEdgeInsetsMake(0, 0, 0, 0);
+    _adjustedContentInset = UIEdgeInsetsMake(0, 0, 0, 0);
+    _scrollEnabled = YES;
+    _pagingEnabled = NO;
+    _bounces = YES;
+    _alwaysBounceVertical = NO;
+    _alwaysBounceHorizontal = NO;
+    _showsVerticalScrollIndicator = YES;
+    _showsHorizontalScrollIndicator = YES;
+    _indicatorStyle = 0;
+    _decelerationRate = 0.998;
+    _minimumZoomScale = 1;
+    _maximumZoomScale = 1;
+    _zoomScale = 1;
+    _bouncesZoom = YES;
+    _delaysContentTouches = YES;
+    _canCancelContentTouches = YES;
+    _keyboardDismissMode = 0;
+    _contentInsetAdjustmentBehavior = 0;
+    return self;
+}
+
+- (CGPoint)contentOffset {
+    return _contentOffset;
+}
+
+- (void)setContentOffset:(CGPoint)offset {
+    [self setContentOffset:offset animated:NO];
+}
+
+- (void)setContentOffset:(CGPoint)offset animated:(BOOL)animated {
+    _contentOffset = offset;
+    _boundsOrigin = offset;
+    IOSGuestScrollSetContentOffset(self, offset.x, offset.y);
+}
+
+- (CGSize)contentSize {
+    return _contentSize;
+}
+
+- (void)setContentSize:(CGSize)size {
+    _contentSize = size;
+    IOSGuestScrollSetContentSize(self, size.width, size.height);
+}
+
+- (UIEdgeInsets)contentInset {
+    return _contentInset;
+}
+
+- (void)setContentInset:(UIEdgeInsets)inset {
+    _contentInset = inset;
+    _adjustedContentInset = inset;
+}
+
+- (UIEdgeInsets)adjustedContentInset {
+    return _adjustedContentInset;
+}
+
+- (BOOL)isScrollEnabled {
+    return _scrollEnabled;
+}
+
+- (void)setScrollEnabled:(BOOL)enabled {
+    _scrollEnabled = enabled;
+}
+
+- (BOOL)isPagingEnabled {
+    return _pagingEnabled;
+}
+
+- (void)setPagingEnabled:(BOOL)enabled {
+    _pagingEnabled = enabled;
+}
+
+- (BOOL)bounces {
+    return _bounces;
+}
+
+- (void)setBounces:(BOOL)bounces {
+    _bounces = bounces;
+}
+
+- (BOOL)alwaysBounceVertical {
+    return _alwaysBounceVertical;
+}
+
+- (void)setAlwaysBounceVertical:(BOOL)always {
+    _alwaysBounceVertical = always;
+}
+
+- (BOOL)alwaysBounceHorizontal {
+    return _alwaysBounceHorizontal;
+}
+
+- (void)setAlwaysBounceHorizontal:(BOOL)always {
+    _alwaysBounceHorizontal = always;
+}
+
+- (BOOL)showsVerticalScrollIndicator {
+    return _showsVerticalScrollIndicator;
+}
+
+- (void)setShowsVerticalScrollIndicator:(BOOL)shows {
+    _showsVerticalScrollIndicator = shows;
+}
+
+- (BOOL)showsHorizontalScrollIndicator {
+    return _showsHorizontalScrollIndicator;
+}
+
+- (void)setShowsHorizontalScrollIndicator:(BOOL)shows {
+    _showsHorizontalScrollIndicator = shows;
+}
+
+- (NSInteger)indicatorStyle {
+    return _indicatorStyle;
+}
+
+- (void)setIndicatorStyle:(NSInteger)style {
+    _indicatorStyle = style;
+}
+
+- (CGFloat)decelerationRate {
+    return _decelerationRate;
+}
+
+- (void)setDecelerationRate:(CGFloat)rate {
+    _decelerationRate = rate;
+}
+
+- (id)delegate {
+    return _delegate;
+}
+
+- (void)setDelegate:(id)delegate {
+    _delegate = delegate;
+}
+
+- (BOOL)isDragging {
+    return _dragging;
+}
+
+- (BOOL)isTracking {
+    return _tracking;
+}
+
+- (BOOL)isDecelerating {
+    return _decelerating;
+}
+
+- (CGFloat)minimumZoomScale {
+    return _minimumZoomScale;
+}
+
+- (void)setMinimumZoomScale:(CGFloat)scale {
+    _minimumZoomScale = scale;
+}
+
+- (CGFloat)maximumZoomScale {
+    return _maximumZoomScale;
+}
+
+- (void)setMaximumZoomScale:(CGFloat)scale {
+    _maximumZoomScale = scale;
+}
+
+- (CGFloat)zoomScale {
+    return _zoomScale;
+}
+
+- (void)setZoomScale:(CGFloat)scale {
+    _zoomScale = scale;
+}
+
+- (void)setZoomScale:(CGFloat)scale animated:(BOOL)animated {
+    _zoomScale = scale;
+}
+
+- (BOOL)bouncesZoom {
+    return _bouncesZoom;
+}
+
+- (void)setBouncesZoom:(BOOL)bounces {
+    _bouncesZoom = bounces;
+}
+
+- (BOOL)delaysContentTouches {
+    return _delaysContentTouches;
+}
+
+- (void)setDelaysContentTouches:(BOOL)delays {
+    _delaysContentTouches = delays;
+}
+
+- (BOOL)canCancelContentTouches {
+    return _canCancelContentTouches;
+}
+
+- (void)setCanCancelContentTouches:(BOOL)can {
+    _canCancelContentTouches = can;
+}
+
+- (NSInteger)keyboardDismissMode {
+    return _keyboardDismissMode;
+}
+
+- (void)setKeyboardDismissMode:(NSInteger)mode {
+    _keyboardDismissMode = mode;
+}
+
+- (NSInteger)contentInsetAdjustmentBehavior {
+    return _contentInsetAdjustmentBehavior;
+}
+
+- (void)setContentInsetAdjustmentBehavior:(NSInteger)behavior {
+    _contentInsetAdjustmentBehavior = behavior;
+}
+
+- (void)scrollRectToVisible:(CGRect)rect animated:(BOOL)animated {
+    CGFloat x = _contentOffset.x;
+    CGFloat y = _contentOffset.y;
+    CGFloat width = _frame.size.width;
+    CGFloat height = _frame.size.height;
+    if (rect.origin.x < x) {
+        x = rect.origin.x;
+    } else if (rect.origin.x + rect.size.width > x + width) {
+        x = rect.origin.x + rect.size.width - width;
+    }
+    if (rect.origin.y < y) {
+        y = rect.origin.y;
+    } else if (rect.origin.y + rect.size.height > y + height) {
+        y = rect.origin.y + rect.size.height - height;
+    }
+    if (x < 0) {
+        x = 0;
+    }
+    if (y < 0) {
+        y = 0;
+    }
+    [self setContentOffset:CGPointMake(x, y) animated:animated];
+}
+
+- (void)flashScrollIndicators {
+}
+
+@end
+
+// --- Bars -----------------------------------------------------
+
+static void gu_bridge_bar_tint(id bar, UIColor *color) {
+    double r = 0, g = 0, b = 0, a = 0;
+    NSInteger has = 0;
+    if (color && [color getRed:&r green:&g blue:&b alpha:&a]) {
+        has = 1;
+    }
+    IOSGuestBarSetBarTintColor(bar, r, g, b, a, has);
+}
+
+@implementation UINavigationBar
+
+- (id)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) {
+        return nil;
+    }
+    _items = [NSMutableArray array];
+    _isTranslucent = YES;
+    return self;
+}
+
+- (NSArray *)items {
+    return [NSArray arrayWithArray:_items];
+}
+
+- (void)setItems:(NSArray *)items {
+    [self setItems:items animated:NO];
+}
+
+- (void)setItems:(NSArray *)items animated:(BOOL)animated {
+    _items = [NSMutableArray arrayWithArray:items];
+}
+
+- (UINavigationItem *)topItem {
+    return [_items lastObject];
+}
+
+- (UINavigationItem *)backItem {
+    if ([_items count] < 2) {
+        return nil;
+    }
+    return [_items objectAtIndex:[_items count] - 2];
+}
+
+- (void)pushNavigationItem:(UINavigationItem *)item animated:(BOOL)animated {
+    if (item) {
+        [_items addObject:item];
+    }
+}
+
+- (UINavigationItem *)popNavigationItemAnimated:(BOOL)animated {
+    UINavigationItem *item = [_items lastObject];
+    if (item) {
+        [_items removeLastObject];
+    }
+    return item;
+}
+
+- (UIColor *)barTintColor {
+    return _barTintColor;
+}
+
+- (void)setBarTintColor:(UIColor *)color {
+    _barTintColor = color;
+    gu_bridge_bar_tint(self, color);
+}
+
+- (NSDictionary *)titleTextAttributes {
+    return _titleTextAttributes;
+}
+
+- (void)setTitleTextAttributes:(NSDictionary *)attributes {
+    _titleTextAttributes = attributes;
+}
+
+- (NSDictionary *)largeTitleTextAttributes {
+    return _largeTitleTextAttributes;
+}
+
+- (void)setLargeTitleTextAttributes:(NSDictionary *)attributes {
+    _largeTitleTextAttributes = attributes;
+}
+
+- (BOOL)prefersLargeTitles {
+    return _prefersLargeTitles;
+}
+
+- (void)setPrefersLargeTitles:(BOOL)prefers {
+    _prefersLargeTitles = prefers;
+}
+
+- (BOOL)isTranslucent {
+    return _isTranslucent;
+}
+
+- (void)setTranslucent:(BOOL)translucent {
+    _isTranslucent = translucent;
+}
+
+- (UIImage *)shadowImage {
+    return _shadowImage;
+}
+
+- (void)setShadowImage:(UIImage *)image {
+    _shadowImage = image;
+}
+
+- (UIImage *)backgroundImageForBarMetrics:(NSInteger)metrics {
+    return _backgroundImage;
+}
+
+- (void)setBackgroundImage:(UIImage *)image forBarMetrics:(NSInteger)metrics {
+    _backgroundImage = image;
+}
+
+- (id)delegate {
+    return _delegate;
+}
+
+- (void)setDelegate:(id)delegate {
+    _delegate = delegate;
+}
+
+@end
+
+@implementation UIToolbar
+
+- (id)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) {
+        return nil;
+    }
+    _isTranslucent = YES;
+    return self;
+}
+
+- (NSArray *)items {
+    return _items;
+}
+
+- (void)setItems:(NSArray *)items {
+    [self setItems:items animated:NO];
+}
+
+- (void)setItems:(NSArray *)items animated:(BOOL)animated {
+    _items = items;
+}
+
+- (UIColor *)barTintColor {
+    return _barTintColor;
+}
+
+- (void)setBarTintColor:(UIColor *)color {
+    _barTintColor = color;
+    gu_bridge_bar_tint(self, color);
+}
+
+- (BOOL)isTranslucent {
+    return _isTranslucent;
+}
+
+- (void)setTranslucent:(BOOL)translucent {
+    _isTranslucent = translucent;
+}
+
+- (UIImage *)shadowImage {
+    return _shadowImage;
+}
+
+- (void)setShadowImage:(UIImage *)image {
+    _shadowImage = image;
+}
+
+- (id)delegate {
+    return _delegate;
+}
+
+- (void)setDelegate:(id)delegate {
+    _delegate = delegate;
+}
+
+@end
+
+@implementation UITabBar
+
+- (id)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) {
+        return nil;
+    }
+    _isTranslucent = YES;
+    return self;
+}
+
+- (NSArray *)items {
+    return _items;
+}
+
+- (void)setItems:(NSArray *)items {
+    [self setItems:items animated:NO];
+}
+
+- (void)setItems:(NSArray *)items animated:(BOOL)animated {
+    _items = items;
+}
+
+- (UITabBarItem *)selectedItem {
+    return _selectedItem;
+}
+
+- (void)setSelectedItem:(UITabBarItem *)item {
+    _selectedItem = item;
+    if (_delegate &&
+        [_delegate respondsToSelector:@selector(tabBar:didSelectItem:)]) {
+        [_delegate tabBar:self didSelectItem:item];
+    }
+}
+
+- (UIColor *)barTintColor {
+    return _barTintColor;
+}
+
+- (void)setBarTintColor:(UIColor *)color {
+    _barTintColor = color;
+    gu_bridge_bar_tint(self, color);
+}
+
+- (UIColor *)unselectedItemTintColor {
+    return _unselectedItemTintColor;
+}
+
+- (void)setUnselectedItemTintColor:(UIColor *)color {
+    _unselectedItemTintColor = color;
+}
+
+- (BOOL)isTranslucent {
+    return _isTranslucent;
+}
+
+- (void)setTranslucent:(BOOL)translucent {
+    _isTranslucent = translucent;
+}
+
+- (UIImage *)shadowImage {
+    return _shadowImage;
+}
+
+- (void)setShadowImage:(UIImage *)image {
+    _shadowImage = image;
+}
+
+- (UIImage *)backgroundImage {
+    return _backgroundImage;
+}
+
+- (void)setBackgroundImage:(UIImage *)image {
+    _backgroundImage = image;
+}
+
+- (id)delegate {
+    return _delegate;
+}
+
+- (void)setDelegate:(id)delegate {
+    _delegate = delegate;
+}
+
+@end
+
+// --- Containers ------------------------------------------------
+
+// Containment without callbacks: the host container queues
+// willMove/didMove and appearance events, delivered to the
+// guest controllers exactly once by the drain.
+static void gu_container_attach(UIViewController *parent,
+                                UIViewController *child) {
+    if (!parent || !child) {
+        return;
+    }
+    if (child->_parentViewController &&
+        child->_parentViewController != parent) {
+        [child->_parentViewController->_childViewControllers
+            removeObject:child];
+    }
+    if (![parent->_childViewControllers containsObject:child]) {
+        [parent->_childViewControllers addObject:child];
+    }
+    child->_parentViewController = parent;
+}
+
+static void gu_container_detach(UIViewController *parent,
+                                UIViewController *child) {
+    if (!parent || !child) {
+        return;
+    }
+    [parent->_childViewControllers removeObject:child];
+    if (child->_parentViewController == parent) {
+        child->_parentViewController = nil;
+    }
+}
+
+// Pull the guest view's frame from the host mirror after a
+// container attach so guest layout sees the content size.
+static void gu_sync_view_frame(UIView *view) {
+    if (!view) {
+        return;
+    }
+    CGRect frame = IOSGuestViewSyncFrame(view);
+    if (frame.size.width > 0 && frame.size.height > 0 &&
+        !gu_rect_equal(view->_frame, frame)) {
+        CGSize oldSize = view->_frame.size;
+        view->_frame = frame;
+        [view gu_autoresizeSubviewsFromSize:oldSize];
+        [view setNeedsLayout];
+        gu_solve_constraints();
+    }
+}
+
+@implementation UINavigationController
+
+- (id)init {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _viewControllers = [NSMutableArray array];
+    _guSuppressAppearanceForward = YES;
+    return self;
+}
+
+- (id)initWithRootViewController:(UIViewController *)rootViewController {
+    self = [self init];
+    if (!self) {
+        return nil;
+    }
+    if (rootViewController) {
+        [self setViewControllers:[NSArray arrayWithObject:rootViewController]
+                        animated:NO];
+    }
+    return self;
+}
+
+- (id)initWithNavigationBarClass:(Class)navigationBarClass
+                    toolbarClass:(Class)toolbarClass {
+    return [self init];
+}
+
+- (void)loadView {
+    UIView *view = [[UIView alloc]
+        initWithFrame:[[UIScreen mainScreen] bounds]];
+    [view setBackgroundColor:[UIColor whiteColor]];
+    [self setView:view];
+    CGRect bounds = [view bounds];
+    _navigationBar = [[UINavigationBar alloc]
+        initWithFrame:CGRectMake(0, 0, bounds.size.width, 91)];
+    _toolbar = [[UIToolbar alloc]
+        initWithFrame:CGRectMake(0, bounds.size.height - 44,
+                                 bounds.size.width, 44)];
+    [_toolbar setHidden:YES];
+    IOSGuestNavLinkBar(self, _navigationBar, _toolbar);
+    [view addSubview:_navigationBar];
+    [view addSubview:_toolbar];
+    [self gu_syncHierarchy];
+    // Items pushed before the view loaded land on the bar.
+    for (NSUInteger i = 0; i < [_viewControllers count]; i++) {
+        UIViewController *child = [_viewControllers objectAtIndex:i];
+        [_navigationBar pushNavigationItem:[child navigationItem] animated:NO];
+    }
+}
+
+- (void)gu_syncHierarchy {
+    UIView *view = [self viewIfLoaded];
+    if (!view) {
+        return;
+    }
+    UIViewController *top = [self topViewController];
+    for (NSUInteger i = 0; i < [_viewControllers count]; i++) {
+        UIViewController *child = [_viewControllers objectAtIndex:i];
+        if (child != top) {
+            [[child viewIfLoaded] removeFromSuperview];
+        }
+    }
+    UIView *topView = [top viewIfLoaded];
+    if (topView) {
+        if (_navigationBar) {
+            [view insertSubview:topView belowSubview:_navigationBar];
+        } else {
+            [view insertSubview:topView atIndex:0];
+        }
+        gu_sync_view_frame(topView);
+    }
+}
+
+- (NSArray *)viewControllers {
+    return [NSArray arrayWithArray:_viewControllers];
+}
+
+- (void)setViewControllers:(NSArray *)viewControllers {
+    [self setViewControllers:viewControllers animated:NO];
+}
+
+- (void)setViewControllers:(NSArray *)viewControllers animated:(BOOL)animated {
+    NSArray *old = _viewControllers;
+    _viewControllers = [NSMutableArray arrayWithArray:viewControllers];
+    for (NSUInteger i = 0; i < [old count]; i++) {
+        UIViewController *child = [old objectAtIndex:i];
+        if (![_viewControllers containsObject:child]) {
+            gu_container_detach(self, child);
+        }
+    }
+    for (NSUInteger i = 0; i < [_viewControllers count]; i++) {
+        gu_container_attach(self, [_viewControllers objectAtIndex:i]);
+    }
+    NSUInteger count = [_viewControllers count];
+    id buffer[128];
+    if (count > 128) {
+        count = 128;
+    }
+    for (NSUInteger i = 0; i < count; i++) {
+        buffer[i] = [_viewControllers objectAtIndex:i];
+    }
+    IOSGuestNavSetStack(self, buffer, (NSInteger)count, animated ? 1 : 0);
+    if (_navigationBar) {
+        NSMutableArray *items = [NSMutableArray array];
+        for (NSUInteger i = 0; i < [_viewControllers count]; i++) {
+            [items addObject:[[_viewControllers objectAtIndex:i]
+                                 navigationItem]];
+        }
+        [_navigationBar setItems:items animated:NO];
+    }
+    IOSGuestDrainPending();
+    [self gu_syncHierarchy];
+}
+
+- (UIViewController *)topViewController {
+    return [_viewControllers lastObject];
+}
+
+- (UIViewController *)visibleViewController {
+    return [self topViewController];
+}
+
+- (void)pushViewController:(UIViewController *)viewController
+                  animated:(BOOL)animated {
+    if (!viewController || [_viewControllers containsObject:viewController]) {
+        return;
+    }
+    [_viewControllers addObject:viewController];
+    gu_container_attach(self, viewController);
+    IOSGuestNavPush(self, viewController, animated ? 1 : 0);
+    if (_navigationBar) {
+        [_navigationBar pushNavigationItem:[viewController navigationItem]
+                                  animated:animated];
+    }
+    IOSGuestDrainPending();
+    [self gu_syncHierarchy];
+}
+
+- (UIViewController *)popViewControllerAnimated:(BOOL)animated {
+    if ([_viewControllers count] <= 1) {
+        return nil;
+    }
+    UIViewController *popped = [_viewControllers lastObject];
+    [_viewControllers removeLastObject];
+    IOSGuestNavPop(self, animated ? 1 : 0);
+    if (_navigationBar) {
+        [_navigationBar popNavigationItemAnimated:animated];
+    }
+    IOSGuestDrainPending();
+    gu_container_detach(self, popped);
+    [self gu_syncHierarchy];
+    return popped;
+}
+
+- (NSArray *)popToRootViewControllerAnimated:(BOOL)animated {
+    if ([_viewControllers count] <= 1) {
+        return nil;
+    }
+    NSMutableArray *popped = [NSMutableArray array];
+    while ([_viewControllers count] > 1) {
+        [popped addObject:[_viewControllers lastObject]];
+        [_viewControllers removeLastObject];
+    }
+    IOSGuestNavPopToRoot(self, animated ? 1 : 0);
+    if (_navigationBar) {
+        [_navigationBar setItems:[NSArray arrayWithObject:
+            [[_viewControllers lastObject] navigationItem]] animated:NO];
+    }
+    IOSGuestDrainPending();
+    for (NSUInteger i = 0; i < [popped count]; i++) {
+        gu_container_detach(self, [popped objectAtIndex:i]);
+    }
+    [self gu_syncHierarchy];
+    return popped;
+}
+
+- (NSArray *)popToViewController:(UIViewController *)viewController
+                        animated:(BOOL)animated {
+    NSUInteger index = [_viewControllers indexOfObject:viewController];
+    if (index == (NSUInteger)-1 ||
+        index == [_viewControllers count] - 1) {
+        return nil;
+    }
+    NSMutableArray *popped = [NSMutableArray array];
+    while ([_viewControllers count] > index + 1) {
+        [popped addObject:[_viewControllers lastObject]];
+        [_viewControllers removeLastObject];
+    }
+    IOSGuestNavPopTo(self, viewController, animated ? 1 : 0);
+    if (_navigationBar) {
+        NSMutableArray *items = [NSMutableArray array];
+        for (NSUInteger i = 0; i < [_viewControllers count]; i++) {
+            [items addObject:[[_viewControllers objectAtIndex:i]
+                                 navigationItem]];
+        }
+        [_navigationBar setItems:items animated:NO];
+    }
+    IOSGuestDrainPending();
+    for (NSUInteger i = 0; i < [popped count]; i++) {
+        gu_container_detach(self, [popped objectAtIndex:i]);
+    }
+    [self gu_syncHierarchy];
+    return popped;
+}
+
+- (UINavigationBar *)navigationBar {
+    if (!_navigationBar) {
+        [self view];
+    }
+    return _navigationBar;
+}
+
+- (UIToolbar *)toolbar {
+    if (!_toolbar) {
+        [self view];
+    }
+    return _toolbar;
+}
+
+- (id)delegate {
+    return _delegate;
+}
+
+- (void)setDelegate:(id)delegate {
+    _delegate = delegate;
+}
+
+- (BOOL)isNavigationBarHidden {
+    return _navigationBarHidden;
+}
+
+- (void)setNavigationBarHidden:(BOOL)hidden {
+    [self setNavigationBarHidden:hidden animated:NO];
+}
+
+- (void)setNavigationBarHidden:(BOOL)hidden animated:(BOOL)animated {
+    _navigationBarHidden = hidden;
+    IOSGuestNavSetBarHidden(self, hidden ? 1 : 0, animated ? 1 : 0);
+    IOSGuestDrainPending();
+    [self gu_syncHierarchy];
+}
+
+- (BOOL)isToolbarHidden {
+    return _toolbarHidden;
+}
+
+- (void)setToolbarHidden:(BOOL)hidden {
+    [self setToolbarHidden:hidden animated:NO];
+}
+
+- (void)setToolbarHidden:(BOOL)hidden animated:(BOOL)animated {
+    _toolbarHidden = hidden;
+    IOSGuestNavSetToolbarHidden(self, hidden ? 1 : 0, animated ? 1 : 0);
+    IOSGuestDrainPending();
+    [self gu_syncHierarchy];
+}
+
+- (BOOL)hidesBarsOnSwipe {
+    return _hidesBarsOnSwipe;
+}
+
+- (void)setHidesBarsOnSwipe:(BOOL)hides {
+    _hidesBarsOnSwipe = hides;
+}
+
+- (BOOL)hidesBarsOnTap {
+    return _hidesBarsOnTap;
+}
+
+- (void)setHidesBarsOnTap:(BOOL)hides {
+    _hidesBarsOnTap = hides;
+}
+
+- (BOOL)hidesBarsWhenKeyboardAppears {
+    return _hidesBarsWhenKeyboardAppears;
+}
+
+- (void)setHidesBarsWhenKeyboardAppears:(BOOL)hides {
+    _hidesBarsWhenKeyboardAppears = hides;
+}
+
+- (BOOL)hidesBarsWhenVerticallyCompact {
+    return _hidesBarsWhenVerticallyCompact;
+}
+
+- (void)setHidesBarsWhenVerticallyCompact:(BOOL)hides {
+    _hidesBarsWhenVerticallyCompact = hides;
+}
+
+- (UIGestureRecognizer *)interactivePopGestureRecognizer {
+    return nil;
+}
+
+- (NSInteger)preferredStatusBarStyle {
+    UIViewController *top = [self topViewController];
+    return top ? [top preferredStatusBarStyle] : [super preferredStatusBarStyle];
+}
+
+- (BOOL)prefersStatusBarHidden {
+    UIViewController *top = [self topViewController];
+    return top ? [top prefersStatusBarHidden] : [super prefersStatusBarHidden];
+}
+
+- (BOOL)shouldAutorotate {
+    UIViewController *top = [self topViewController];
+    return top ? [top shouldAutorotate] : [super shouldAutorotate];
+}
+
+- (NSUInteger)supportedInterfaceOrientations {
+    UIViewController *top = [self topViewController];
+    return top ? [top supportedInterfaceOrientations]
+               : [super supportedInterfaceOrientations];
+}
+
+@end
+
+@implementation UITabBarController
+
+- (id)init {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _viewControllers = [NSMutableArray array];
+    _selectedIndex = 0;
+    _guSuppressAppearanceForward = YES;
+    return self;
+}
+
+- (void)loadView {
+    UIView *view = [[UIView alloc]
+        initWithFrame:[[UIScreen mainScreen] bounds]];
+    [view setBackgroundColor:[UIColor whiteColor]];
+    [self setView:view];
+    CGRect bounds = [view bounds];
+    _tabBar = [[UITabBar alloc]
+        initWithFrame:CGRectMake(0, bounds.size.height - 49,
+                                 bounds.size.width, 49)];
+    IOSGuestTabLinkBar(self, _tabBar);
+    [view addSubview:_tabBar];
+    [self gu_syncTabBarItems];
+    [self gu_syncHierarchy];
+}
+
+- (void)gu_syncTabBarItems {
+    if (!_tabBar) {
+        return;
+    }
+    NSMutableArray *items = [NSMutableArray array];
+    for (NSUInteger i = 0; i < [_viewControllers count]; i++) {
+        [items addObject:[[_viewControllers objectAtIndex:i] tabBarItem]];
+    }
+    [_tabBar setItems:items animated:NO];
+    if (_selectedIndex >= 0 &&
+        (NSUInteger)_selectedIndex < [items count]) {
+        _tabBar->_selectedItem = [items objectAtIndex:(NSUInteger)_selectedIndex];
+    }
+}
+
+- (void)gu_syncHierarchy {
+    UIView *view = [self viewIfLoaded];
+    if (!view) {
+        return;
+    }
+    UIViewController *selected = [self selectedViewController];
+    for (NSUInteger i = 0; i < [_viewControllers count]; i++) {
+        UIViewController *child = [_viewControllers objectAtIndex:i];
+        if (child != selected) {
+            [[child viewIfLoaded] removeFromSuperview];
+        }
+    }
+    UIView *selectedView = [selected viewIfLoaded];
+    if (selectedView) {
+        if (_tabBar) {
+            [view insertSubview:selectedView belowSubview:_tabBar];
+        } else {
+            [view insertSubview:selectedView atIndex:0];
+        }
+        gu_sync_view_frame(selectedView);
+    }
+}
+
+- (NSArray *)viewControllers {
+    return [NSArray arrayWithArray:_viewControllers];
+}
+
+- (void)setViewControllers:(NSArray *)viewControllers {
+    [self setViewControllers:viewControllers animated:NO];
+}
+
+- (void)setViewControllers:(NSArray *)viewControllers animated:(BOOL)animated {
+    NSArray *old = _viewControllers;
+    _viewControllers = [NSMutableArray arrayWithArray:viewControllers];
+    for (NSUInteger i = 0; i < [old count]; i++) {
+        UIViewController *child = [old objectAtIndex:i];
+        if (![_viewControllers containsObject:child]) {
+            gu_container_detach(self, child);
+        }
+    }
+    for (NSUInteger i = 0; i < [_viewControllers count]; i++) {
+        gu_container_attach(self, [_viewControllers objectAtIndex:i]);
+    }
+    if (_selectedIndex >= (NSInteger)[_viewControllers count]) {
+        _selectedIndex = [_viewControllers count] > 0
+            ? (NSInteger)[_viewControllers count] - 1
+            : 0;
+    }
+    NSUInteger count = [_viewControllers count];
+    id buffer[128];
+    if (count > 128) {
+        count = 128;
+    }
+    for (NSUInteger i = 0; i < count; i++) {
+        buffer[i] = [_viewControllers objectAtIndex:i];
+    }
+    IOSGuestTabSetControllers(self, buffer, (NSInteger)count,
+                              animated ? 1 : 0);
+    [self gu_syncTabBarItems];
+    IOSGuestDrainPending();
+    [self gu_syncHierarchy];
+}
+
+- (NSUInteger)selectedIndex {
+    return (NSUInteger)_selectedIndex;
+}
+
+- (void)setSelectedIndex:(NSUInteger)index {
+    if (index >= [_viewControllers count]) {
+        return;
+    }
+    if ((NSInteger)index == _selectedIndex) {
+        // Re-tapping the selected tab pops its navigation
+        // stack to the root.
+        UIViewController *selected = [self selectedViewController];
+        if ([selected isKindOfClass:[UINavigationController class]]) {
+            [(UINavigationController *)selected
+                popToRootViewControllerAnimated:YES];
+        }
+        return;
+    }
+    UIViewController *candidate = [_viewControllers objectAtIndex:index];
+    if (_delegate &&
+        [_delegate respondsToSelector:
+            @selector(tabBarController:shouldSelectViewController:)]) {
+        if (![_delegate tabBarController:self
+                shouldSelectViewController:candidate]) {
+            return;
+        }
+    }
+    _selectedIndex = (NSInteger)index;
+    IOSGuestTabSelect(self, (NSInteger)index);
+    [self gu_syncTabBarItems];
+    IOSGuestDrainPending();
+    [self gu_syncHierarchy];
+}
+
+- (UIViewController *)selectedViewController {
+    if (_selectedIndex < 0 ||
+        (NSUInteger)_selectedIndex >= [_viewControllers count]) {
+        return nil;
+    }
+    return [_viewControllers objectAtIndex:(NSUInteger)_selectedIndex];
+}
+
+- (void)setSelectedViewController:(UIViewController *)viewController {
+    NSUInteger index = [_viewControllers indexOfObject:viewController];
+    if (index != (NSUInteger)-1) {
+        [self setSelectedIndex:index];
+    }
+}
+
+- (UITabBar *)tabBar {
+    if (!_tabBar) {
+        [self view];
+    }
+    return _tabBar;
+}
+
+- (id)delegate {
+    return _delegate;
+}
+
+- (void)setDelegate:(id)delegate {
+    _delegate = delegate;
+}
+
+- (NSArray *)customizableViewControllers {
+    return _customizableViewControllers;
+}
+
+- (void)setCustomizableViewControllers:(NSArray *)viewControllers {
+    _customizableViewControllers = viewControllers;
+}
+
+- (UINavigationController *)moreNavigationController {
+    return nil;
+}
+
+- (NSInteger)preferredStatusBarStyle {
+    UIViewController *selected = [self selectedViewController];
+    return selected ? [selected preferredStatusBarStyle]
+                    : [super preferredStatusBarStyle];
+}
+
+- (BOOL)prefersStatusBarHidden {
+    UIViewController *selected = [self selectedViewController];
+    return selected ? [selected prefersStatusBarHidden]
+                    : [super prefersStatusBarHidden];
+}
+
+- (BOOL)shouldAutorotate {
+    UIViewController *selected = [self selectedViewController];
+    return selected ? [selected shouldAutorotate] : [super shouldAutorotate];
+}
+
+- (NSUInteger)supportedInterfaceOrientations {
+    UIViewController *selected = [self selectedViewController];
+    return selected ? [selected supportedInterfaceOrientations]
+                    : [super supportedInterfaceOrientations];
+}
+
+@end
+
+// --- UITableViewCell -------------------------------------------
+
+@implementation UITableViewCell
+
+- (void)gu_commonInit {
+    _selectionStyle = UITableViewCellSelectionStyleDefault;
+    _indentationWidth = 10;
+    _separatorInset = UIEdgeInsetsMake(0, 16, 0, 0);
+    _contentView = [[UIView alloc] initWithFrame:[self bounds]];
+    [_contentView setBackgroundColor:[UIColor clearColor]];
+    [self addSubview:_contentView];
+    _separatorView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 0, 0)];
+    [_separatorView setBackgroundColor:
+        [UIColor colorWithRed:0.78 green:0.78 blue:0.80 alpha:1]];
+    [_separatorView setUserInteractionEnabled:NO];
+    [self addSubview:_separatorView];
+    [super setBackgroundColor:[UIColor whiteColor]];
+}
+
+- (id)initWithStyle:(UITableViewCellStyle)style
+    reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithFrame:CGRectMake(0, 0, 320, 44)];
+    if (!self) {
+        return nil;
+    }
+    _style = style;
+    _reuseIdentifier = reuseIdentifier;
+    [self gu_commonInit];
+    return self;
+}
+
+- (id)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) {
+        return nil;
+    }
+    _style = UITableViewCellStyleDefault;
+    [self gu_commonInit];
+    return self;
+}
+
+- (NSString *)reuseIdentifier {
+    return _reuseIdentifier;
+}
+
+- (UIView *)contentView {
+    return _contentView;
+}
+
+- (UILabel *)textLabel {
+    if (!_textLabel) {
+        _textLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 0, 0)];
+        [_textLabel setFont:[UIFont systemFontOfSize:17]];
+        [_textLabel setTextColor:[UIColor blackColor]];
+        [_contentView addSubview:_textLabel];
+    }
+    return _textLabel;
+}
+
+- (UILabel *)detailTextLabel {
+    if (_style == UITableViewCellStyleDefault) {
+        return nil;
+    }
+    if (!_detailTextLabel) {
+        _detailTextLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 0, 0)];
+        [_detailTextLabel setFont:[UIFont systemFontOfSize:12]];
+        [_detailTextLabel setTextColor:[UIColor grayColor]];
+        [_contentView addSubview:_detailTextLabel];
+    }
+    return _detailTextLabel;
+}
+
+- (UIImageView *)imageView {
+    if (!_imageView) {
+        _imageView = [[UIImageView alloc] initWithFrame:CGRectMake(0, 0, 0, 0)];
+        [_contentView addSubview:_imageView];
+    }
+    return _imageView;
+}
+
+- (UIView *)backgroundView {
+    return _backgroundView;
+}
+
+- (void)setBackgroundView:(UIView *)view {
+    [_backgroundView removeFromSuperview];
+    _backgroundView = view;
+    if (view) {
+        [view setFrame:[self bounds]];
+        [self insertSubview:view atIndex:0];
+    }
+}
+
+- (UIView *)selectedBackgroundView {
+    return _selectedBackgroundView;
+}
+
+- (void)setSelectedBackgroundView:(UIView *)view {
+    [_selectedBackgroundView removeFromSuperview];
+    _selectedBackgroundView = view;
+    if (view) {
+        [view setFrame:[self bounds]];
+        [view setHidden:!(_selected || _highlighted)];
+        [self insertSubview:view atIndex:0];
+    }
+}
+
+- (UIView *)accessoryView {
+    return _accessoryView;
+}
+
+- (void)setAccessoryView:(UIView *)view {
+    [_accessoryView removeFromSuperview];
+    _accessoryView = view;
+    if (view) {
+        [self addSubview:view];
+    }
+    [self setNeedsLayout];
+}
+
+- (UITableViewCellAccessoryType)accessoryType {
+    return (UITableViewCellAccessoryType)_accessoryType;
+}
+
+- (void)setAccessoryType:(UITableViewCellAccessoryType)type {
+    _accessoryType = type;
+    if (!_accessoryLabel) {
+        _accessoryLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 0, 0)];
+        [_accessoryLabel setTextAlignment:NSTextAlignmentCenter];
+        [_accessoryLabel setUserInteractionEnabled:NO];
+        [self addSubview:_accessoryLabel];
+    }
+    switch (type) {
+    case UITableViewCellAccessoryDisclosureIndicator:
+        [_accessoryLabel setText:@"›"];
+        [_accessoryLabel setFont:[UIFont systemFontOfSize:22]];
+        [_accessoryLabel setTextColor:
+            [UIColor colorWithRed:0.78 green:0.78 blue:0.80 alpha:1]];
+        [_accessoryLabel setHidden:NO];
+        break;
+    case UITableViewCellAccessoryCheckmark:
+        [_accessoryLabel setText:@"✓"];
+        [_accessoryLabel setFont:[UIFont boldSystemFontOfSize:17]];
+        [_accessoryLabel setTextColor:[UIColor systemBlueColor]];
+        [_accessoryLabel setHidden:NO];
+        break;
+    case UITableViewCellAccessoryDetailButton:
+    case UITableViewCellAccessoryDetailDisclosureButton:
+        [_accessoryLabel setText:@"i"];
+        [_accessoryLabel setFont:[UIFont boldSystemFontOfSize:15]];
+        [_accessoryLabel setTextColor:[UIColor systemBlueColor]];
+        [_accessoryLabel setHidden:NO];
+        break;
+    default:
+        [_accessoryLabel setHidden:YES];
+        break;
+    }
+    [self setNeedsLayout];
+}
+
+- (UITableViewCellSelectionStyle)selectionStyle {
+    return (UITableViewCellSelectionStyle)_selectionStyle;
+}
+
+- (void)setSelectionStyle:(UITableViewCellSelectionStyle)style {
+    _selectionStyle = style;
+}
+
+- (void)setBackgroundColor:(UIColor *)color {
+    _guAppBackgroundColor = color;
+    if (!_selected && !_highlighted) {
+        [super setBackgroundColor:color];
+    }
+}
+
+- (void)gu_updateSelectionVisual {
+    BOOL active = (_selected || _highlighted) &&
+                  _selectionStyle != UITableViewCellSelectionStyleNone;
+    if (_selectedBackgroundView) {
+        [_selectedBackgroundView setHidden:!active];
+        return;
+    }
+    if (active) {
+        [super setBackgroundColor:
+            [UIColor colorWithRed:0.85 green:0.85 blue:0.87 alpha:1]];
+    } else {
+        [super setBackgroundColor:
+            _guAppBackgroundColor ? _guAppBackgroundColor
+                                  : [UIColor whiteColor]];
+    }
+}
+
+- (BOOL)isSelected {
+    return _selected;
+}
+
+- (void)setSelected:(BOOL)selected {
+    [self setSelected:selected animated:NO];
+}
+
+- (void)setSelected:(BOOL)selected animated:(BOOL)animated {
+    _selected = selected;
+    [self gu_updateSelectionVisual];
+}
+
+- (BOOL)isHighlighted {
+    return _highlighted;
+}
+
+- (void)setHighlighted:(BOOL)highlighted {
+    [self setHighlighted:highlighted animated:NO];
+}
+
+- (void)setHighlighted:(BOOL)highlighted animated:(BOOL)animated {
+    _highlighted = highlighted;
+    [self gu_updateSelectionVisual];
+}
+
+- (BOOL)isEditing {
+    return _editing;
+}
+
+- (void)setEditing:(BOOL)editing animated:(BOOL)animated {
+    _editing = editing;
+    [self setNeedsLayout];
+}
+
+- (BOOL)showingDeleteConfirmation {
+    return _showingDeleteConfirmation;
+}
+
+- (NSInteger)indentationLevel {
+    return _indentationLevel;
+}
+
+- (void)setIndentationLevel:(NSInteger)level {
+    _indentationLevel = level;
+    [self setNeedsLayout];
+}
+
+- (CGFloat)indentationWidth {
+    return _indentationWidth;
+}
+
+- (void)setIndentationWidth:(CGFloat)width {
+    _indentationWidth = width;
+}
+
+- (UIEdgeInsets)separatorInset {
+    return _separatorInset;
+}
+
+- (void)setSeparatorInset:(UIEdgeInsets)inset {
+    _separatorInset = inset;
+    [self setNeedsLayout];
+}
+
+- (void)prepareForReuse {
+    _selected = NO;
+    _highlighted = NO;
+    _editing = NO;
+    if (_textLabel) {
+        [_textLabel setText:nil];
+    }
+    if (_detailTextLabel) {
+        [_detailTextLabel setText:nil];
+    }
+    if (_imageView) {
+        [_imageView setImage:nil];
+    }
+    [self gu_updateSelectionVisual];
+}
+
+- (void)gu_setSeparatorVisible:(BOOL)visible color:(UIColor *)color {
+    [_separatorView setHidden:!visible];
+    if (color) {
+        [_separatorView setBackgroundColor:color];
+    }
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect bounds = [self bounds];
+    CGFloat width = bounds.size.width;
+    CGFloat height = bounds.size.height;
+    [_backgroundView setFrame:bounds];
+    [_selectedBackgroundView setFrame:bounds];
+    CGFloat accessoryReserve = 0;
+    if (_accessoryView) {
+        CGRect accessoryFrame = [_accessoryView frame];
+        accessoryReserve = accessoryFrame.size.width + 16;
+        [_accessoryView setFrame:CGRectMake(
+            width - accessoryFrame.size.width - 16,
+            (height - accessoryFrame.size.height) / 2,
+            accessoryFrame.size.width, accessoryFrame.size.height)];
+    } else if (_accessoryType != UITableViewCellAccessoryNone) {
+        accessoryReserve = 34;
+        [_accessoryLabel setFrame:CGRectMake(width - 34, 0, 26, height)];
+    }
+    CGFloat contentX = _editing ? 40 : 0;
+    CGFloat contentWidth = width - contentX - accessoryReserve;
+    if (contentWidth < 0) {
+        contentWidth = 0;
+    }
+    [_contentView setFrame:CGRectMake(contentX, 0, contentWidth, height)];
+    CGFloat textX = 16 + _indentationLevel * _indentationWidth;
+    if (_imageView && [_imageView image]) {
+        CGFloat imageSize = height - 12;
+        if (imageSize > 44) {
+            imageSize = 44;
+        }
+        if (imageSize < 0) {
+            imageSize = 0;
+        }
+        [_imageView setFrame:CGRectMake(16, (height - imageSize) / 2,
+                                        imageSize, imageSize)];
+        textX = 16 + imageSize + 8;
+    } else if (_imageView) {
+        [_imageView setFrame:CGRectMake(0, 0, 0, 0)];
+    }
+    CGFloat textWidth = contentWidth - textX - 8;
+    if (textWidth < 0) {
+        textWidth = 0;
+    }
+    if (_style == UITableViewCellStyleSubtitle) {
+        [_textLabel setFrame:CGRectMake(textX, 4, textWidth, height / 2)];
+        [_detailTextLabel setFrame:CGRectMake(textX, height / 2, textWidth,
+                                              height / 2 - 4)];
+    } else if (_style == UITableViewCellStyleValue1) {
+        CGFloat detailWidth = textWidth * 0.4;
+        [_textLabel setFrame:CGRectMake(textX, 0, textWidth - detailWidth,
+                                        height)];
+        [_detailTextLabel setTextAlignment:NSTextAlignmentRight];
+        [_detailTextLabel setFrame:CGRectMake(textX + textWidth - detailWidth,
+                                              0, detailWidth, height)];
+    } else if (_style == UITableViewCellStyleValue2) {
+        [_textLabel setTextAlignment:NSTextAlignmentRight];
+        [_textLabel setFrame:CGRectMake(8, 0, 90, height)];
+        [_detailTextLabel setFrame:CGRectMake(106, 0, contentWidth - 114,
+                                              height)];
+    } else {
+        [_textLabel setFrame:CGRectMake(textX, 0, textWidth, height)];
+    }
+    [_separatorView setFrame:CGRectMake(_separatorInset.left, height - 1,
+                                        width - _separatorInset.left -
+                                            _separatorInset.right,
+                                        1)];
+}
+
+@end
+
+// --- UITableView -----------------------------------------------
+
+@implementation UITableView
+
+- (void)gu_commonInit {
+    _rowHeight = -1;
+    _estimatedRowHeight = 0;
+    _sectionHeaderHeight = -1;
+    _sectionFooterHeight = -1;
+    _estimatedSectionHeaderHeight = 0;
+    _estimatedSectionFooterHeight = 0;
+    _separatorStyle = UITableViewCellSeparatorStyleSingleLine;
+    _separatorInset = UIEdgeInsetsMake(0, 16, 0, 0);
+    _allowsSelection = YES;
+    _allowsSelectionDuringEditing = NO;
+    _cellClasses = [NSMutableDictionary dictionary];
+    _reusePools = [NSMutableDictionary dictionary];
+    _visibleCells = [NSMutableArray array];
+    _visibleIndexPaths = [NSMutableArray array];
+    _sectionCounts = [NSMutableArray array];
+    _sectionHeaderViews = [NSMutableArray array];
+    _sectionFooterViews = [NSMutableArray array];
+    _sectionHeaderHeights = [NSMutableArray array];
+    _sectionFooterHeights = [NSMutableArray array];
+    _rowHeights = [NSMutableArray array];
+    _selectedIndexPaths = [NSMutableArray array];
+    _sectionOffsets = [NSMutableArray array];
+    [self setBackgroundColor:[UIColor whiteColor]];
+}
+
+- (id)initWithFrame:(CGRect)frame style:(UITableViewStyle)style {
+    self = [super initWithFrame:frame];
+    if (!self) {
+        return nil;
+    }
+    _style = style;
+    [self gu_commonInit];
+    return self;
+}
+
+- (id)initWithFrame:(CGRect)frame {
+    return [self initWithFrame:frame style:UITableViewStylePlain];
+}
+
+- (UITableViewStyle)style {
+    return (UITableViewStyle)_style;
+}
+
+- (id)dataSource {
+    return _dataSource;
+}
+
+- (void)setDataSource:(id)dataSource {
+    _dataSource = dataSource;
+    // Real UIKit defers the first query to the layout pass;
+    // apps register cell classes after setting the data
+    // source and rely on that ordering.
+    _needsReload = YES;
+    [self setNeedsLayout];
+}
+
+- (CGFloat)rowHeight {
+    return _rowHeight;
+}
+
+- (void)setRowHeight:(CGFloat)height {
+    _rowHeight = height;
+    [self setNeedsLayout];
+    _needsReload = YES;
+}
+
+- (CGFloat)estimatedRowHeight {
+    return _estimatedRowHeight;
+}
+
+- (void)setEstimatedRowHeight:(CGFloat)height {
+    _estimatedRowHeight = height;
+}
+
+- (CGFloat)sectionHeaderHeight {
+    return _sectionHeaderHeight;
+}
+
+- (void)setSectionHeaderHeight:(CGFloat)height {
+    _sectionHeaderHeight = height;
+    _needsReload = YES;
+}
+
+- (CGFloat)sectionFooterHeight {
+    return _sectionFooterHeight;
+}
+
+- (void)setSectionFooterHeight:(CGFloat)height {
+    _sectionFooterHeight = height;
+    _needsReload = YES;
+}
+
+- (CGFloat)estimatedSectionHeaderHeight {
+    return _estimatedSectionHeaderHeight;
+}
+
+- (void)setEstimatedSectionHeaderHeight:(CGFloat)height {
+    _estimatedSectionHeaderHeight = height;
+}
+
+- (CGFloat)estimatedSectionFooterHeight {
+    return _estimatedSectionFooterHeight;
+}
+
+- (void)setEstimatedSectionFooterHeight:(CGFloat)height {
+    _estimatedSectionFooterHeight = height;
+}
+
+- (UITableViewCellSeparatorStyle)separatorStyle {
+    return (UITableViewCellSeparatorStyle)_separatorStyle;
+}
+
+- (void)setSeparatorStyle:(UITableViewCellSeparatorStyle)style {
+    _separatorStyle = style;
+    _needsReload = YES;
+}
+
+- (UIColor *)separatorColor {
+    return _separatorColor;
+}
+
+- (void)setSeparatorColor:(UIColor *)color {
+    _separatorColor = color;
+    _needsReload = YES;
+}
+
+- (UIEdgeInsets)separatorInset {
+    return _separatorInset;
+}
+
+- (void)setSeparatorInset:(UIEdgeInsets)inset {
+    _separatorInset = inset;
+    _needsReload = YES;
+}
+
+- (UIView *)tableHeaderView {
+    return _tableHeaderView;
+}
+
+- (void)setTableHeaderView:(UIView *)view {
+    [_tableHeaderView removeFromSuperview];
+    _tableHeaderView = view;
+    if (view) {
+        [self addSubview:view];
+    }
+    _needsReload = YES;
+    [self setNeedsLayout];
+}
+
+- (UIView *)tableFooterView {
+    return _tableFooterView;
+}
+
+- (void)setTableFooterView:(UIView *)view {
+    [_tableFooterView removeFromSuperview];
+    _tableFooterView = view;
+    if (view) {
+        [self addSubview:view];
+    }
+    _needsReload = YES;
+    [self setNeedsLayout];
+}
+
+- (UIView *)backgroundView {
+    return _backgroundView;
+}
+
+- (void)setBackgroundView:(UIView *)view {
+    [_backgroundView removeFromSuperview];
+    _backgroundView = view;
+    if (view) {
+        [self insertSubview:view atIndex:0];
+    }
+}
+
+- (BOOL)allowsSelection {
+    return _allowsSelection;
+}
+
+- (void)setAllowsSelection:(BOOL)allows {
+    _allowsSelection = allows;
+}
+
+- (BOOL)allowsMultipleSelection {
+    return _allowsMultipleSelection;
+}
+
+- (void)setAllowsMultipleSelection:(BOOL)allows {
+    _allowsMultipleSelection = allows;
+}
+
+- (BOOL)allowsSelectionDuringEditing {
+    return _allowsSelectionDuringEditing;
+}
+
+- (void)setAllowsSelectionDuringEditing:(BOOL)allows {
+    _allowsSelectionDuringEditing = allows;
+}
+
+- (BOOL)allowsMultipleSelectionDuringEditing {
+    return _allowsMultipleSelectionDuringEditing;
+}
+
+- (void)setAllowsMultipleSelectionDuringEditing:(BOOL)allows {
+    _allowsMultipleSelectionDuringEditing = allows;
+}
+
+- (BOOL)isEditing {
+    return _editing;
+}
+
+- (void)setEditing:(BOOL)editing animated:(BOOL)animated {
+    _editing = editing;
+    for (NSUInteger i = 0; i < [_visibleCells count]; i++) {
+        [[_visibleCells objectAtIndex:i] setEditing:editing animated:animated];
+    }
+}
+
+- (BOOL)remembersLastFocusedIndexPath {
+    return _remembersLastFocusedIndexPath;
+}
+
+- (void)setRemembersLastFocusedIndexPath:(BOOL)remembers {
+    _remembersLastFocusedIndexPath = remembers;
+}
+
+- (void)registerClass:(Class)cellClass
+    forCellReuseIdentifier:(NSString *)identifier {
+    if (cellClass && identifier) {
+        [_cellClasses setObject:(id)cellClass forKey:identifier];
+    }
+}
+
+- (void)registerNib:(id)nib forCellReuseIdentifier:(NSString *)identifier {
+    // Nib loading arrives with a later slice; registration
+    // still records the identifier so dequeue falls back to
+    // a default cell.
+    if (identifier) {
+        [_cellClasses setObject:(id)[UITableViewCell class] forKey:identifier];
+    }
+}
+
+- (UITableViewCell *)gu_pooledCell:(NSString *)identifier {
+    NSMutableArray *pool = [_reusePools objectForKey:identifier];
+    if (pool && [pool count] > 0) {
+        UITableViewCell *cell = [pool lastObject];
+        [pool removeLastObject];
+        [cell prepareForReuse];
+        return cell;
+    }
+    return nil;
+}
+
+- (UITableViewCell *)dequeueReusableCellWithIdentifier:(NSString *)identifier {
+    return [self gu_pooledCell:identifier];
+}
+
+- (UITableViewCell *)dequeueReusableCellWithIdentifier:(NSString *)identifier
+                                          forIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [self gu_pooledCell:identifier];
+    if (cell) {
+        return cell;
+    }
+    Class cellClass = (Class)[_cellClasses objectForKey:identifier];
+    if (!cellClass) {
+        cellClass = [UITableViewCell class];
+    }
+    return [[cellClass alloc] initWithStyle:UITableViewCellStyleDefault
+                            reuseIdentifier:identifier];
+}
+
+- (void)gu_recycleCell:(UITableViewCell *)cell {
+    if (cell->_guRegistered) {
+        IOSGuestTableCellUnregister(cell);
+        cell->_guRegistered = NO;
+    }
+    [cell removeFromSuperview];
+    NSString *identifier = [cell reuseIdentifier];
+    if (identifier) {
+        NSMutableArray *pool = [_reusePools objectForKey:identifier];
+        if (!pool) {
+            pool = [NSMutableArray array];
+            [_reusePools setObject:pool forKey:identifier];
+        }
+        [pool addObject:cell];
+    }
+}
+
+- (UIView *)gu_titleView:(NSString *)title header:(BOOL)header {
+    UIView *view = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 0, 0)];
+    if (header) {
+        [view setBackgroundColor:
+            [UIColor colorWithRed:0.949 green:0.949 blue:0.969 alpha:1]];
+    }
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 0, 0)];
+    [label setText:header ? [title uppercaseString] : title];
+    [label setFont:header ? [UIFont boldSystemFontOfSize:13]
+                          : [UIFont systemFontOfSize:12]];
+    [label setTextColor:
+        [UIColor colorWithRed:0.42 green:0.42 blue:0.45 alpha:1]];
+    [view addSubview:label];
+    return view;
+}
+
+- (CGFloat)gu_rowHeightForIndexPath:(NSIndexPath *)indexPath {
+    id delegate = [self delegate];
+    if (delegate &&
+        [delegate respondsToSelector:
+            @selector(tableView:heightForRowAtIndexPath:)]) {
+        return [delegate tableView:self heightForRowAtIndexPath:indexPath];
+    }
+    if (_rowHeight >= 0) {
+        return _rowHeight;
+    }
+    return _estimatedRowHeight > 0 ? _estimatedRowHeight : 44;
+}
+
+- (void)gu_relayout {
+    _needsReload = NO;
+    for (NSUInteger i = 0; i < [_visibleCells count]; i++) {
+        [self gu_recycleCell:[_visibleCells objectAtIndex:i]];
+    }
+    [_visibleCells removeAllObjects];
+    [_visibleIndexPaths removeAllObjects];
+    for (NSUInteger i = 0; i < [_sectionHeaderViews count]; i++) {
+        id view = [_sectionHeaderViews objectAtIndex:i];
+        if (view != [NSNull null]) {
+            [view removeFromSuperview];
+        }
+    }
+    for (NSUInteger i = 0; i < [_sectionFooterViews count]; i++) {
+        id view = [_sectionFooterViews objectAtIndex:i];
+        if (view != [NSNull null]) {
+            [view removeFromSuperview];
+        }
+    }
+    [_sectionCounts removeAllObjects];
+    [_sectionHeaderViews removeAllObjects];
+    [_sectionFooterViews removeAllObjects];
+    [_sectionHeaderHeights removeAllObjects];
+    [_sectionFooterHeights removeAllObjects];
+    [_rowHeights removeAllObjects];
+    [_sectionOffsets removeAllObjects];
+    if (!_dataSource) {
+        [self setContentSize:CGSizeMake(_frame.size.width, 0)];
+        return;
+    }
+    CGFloat width = _frame.size.width;
+    id delegate = [self delegate];
+    NSInteger sections = 1;
+    if ([_dataSource respondsToSelector:
+            @selector(numberOfSectionsInTableView:)]) {
+        sections = [_dataSource numberOfSectionsInTableView:self];
+    }
+    if (sections < 0) {
+        sections = 0;
+    }
+    CGFloat y = 0;
+    if (_tableHeaderView) {
+        CGRect headerFrame = [_tableHeaderView frame];
+        [_tableHeaderView setFrame:CGRectMake(0, 0, width,
+                                              headerFrame.size.height)];
+        y += headerFrame.size.height;
+    }
+    for (NSInteger section = 0; section < sections; section++) {
+        [_sectionOffsets addObject:[NSNumber numberWithDouble:y]];
+        // Header.
+        UIView *headerView = nil;
+        CGFloat headerHeight = 0;
+        NSString *headerTitle = nil;
+        if ([_dataSource respondsToSelector:
+                @selector(tableView:titleForHeaderInSection:)]) {
+            headerTitle = [_dataSource tableView:self
+                         titleForHeaderInSection:section];
+        }
+        if (delegate &&
+            [delegate respondsToSelector:
+                @selector(tableView:viewForHeaderInSection:)]) {
+            headerView = [delegate tableView:self
+                        viewForHeaderInSection:section];
+        }
+        if (delegate &&
+            [delegate respondsToSelector:
+                @selector(tableView:heightForHeaderInSection:)]) {
+            headerHeight = [delegate tableView:self
+                        heightForHeaderInSection:section];
+        } else if (_sectionHeaderHeight >= 0) {
+            headerHeight = _sectionHeaderHeight;
+        } else if (headerView) {
+            CGFloat viewHeight = [headerView frame].size.height;
+            headerHeight = viewHeight > 0 ? viewHeight : 28;
+        } else if (headerTitle) {
+            headerHeight = 28;
+        }
+        if (!headerView && headerTitle) {
+            headerView = [self gu_titleView:headerTitle header:YES];
+        }
+        if (headerView && headerHeight > 0) {
+            [headerView setFrame:CGRectMake(0, y, width, headerHeight)];
+            for (NSUInteger i = 0; i < [[headerView subviews] count]; i++) {
+                UIView *sub = [[headerView subviews] objectAtIndex:i];
+                if ([sub isKindOfClass:[UILabel class]]) {
+                    [sub setFrame:CGRectMake(16, 0, width - 32, headerHeight)];
+                }
+            }
+            [self addSubview:headerView];
+            [_sectionHeaderViews addObject:headerView];
+        } else {
+            [_sectionHeaderViews addObject:[NSNull null]];
+        }
+        [_sectionHeaderHeights addObject:
+            [NSNumber numberWithDouble:headerHeight]];
+        y += headerHeight;
+        // Rows.
+        NSInteger rows = [_dataSource tableView:self
+                             numberOfRowsInSection:section];
+        if (rows < 0) {
+            rows = 0;
+        }
+        [_sectionCounts addObject:[NSNumber numberWithInteger:rows]];
+        NSMutableArray *heights = [NSMutableArray array];
+        for (NSInteger row = 0; row < rows; row++) {
+            NSIndexPath *indexPath =
+                [NSIndexPath indexPathForRow:row inSection:section];
+            CGFloat rowHeight = [self gu_rowHeightForIndexPath:indexPath];
+            [heights addObject:[NSNumber numberWithDouble:rowHeight]];
+            UITableViewCell *cell = [_dataSource tableView:self
+                                       cellForRowAtIndexPath:indexPath];
+            if (!cell) {
+                cell = [[UITableViewCell alloc]
+                    initWithStyle:UITableViewCellStyleDefault
+                  reuseIdentifier:nil];
+            }
+            [cell setFrame:CGRectMake(0, y, width, rowHeight)];
+            [cell setSeparatorInset:_separatorInset];
+            [cell gu_setSeparatorVisible:
+                _separatorStyle != UITableViewCellSeparatorStyleNone
+                color:_separatorColor];
+            [cell setSelected:[self gu_isSelected:indexPath] animated:NO];
+            [self addSubview:cell];
+            [cell layoutIfNeeded];
+            IOSGuestTableCellRegister(cell, self, section, row);
+            cell->_guRegistered = YES;
+            [_visibleCells addObject:cell];
+            [_visibleIndexPaths addObject:indexPath];
+            if (delegate &&
+                [delegate respondsToSelector:
+                    @selector(tableView:willDisplayCell:forRowAtIndexPath:)]) {
+                [delegate tableView:self willDisplayCell:cell
+                    forRowAtIndexPath:indexPath];
+            }
+            y += rowHeight;
+        }
+        [_rowHeights addObject:heights];
+        // Footer.
+        UIView *footerView = nil;
+        CGFloat footerHeight = 0;
+        NSString *footerTitle = nil;
+        if ([_dataSource respondsToSelector:
+                @selector(tableView:titleForFooterInSection:)]) {
+            footerTitle = [_dataSource tableView:self
+                         titleForFooterInSection:section];
+        }
+        if (delegate &&
+            [delegate respondsToSelector:
+                @selector(tableView:viewForFooterInSection:)]) {
+            footerView = [delegate tableView:self
+                        viewForFooterInSection:section];
+        }
+        if (delegate &&
+            [delegate respondsToSelector:
+                @selector(tableView:heightForFooterInSection:)]) {
+            footerHeight = [delegate tableView:self
+                        heightForFooterInSection:section];
+        } else if (_sectionFooterHeight >= 0) {
+            footerHeight = _sectionFooterHeight;
+        } else if (footerView) {
+            CGFloat viewHeight = [footerView frame].size.height;
+            footerHeight = viewHeight > 0 ? viewHeight : 28;
+        } else if (footerTitle) {
+            footerHeight = 28;
+        }
+        if (!footerView && footerTitle) {
+            footerView = [self gu_titleView:footerTitle header:NO];
+        }
+        if (footerView && footerHeight > 0) {
+            [footerView setFrame:CGRectMake(0, y, width, footerHeight)];
+            for (NSUInteger i = 0; i < [[footerView subviews] count]; i++) {
+                UIView *sub = [[footerView subviews] objectAtIndex:i];
+                if ([sub isKindOfClass:[UILabel class]]) {
+                    [sub setFrame:CGRectMake(16, 0, width - 32, footerHeight)];
+                }
+            }
+            [self addSubview:footerView];
+            [_sectionFooterViews addObject:footerView];
+        } else {
+            [_sectionFooterViews addObject:[NSNull null]];
+        }
+        [_sectionFooterHeights addObject:
+            [NSNumber numberWithDouble:footerHeight]];
+        y += footerHeight;
+    }
+    if (_tableFooterView) {
+        CGRect footerFrame = [_tableFooterView frame];
+        [_tableFooterView setFrame:CGRectMake(0, y, width,
+                                              footerFrame.size.height)];
+        y += footerFrame.size.height;
+    }
+    [self setContentSize:CGSizeMake(width, y)];
+}
+
+- (void)reloadData {
+    [self gu_relayout];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (_needsReload) {
+        [self gu_relayout];
+    }
+    if (_backgroundView) {
+        [_backgroundView setFrame:[self bounds]];
+    }
+}
+
+- (void)setFrame:(CGRect)frame {
+    CGFloat oldWidth = _frame.size.width;
+    [super setFrame:frame];
+    if (frame.size.width != oldWidth && _dataSource) {
+        [self gu_relayout];
+    }
+}
+
+- (NSInteger)numberOfSections {
+    return (NSInteger)[_sectionCounts count];
+}
+
+- (NSInteger)numberOfRowsInSection:(NSInteger)section {
+    if (section < 0 || (NSUInteger)section >= [_sectionCounts count]) {
+        return 0;
+    }
+    return [[_sectionCounts objectAtIndex:(NSUInteger)section] integerValue];
+}
+
+- (CGRect)rectForSection:(NSInteger)section {
+    if (section < 0 || (NSUInteger)section >= [_sectionOffsets count]) {
+        return CGRectMake(0, 0, 0, 0);
+    }
+    CGFloat y = [[_sectionOffsets objectAtIndex:(NSUInteger)section]
+        doubleValue];
+    CGFloat height = [[_sectionHeaderHeights
+        objectAtIndex:(NSUInteger)section] doubleValue];
+    NSArray *heights = [_rowHeights objectAtIndex:(NSUInteger)section];
+    for (NSUInteger i = 0; i < [heights count]; i++) {
+        height += [[heights objectAtIndex:i] doubleValue];
+    }
+    height += [[_sectionFooterHeights objectAtIndex:(NSUInteger)section]
+        doubleValue];
+    return CGRectMake(0, y, _frame.size.width, height);
+}
+
+- (CGRect)rectForHeaderInSection:(NSInteger)section {
+    CGRect sectionRect = [self rectForSection:section];
+    CGFloat height = section >= 0 &&
+            (NSUInteger)section < [_sectionHeaderHeights count]
+        ? [[_sectionHeaderHeights objectAtIndex:(NSUInteger)section]
+              doubleValue]
+        : 0;
+    return CGRectMake(0, sectionRect.origin.y, _frame.size.width, height);
+}
+
+- (CGRect)rectForFooterInSection:(NSInteger)section {
+    CGRect sectionRect = [self rectForSection:section];
+    CGFloat height = section >= 0 &&
+            (NSUInteger)section < [_sectionFooterHeights count]
+        ? [[_sectionFooterHeights objectAtIndex:(NSUInteger)section]
+              doubleValue]
+        : 0;
+    return CGRectMake(0, sectionRect.origin.y + sectionRect.size.height - height,
+                      _frame.size.width, height);
+}
+
+- (CGRect)rectForRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSInteger section = [indexPath section];
+    NSInteger row = [indexPath row];
+    if (section < 0 || (NSUInteger)section >= [_sectionOffsets count]) {
+        return CGRectMake(0, 0, 0, 0);
+    }
+    CGFloat y = [[_sectionOffsets objectAtIndex:(NSUInteger)section]
+        doubleValue] +
+        [[_sectionHeaderHeights objectAtIndex:(NSUInteger)section]
+            doubleValue];
+    NSArray *heights = [_rowHeights objectAtIndex:(NSUInteger)section];
+    CGFloat height = 0;
+    for (NSInteger i = 0; i < row && i < (NSInteger)[heights count]; i++) {
+        y += [[heights objectAtIndex:(NSUInteger)i] doubleValue];
+    }
+    if (row >= 0 && row < (NSInteger)[heights count]) {
+        height = [[heights objectAtIndex:(NSUInteger)row] doubleValue];
+    }
+    return CGRectMake(0, y, _frame.size.width, height);
+}
+
+- (NSIndexPath *)indexPathForRowAtPoint:(CGPoint)point {
+    for (NSUInteger i = 0; i < [_visibleIndexPaths count]; i++) {
+        NSIndexPath *indexPath = [_visibleIndexPaths objectAtIndex:i];
+        CGRect rect = [self rectForRowAtIndexPath:indexPath];
+        if (point.y >= rect.origin.y &&
+            point.y < rect.origin.y + rect.size.height) {
+            return indexPath;
+        }
+    }
+    return nil;
+}
+
+- (NSIndexPath *)indexPathForCell:(UITableViewCell *)cell {
+    NSUInteger index = [_visibleCells indexOfObject:cell];
+    if (index == (NSUInteger)-1) {
+        return nil;
+    }
+    return [_visibleIndexPaths objectAtIndex:index];
+}
+
+- (NSArray *)indexPathsForRowsInRect:(CGRect)rect {
+    NSMutableArray *result = [NSMutableArray array];
+    for (NSUInteger i = 0; i < [_visibleIndexPaths count]; i++) {
+        NSIndexPath *indexPath = [_visibleIndexPaths objectAtIndex:i];
+        CGRect rowRect = [self rectForRowAtIndexPath:indexPath];
+        if (rowRect.origin.y + rowRect.size.height > rect.origin.y &&
+            rowRect.origin.y < rect.origin.y + rect.size.height) {
+            [result addObject:indexPath];
+        }
+    }
+    return result;
+}
+
+- (UITableViewCell *)cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    for (NSUInteger i = 0; i < [_visibleIndexPaths count]; i++) {
+        if ([[_visibleIndexPaths objectAtIndex:i] isEqual:indexPath]) {
+            return [_visibleCells objectAtIndex:i];
+        }
+    }
+    return nil;
+}
+
+- (NSArray *)visibleCells {
+    return [NSArray arrayWithArray:_visibleCells];
+}
+
+- (NSArray *)indexPathsForVisibleRows {
+    return [NSArray arrayWithArray:_visibleIndexPaths];
+}
+
+- (void)scrollToRowAtIndexPath:(NSIndexPath *)indexPath
+              atScrollPosition:(UITableViewScrollPosition)position
+                      animated:(BOOL)animated {
+    CGRect rect = [self rectForRowAtIndexPath:indexPath];
+    CGFloat y = _contentOffset.y;
+    CGFloat viewport = _frame.size.height;
+    switch (position) {
+    case UITableViewScrollPositionTop:
+        y = rect.origin.y;
+        break;
+    case UITableViewScrollPositionMiddle:
+        y = rect.origin.y - (viewport - rect.size.height) / 2;
+        break;
+    case UITableViewScrollPositionBottom:
+        y = rect.origin.y + rect.size.height - viewport;
+        break;
+    default:
+        [self scrollRectToVisible:rect animated:animated];
+        return;
+    }
+    CGFloat maxY = _contentSize.height - viewport;
+    if (y > maxY) {
+        y = maxY;
+    }
+    if (y < 0) {
+        y = 0;
+    }
+    [self setContentOffset:CGPointMake(_contentOffset.x, y) animated:animated];
+}
+
+- (BOOL)gu_isSelected:(NSIndexPath *)indexPath {
+    for (NSUInteger i = 0; i < [_selectedIndexPaths count]; i++) {
+        if ([[_selectedIndexPaths objectAtIndex:i] isEqual:indexPath]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (void)gu_applySelection:(NSIndexPath *)indexPath
+                 selected:(BOOL)selected
+                 animated:(BOOL)animated {
+    if (selected) {
+        if (!_allowsMultipleSelection) {
+            NSArray *previous = [NSArray arrayWithArray:_selectedIndexPaths];
+            [_selectedIndexPaths removeAllObjects];
+            for (NSUInteger i = 0; i < [previous count]; i++) {
+                NSIndexPath *old = [previous objectAtIndex:i];
+                if (![old isEqual:indexPath]) {
+                    [[self cellForRowAtIndexPath:old] setSelected:NO
+                                                         animated:animated];
+                }
+            }
+        }
+        if (![self gu_isSelected:indexPath]) {
+            [_selectedIndexPaths addObject:indexPath];
+        }
+    } else {
+        for (NSUInteger i = 0; i < [_selectedIndexPaths count]; i++) {
+            if ([[_selectedIndexPaths objectAtIndex:i] isEqual:indexPath]) {
+                [_selectedIndexPaths removeObjectAtIndex:i];
+                break;
+            }
+        }
+    }
+    [[self cellForRowAtIndexPath:indexPath] setSelected:selected
+                                              animated:animated];
+}
+
+- (void)selectRowAtIndexPath:(NSIndexPath *)indexPath
+                    animated:(BOOL)animated
+              scrollPosition:(UITableViewScrollPosition)position {
+    if (!indexPath || !_allowsSelection) {
+        return;
+    }
+    [self gu_applySelection:indexPath selected:YES animated:animated];
+    if (position != UITableViewScrollPositionNone) {
+        [self scrollToRowAtIndexPath:indexPath
+                    atScrollPosition:position
+                            animated:animated];
+    }
+}
+
+- (void)deselectRowAtIndexPath:(NSIndexPath *)indexPath animated:(BOOL)animated {
+    if (!indexPath) {
+        return;
+    }
+    [self gu_applySelection:indexPath selected:NO animated:animated];
+}
+
+- (NSIndexPath *)indexPathForSelectedRow {
+    return [_selectedIndexPaths firstObject];
+}
+
+- (NSArray *)indexPathsForSelectedRows {
+    return [NSArray arrayWithArray:_selectedIndexPaths];
+}
+
+// Host tap entry: delegate gates, selection, didSelect.
+- (void)gu_tapSection:(NSInteger)section row:(NSInteger)row {
+    NSIndexPath *indexPath = [NSIndexPath indexPathForRow:row inSection:section];
+    if (!_allowsSelection) {
+        return;
+    }
+    if (_editing && !_allowsSelectionDuringEditing &&
+        !_allowsMultipleSelectionDuringEditing) {
+        return;
+    }
+    id delegate = [self delegate];
+    if ([self gu_isSelected:indexPath] &&
+        (_allowsMultipleSelection || _allowsMultipleSelectionDuringEditing)) {
+        if (delegate &&
+            [delegate respondsToSelector:
+                @selector(tableView:willDeselectRowAtIndexPath:)]) {
+            NSIndexPath *allowed = [delegate tableView:self
+                willDeselectRowAtIndexPath:indexPath];
+            if (!allowed) {
+                return;
+            }
+            indexPath = allowed;
+        }
+        [self gu_applySelection:indexPath selected:NO animated:NO];
+        if (delegate &&
+            [delegate respondsToSelector:
+                @selector(tableView:didDeselectRowAtIndexPath:)]) {
+            [delegate tableView:self didDeselectRowAtIndexPath:indexPath];
+        }
+        return;
+    }
+    if (delegate &&
+        [delegate respondsToSelector:
+            @selector(tableView:willSelectRowAtIndexPath:)]) {
+        NSIndexPath *allowed = [delegate tableView:self
+            willSelectRowAtIndexPath:indexPath];
+        if (!allowed) {
+            return;
+        }
+        indexPath = allowed;
+    }
+    [self gu_applySelection:indexPath selected:YES animated:NO];
+    if (delegate &&
+        [delegate respondsToSelector:
+            @selector(tableView:didSelectRowAtIndexPath:)]) {
+        [delegate tableView:self didSelectRowAtIndexPath:indexPath];
+    }
+}
+
+- (void)gu_highlightSection:(NSInteger)section
+                        row:(NSInteger)row
+                highlighted:(BOOL)highlighted {
+    NSIndexPath *indexPath = [NSIndexPath indexPathForRow:row inSection:section];
+    [[self cellForRowAtIndexPath:indexPath] setHighlighted:highlighted
+                                                  animated:NO];
+}
+
+- (void)beginUpdates {
+    _updateDepth++;
+}
+
+- (void)endUpdates {
+    if (_updateDepth > 0) {
+        _updateDepth--;
+    }
+    if (_updateDepth == 0) {
+        [self gu_relayout];
+    }
+}
+
+- (void)insertSections:(NSIndexSet *)sections
+      withRowAnimation:(UITableViewRowAnimation)animation {
+    if (_updateDepth == 0) {
+        [self gu_relayout];
+    } else {
+        _needsReload = YES;
+    }
+}
+
+- (void)deleteSections:(NSIndexSet *)sections
+      withRowAnimation:(UITableViewRowAnimation)animation {
+    if (_updateDepth == 0) {
+        [self gu_relayout];
+    } else {
+        _needsReload = YES;
+    }
+}
+
+- (void)reloadSections:(NSIndexSet *)sections
+      withRowAnimation:(UITableViewRowAnimation)animation {
+    if (_updateDepth == 0) {
+        [self gu_relayout];
+    } else {
+        _needsReload = YES;
+    }
+}
+
+- (void)moveSection:(NSInteger)section toSection:(NSInteger)newSection {
+    if (_updateDepth == 0) {
+        [self gu_relayout];
+    } else {
+        _needsReload = YES;
+    }
+}
+
+- (void)insertRowsAtIndexPaths:(NSArray *)indexPaths
+              withRowAnimation:(UITableViewRowAnimation)animation {
+    if (_updateDepth == 0) {
+        [self gu_relayout];
+    } else {
+        _needsReload = YES;
+    }
+}
+
+- (void)deleteRowsAtIndexPaths:(NSArray *)indexPaths
+              withRowAnimation:(UITableViewRowAnimation)animation {
+    if (_updateDepth == 0) {
+        [self gu_relayout];
+    } else {
+        _needsReload = YES;
+    }
+}
+
+- (void)reloadRowsAtIndexPaths:(NSArray *)indexPaths
+              withRowAnimation:(UITableViewRowAnimation)animation {
+    if (_updateDepth == 0) {
+        [self gu_relayout];
+    } else {
+        _needsReload = YES;
+    }
+}
+
+- (void)moveRowAtIndexPath:(NSIndexPath *)indexPath
+               toIndexPath:(NSIndexPath *)newIndexPath {
+    if (_updateDepth == 0) {
+        [self gu_relayout];
+    } else {
+        _needsReload = YES;
+    }
+}
+
+@end
+
+@implementation UITableViewController
+
+- (id)initWithStyle:(UITableViewStyle)style {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _tableStyle = style;
+    _clearsSelectionOnViewWillAppear = YES;
+    return self;
+}
+
+- (id)init {
+    return [self initWithStyle:UITableViewStylePlain];
+}
+
+- (void)loadView {
+    _tableView = [[UITableView alloc]
+        initWithFrame:[[UIScreen mainScreen] bounds]
+                style:(UITableViewStyle)_tableStyle];
+    [_tableView setDataSource:self];
+    [_tableView setDelegate:self];
+    [self setView:_tableView];
+}
+
+- (UITableView *)tableView {
+    if (!_tableView) {
+        [self view];
+    }
+    return _tableView;
+}
+
+- (void)setTableView:(UITableView *)tableView {
+    _tableView = tableView;
+    [self setView:tableView];
+}
+
+- (BOOL)clearsSelectionOnViewWillAppear {
+    return _clearsSelectionOnViewWillAppear;
+}
+
+- (void)setClearsSelectionOnViewWillAppear:(BOOL)clears {
+    _clearsSelectionOnViewWillAppear = clears;
+}
+
+- (id)refreshControl {
+    return _refreshControl;
+}
+
+- (void)setRefreshControl:(id)control {
+    _refreshControl = control;
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    if (_clearsSelectionOnViewWillAppear && _tableView) {
+        NSArray *selected = [_tableView indexPathsForSelectedRows];
+        for (NSUInteger i = 0; i < [selected count]; i++) {
+            [_tableView deselectRowAtIndexPath:[selected objectAtIndex:i]
+                                      animated:NO];
+        }
+    }
+}
+
+@end
+
+// --- UICollectionView family -----------------------------------
+
+NSString *const UICollectionElementKindSectionHeader =
+    @"UICollectionElementKindSectionHeader";
+NSString *const UICollectionElementKindSectionFooter =
+    @"UICollectionElementKindSectionFooter";
+
+@implementation UICollectionReusableView
+
+- (NSString *)reuseIdentifier {
+    return _reuseIdentifier;
+}
+
+- (void)prepareForReuse {
+}
+
+- (void)applyLayoutAttributes:(UICollectionViewLayoutAttributes *)attributes {
+    if (attributes) {
+        [self setFrame:[attributes frame]];
+        [self setAlpha:[attributes alpha]];
+        [self setHidden:[attributes isHidden]];
+    }
+}
+
+@end
+
+@implementation UICollectionViewCell
+
+- (void)gu_commonInit {
+    _contentView = [[UIView alloc] initWithFrame:[self bounds]];
+    [_contentView setBackgroundColor:[UIColor clearColor]];
+    [self addSubview:_contentView];
+}
+
+- (id)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) {
+        return nil;
+    }
+    [self gu_commonInit];
+    return self;
+}
+
+- (UIView *)contentView {
+    return _contentView;
+}
+
+- (UIView *)backgroundView {
+    return _backgroundView;
+}
+
+- (void)setBackgroundView:(UIView *)view {
+    [_backgroundView removeFromSuperview];
+    _backgroundView = view;
+    if (view) {
+        [view setFrame:[self bounds]];
+        [self insertSubview:view atIndex:0];
+    }
+}
+
+- (UIView *)selectedBackgroundView {
+    return _selectedBackgroundView;
+}
+
+- (void)setSelectedBackgroundView:(UIView *)view {
+    [_selectedBackgroundView removeFromSuperview];
+    _selectedBackgroundView = view;
+    if (view) {
+        [view setFrame:[self bounds]];
+        [view setHidden:!(_selected || _highlighted)];
+        [self insertSubview:view atIndex:0];
+    }
+}
+
+- (void)gu_updateSelectionVisual {
+    BOOL active = _selected || _highlighted;
+    if (_selectedBackgroundView) {
+        [_selectedBackgroundView setHidden:!active];
+    }
+}
+
+- (BOOL)isSelected {
+    return _selected;
+}
+
+- (void)setSelected:(BOOL)selected {
+    _selected = selected;
+    [self gu_updateSelectionVisual];
+}
+
+- (BOOL)isHighlighted {
+    return _highlighted;
+}
+
+- (void)setHighlighted:(BOOL)highlighted {
+    _highlighted = highlighted;
+    [self gu_updateSelectionVisual];
+}
+
+- (void)prepareForReuse {
+    [super prepareForReuse];
+    _selected = NO;
+    _highlighted = NO;
+    [self gu_updateSelectionVisual];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [_contentView setFrame:[self bounds]];
+    [_backgroundView setFrame:[self bounds]];
+    [_selectedBackgroundView setFrame:[self bounds]];
+}
+
+@end
+
+@implementation UICollectionViewLayoutAttributes
+
++ (UICollectionViewLayoutAttributes *)layoutAttributesForCellWithIndexPath:(NSIndexPath *)indexPath {
+    UICollectionViewLayoutAttributes *attributes = [[self alloc] init];
+    if (!attributes) {
+        return nil;
+    }
+    attributes->_indexPath = indexPath;
+    attributes->_representedElementCategory = 0;
+    attributes->_alpha = 1;
+    return attributes;
+}
+
++ (UICollectionViewLayoutAttributes *)layoutAttributesForSupplementaryViewOfKind:(NSString *)kind
+                                                                     withIndexPath:(NSIndexPath *)indexPath {
+    UICollectionViewLayoutAttributes *attributes = [[self alloc] init];
+    if (!attributes) {
+        return nil;
+    }
+    attributes->_indexPath = indexPath;
+    attributes->_representedElementKind = kind;
+    attributes->_representedElementCategory = 1;
+    attributes->_alpha = 1;
+    return attributes;
+}
+
+- (CGRect)frame {
+    return _frame;
+}
+
+- (void)setFrame:(CGRect)frame {
+    _frame = frame;
+    _center = CGPointMake(frame.origin.x + frame.size.width / 2,
+                          frame.origin.y + frame.size.height / 2);
+    _size = frame.size;
+}
+
+- (NSIndexPath *)indexPath {
+    return _indexPath;
+}
+
+- (NSString *)representedElementKind {
+    return _representedElementKind;
+}
+
+- (NSInteger)representedElementCategory {
+    return _representedElementCategory;
+}
+
+- (CGFloat)alpha {
+    return _alpha;
+}
+
+- (void)setAlpha:(CGFloat)alpha {
+    _alpha = alpha;
+}
+
+- (NSInteger)zIndex {
+    return _zIndex;
+}
+
+- (void)setZIndex:(NSInteger)zIndex {
+    _zIndex = zIndex;
+}
+
+- (CGPoint)center {
+    return _center;
+}
+
+- (void)setCenter:(CGPoint)center {
+    _center = center;
+    _frame.origin = CGPointMake(center.x - _size.width / 2,
+                                center.y - _size.height / 2);
+}
+
+- (CGSize)size {
+    return _size;
+}
+
+- (void)setSize:(CGSize)size {
+    _size = size;
+    _frame.size = size;
+}
+
+- (BOOL)isHidden {
+    return _hidden;
+}
+
+- (void)setHidden:(BOOL)hidden {
+    _hidden = hidden;
+}
+
+@end
+
+@implementation UICollectionViewLayout
+
+- (UICollectionView *)collectionView {
+    return _collectionView;
+}
+
+- (void)prepareLayout {
+}
+
+- (void)invalidateLayout {
+    [_collectionView setNeedsLayout];
+}
+
+- (CGSize)collectionViewContentSize {
+    return CGSizeMake(0, 0);
+}
+
+- (UICollectionViewLayoutAttributes *)layoutAttributesForItemAtIndexPath:(NSIndexPath *)indexPath {
+    return nil;
+}
+
+- (UICollectionViewLayoutAttributes *)layoutAttributesForSupplementaryViewOfKind:(NSString *)kind
+                                                                     atIndexPath:(NSIndexPath *)indexPath {
+    return nil;
+}
+
+@end
+
+@implementation UICollectionViewFlowLayout
+
+- (id)init {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _minimumLineSpacing = 10;
+    _minimumInteritemSpacing = 10;
+    _itemSize = CGSizeMake(50, 50);
+    _estimatedItemSize = CGSizeMake(0, 0);
+    _scrollDirection = UICollectionViewScrollDirectionVertical;
+    _headerReferenceSize = CGSizeMake(0, 0);
+    _footerReferenceSize = CGSizeMake(0, 0);
+    _sectionInset = UIEdgeInsetsMake(0, 0, 0, 0);
+    return self;
+}
+
+- (CGFloat)minimumLineSpacing {
+    return _minimumLineSpacing;
+}
+
+- (void)setMinimumLineSpacing:(CGFloat)spacing {
+    _minimumLineSpacing = spacing;
+}
+
+- (CGFloat)minimumInteritemSpacing {
+    return _minimumInteritemSpacing;
+}
+
+- (void)setMinimumInteritemSpacing:(CGFloat)spacing {
+    _minimumInteritemSpacing = spacing;
+}
+
+- (CGSize)itemSize {
+    return _itemSize;
+}
+
+- (void)setItemSize:(CGSize)size {
+    _itemSize = size;
+}
+
+- (CGSize)estimatedItemSize {
+    return _estimatedItemSize;
+}
+
+- (void)setEstimatedItemSize:(CGSize)size {
+    _estimatedItemSize = size;
+}
+
+- (UICollectionViewScrollDirection)scrollDirection {
+    return _scrollDirection;
+}
+
+- (void)setScrollDirection:(UICollectionViewScrollDirection)direction {
+    _scrollDirection = direction;
+}
+
+- (CGSize)headerReferenceSize {
+    return _headerReferenceSize;
+}
+
+- (void)setHeaderReferenceSize:(CGSize)size {
+    _headerReferenceSize = size;
+}
+
+- (CGSize)footerReferenceSize {
+    return _footerReferenceSize;
+}
+
+- (void)setFooterReferenceSize:(CGSize)size {
+    _footerReferenceSize = size;
+}
+
+- (UIEdgeInsets)sectionInset {
+    return _sectionInset;
+}
+
+- (void)setSectionInset:(UIEdgeInsets)inset {
+    _sectionInset = inset;
+}
+
+- (BOOL)sectionHeadersPinToVisibleBounds {
+    return _sectionHeadersPinToVisibleBounds;
+}
+
+- (void)setSectionHeadersPinToVisibleBounds:(BOOL)pins {
+    _sectionHeadersPinToVisibleBounds = pins;
+}
+
+- (BOOL)sectionFootersPinToVisibleBounds {
+    return _sectionFootersPinToVisibleBounds;
+}
+
+- (void)setSectionFootersPinToVisibleBounds:(BOOL)pins {
+    _sectionFootersPinToVisibleBounds = pins;
+}
+
+@end
+
+@implementation UICollectionView
+
+- (void)gu_commonInit {
+    _allowsSelection = YES;
+    _prefetchingEnabled = YES;
+    _cellClasses = [NSMutableDictionary dictionary];
+    _supplementaryClasses = [NSMutableDictionary dictionary];
+    _reusePools = [NSMutableDictionary dictionary];
+    _visibleCells = [NSMutableArray array];
+    _visibleIndexPaths = [NSMutableArray array];
+    _sectionCounts = [NSMutableArray array];
+    _selectedIndexPaths = [NSMutableArray array];
+    _itemFrames = [NSMutableArray array];
+    _supplementaryViews = [NSMutableArray array];
+}
+
+- (id)initWithFrame:(CGRect)frame
+    collectionViewLayout:(UICollectionViewLayout *)layout {
+    self = [super initWithFrame:frame];
+    if (!self) {
+        return nil;
+    }
+    [self gu_commonInit];
+    [self setCollectionViewLayout:layout];
+    return self;
+}
+
+- (id)initWithFrame:(CGRect)frame {
+    return [self initWithFrame:frame
+          collectionViewLayout:[[UICollectionViewFlowLayout alloc] init]];
+}
+
+- (UICollectionViewLayout *)collectionViewLayout {
+    return _collectionViewLayout;
+}
+
+- (void)setCollectionViewLayout:(UICollectionViewLayout *)layout {
+    [self setCollectionViewLayout:layout animated:NO];
+}
+
+- (void)setCollectionViewLayout:(UICollectionViewLayout *)layout
+                       animated:(BOOL)animated {
+    _collectionViewLayout = layout;
+    if (layout) {
+        layout->_collectionView = self;
+    }
+    _needsReload = YES;
+    [self setNeedsLayout];
+}
+
+- (id)dataSource {
+    return _dataSource;
+}
+
+- (void)setDataSource:(id)dataSource {
+    _dataSource = dataSource;
+    _needsReload = YES;
+    [self setNeedsLayout];
+}
+
+- (BOOL)allowsSelection {
+    return _allowsSelection;
+}
+
+- (void)setAllowsSelection:(BOOL)allows {
+    _allowsSelection = allows;
+}
+
+- (BOOL)allowsMultipleSelection {
+    return _allowsMultipleSelection;
+}
+
+- (void)setAllowsMultipleSelection:(BOOL)allows {
+    _allowsMultipleSelection = allows;
+}
+
+- (UIView *)backgroundView {
+    return _backgroundView;
+}
+
+- (void)setBackgroundView:(UIView *)view {
+    [_backgroundView removeFromSuperview];
+    _backgroundView = view;
+    if (view) {
+        [self insertSubview:view atIndex:0];
+    }
+}
+
+- (BOOL)isPrefetchingEnabled {
+    return _prefetchingEnabled;
+}
+
+- (void)setPrefetchingEnabled:(BOOL)enabled {
+    _prefetchingEnabled = enabled;
+}
+
+- (void)registerClass:(Class)cellClass
+    forCellWithReuseIdentifier:(NSString *)identifier {
+    if (cellClass && identifier) {
+        [_cellClasses setObject:(id)cellClass forKey:identifier];
+    }
+}
+
+- (void)registerNib:(id)nib forCellWithReuseIdentifier:(NSString *)identifier {
+    if (identifier) {
+        [_cellClasses setObject:(id)[UICollectionViewCell class]
+                         forKey:identifier];
+    }
+}
+
+- (NSString *)gu_supplementaryKey:(NSString *)kind
+                       identifier:(NSString *)identifier {
+    return [NSString stringWithFormat:@"%@|%@", kind, identifier];
+}
+
+- (void)registerClass:(Class)viewClass
+    forSupplementaryViewOfKind:(NSString *)kind
+           withReuseIdentifier:(NSString *)identifier {
+    if (viewClass && kind && identifier) {
+        [_supplementaryClasses setObject:(id)viewClass
+                                  forKey:[self gu_supplementaryKey:kind
+                                                         identifier:identifier]];
+    }
+}
+
+- (void)registerNib:(id)nib
+    forSupplementaryViewOfKind:(NSString *)kind
+           withReuseIdentifier:(NSString *)identifier {
+    if (kind && identifier) {
+        [_supplementaryClasses
+            setObject:(id)[UICollectionReusableView class]
+               forKey:[self gu_supplementaryKey:kind identifier:identifier]];
+    }
+}
+
+- (UICollectionReusableView *)gu_pooledView:(NSString *)key {
+    NSMutableArray *pool = [_reusePools objectForKey:key];
+    if (pool && [pool count] > 0) {
+        UICollectionReusableView *view = [pool lastObject];
+        [pool removeLastObject];
+        [view prepareForReuse];
+        return view;
+    }
+    return nil;
+}
+
+- (UICollectionViewCell *)dequeueReusableCellWithReuseIdentifier:(NSString *)identifier
+                                                    forIndexPath:(NSIndexPath *)indexPath {
+    UICollectionViewCell *cell =
+        (UICollectionViewCell *)[self gu_pooledView:identifier];
+    if (cell) {
+        return cell;
+    }
+    Class cellClass = (Class)[_cellClasses objectForKey:identifier];
+    if (!cellClass) {
+        cellClass = [UICollectionViewCell class];
+    }
+    cell = [[cellClass alloc] initWithFrame:CGRectMake(0, 0, 50, 50)];
+    cell->_reuseIdentifier = identifier;
+    return cell;
+}
+
+- (UICollectionReusableView *)dequeueReusableSupplementaryViewOfKind:(NSString *)kind
+                                                 withReuseIdentifier:(NSString *)identifier
+                                                        forIndexPath:(NSIndexPath *)indexPath {
+    NSString *key = [self gu_supplementaryKey:kind identifier:identifier];
+    UICollectionReusableView *view = [self gu_pooledView:key];
+    if (view) {
+        return view;
+    }
+    Class viewClass = (Class)[_supplementaryClasses objectForKey:key];
+    if (!viewClass) {
+        viewClass = [UICollectionReusableView class];
+    }
+    view = [[viewClass alloc] initWithFrame:CGRectMake(0, 0, 0, 0)];
+    view->_reuseIdentifier = identifier;
+    return view;
+}
+
+- (void)gu_recycleView:(UICollectionReusableView *)view key:(NSString *)key {
+    if (view->_guRegistered) {
+        IOSGuestCollectionCellUnregister(view);
+        view->_guRegistered = NO;
+    }
+    [view removeFromSuperview];
+    if (key) {
+        NSMutableArray *pool = [_reusePools objectForKey:key];
+        if (!pool) {
+            pool = [NSMutableArray array];
+            [_reusePools setObject:pool forKey:key];
+        }
+        [pool addObject:view];
+    }
+}
+
+- (void)gu_relayout {
+    _needsReload = NO;
+    for (NSUInteger i = 0; i < [_visibleCells count]; i++) {
+        UICollectionViewCell *cell = [_visibleCells objectAtIndex:i];
+        [self gu_recycleView:cell key:[cell reuseIdentifier]];
+    }
+    [_visibleCells removeAllObjects];
+    [_visibleIndexPaths removeAllObjects];
+    for (NSUInteger i = 0; i < [_supplementaryViews count]; i++) {
+        UICollectionReusableView *view = [_supplementaryViews objectAtIndex:i];
+        [view removeFromSuperview];
+    }
+    [_supplementaryViews removeAllObjects];
+    [_sectionCounts removeAllObjects];
+    [_itemFrames removeAllObjects];
+    if (!_dataSource) {
+        [self setContentSize:CGSizeMake(_frame.size.width, 0)];
+        return;
+    }
+    UICollectionViewFlowLayout *flow =
+        [_collectionViewLayout isKindOfClass:[UICollectionViewFlowLayout class]]
+            ? (UICollectionViewFlowLayout *)_collectionViewLayout
+            : nil;
+    id delegate = [self delegate];
+    NSInteger sections = 1;
+    if ([_dataSource respondsToSelector:
+            @selector(numberOfSectionsInCollectionView:)]) {
+        sections = [_dataSource numberOfSectionsInCollectionView:self];
+    }
+    if (sections < 0) {
+        sections = 0;
+    }
+    BOOL horizontal = flow &&
+        [flow scrollDirection] == UICollectionViewScrollDirectionHorizontal;
+    CGFloat width = _frame.size.width;
+    CGFloat height = _frame.size.height;
+    CGFloat cursor = 0;
+    for (NSInteger section = 0; section < sections; section++) {
+        UIEdgeInsets inset = flow ? [flow sectionInset]
+                                  : UIEdgeInsetsMake(0, 0, 0, 0);
+        CGFloat lineSpacing = flow ? [flow minimumLineSpacing] : 10;
+        CGFloat interitemSpacing = flow ? [flow minimumInteritemSpacing] : 10;
+        CGSize headerSize = flow ? [flow headerReferenceSize]
+                                 : CGSizeMake(0, 0);
+        CGSize footerSize = flow ? [flow footerReferenceSize]
+                                 : CGSizeMake(0, 0);
+        if (delegate &&
+            [delegate respondsToSelector:
+                @selector(collectionView:layout:insetForSectionAtIndex:)]) {
+            inset = [delegate collectionView:self
+                                      layout:_collectionViewLayout
+                        insetForSectionAtIndex:section];
+        }
+        if (delegate &&
+            [delegate respondsToSelector:
+                @selector(collectionView:layout:minimumLineSpacingForSectionAtIndex:)]) {
+            lineSpacing = [delegate collectionView:self
+                                            layout:_collectionViewLayout
+                minimumLineSpacingForSectionAtIndex:section];
+        }
+        if (delegate &&
+            [delegate respondsToSelector:
+                @selector(collectionView:layout:minimumInteritemSpacingForSectionAtIndex:)]) {
+            interitemSpacing = [delegate collectionView:self
+                                                 layout:_collectionViewLayout
+                minimumInteritemSpacingForSectionAtIndex:section];
+        }
+        if (delegate &&
+            [delegate respondsToSelector:
+                @selector(collectionView:layout:referenceSizeForHeaderInSection:)]) {
+            headerSize = [delegate collectionView:self
+                                           layout:_collectionViewLayout
+                referenceSizeForHeaderInSection:section];
+        }
+        if (delegate &&
+            [delegate respondsToSelector:
+                @selector(collectionView:layout:referenceSizeForFooterInSection:)]) {
+            footerSize = [delegate collectionView:self
+                                           layout:_collectionViewLayout
+                referenceSizeForFooterInSection:section];
+        }
+        cursor += horizontal ? inset.left : inset.top;
+        if (headerSize.height > 0 || headerSize.width > 0) {
+            NSIndexPath *headerPath =
+                [NSIndexPath indexPathForItem:0 inSection:section];
+            if ([_dataSource respondsToSelector:
+                    @selector(collectionView:viewForSupplementaryElementOfKind:atIndexPath:)]) {
+                UICollectionReusableView *header = [_dataSource
+                    collectionView:self
+                    viewForSupplementaryElementOfKind:
+                        UICollectionElementKindSectionHeader
+                    atIndexPath:headerPath];
+                if (header) {
+                    if (horizontal) {
+                        [header setFrame:CGRectMake(cursor, inset.top,
+                                                    headerSize.width,
+                                                    headerSize.height)];
+                    } else {
+                        [header setFrame:CGRectMake(inset.left, cursor,
+                                                    width - inset.left -
+                                                        inset.right,
+                                                    headerSize.height)];
+                    }
+                    [self addSubview:header];
+                    [_supplementaryViews addObject:header];
+                }
+            }
+            cursor += horizontal ? headerSize.width : headerSize.height;
+        }
+        NSInteger items = [_dataSource collectionView:self
+                              numberOfItemsInSection:section];
+        if (items < 0) {
+            items = 0;
+        }
+        [_sectionCounts addObject:[NSNumber numberWithInteger:items]];
+        CGFloat lineStart = cursor;
+        CGFloat lineCross = horizontal ? inset.top : inset.left;
+        CGFloat lineExtent = 0;
+        for (NSInteger item = 0; item < items; item++) {
+            NSIndexPath *indexPath =
+                [NSIndexPath indexPathForItem:item inSection:section];
+            CGSize itemSize = flow ? [flow itemSize] : CGSizeMake(50, 50);
+            if (delegate &&
+                [delegate respondsToSelector:
+                    @selector(collectionView:layout:sizeForItemAtIndexPath:)]) {
+                itemSize = [delegate collectionView:self
+                                             layout:_collectionViewLayout
+                              sizeForItemAtIndexPath:indexPath];
+            }
+            CGRect frame;
+            if (horizontal) {
+                if (lineCross + itemSize.height >
+                        height - inset.bottom &&
+                    lineCross > inset.top) {
+                    lineStart += lineExtent + lineSpacing;
+                    lineCross = inset.top;
+                    lineExtent = 0;
+                }
+                frame = CGRectMake(lineStart, lineCross, itemSize.width,
+                                   itemSize.height);
+                lineCross += itemSize.height + interitemSpacing;
+                if (itemSize.width > lineExtent) {
+                    lineExtent = itemSize.width;
+                }
+            } else {
+                if (lineCross + itemSize.width > width - inset.right &&
+                    lineCross > inset.left) {
+                    lineStart += lineExtent + lineSpacing;
+                    lineCross = inset.left;
+                    lineExtent = 0;
+                }
+                frame = CGRectMake(lineCross, lineStart, itemSize.width,
+                                   itemSize.height);
+                lineCross += itemSize.width + interitemSpacing;
+                if (itemSize.height > lineExtent) {
+                    lineExtent = itemSize.height;
+                }
+            }
+            [_itemFrames addObject:[NSValue valueWithCGRect:frame]];
+            UICollectionViewCell *cell = [_dataSource collectionView:self
+                                          cellForItemAtIndexPath:indexPath];
+            if (!cell) {
+                cell = [[UICollectionViewCell alloc] initWithFrame:frame];
+            }
+            [cell setFrame:frame];
+            [cell setSelected:[self gu_isSelected:indexPath]];
+            [self addSubview:cell];
+            [cell layoutIfNeeded];
+            IOSGuestCollectionCellRegister(cell, self, section, item);
+            cell->_guRegistered = YES;
+            [_visibleCells addObject:cell];
+            [_visibleIndexPaths addObject:indexPath];
+            if (delegate &&
+                [delegate respondsToSelector:
+                    @selector(collectionView:willDisplayCell:forItemAtIndexPath:)]) {
+                [delegate collectionView:self willDisplayCell:cell
+                    forItemAtIndexPath:indexPath];
+            }
+        }
+        cursor = lineStart + lineExtent;
+        if (footerSize.height > 0 || footerSize.width > 0) {
+            NSIndexPath *footerPath =
+                [NSIndexPath indexPathForItem:0 inSection:section];
+            if ([_dataSource respondsToSelector:
+                    @selector(collectionView:viewForSupplementaryElementOfKind:atIndexPath:)]) {
+                UICollectionReusableView *footer = [_dataSource
+                    collectionView:self
+                    viewForSupplementaryElementOfKind:
+                        UICollectionElementKindSectionFooter
+                    atIndexPath:footerPath];
+                if (footer) {
+                    if (horizontal) {
+                        [footer setFrame:CGRectMake(cursor, inset.top,
+                                                    footerSize.width,
+                                                    footerSize.height)];
+                    } else {
+                        [footer setFrame:CGRectMake(inset.left, cursor,
+                                                    width - inset.left -
+                                                        inset.right,
+                                                    footerSize.height)];
+                    }
+                    [self addSubview:footer];
+                    [_supplementaryViews addObject:footer];
+                }
+            }
+            cursor += horizontal ? footerSize.width : footerSize.height;
+        }
+        cursor += horizontal ? inset.right : inset.bottom;
+    }
+    if (horizontal) {
+        [self setContentSize:CGSizeMake(cursor, height)];
+    } else {
+        [self setContentSize:CGSizeMake(width, cursor)];
+    }
+}
+
+- (void)reloadData {
+    [self gu_relayout];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (_needsReload) {
+        [self gu_relayout];
+    }
+    if (_backgroundView) {
+        [_backgroundView setFrame:[self bounds]];
+    }
+}
+
+- (void)setFrame:(CGRect)frame {
+    CGFloat oldWidth = _frame.size.width;
+    CGFloat oldHeight = _frame.size.height;
+    [super setFrame:frame];
+    if ((frame.size.width != oldWidth || frame.size.height != oldHeight) &&
+        _dataSource) {
+        [self gu_relayout];
+    }
+}
+
+- (NSInteger)numberOfSections {
+    return (NSInteger)[_sectionCounts count];
+}
+
+- (NSInteger)numberOfItemsInSection:(NSInteger)section {
+    if (section < 0 || (NSUInteger)section >= [_sectionCounts count]) {
+        return 0;
+    }
+    return [[_sectionCounts objectAtIndex:(NSUInteger)section] integerValue];
+}
+
+- (UICollectionViewCell *)cellForItemAtIndexPath:(NSIndexPath *)indexPath {
+    for (NSUInteger i = 0; i < [_visibleIndexPaths count]; i++) {
+        if ([[_visibleIndexPaths objectAtIndex:i] isEqual:indexPath]) {
+            return [_visibleCells objectAtIndex:i];
+        }
+    }
+    return nil;
+}
+
+- (NSIndexPath *)indexPathForCell:(UICollectionViewCell *)cell {
+    NSUInteger index = [_visibleCells indexOfObject:cell];
+    if (index == (NSUInteger)-1) {
+        return nil;
+    }
+    return [_visibleIndexPaths objectAtIndex:index];
+}
+
+- (NSArray *)visibleCells {
+    return [NSArray arrayWithArray:_visibleCells];
+}
+
+- (NSArray *)indexPathsForVisibleItems {
+    return [NSArray arrayWithArray:_visibleIndexPaths];
+}
+
+- (UICollectionViewLayoutAttributes *)layoutAttributesForItemAtIndexPath:(NSIndexPath *)indexPath {
+    for (NSUInteger i = 0; i < [_visibleIndexPaths count]; i++) {
+        if ([[_visibleIndexPaths objectAtIndex:i] isEqual:indexPath]) {
+            UICollectionViewLayoutAttributes *attributes =
+                [UICollectionViewLayoutAttributes
+                    layoutAttributesForCellWithIndexPath:indexPath];
+            [attributes setFrame:[[_itemFrames objectAtIndex:i] CGRectValue]];
+            return attributes;
+        }
+    }
+    return nil;
+}
+
+- (UICollectionViewLayoutAttributes *)layoutAttributesForSupplementaryElementOfKind:(NSString *)kind
+                                                                        atIndexPath:(NSIndexPath *)indexPath {
+    return [UICollectionViewLayoutAttributes
+        layoutAttributesForSupplementaryViewOfKind:kind withIndexPath:indexPath];
+}
+
+- (BOOL)gu_isSelected:(NSIndexPath *)indexPath {
+    for (NSUInteger i = 0; i < [_selectedIndexPaths count]; i++) {
+        if ([[_selectedIndexPaths objectAtIndex:i] isEqual:indexPath]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (void)gu_applySelection:(NSIndexPath *)indexPath selected:(BOOL)selected {
+    if (selected) {
+        if (!_allowsMultipleSelection) {
+            NSArray *previous = [NSArray arrayWithArray:_selectedIndexPaths];
+            [_selectedIndexPaths removeAllObjects];
+            for (NSUInteger i = 0; i < [previous count]; i++) {
+                NSIndexPath *old = [previous objectAtIndex:i];
+                if (![old isEqual:indexPath]) {
+                    [[self cellForItemAtIndexPath:old] setSelected:NO];
+                }
+            }
+        }
+        if (![self gu_isSelected:indexPath]) {
+            [_selectedIndexPaths addObject:indexPath];
+        }
+    } else {
+        for (NSUInteger i = 0; i < [_selectedIndexPaths count]; i++) {
+            if ([[_selectedIndexPaths objectAtIndex:i] isEqual:indexPath]) {
+                [_selectedIndexPaths removeObjectAtIndex:i];
+                break;
+            }
+        }
+    }
+    [[self cellForItemAtIndexPath:indexPath] setSelected:selected];
+}
+
+- (void)selectItemAtIndexPath:(NSIndexPath *)indexPath
+                     animated:(BOOL)animated
+               scrollPosition:(UICollectionViewScrollPosition)position {
+    if (!indexPath || !_allowsSelection) {
+        return;
+    }
+    [self gu_applySelection:indexPath selected:YES];
+    if (position != UICollectionViewScrollPositionNone) {
+        [self scrollToItemAtIndexPath:indexPath
+                     atScrollPosition:position
+                             animated:animated];
+    }
+}
+
+- (void)deselectItemAtIndexPath:(NSIndexPath *)indexPath animated:(BOOL)animated {
+    if (!indexPath) {
+        return;
+    }
+    [self gu_applySelection:indexPath selected:NO];
+}
+
+- (NSArray *)indexPathsForSelectedItems {
+    return [NSArray arrayWithArray:_selectedIndexPaths];
+}
+
+- (void)scrollToItemAtIndexPath:(NSIndexPath *)indexPath
+               atScrollPosition:(UICollectionViewScrollPosition)position
+                       animated:(BOOL)animated {
+    UICollectionViewLayoutAttributes *attributes =
+        [self layoutAttributesForItemAtIndexPath:indexPath];
+    if (!attributes) {
+        return;
+    }
+    CGRect frame = [attributes frame];
+    CGFloat x = _contentOffset.x;
+    CGFloat y = _contentOffset.y;
+    if (position & UICollectionViewScrollPositionTop) {
+        y = frame.origin.y;
+    } else if (position & UICollectionViewScrollPositionCenteredVertically) {
+        y = frame.origin.y - (_frame.size.height - frame.size.height) / 2;
+    } else if (position & UICollectionViewScrollPositionBottom) {
+        y = frame.origin.y + frame.size.height - _frame.size.height;
+    }
+    if (position & UICollectionViewScrollPositionLeft) {
+        x = frame.origin.x;
+    } else if (position & UICollectionViewScrollPositionCenteredHorizontally) {
+        x = frame.origin.x - (_frame.size.width - frame.size.width) / 2;
+    } else if (position & UICollectionViewScrollPositionRight) {
+        x = frame.origin.x + frame.size.width - _frame.size.width;
+    }
+    if (position == UICollectionViewScrollPositionNone) {
+        [self scrollRectToVisible:frame animated:animated];
+        return;
+    }
+    CGFloat maxX = _contentSize.width - _frame.size.width;
+    CGFloat maxY = _contentSize.height - _frame.size.height;
+    if (x > maxX) {
+        x = maxX;
+    }
+    if (y > maxY) {
+        y = maxY;
+    }
+    if (x < 0) {
+        x = 0;
+    }
+    if (y < 0) {
+        y = 0;
+    }
+    [self setContentOffset:CGPointMake(x, y) animated:animated];
+}
+
+// Host tap entry: delegate gates, selection, didSelect.
+- (void)gu_tapSection:(NSInteger)section item:(NSInteger)item {
+    NSIndexPath *indexPath = [NSIndexPath indexPathForItem:item inSection:section];
+    if (!_allowsSelection) {
+        return;
+    }
+    id delegate = [self delegate];
+    if ([self gu_isSelected:indexPath] && _allowsMultipleSelection) {
+        if (delegate &&
+            [delegate respondsToSelector:
+                @selector(collectionView:shouldDeselectItemAtIndexPath:)]) {
+            if (![delegate collectionView:self
+                    shouldDeselectItemAtIndexPath:indexPath]) {
+                return;
+            }
+        }
+        [self gu_applySelection:indexPath selected:NO];
+        if (delegate &&
+            [delegate respondsToSelector:
+                @selector(collectionView:didDeselectItemAtIndexPath:)]) {
+            [delegate collectionView:self
+                didDeselectItemAtIndexPath:indexPath];
+        }
+        return;
+    }
+    if (delegate &&
+        [delegate respondsToSelector:
+            @selector(collectionView:shouldSelectItemAtIndexPath:)]) {
+        if (![delegate collectionView:self
+                shouldSelectItemAtIndexPath:indexPath]) {
+            return;
+        }
+    }
+    [self gu_applySelection:indexPath selected:YES];
+    if (delegate &&
+        [delegate respondsToSelector:
+            @selector(collectionView:didSelectItemAtIndexPath:)]) {
+        [delegate collectionView:self didSelectItemAtIndexPath:indexPath];
+    }
+}
+
+- (void)gu_highlightSection:(NSInteger)section
+                       item:(NSInteger)item
+                highlighted:(BOOL)highlighted {
+    NSIndexPath *indexPath = [NSIndexPath indexPathForItem:item inSection:section];
+    [[self cellForItemAtIndexPath:indexPath] setHighlighted:highlighted];
+}
+
+- (void)insertSections:(NSIndexSet *)sections {
+    [self gu_relayout];
+}
+
+- (void)deleteSections:(NSIndexSet *)sections {
+    [self gu_relayout];
+}
+
+- (void)reloadSections:(NSIndexSet *)sections {
+    [self gu_relayout];
+}
+
+- (void)moveSection:(NSInteger)section toSection:(NSInteger)newSection {
+    [self gu_relayout];
+}
+
+- (void)insertItemsAtIndexPaths:(NSArray *)indexPaths {
+    [self gu_relayout];
+}
+
+- (void)deleteItemsAtIndexPaths:(NSArray *)indexPaths {
+    [self gu_relayout];
+}
+
+- (void)reloadItemsAtIndexPaths:(NSArray *)indexPaths {
+    [self gu_relayout];
+}
+
+- (void)moveItemAtIndexPath:(NSIndexPath *)indexPath
+                toIndexPath:(NSIndexPath *)newIndexPath {
+    [self gu_relayout];
+}
+
+- (void)performBatchUpdates:(void (^)(void))updates
+                 completion:(void (^)(BOOL finished))completion {
+    if (updates) {
+        updates();
+    }
+    [self gu_relayout];
+    if (completion) {
+        completion(YES);
+    }
+}
+
+@end
+
+@implementation UICollectionViewController
+
+- (id)initWithCollectionViewLayout:(UICollectionViewLayout *)layout {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _collectionView = [[UICollectionView alloc]
+        initWithFrame:[[UIScreen mainScreen] bounds]
+        collectionViewLayout:layout];
+    [_collectionView setDataSource:self];
+    [_collectionView setDelegate:self];
+    _clearsSelectionOnViewWillAppear = YES;
+    return self;
+}
+
+- (id)init {
+    return [self initWithCollectionViewLayout:
+        [[UICollectionViewFlowLayout alloc] init]];
+}
+
+- (void)loadView {
+    [self setView:_collectionView];
+}
+
+- (UICollectionView *)collectionView {
+    if (!_collectionView) {
+        [self view];
+    }
+    return _collectionView;
+}
+
+- (void)setCollectionView:(UICollectionView *)collectionView {
+    _collectionView = collectionView;
+    [self setView:collectionView];
+}
+
+- (BOOL)clearsSelectionOnViewWillAppear {
+    return _clearsSelectionOnViewWillAppear;
+}
+
+- (void)setClearsSelectionOnViewWillAppear:(BOOL)clears {
+    _clearsSelectionOnViewWillAppear = clears;
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    if (_clearsSelectionOnViewWillAppear && _collectionView) {
+        NSArray *selected = [_collectionView indexPathsForSelectedItems];
+        for (NSUInteger i = 0; i < [selected count]; i++) {
+            [_collectionView deselectItemAtIndexPath:[selected objectAtIndex:i]
+                                            animated:NO];
+        }
+    }
+}
+
+@end
+
+// --- NSValue geometry ------------------------------------------
+
+@implementation NSValue (GuestGeometry)
+
++ (NSValue *)valueWithCGRect:(CGRect)rect {
+    return [self valueWithBytes:&rect objCType:"{CGRect={CGPoint=dd}{CGSize=dd}}"];
+}
+
++ (NSValue *)valueWithCGPoint:(CGPoint)point {
+    return [self valueWithBytes:&point objCType:"{CGPoint=dd}"];
+}
+
++ (NSValue *)valueWithCGSize:(CGSize)size {
+    return [self valueWithBytes:&size objCType:"{CGSize=dd}"];
+}
+
++ (NSValue *)valueWithUIEdgeInsets:(UIEdgeInsets)insets {
+    return [self valueWithBytes:&insets objCType:"{UIEdgeInsets=dddd}"];
+}
+
+- (CGRect)CGRectValue {
+    CGRect rect = CGRectMake(0, 0, 0, 0);
+    [self getValue:&rect];
+    return rect;
+}
+
+- (CGPoint)CGPointValue {
+    CGPoint point = CGPointMake(0, 0);
+    [self getValue:&point];
+    return point;
+}
+
+- (CGSize)CGSizeValue {
+    CGSize size = CGSizeMake(0, 0);
+    [self getValue:&size];
+    return size;
+}
+
+- (UIEdgeInsets)UIEdgeInsetsValue {
+    UIEdgeInsets insets = UIEdgeInsetsMake(0, 0, 0, 0);
+    [self getValue:&insets];
+    return insets;
+}
+
+@end
+
+// --- NSString drawing ------------------------------------------
+
+@interface NSObject (GUParagraphStyle)
+- (NSInteger)alignment;
+- (NSInteger)lineBreakMode;
+@end
+
+NSString *const NSFontAttributeName = @"NSFont";
+NSString *const NSForegroundColorAttributeName = @"NSForegroundColor";
+NSString *const NSParagraphStyleAttributeName = @"NSParagraphStyle";
+
+// Content compare through length/characterAtIndex: only:
+// those dispatch host-side for host string keys and
+// guest-side for guest keys, unlike UTF8String sends to
+// host constant receivers.
+static BOOL gu_string_content_equal(id a, id b) {
+    if (a == b) {
+        return YES;
+    }
+    if (!a || !b) {
+        return NO;
+    }
+    NSUInteger length = [a length];
+    if (length != [b length]) {
+        return NO;
+    }
+    for (NSUInteger i = 0; i < length; i++) {
+        if ([a characterAtIndex:i] != [b characterAtIndex:i]) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+static unsigned int gu_pack_rgba(double r, double g, double b, double a) {
+    unsigned int ri = (unsigned int)(gu_clamp01(r) * 255.0 + 0.5);
+    unsigned int gi = (unsigned int)(gu_clamp01(g) * 255.0 + 0.5);
+    unsigned int bi = (unsigned int)(gu_clamp01(b) * 255.0 + 0.5);
+    unsigned int ai = (unsigned int)(gu_clamp01(a) * 255.0 + 0.5);
+    return (ri << 24) | (gi << 16) | (bi << 8) | ai;
+}
+
+static id gu_attribute_value(NSDictionary *attributes, NSString *name) {
+    if (!attributes) {
+        return nil;
+    }
+    id direct = [attributes objectForKey:name];
+    if (direct) {
+        return direct;
+    }
+    NSArray *keys = [attributes allKeys];
+    for (NSUInteger i = 0; i < [keys count]; i++) {
+        id key = [keys objectAtIndex:i];
+        if (gu_string_content_equal(key, name)) {
+            return [attributes objectForKey:key];
+        }
+    }
+    return nil;
+}
+
+static void gu_draw_style(NSDictionary *attributes, double *size,
+                          double *weight, NSInteger *italic,
+                          NSInteger *mono, double *r, double *g, double *b,
+                          double *a, NSInteger *alignment) {
+    *size = 17;
+    *weight = 0;
+    *italic = 0;
+    *mono = 0;
+    *r = 0;
+    *g = 0;
+    *b = 0;
+    *a = 1;
+    *alignment = 0;
+    UIFont *font = gu_attribute_value(attributes, NSFontAttributeName);
+    if (font && [font isKindOfClass:[UIFont class]]) {
+        *size = [font pointSize];
+        *weight = font->_weight;
+        *italic = font->_italic ? 1 : 0;
+        *mono = font->_mono ? 1 : 0;
+    }
+    UIColor *color =
+        gu_attribute_value(attributes, NSForegroundColorAttributeName);
+    if (color && [color isKindOfClass:[UIColor class]]) {
+        [color getRed:r green:g blue:b alpha:a];
+    }
+    id paragraph =
+        gu_attribute_value(attributes, NSParagraphStyleAttributeName);
+    if (paragraph && [paragraph respondsToSelector:@selector(alignment)]) {
+        *alignment = [paragraph alignment];
+    }
+}
+
+@implementation NSString (GuestDrawing)
+
+- (void)drawAtPoint:(CGPoint)point withAttributes:(NSDictionary *)attrs {
+    double size, weight, r, g, b, a;
+    NSInteger italic, mono, alignment;
+    gu_draw_style(attrs, &size, &weight, &italic, &mono, &r, &g, &b, &a,
+                  &alignment);
+    IOSGuestStringDraw([self UTF8String], point.x, point.y, 0, 0, 0, size,
+                       weight, italic, mono, gu_pack_rgba(r, g, b, a),
+                       alignment);
+}
+
+- (void)drawInRect:(CGRect)rect withAttributes:(NSDictionary *)attrs {
+    double size, weight, r, g, b, a;
+    NSInteger italic, mono, alignment;
+    gu_draw_style(attrs, &size, &weight, &italic, &mono, &r, &g, &b, &a,
+                  &alignment);
+    IOSGuestStringDraw([self UTF8String], rect.origin.x, rect.origin.y,
+                       rect.size.width, rect.size.height, 1, size, weight,
+                       italic, mono, gu_pack_rgba(r, g, b, a), alignment);
+}
+
+- (CGSize)sizeWithAttributes:(NSDictionary *)attrs {
+    double size, weight, r, g, b, a;
+    NSInteger italic, mono, alignment;
+    gu_draw_style(attrs, &size, &weight, &italic, &mono, &r, &g, &b, &a,
+                  &alignment);
+    return IOSGuestStringSize([self UTF8String], size, weight, italic, mono);
+}
+
+- (void)drawAtPoint:(CGPoint)point withFont:(UIFont *)font {
+    double r = 0, g = 0, b = 0, a = 1;
+    IOSGuestStringDraw([self UTF8String], point.x, point.y, 0, 0, 0,
+                       font ? [font pointSize] : 17,
+                       font ? font->_weight : 0,
+                       font && font->_italic ? 1 : 0,
+                       font && font->_mono ? 1 : 0, gu_pack_rgba(r, g, b, a),
+                       0);
+}
+
+- (void)drawInRect:(CGRect)rect withFont:(UIFont *)font {
+    IOSGuestStringDraw([self UTF8String], rect.origin.x, rect.origin.y,
+                       rect.size.width, rect.size.height, 1,
+                       font ? [font pointSize] : 17,
+                       font ? font->_weight : 0,
+                       font && font->_italic ? 1 : 0,
+                       font && font->_mono ? 1 : 0, gu_pack_rgba(0, 0, 0, 1),
+                       0);
+}
+
+- (CGSize)sizeWithFont:(UIFont *)font {
+    return IOSGuestStringSize([self UTF8String],
+                              font ? [font pointSize] : 17,
+                              font ? font->_weight : 0,
+                              font && font->_italic ? 1 : 0,
+                              font && font->_mono ? 1 : 0);
+}
+
+- (CGRect)boundingRectWithSize:(CGSize)size
+                       options:(NSInteger)options
+                    attributes:(NSDictionary *)attrs
+                       context:(id)context {
+    CGSize measured = [self sizeWithAttributes:attrs];
+    if (size.width > 0 && measured.width > size.width && (options & 1)) {
+        double lines = measured.width / size.width;
+        NSInteger whole = (NSInteger)lines;
+        if (lines > whole) {
+            whole++;
+        }
+        measured.width = size.width;
+        measured.height *= whole;
+    }
+    return CGRectMake(0, 0, measured.width, measured.height);
+}
+
+@end

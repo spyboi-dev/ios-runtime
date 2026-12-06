@@ -336,4 +336,108 @@ void CGContextStrokeRectWithWidth(CGContextRef c, CGRect rect, CGFloat width);
 - (void)drawInRect:(CGRect)rect withAttributes:(NSDictionary *)attrs;
 @end
 
+// --- Guest containers fixture surface ---
+
+typedef struct UIEdgeInsets {
+    CGFloat top, left, bottom, right;
+} UIEdgeInsets;
+
+static inline UIEdgeInsets UIEdgeInsetsMake(CGFloat top, CGFloat left,
+                                            CGFloat bottom, CGFloat right) {
+    UIEdgeInsets insets;
+    insets.top = top;
+    insets.left = left;
+    insets.bottom = bottom;
+    insets.right = right;
+    return insets;
+}
+
+extern NSString *const UICollectionElementKindSectionHeader;
+extern NSString *const UICollectionElementKindSectionFooter;
+
+@class UICollectionView;
+@class UICollectionViewCell;
+@class UICollectionReusableView;
+@class UICollectionViewLayout;
+
+@interface UICollectionViewLayout : NSObject
+@end
+
+@interface UICollectionViewFlowLayout : UICollectionViewLayout
+@property (nonatomic) CGSize itemSize;
+@property (nonatomic) CGFloat minimumLineSpacing;
+@property (nonatomic) CGFloat minimumInteritemSpacing;
+@property (nonatomic) UIEdgeInsets sectionInset;
+@property (nonatomic) CGSize headerReferenceSize;
+@property (nonatomic) CGSize footerReferenceSize;
+@end
+
+@interface UICollectionReusableView : UIView
+@property (nonatomic, readonly) NSString *reuseIdentifier;
+@end
+
+@interface UICollectionViewCell : UICollectionReusableView
+@property (nonatomic, readonly) UIView *contentView;
+@property (nonatomic, getter=isSelected) BOOL selected;
+@end
+
+@protocol UICollectionViewDataSource <NSObject>
+@required
+- (NSInteger)collectionView:(UICollectionView *)collectionView
+     numberOfItemsInSection:(NSInteger)section;
+- (UICollectionViewCell *)collectionView:(UICollectionView *)collectionView
+                  cellForItemAtIndexPath:(NSIndexPath *)indexPath;
+@optional
+- (NSInteger)numberOfSectionsInCollectionView:(UICollectionView *)collectionView;
+- (UICollectionReusableView *)collectionView:(UICollectionView *)collectionView
+    viewForSupplementaryElementOfKind:(NSString *)kind
+                          atIndexPath:(NSIndexPath *)indexPath;
+@end
+
+@protocol UICollectionViewDelegate <NSObject>
+@optional
+- (void)collectionView:(UICollectionView *)collectionView
+    didSelectItemAtIndexPath:(NSIndexPath *)indexPath;
+@end
+
+@interface UICollectionView : UIScrollView
+- (instancetype)initWithFrame:(CGRect)frame
+         collectionViewLayout:(UICollectionViewLayout *)layout;
+@property (nonatomic, assign) id<UICollectionViewDataSource> dataSource;
+@property (nonatomic, assign) id<UICollectionViewDelegate> delegate;
+- (void)registerClass:(Class)cellClass
+    forCellWithReuseIdentifier:(NSString *)identifier;
+- (void)registerClass:(Class)viewClass
+    forSupplementaryViewOfKind:(NSString *)kind
+           withReuseIdentifier:(NSString *)identifier;
+- (UICollectionViewCell *)dequeueReusableCellWithReuseIdentifier:(NSString *)identifier
+                                                    forIndexPath:(NSIndexPath *)indexPath;
+- (UICollectionReusableView *)dequeueReusableSupplementaryViewOfKind:(NSString *)kind
+                                                 withReuseIdentifier:(NSString *)identifier
+                                                        forIndexPath:(NSIndexPath *)indexPath;
+- (void)reloadData;
+@end
+
+@interface UIViewController (ContainersFixture)
+@property (nonatomic, readonly) UITabBarController *tabBarController;
+- (void)viewWillDisappear:(BOOL)animated;
+- (void)viewDidDisappear:(BOOL)animated;
+@end
+
+@interface UITabBarController (ContainersFixture)
+@property (nonatomic, readonly) UIViewController *selectedViewController;
+@end
+
+@interface UINavigationController (ContainersFixture)
+@property (nonatomic, readonly) UIViewController *topViewController;
+@property (nonatomic, readonly) NSArray *viewControllers;
+@end
+
+@interface UITableView (ContainersFixture)
+- (NSIndexPath *)indexPathForSelectedRow;
+- (void)selectRowAtIndexPath:(NSIndexPath *)indexPath
+                    animated:(BOOL)animated
+              scrollPosition:(NSInteger)position;
+@end
+
 #endif
