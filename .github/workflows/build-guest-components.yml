@@ -39,7 +39,13 @@ jobs:
           OUT: ${{ github.workspace }}/tools/guest-components/out
         run: bash scripts/collect-swift-runtime.sh
 
-      - name: Build Foundation (swift-corelibs-foundation swift-6.2-RELEASE)
+      - name: Cache Foundation derived data
+        uses: actions/cache@v4
+        with:
+          path: tools/guest-components/out/foundation-derived
+          key: foundation-derived-${{ hashFiles('tools/guest-components/scripts/build-foundation.sh', 'tools/guest-components/foundation-shim/**') }}
+
+      - name: Build Foundation (swift-foundation swift-6.2-RELEASE)
         working-directory: tools/guest-components
         env:
           OUT: ${{ github.workspace }}/tools/guest-components/out
