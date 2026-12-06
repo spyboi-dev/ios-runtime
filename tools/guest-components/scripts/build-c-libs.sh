@@ -46,7 +46,7 @@ cp "$OUT/c-libs-prefix/lib/libxml2.2.dylib" "$OUT/c-libs/libxml2.2.dylib"
 install_name_tool -id /usr/lib/libxml2.2.dylib "$OUT/c-libs/libxml2.2.dylib"
 
 echo "== ICU 76.1 (host tools, then cross)"
-curl -fsSL https://github.com/unicode-org/icu/releases/download/release-76.1/icu4c-76_1-src.tgz -o icu.tgz
+curl -fsSL https://github.com/unicode-org/icu/releases/download/release-76-1/icu4c-76_1-src.tgz -o icu.tgz
 tar xzf icu.tgz
 mkdir -p icu-host icu-cross
 (cd icu-host && ../icu/source/configure --disable-tests --disable-samples >/dev/null && make -j"$(sysctl -n hw.ncpu)" >/dev/null)
