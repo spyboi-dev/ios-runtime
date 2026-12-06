@@ -10320,4 +10320,82 @@ mod tests {
 
         assert_eq!((uuids + activity_count + shares + effect_count) / 2, 42);
     }
+
+    #[test]
+    fn datagrams_policies_replays_controllers_return_42() {
+        use combine::round16::{Event16, ReplaySubject16};
+        use networking::round16::DatagramEndpoint16;
+        use persistence::round16::{FetchedResultsController16, ManagedObject16, SortOrder16};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use webkit::round16::{autoplay_verdict16, AutoplayRequest16, AutoplayVerdict16};
+
+        // 21 datagrams: 21 HTTP/3 datagrams on 21 flows
+        // are sent and received back through the endpoint.
+        let mut endpoint = DatagramEndpoint16::new();
+        endpoint.negotiate16(1200);
+        let mut datagrams = 0u64;
+        for i in 0..21u64 {
+            let stream = i * 4;
+            endpoint.open_flow16(stream).unwrap();
+            let frame = endpoint.send16(stream, &[i as u8; 8], true).unwrap();
+            endpoint.receive16(&frame).unwrap();
+            let inbox = endpoint.take_inbox16(stream);
+            assert_eq!(inbox, vec![vec![i as u8; 8]]);
+            datagrams += 1;
+        }
+        assert_eq!(datagrams, 21);
+        assert_eq!(endpoint.sent_count16(), 21);
+        assert_eq!(endpoint.received_count16(), 21);
+
+        // 21 policies: 21 muted autoplay requests are
+        // allowed under the autoplay policy.
+        let mut policies = 0u64;
+        for i in 0..21u64 {
+            let request = AutoplayRequest16 {
+                muted: true,
+                has_audio_track: true,
+                engagement: i as f64 / 100.0,
+                seconds_since_activation: None,
+                iframe_delegated: false,
+                prior_media_interaction: false,
+            };
+            assert_eq!(autoplay_verdict16(&request), AutoplayVerdict16::Allowed);
+            policies += 1;
+        }
+        assert_eq!(policies, 21);
+
+        // 21 replays: 21 replay subjects each deliver one
+        // buffered value to a late subscriber.
+        let mut replays = 0u64;
+        for i in 0..21i64 {
+            let mut subject = ReplaySubject16::new(1);
+            subject.send16(Event16::Value(i));
+            let sink = Rc::new(RefCell::new(Vec::new()));
+            subject.subscribe16(sink.clone());
+            assert_eq!(sink.borrow().as_slice(), &[Event16::Value(i)]);
+            replays += 1;
+        }
+        assert_eq!(replays, 21);
+
+        // 21 controllers: 21 fetched results controllers
+        // each fetch one object into one section.
+        let mut controllers = 0u64;
+        for i in 0..21u64 {
+            let mut controller = FetchedResultsController16::new(SortOrder16::Ascending);
+            controller.perform_fetch16(&[ManagedObject16 {
+                id: i,
+                section: "A".into(),
+                sort_key: i as i64,
+                title: format!("object {i}"),
+                version: 1,
+            }]);
+            assert_eq!(controller.section_count16(), 1);
+            assert_eq!(controller.object_count16(), 1);
+            controllers += 1;
+        }
+        assert_eq!(controllers, 21);
+
+        assert_eq!((datagrams + policies + replays + controllers) / 2, 42);
+    }
 }
