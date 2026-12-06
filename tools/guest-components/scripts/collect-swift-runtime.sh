@@ -75,12 +75,12 @@ echo "$PKG_CANDIDATES" | sed 's|/[^/]*$||' | sort -u | head -20
 for lib in $LIBS; do
   # || true keeps pipefail+set -e from killing the script on a
   # library that is simply absent.
-  src="$(echo "$PKG_CANDIDATES" | grep "/$lib\$" | grep -i 'iphoneos' | sort -r | head -1 || true)"
+  src="$(echo "$PKG_CANDIDATES" | grep "/$lib\$" | grep '/iphoneos/' | sort -r | head -1 || true)"
   if [ -z "$src" ]; then
     src="$(echo "$PKG_CANDIDATES" | grep "/$lib\$" | sort -r | head -1 || true)"
   fi
   if [ -z "$src" ]; then
-    src="$(echo "$CANDIDATES" | grep "/$lib\$" | grep -i 'iphoneos' | sort -r | head -1 || true)"
+    src="$(echo "$CANDIDATES" | grep "/$lib\$" | grep '/iphoneos/' | sort -r | head -1 || true)"
   fi
   if [ -z "$src" ]; then
     src="$(echo "$CANDIDATES" | grep "/$lib\$" | sort -r | head -1 || true)"
