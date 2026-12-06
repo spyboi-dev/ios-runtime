@@ -16,7 +16,7 @@
 #   and the prior attempt (run 47630473321) died at
 #   ComputeTargetDependencyGraph with those targets in the graph.
 # - SwiftUI renderer off: it would link Apple's real SwiftUI.framework.
-# - Dynamic library products: SwiftUI.framework + SwiftUICore.framework,
+# - Dynamic library product: SwiftUI.framework (Core linked in),
 #   matching the real system layout.
 set -euo pipefail
 OUT="${OUT:-$PWD/out}"
@@ -90,13 +90,15 @@ if [ "$status" -ne 0 ]; then
   exit "$status"
 fi
 
-PROD="$(find "$OUT/swiftui-derived" -type d -name "Release-iphoneos" | head -1)"
+PROD="$OUT/swiftui-derived/Build/Products/Release-iphoneos"
 echo "products dir: $PROD"
 ls "$PROD" | head -30
 
 mkdir -p "$OUT/swiftui/modules" "$OUT/swiftui/licenses"
-for fw in SwiftUI SwiftUICore; do
-  BIN="$PROD/$fw.framework/$fw"
+# One dynamic product: SwiftUI.framework (Core target statically
+# linked in, ABI name SwiftUI), matching how guest apps bind.
+for fw in SwiftUI; do
+  BIN="$PROD/PackageFrameworks/$fw.framework/$fw"
   [ -f "$BIN" ] || BIN="$(find "$OUT/swiftui-derived" -path "*$fw.framework/$fw" -type f | grep -v dSYM | head -1)"
   [ -n "$BIN" ] && [ -f "$BIN" ] || { echo "FAIL: $fw binary not found"; exit 1; }
   cp "$BIN" "$OUT/swiftui/$fw"
@@ -132,7 +134,7 @@ for shimdir in "$PROD/PackageFrameworks"/OpenRenderBoxShims.framework \
   cp "$shimdir/$name" "$OUT/swiftui/$name"
   install_name_tool -id "/System/Library/Frameworks/$name.framework/$name" "$OUT/swiftui/$name"
   strip -x "$OUT/swiftui/$name" || true
-  for fw in SwiftUI SwiftUICore; do
+  for fw in SwiftUI; do
     install_name_tool -change "@rpath/$name.framework/$name" \
       "/System/Library/Frameworks/$name.framework/$name" "$OUT/swiftui/$fw" || true
   done
@@ -161,7 +163,7 @@ ls "$OUT/swiftui/licenses"
   echo "pin: $PIN_TAG $PIN_SHA"
   echo "graph backend: Compute; private frameworks: none; renderer: OpenRenderBox shims"
   echo "modules: SwiftUI + SwiftUICore (renamed; Core ABI name SwiftUI)"
-  for fw in SwiftUI SwiftUICore; do
+  for fw in SwiftUI; do
     echo "$fw bytes: $(stat -f%z "$OUT/swiftui/$fw")"
     echo "$fw sha256: $(shasum -a 256 "$OUT/swiftui/$fw" | cut -d' ' -f1)"
   done

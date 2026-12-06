@@ -97,7 +97,8 @@ jobs:
           python3 proof/verify_bind_swiftui.py out/guest-image \
             out/swiftui-fixture/SwiftUIFixture-guest \
             out/guest-image/System/Library/Frameworks/SwiftUI.framework/SwiftUI \
-            out/guest-image/System/Library/Frameworks/SwiftUICore.framework/SwiftUICore \
+            out/guest-image/System/Library/Frameworks/OpenRenderBoxShims.framework/OpenRenderBoxShims \
+            out/guest-image/System/Library/Frameworks/OpenCoreGraphicsShims*.framework/OpenCoreGraphicsShims* \
             | tee out/bind-proof-swiftui.txt
 
       - name: Package artifacts

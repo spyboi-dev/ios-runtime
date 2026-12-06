@@ -138,7 +138,8 @@
    "pin": "0.20.0",
    "products": [
     "SwiftUI.framework/SwiftUI (module SwiftUI)",
-    "SwiftUICore.framework/SwiftUICore (module SwiftUICore)"
+    "OpenRenderBoxShims.framework + OpenCoreGraphicsShims framework (dynamic shim deps)",
+    "SwiftUICore module is statically linked into SwiftUI.framework (Core ABI name SwiftUI)"
    ],
    "repo": "https://github.com/OpenSwiftUIProject/OpenSwiftUI",
    "sha": "84c73d51daf828aea0158afeb0c0fe0619fbfece"

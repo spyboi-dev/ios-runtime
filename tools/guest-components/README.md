@@ -26,7 +26,7 @@ artifacts, never committed. Sources, scripts, pins and manifests live here.
 | libiconv | 1.17 | LGPL-2.1+ | `libiconv.2.dylib` |
 | sqlite | 3.47.2 | Public Domain | `libsqlite3.dylib` |
 | zlib | 1.3.1 | zlib | `libz.1.dylib` |
-| OpenSwiftUI | 0.20.0 (newest on swift-tools 6.2) | MIT | `SwiftUI.framework` + `SwiftUICore.framework` (modules renamed) |
+| OpenSwiftUI | 0.20.0 (newest on swift-tools 6.2) | MIT | `SwiftUI.framework` (Core linked in; modules renamed) |
 
 Full pins: `pins.json`.
 
@@ -72,7 +72,9 @@ OpenRenderBox shims instead. Modules are renamed
 OpenSwiftUICore → SwiftUICore, with `-module-abi-name SwiftUI` on Core
 (the same trick Apple's SwiftUICore uses), so exported symbols mangle
 `$s7SwiftUI...` and Xcode-compiled guest apps bind. Products ship as
-`SwiftUI.framework` + `SwiftUICore.framework` in the guest image.
+`SwiftUI.framework` in the guest image (the Core target links into
+it statically, ABI name SwiftUI), plus the OpenRenderBox/OpenCoreGraphics
+shim frameworks it loads.
 `fixture-swiftui/SwiftUIFixture.swift` is the app gate: App +
 WindowGroup + VStack/ForEach rows + @State Button (OpenSwiftUI 0.20.0
 has no List view yet). `proof/verify_bind_swiftui.py` proves every

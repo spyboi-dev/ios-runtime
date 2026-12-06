@@ -23,7 +23,7 @@ for lib in libz.1.dylib libsqlite3.dylib libiconv.2.dylib libxml2.2.dylib \
   [ -f "$OUT/c-libs/$lib" ] && cp "$OUT/c-libs/$lib" "$IMG/usr/lib/"
 done
 [ -f "$OUT/c-libs/icu-data/icudt76l.dat" ] && cp "$OUT/c-libs/icu-data/icudt76l.dat" "$IMG/usr/share/icu/"
-for fw in SwiftUI SwiftUICore; do
+for fw in SwiftUI; do
   if [ -f "$OUT/swiftui/$fw" ]; then
     cp "$OUT/swiftui/$fw" "$IMG/System/Library/Frameworks/$fw.framework/$fw"
   fi

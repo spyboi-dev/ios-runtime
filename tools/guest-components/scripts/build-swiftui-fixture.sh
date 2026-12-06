@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build the SwiftUI fixture app for arm64-apple-ios against the guest
-# SwiftUI/SwiftUICore modules + guest Foundation/runtime, and package
+# SwiftUI module + guest Foundation/runtime, and package
 # it as an IPA. The binary records the guest install names
 # (/System/Library/Frameworks/SwiftUI.framework/SwiftUI etc.), so the
 # bind proof measures the same binding a real guest app performs.
@@ -22,7 +22,6 @@ swiftc -O \
   -I "$OUT/foundation" \
   -L "$OUT/swift-runtime" \
   "$OUT/swiftui/SwiftUI" \
-  "$OUT/swiftui/SwiftUICore" \
   "${SHIMS[@]}" \
   "$OUT/foundation/libswiftFoundation.dylib" \
   -Xlinker -rpath -Xlinker /usr/lib/swift \

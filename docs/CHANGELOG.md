@@ -4,7 +4,7 @@ Per-version history for ios-runtime. Newest first.
 
 ## Unreleased
 
-Guest SwiftUI build (OpenSwiftUI 0.20.0, approved 2026-12-06): the guest-components CI now builds `SwiftUI.framework` + `SwiftUICore.framework` from OpenSwiftUI sources renamed to modules SwiftUI/SwiftUICore (Core carries `-module-abi-name SwiftUI`, so symbols mangle `$s7SwiftUI...` like Apple's build), with the Compute graph backend and OpenRenderBox shims and no DarwinPrivateFrameworks links. A SwiftUI fixture app (App + WindowGroup + VStack/ForEach rows + @State Button) compiles against the guest modules, and the bind proof checks every fixture and SwiftUI-dylib undefined symbol against the combined guest image with explicit external attribution.
+Guest SwiftUI build (OpenSwiftUI 0.20.0, approved 2026-12-06): the guest-components CI now builds `SwiftUI.framework` (Core linked in) from OpenSwiftUI sources renamed to modules SwiftUI/SwiftUICore (Core carries `-module-abi-name SwiftUI`, so symbols mangle `$s7SwiftUI...` like Apple's build), with the Compute graph backend and OpenRenderBox shims and no DarwinPrivateFrameworks links. A SwiftUI fixture app (App + WindowGroup + VStack/ForEach rows + @State Button) compiles against the guest modules, and the bind proof checks every fixture and SwiftUI-dylib undefined symbol against the combined guest image with explicit external attribution.
 
 ## v0.127.0 (Guest UIKit slice 2: containers)
 
