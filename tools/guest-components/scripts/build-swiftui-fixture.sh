@@ -34,7 +34,7 @@ done
 # OpenSwiftUI checkout (it also declares the other *_Private shims).
 mm="$GC_DIR/src/OpenSwiftUI/Sources/OpenSwiftUI_SPI/module.modulemap"
 if [ -f "$mm" ]; then
-  MODULEMAPS+=(-Xcc "-fmodule-map-file=$mm")
+  MODULEMAPS+=(-Xcc "-fmodule-map-file=$mm" -Xcc "-I$(dirname "$mm")")
 else
   echo "FAIL: OpenSwiftUI_SPI modulemap not found at $mm"
   exit 1
