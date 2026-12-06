@@ -47,23 +47,41 @@ libswiftDeclaredAgeRange.dylib libswiftGroupActivities.dylib \
 libswiftSpatial.dylib"
 
 missing=0
-# One traversal of the developer dir collects every libswift*.dylib;
-# per-library matching happens against this list (a find per library
-# over the whole Xcode app is far too slow).
+# Xcode 26's toolchain ships only back-deployment runtime dylibs
+# (swift-5.0/5.5 dirs); its libswiftCore lacks current symbols such as
+# swift_getTypeByMangledNameInContext2, and libswift_Builtin_float.dylib
+# is absent entirely. The swift.org toolchain package for the same Swift
+# release ships the full iphoneos runtime set, so collect from there
+# first and fall back to Xcode's dirs.
+SWIFT_PKG_VERSION="6.2.3"
+SWIFT_PKG_URL="https://download.swift.org/swift-${SWIFT_PKG_VERSION}-release/xcode/swift-${SWIFT_PKG_VERSION}-RELEASE/swift-${SWIFT_PKG_VERSION}-RELEASE-osx.pkg"
+PKG_DIR="$OUT/toolchain-pkg"
+if [ ! -d "$PKG_DIR" ]; then
+  echo "== downloading swift.org toolchain pkg $SWIFT_PKG_VERSION"
+  curl -fsSL -o "$OUT/swift-toolchain.pkg" "$SWIFT_PKG_URL"
+  ls -lh "$OUT/swift-toolchain.pkg"
+  pkgutil --expand-full "$OUT/swift-toolchain.pkg" "$PKG_DIR"
+fi
+# One traversal per tree collects every libswift*.dylib; per-library
+# matching happens against these lists.
+PKG_CANDIDATES="$(find -L "$PKG_DIR" -name 'libswift*.dylib' 2>/dev/null)"
 CANDIDATES="$(find -L "$(xcode-select -p)" -name 'libswift*.dylib' 2>/dev/null)"
-echo "== all libswiftCore.dylib locations"
+echo "== pkg libswiftCore.dylib locations"
+echo "$PKG_CANDIDATES" | grep '/libswiftCore\.dylib$' || true
+echo "== Xcode libswiftCore.dylib locations"
 echo "$CANDIDATES" | grep '/libswiftCore\.dylib$' || true
-echo "== SDK swift dir listing"
-ls "$(xcrun --sdk iphoneos --show-sdk-path)/usr/lib/swift" 2>/dev/null | head -40 || true
-echo "== toolchain usr/lib listing"
-ls "$TOOLCHAIN/usr/lib" 2>/dev/null | head -40 || true
-echo "candidate runtime libs found: $(echo "$CANDIDATES" | grep -c . || true)"
-echo "$CANDIDATES" | sed 's|/[^/]*$||' | sort -u
+echo "pkg candidate runtime libs: $(echo "$PKG_CANDIDATES" | grep -c . || true)"
+echo "$PKG_CANDIDATES" | sed 's|/[^/]*$||' | sort -u | head -20
 for lib in $LIBS; do
-  # Prefer iphoneos paths, then the newest swift-<version> dir.
   # || true keeps pipefail+set -e from killing the script on a
   # library that is simply absent.
-  src="$(echo "$CANDIDATES" | grep "/$lib\$" | grep -i 'iphoneos' | sort -r | head -1 || true)"
+  src="$(echo "$PKG_CANDIDATES" | grep "/$lib\$" | grep -i 'iphoneos' | sort -r | head -1 || true)"
+  if [ -z "$src" ]; then
+    src="$(echo "$PKG_CANDIDATES" | grep "/$lib\$" | sort -r | head -1 || true)"
+  fi
+  if [ -z "$src" ]; then
+    src="$(echo "$CANDIDATES" | grep "/$lib\$" | grep -i 'iphoneos' | sort -r | head -1 || true)"
+  fi
   if [ -z "$src" ]; then
     src="$(echo "$CANDIDATES" | grep "/$lib\$" | sort -r | head -1 || true)"
   fi
@@ -73,20 +91,21 @@ for lib in $LIBS; do
     echo "MISSING $lib"; missing=$((missing+1))
   fi
 done
-echo "== swift-6.2 runtime dir listing"
-ls "$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-6.2/iphoneos" 2>/dev/null | head -60 || true
 echo "== libswiftCore type-by-name exports"
 nm -gU "$OUT/swift-runtime/libswiftCore.dylib" 2>/dev/null | grep -i "getTypeByMangledName" | head -10 || true
 echo "collected: $(ls "$OUT/swift-runtime" | wc -l) libs, missing: $missing"
-for core in libswiftCore.dylib libswift_Concurrency.dylib; do
+for core in libswiftCore.dylib libswift_Concurrency.dylib libswift_Builtin_float.dylib; do
   [ -f "$OUT/swift-runtime/$core" ] || { echo "FAIL: core runtime lib $core not collected"; exit 1; }
 done
+nm -gU "$OUT/swift-runtime/libswiftCore.dylib" | grep -q '_swift_getTypeByMangledNameInContext2' \
+  || { echo "FAIL: collected libswiftCore lacks swift_getTypeByMangledNameInContext2 (wrong runtime vintage)"; exit 1; }
 ls -lh "$OUT/swift-runtime" | head -40
 # Record provenance
 {
   echo "swift_version: $(swift --version | head -1)"
   echo "xcode: $(xcodebuild -version | tr '\n' ' ')"
-  echo "source: Xcode toolchain iphoneos runtime dir (Swift project builds of swiftlang/swift, Apache-2.0)"
+  echo "source: swift.org toolchain pkg $SWIFT_PKG_VERSION iphoneos runtime libs, Xcode back-deployment dirs as fallback (Swift project builds of swiftlang/swift, Apache-2.0)"
+  echo "pkg_url: $SWIFT_PKG_URL"
   echo "collected_utc: $(date -u +%FT%TZ)"
 } > "$OUT/swift-runtime/PROVENANCE.txt"
 cat "$OUT/swift-runtime/PROVENANCE.txt"
