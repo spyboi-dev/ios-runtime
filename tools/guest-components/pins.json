@@ -113,7 +113,7 @@
    "products": [
     "libz.1.dylib"
    ],
-   "repo": "https://zlib.net/zlib-1.3.1.tar.gz"
+   "repo": "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz"
   },
   {
    "build": "xcodebuild SwiftPM, generic/platform=iOS. 0.18.0 uses swift-tools 6.1 matching Xcode 16.4; 0.26.0 requires swift-tools 6.3 (no released toolchain on macos-15 runner), recorded as blocker for latest.",

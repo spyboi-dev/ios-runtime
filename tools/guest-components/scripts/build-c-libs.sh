@@ -14,7 +14,7 @@ mkdir -p "$OUT/c-libs" "$SRC"
 cd "$SRC"
 
 echo "== zlib 1.3.1"
-curl -fsSL https://zlib.net/zlib-1.3.1.tar.gz -o zlib.tgz
+curl -fsSL https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz -o zlib.tgz
 tar xzf zlib.tgz
 (cd zlib-1.3.1 && ./configure --prefix="$OUT/c-libs-prefix" && make -j"$(sysctl -n hw.ncpu)" && make install)
 cp "$OUT/c-libs-prefix/lib/libz.1.3.1.dylib" "$OUT/c-libs/libz.1.dylib"
