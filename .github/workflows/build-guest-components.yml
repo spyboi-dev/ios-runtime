@@ -3,7 +3,7 @@ name: Build guest components
 on:
   workflow_dispatch:
   push:
-    branches: [guest-components-p2]
+    branches: [guest-components-p2, guest-swiftui]
     paths:
       - 'tools/guest-components/**'
       - '.github/workflows/build-guest-components.yml'
@@ -58,29 +58,24 @@ jobs:
           OUT: ${{ github.workspace }}/tools/guest-components/out
         run: bash scripts/build-fixture.sh
 
-      - name: OpenSwiftUI assessment (build held)
+      - name: Cache SwiftUI derived data
+        uses: actions/cache@v4
+        with:
+          path: tools/guest-components/out/swiftui-derived
+          key: swiftui-derived-${{ hashFiles('tools/guest-components/scripts/build-openswiftui.sh', 'tools/guest-components/scripts/rename-openswiftui.py') }}
+
+      - name: Build guest SwiftUI (OpenSwiftUI 0.20.0, renamed modules)
         working-directory: tools/guest-components
         env:
           OUT: ${{ github.workspace }}/tools/guest-components/out
-        run: |
-          mkdir -p "$OUT/openswiftui"
-          cat > "$OUT/openswiftui/openswiftui-report.txt" <<'EOF'
-          OpenSwiftUI assessment (build held pending approval)
-          pin assessed: 0.18.0 (swift-tools 6.1, builds under Swift 6.2)
-          latest 0.26.0 requires swift-tools 6.3; no released toolchain on this runner.
-          Prior build attempt (CI run 47630473321, 2026-12-06): xcodebuild build
-          -scheme OpenSwiftUI -destination generic/platform=iOS failed at
-          ComputeTargetDependencyGraph, exit 65. Dependency graph includes
-          DarwinPrivateFrameworks targets (CoreUI, CoreSVG, BacklightServices,
-          RenderBox) via OpenSwiftUI_SPI/OpenRenderBox.
-          Module-name gap: product module is OpenSwiftUI; guest apps import
-          SwiftUI, so shipping it as SwiftUI.framework needs the SPI overlay /
-          module rename (P1/P3 wiring).
-          Build held: OpenSwiftUI content failed an execution-risk check on
-          2026-12-06; building it needs explicit user approval first.
-          Re-enable scripts/build-openswiftui.sh in the workflow after approval.
-          EOF
-          cat "$OUT/openswiftui/openswiftui-report.txt"
+          SRC: ${{ github.workspace }}/tools/guest-components/src
+        run: bash scripts/build-openswiftui.sh
+
+      - name: Build SwiftUI fixture app (guest Mach-O + IPA)
+        working-directory: tools/guest-components
+        env:
+          OUT: ${{ github.workspace }}/tools/guest-components/out
+        run: bash scripts/build-swiftui-fixture.sh
 
       - name: Assemble guest image + manifest
         working-directory: tools/guest-components
@@ -95,12 +90,22 @@ jobs:
           set -o pipefail
           python3 proof/verify_bind.py out/fixture/SwiftFixture-guest out/guest-image | tee out/bind-proof.txt
 
+      - name: Mach-O bind proof (SwiftUI fixture + SwiftUI dylibs vs guest image)
+        working-directory: tools/guest-components
+        run: |
+          set -o pipefail
+          python3 proof/verify_bind_swiftui.py out/guest-image \
+            out/swiftui-fixture/SwiftUIFixture-guest \
+            out/guest-image/System/Library/Frameworks/SwiftUI.framework/SwiftUI \
+            out/guest-image/System/Library/Frameworks/SwiftUICore.framework/SwiftUICore \
+            | tee out/bind-proof-swiftui.txt
+
       - name: Package artifacts
         if: always()
         working-directory: tools/guest-components
         run: |
           tar czf guest-image.tar.gz -C out guest-image manifest.json
-          ls -lh guest-image.tar.gz out/fixture/SwiftFixture.ipa
+          ls -lh guest-image.tar.gz out/fixture/SwiftFixture.ipa out/swiftui-fixture/SwiftUIFixture.ipa
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -110,6 +115,8 @@ jobs:
             tools/guest-components/guest-image.tar.gz
             tools/guest-components/out/manifest.json
             tools/guest-components/out/bind-proof.txt
+            tools/guest-components/out/bind-proof-swiftui.txt
             tools/guest-components/out/fixture/SwiftFixture.ipa
-            tools/guest-components/out/openswiftui/openswiftui-report.txt
+            tools/guest-components/out/swiftui-fixture/SwiftUIFixture.ipa
+            tools/guest-components/out/swiftui/swiftui-report.txt
           retention-days: 30

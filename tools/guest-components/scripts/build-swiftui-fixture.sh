@@ -1,0 +1,55 @@
+#!/bin/bash
+# Build the SwiftUI fixture app for arm64-apple-ios against the guest
+# SwiftUI/SwiftUICore modules + guest Foundation/runtime, and package
+# it as an IPA. The binary records the guest install names
+# (/System/Library/Frameworks/SwiftUI.framework/SwiftUI etc.), so the
+# bind proof measures the same binding a real guest app performs.
+set -euo pipefail
+OUT="${OUT:-$PWD/out}"
+GC_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+FIXTURE_DIR="$GC_DIR/fixture-swiftui"
+mkdir -p "$OUT/swiftui-fixture"
+
+SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+swiftc -O \
+  -target arm64-apple-ios18.0 \
+  -sdk "$SDK" \
+  -I "$OUT/swiftui/modules" \
+  -I "$OUT/foundation" \
+  -L "$OUT/swift-runtime" \
+  "$OUT/swiftui/SwiftUI" \
+  "$OUT/swiftui/SwiftUICore" \
+  "$OUT/foundation/libswiftFoundation.dylib" \
+  -Xlinker -rpath -Xlinker /usr/lib/swift \
+  -o "$OUT/swiftui-fixture/SwiftUIFixture-guest" \
+  "$FIXTURE_DIR/SwiftUIFixture.swift"
+file "$OUT/swiftui-fixture/SwiftUIFixture-guest"
+otool -L "$OUT/swiftui-fixture/SwiftUIFixture-guest"
+echo "fixture s7SwiftUI references: $(nm -u "$OUT/swiftui-fixture/SwiftUIFixture-guest" | grep -c 's7SwiftUI' || true)"
+
+APP="$OUT/swiftui-fixture/SwiftUIFixture.app"
+mkdir -p "$APP"
+cp "$OUT/swiftui-fixture/SwiftUIFixture-guest" "$APP/SwiftUIFixture"
+cat > "$APP/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key><string>SwiftUIFixture</string>
+	<key>CFBundleIdentifier</key><string>dev.spyboy.swiftuifixture</string>
+	<key>CFBundleName</key><string>SwiftUIFixture</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleShortVersionString</key><string>1.0</string>
+	<key>CFBundleVersion</key><string>1</string>
+	<key>MinimumOSVersion</key><string>18.0</string>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key><false/>
+	</dict>
+</dict>
+</plist>
+PLIST
+mkdir -p "$OUT/swiftui-fixture/Payload"
+cp -R "$APP" "$OUT/swiftui-fixture/Payload/"
+(cd "$OUT/swiftui-fixture" && zip -qr SwiftUIFixture.ipa Payload)
+ls -lh "$OUT/swiftui-fixture"

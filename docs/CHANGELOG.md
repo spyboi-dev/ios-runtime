@@ -2,6 +2,10 @@
 
 Per-version history for ios-runtime. Newest first.
 
+## Unreleased
+
+Guest SwiftUI build (OpenSwiftUI 0.20.0, approved 2026-12-06): the guest-components CI now builds `SwiftUI.framework` + `SwiftUICore.framework` from OpenSwiftUI sources renamed to modules SwiftUI/SwiftUICore (Core carries `-module-abi-name SwiftUI`, so symbols mangle `$s7SwiftUI...` like Apple's build), with the Compute graph backend and OpenRenderBox shims and no DarwinPrivateFrameworks links. A SwiftUI fixture app (App + WindowGroup + VStack/ForEach rows + @State Button) compiles against the guest modules, and the bind proof checks every fixture and SwiftUI-dylib undefined symbol against the combined guest image with explicit external attribution.
+
 ## v0.127.0 (Guest UIKit slice 2: containers)
 
 Guest UIKit slice 2 (containers) is in. The guest `UIKit.framework` dylib grows 19 classes and 466 methods: `UIScrollView`, `UINavigationController` with `UINavigationBar`/`UIToolbar`, `UITabBarController` with `UITabBar`, `UITableView`/`UITableViewCell`/`UITableViewController`, `UICollectionView` with flow layout and reusable views, and `NSLayoutAnchor`/`NSLayoutConstraint`/`UILayoutGuide` with a linear constraint solver. Guest containers own their stacks and parent links and mirror through bridge functions 307-337; table and collection layout, cell reuse, and selection gates run guest-side against guest data sources and delegates, with host taps routed back into guest entry points. `NSString` drawing bridges into the host text rasterizer. GuestFoundation gains `NSIndexPath` and `NSValue`.

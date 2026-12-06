@@ -26,7 +26,7 @@ artifacts, never committed. Sources, scripts, pins and manifests live here.
 | libiconv | 1.17 | LGPL-2.1+ | `libiconv.2.dylib` |
 | sqlite | 3.47.2 | Public Domain | `libsqlite3.dylib` |
 | zlib | 1.3.1 | zlib | `libz.1.dylib` |
-| OpenSwiftUI | 0.18.0 (0.26.0 needs swift-tools 6.3) | MIT | assessment; build held (see below) |
+| OpenSwiftUI | 0.20.0 (newest on swift-tools 6.2) | MIT | `SwiftUI.framework` + `SwiftUICore.framework` (modules renamed) |
 
 Full pins: `pins.json`.
 
@@ -61,13 +61,23 @@ is not used: its Package.swift states it only builds for non-Darwin
 targets, and it pulls swift-foundation from branch main, whose manifest
 fails to type-check under Swift 6.2.3.
 
-OpenSwiftUI build is held: its content failed an execution-risk check
-on 2026-12-06, so building it needs explicit user approval first. Prior
-CI attempt (run 47630473321) failed at ComputeTargetDependencyGraph,
-exit 65; latest 0.26.0 also needs swift-tools 6.3. The product module
-is `OpenSwiftUI` while guest apps import `SwiftUI`, so shipping it as
-SwiftUI.framework needs the SPI overlay / module rename (P1/P3 wiring).
-`scripts/build-openswiftui.sh` stays ready to re-enable after approval.
+Guest SwiftUI is built from OpenSwiftUI 0.20.0 (build approved by the
+user 2026-12-06; 0.21.0+ need swift-tools 6.3). The prior attempt (run
+47630473321) died at ComputeTargetDependencyGraph because the default
+configuration links DarwinPrivateFrameworks targets (CoreUI, CoreSVG,
+BacklightServices, RenderBox, AttributeGraph); the guest build turns
+those env gates off and uses the open Compute graph backend +
+OpenRenderBox shims instead. Modules are renamed
+(`scripts/rename-openswiftui.py`): OpenSwiftUI → SwiftUI,
+OpenSwiftUICore → SwiftUICore, with `-module-abi-name SwiftUI` on Core
+(the same trick Apple's SwiftUICore uses), so exported symbols mangle
+`$s7SwiftUI...` and Xcode-compiled guest apps bind. Products ship as
+`SwiftUI.framework` + `SwiftUICore.framework` in the guest image.
+`fixture-swiftui/SwiftUIFixture.swift` is the app gate: App +
+WindowGroup + VStack/ForEach rows + @State Button (OpenSwiftUI 0.20.0
+has no List view yet). `proof/verify_bind_swiftui.py` proves every
+fixture/SwiftUI undefined symbol resolves in the image or is attributed
+to the explicit P1/P3 external surface.
 
 ## Layout
 

@@ -5,7 +5,8 @@ OUT="${OUT:-$PWD/out}"
 IMG="$OUT/guest-image"
 rm -rf "$IMG"
 mkdir -p "$IMG/usr/lib/swift" "$IMG/usr/lib" "$IMG/usr/share/icu" \
-  "$IMG/System/Library/Frameworks/SwiftUI.framework"
+  "$IMG/System/Library/Frameworks/SwiftUI.framework" \
+  "$IMG/System/Library/Frameworks/SwiftUICore.framework"
 
 cp "$OUT/swift-runtime"/*.dylib "$IMG/usr/lib/swift/" 2>/dev/null || true
 # Runtime dylibs may be fat (arm64 + arm64e); the guest runtime is
@@ -22,11 +23,11 @@ for lib in libz.1.dylib libsqlite3.dylib libiconv.2.dylib libxml2.2.dylib \
   [ -f "$OUT/c-libs/$lib" ] && cp "$OUT/c-libs/$lib" "$IMG/usr/lib/"
 done
 [ -f "$OUT/c-libs/icu-data/icudt76l.dat" ] && cp "$OUT/c-libs/icu-data/icudt76l.dat" "$IMG/usr/share/icu/"
-if [ -f "$OUT/openswiftui/OpenSwiftUI.dylib" ]; then
-  cp "$OUT/openswiftui/OpenSwiftUI.dylib" "$IMG/System/Library/Frameworks/SwiftUI.framework/SwiftUI"
-  install_name_tool -id /System/Library/Frameworks/SwiftUI.framework/SwiftUI \
-    "$IMG/System/Library/Frameworks/SwiftUI.framework/SwiftUI" || true
-fi
+for fw in SwiftUI SwiftUICore; do
+  if [ -f "$OUT/swiftui/$fw" ]; then
+    cp "$OUT/swiftui/$fw" "$IMG/System/Library/Frameworks/$fw.framework/$fw"
+  fi
+done
 
 # Licenses
 mkdir -p "$IMG/usr/share/licenses"
@@ -38,7 +39,7 @@ for co in swift-foundation-icu swift-collections swift-syntax; do
     [ -f "$f" ] && cp "$f" "$IMG/usr/share/licenses/$co.txt" && break
   done
 done
-[ -d "$SRC/OpenSwiftUI" ] && cp "$SRC/OpenSwiftUI/LICENSE" "$IMG/usr/share/licenses/OpenSwiftUI.txt" 2>/dev/null || true
+[ -d "$OUT/swiftui/licenses" ] && cp "$OUT/swiftui/licenses"/*.txt "$IMG/usr/share/licenses/" 2>/dev/null || true
 
 # Manifest with sha256
 python3 - "$IMG" "$OUT/manifest.json" <<'PY'
@@ -59,7 +60,9 @@ manifest = {"target": "arm64-apple-ios (C libraries 16.5, Foundation 18.0)", "fi
                 "/System/Library/Frameworks/Foundation.framework/Foundation (ObjC classes, P1)",
                 "/System/Library/Frameworks/UIKit.framework/UIKit (P1 guest UIKit)",
                 "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics (P1/P3)",
-                "/System/Library/Frameworks/QuartzCore.framework/QuartzCore (P1/P3)"]}
+                "/System/Library/Frameworks/QuartzCore.framework/QuartzCore (P1/P3)",
+                "/System/Library/Frameworks/Combine.framework/Combine (P3 stub or OpenCombine guest build)",
+                "/usr/lib/libMobileGestalt.dylib (host bridge stub)"]}
 json.dump(manifest, open(out, 'w'), indent=2)
 print(f"manifest: {len(entries)} files")
 for e in entries: print(e["bytes"], e["path"])
