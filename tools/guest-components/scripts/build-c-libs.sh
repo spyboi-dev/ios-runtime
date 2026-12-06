@@ -37,7 +37,7 @@ install_name_tool -id /usr/lib/libiconv.2.dylib "$OUT/c-libs/libiconv.2.dylib"
 
 echo "== libxml2 2.13.5"
 curl -fsSL https://download.gnome.org/sources/libxml2/2.13/libxml2-2.13.5.tar.xz -o xml2.tar.xz
-tar xf libxml2-2.13.5.tar.xz
+tar xf xml2.tar.xz
 (cd libxml2-2.13.5 && ./configure --host=arm-apple-darwin --prefix="$OUT/c-libs-prefix" \
   --without-python --without-lzma --disable-static --enable-shared \
   CPPFLAGS="-I$OUT/c-libs-prefix/include" LDFLAGS="$LDFLAGS -L$OUT/c-libs-prefix/lib" \
