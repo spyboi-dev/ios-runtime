@@ -182,6 +182,17 @@
     "OpenObservation"
    ],
    "build": "SwiftPM dependency of OpenSwiftUI, resolved via its Package.resolved"
+  },
+  {
+   "name": "Compute",
+   "repo": "https://github.com/OpenSwiftUIProject/Compute",
+   "pin": "0.3.0-bugfix.1 (newest on swift-tools 6.2; OAG default 0.4.1 needs tools 6.3)",
+   "sha": "bf9cfe57ba8b",
+   "license": "MIT",
+   "products": [
+    "Compute graph backend for OpenAttributeGraphShims"
+   ],
+   "build": "SwiftPM dependency of OpenAttributeGraph, version selected via OPENATTRIBUTEGRAPH_OPENATTRIBUTESHIMS_COMPUTE_SOURCE_VERSION"
   }
  ],
  "target": "arm64-apple-ios (C libraries 16.5, Foundation 18.0)",
