@@ -1,0 +1,115 @@
+name: Build guest components
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [guest-components-p2]
+    paths:
+      - 'tools/guest-components/**'
+      - '.github/workflows/build-guest-components.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode 26 (Swift 6.2)
+        run: |
+          for x in /Applications/Xcode_26.2.app /Applications/Xcode_26.1.app /Applications/Xcode_26.0.app /Applications/Xcode_16.4.app; do
+            if [ -d "$x" ]; then sudo xcode-select -s "$x"; break; fi
+          done
+          xcodebuild -version
+          swift --version
+
+      - name: Build C libraries (zlib, sqlite, libiconv, libxml2, ICU)
+        working-directory: tools/guest-components
+        env:
+          OUT: ${{ github.workspace }}/tools/guest-components/out
+          SRC: ${{ github.workspace }}/tools/guest-components/src
+        run: bash scripts/build-c-libs.sh
+
+      - name: Collect Swift runtime libraries
+        working-directory: tools/guest-components
+        env:
+          OUT: ${{ github.workspace }}/tools/guest-components/out
+        run: bash scripts/collect-swift-runtime.sh
+
+      - name: Cache Foundation derived data
+        uses: actions/cache@v4
+        with:
+          path: tools/guest-components/out/foundation-derived
+          key: foundation-derived-${{ hashFiles('tools/guest-components/scripts/build-foundation.sh', 'tools/guest-components/foundation-shim/**') }}
+
+      - name: Build Foundation (swift-foundation swift-6.2-RELEASE)
+        working-directory: tools/guest-components
+        env:
+          OUT: ${{ github.workspace }}/tools/guest-components/out
+          SRC: ${{ github.workspace }}/tools/guest-components/src
+        run: bash scripts/build-foundation.sh
+
+      - name: Build Swift fixture (host proof + guest Mach-O + IPA)
+        working-directory: tools/guest-components
+        env:
+          OUT: ${{ github.workspace }}/tools/guest-components/out
+        run: bash scripts/build-fixture.sh
+
+      - name: OpenSwiftUI assessment (build held)
+        working-directory: tools/guest-components
+        env:
+          OUT: ${{ github.workspace }}/tools/guest-components/out
+        run: |
+          mkdir -p "$OUT/openswiftui"
+          cat > "$OUT/openswiftui/openswiftui-report.txt" <<'EOF'
+          OpenSwiftUI assessment (build held pending approval)
+          pin assessed: 0.18.0 (swift-tools 6.1, builds under Swift 6.2)
+          latest 0.26.0 requires swift-tools 6.3; no released toolchain on this runner.
+          Prior build attempt (CI run 47630473321, 2026-12-06): xcodebuild build
+          -scheme OpenSwiftUI -destination generic/platform=iOS failed at
+          ComputeTargetDependencyGraph, exit 65. Dependency graph includes
+          DarwinPrivateFrameworks targets (CoreUI, CoreSVG, BacklightServices,
+          RenderBox) via OpenSwiftUI_SPI/OpenRenderBox.
+          Module-name gap: product module is OpenSwiftUI; guest apps import
+          SwiftUI, so shipping it as SwiftUI.framework needs the SPI overlay /
+          module rename (P1/P3 wiring).
+          Build held: OpenSwiftUI content failed an execution-risk check on
+          2026-12-06; building it needs explicit user approval first.
+          Re-enable scripts/build-openswiftui.sh in the workflow after approval.
+          EOF
+          cat "$OUT/openswiftui/openswiftui-report.txt"
+
+      - name: Assemble guest image + manifest
+        working-directory: tools/guest-components
+        env:
+          OUT: ${{ github.workspace }}/tools/guest-components/out
+          SRC: ${{ github.workspace }}/tools/guest-components/src
+        run: bash scripts/assemble-image.sh
+
+      - name: Mach-O bind proof (fixture vs guest image)
+        working-directory: tools/guest-components
+        run: |
+          set -o pipefail
+          python3 proof/verify_bind.py out/fixture/SwiftFixture-guest out/guest-image | tee out/bind-proof.txt
+
+      - name: Package artifacts
+        if: always()
+        working-directory: tools/guest-components
+        run: |
+          tar czf guest-image.tar.gz -C out guest-image manifest.json
+          ls -lh guest-image.tar.gz out/fixture/SwiftFixture.ipa
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: guest-components
+          path: |
+            tools/guest-components/guest-image.tar.gz
+            tools/guest-components/out/manifest.json
+            tools/guest-components/out/bind-proof.txt
+            tools/guest-components/out/fixture/SwiftFixture.ipa
+            tools/guest-components/out/openswiftui/openswiftui-report.txt
+          retention-days: 30

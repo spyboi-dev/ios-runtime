@@ -1,0 +1,147 @@
+{
+ "components": [
+  {
+   "build": "not built: corelibs Package.swift states non-Darwin only (platforms macOS 99.9) and pulls swift-foundation branch main whose manifest fails type-check under Swift 6.2.3. Guest Foundation is built from swift-foundation directly.",
+   "license": "Apache-2.0",
+   "name": "swift-corelibs-foundation",
+   "pin": "swift-6.2-RELEASE",
+   "products": [],
+   "repo": "https://github.com/swiftlang/swift-corelibs-foundation",
+   "sha": "edfa17dd3623877a38967ae3edd356942fe4f655"
+  },
+  {
+   "build": "xcodebuild via foundation-shim package: FoundationEssentials + FoundationInternationalization sources compiled as one module named Foundation (amalgamated, like the Darwin toolchain build), generic/platform=iOS. A re-export shim mangles symbols as $s20FoundationEssentials... (verified 0 $s10Foundation exports); the amalgamated module mangles as $s10Foundation..., matching Xcode-compiled guest apps. minos 18.0 (upstream minimum).",
+   "license": "Apache-2.0",
+   "name": "swift-foundation",
+   "pin": "swift-6.2-RELEASE",
+   "products": [
+    "libswiftFoundation.dylib (module Foundation)"
+   ],
+   "repo": "https://github.com/swiftlang/swift-foundation",
+   "sha": "a1c611f6ecc0164b5a489f23013e5c637e9e5cd1"
+  },
+  {
+   "build": "SwiftPM dependency of foundation-shim, builds _FoundationICU",
+   "license": "Apache-2.0 (ICU license for ICU sources)",
+   "name": "swift-foundation-icu",
+   "pin": "314c6208a0d75a8a9865d129322639bb0fe75dca",
+   "products": [],
+   "repo": "https://github.com/apple/swift-foundation-icu"
+  },
+  {
+   "build": "SwiftPM dependency of foundation-shim (_RopeModule, OrderedCollections)",
+   "license": "Apache-2.0",
+   "name": "swift-collections",
+   "pin": "from 1.1.0",
+   "products": [],
+   "repo": "https://github.com/apple/swift-collections"
+  },
+  {
+   "build": "SwiftPM dependency of foundation-shim (FoundationMacros plugin)",
+   "license": "Apache-2.0",
+   "name": "swift-syntax",
+   "pin": "from 602.0.0",
+   "products": [],
+   "repo": "https://github.com/swiftlang/swift-syntax"
+  },
+  {
+   "build": "collected from the swift.org Swift 6.2.3 toolchain pkg iphoneos runtime dir (Xcode 26's toolchain ships only back-deployment 5.0/5.5 dylibs, whose libswiftCore lacks swift_getTypeByMangledNameInContext2; verified by nm gate in collect script), Xcode dirs as fallback; fat libs thinned to arm64 at image assembly. These are the Swift project's own builds of the upstream swiftlang/swift source and are redistributable as Swift runtime libraries. A from-source stdlib build is tracked as follow-up (see README).",
+   "license": "Apache-2.0",
+   "name": "swift runtime libraries",
+   "pin": "Swift 6.2.3 toolchain pkg (download.swift.org/swift-6.2.3-release/xcode/swift-6.2.3-RELEASE/swift-6.2.3-RELEASE-osx.pkg)",
+   "products": [
+    "libswiftCore.dylib",
+    "libswift_Concurrency.dylib",
+    "libswift_StringProcessing.dylib",
+    "libswift_RegexParser.dylib",
+    "libswiftDispatch.dylib",
+    "libswiftDarwin.dylib",
+    "libswiftObjectiveC.dylib",
+    "libswiftos.dylib",
+    "libswiftsimd.dylib",
+    "libswift_Builtin_float.dylib",
+    "libswift_errno.dylib",
+    "libswift_math.dylib",
+    "libswift_signal.dylib",
+    "libswift_stdio.dylib",
+    "libswift_time.dylib",
+    "libswiftunistd.dylib",
+    "libswiftsys_time.dylib",
+    "libswiftObservation.dylib",
+    "libswiftSynchronization.dylib",
+    "libswiftRegexBuilder.dylib",
+    "libswiftCoreFoundation.dylib",
+    "libswiftCoreGraphics.dylib",
+    "libswiftCoreData.dylib",
+    "libswiftNetwork.dylib",
+    "libswiftUniformTypeIdentifiers.dylib",
+    "libswiftUniformTypeIdentifiersConstants.dylib",
+    "libswiftXPC.dylib"
+   ],
+   "repo": "https://github.com/swiftlang/swift"
+  },
+  {
+   "build": "ICU4C cross-compile arm64-apple-ios, host tools first",
+   "license": "ICU License (Unicode)",
+   "name": "ICU",
+   "pin": "release-76.1",
+   "products": [
+    "libicucore.A.dylib",
+    "icudt76l.dat"
+   ],
+   "repo": "https://github.com/unicode-org/icu"
+  },
+  {
+   "build": "autotools cross-compile arm64-apple-ios",
+   "license": "MIT",
+   "name": "libxml2",
+   "pin": "v2.13.5",
+   "products": [
+    "libxml2.2.dylib"
+   ],
+   "repo": "https://gitlab.gnome.org/GNOME/libxml2"
+  },
+  {
+   "build": "autotools cross-compile arm64-apple-ios",
+   "license": "LGPL-2.1-or-later",
+   "name": "libiconv",
+   "pin": "1.17",
+   "products": [
+    "libiconv.2.dylib"
+   ],
+   "repo": "https://ftp.gnu.org/gnu/libiconv/libiconv-1.17.tar.gz"
+  },
+  {
+   "build": "single-file amalgamation, clang -dynamiclib",
+   "license": "Public Domain",
+   "name": "sqlite",
+   "pin": "3.47.2",
+   "products": [
+    "libsqlite3.dylib"
+   ],
+   "repo": "https://sqlite.org/2024/sqlite-amalgamation-3470200.zip"
+  },
+  {
+   "build": "configure cross-compile arm64-apple-ios",
+   "license": "zlib License",
+   "name": "zlib",
+   "pin": "1.3.1",
+   "products": [
+    "libz.1.dylib"
+   ],
+   "repo": "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz"
+  },
+  {
+   "build": "assessment only; build held. 0.18.0 uses swift-tools 6.1; 0.26.0 requires swift-tools 6.3 (no released toolchain). Prior CI build attempt (run 47630473321) failed at ComputeTargetDependencyGraph, exit 65. Further building held after OpenSwiftUI content failed an execution-risk check on 2026-12-06; needs explicit user approval.",
+   "license": "MIT",
+   "name": "OpenSwiftUI",
+   "pin": "0.18.0",
+   "products": [
+    "OpenSwiftUI dylib if build succeeds"
+   ],
+   "repo": "https://github.com/OpenSwiftUIProject/OpenSwiftUI"
+  }
+ ],
+ "target": "arm64-apple-ios (C libraries 16.5, Foundation 18.0)",
+ "xcode": "26 (Swift 6.2.x) on macos-26 runner; script records exact swift --version"
+}
