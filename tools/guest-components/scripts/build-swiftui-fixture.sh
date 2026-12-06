@@ -30,12 +30,18 @@ for mm in "$OUT/swiftui-derived/SourcePackages/checkouts"/*/Sources/*Cxx/include
   [ -f "$mm" ] && MODULEMAPS+=(-Xcc "-fmodule-map-file=$mm" -Xcc "-I$(dirname "$mm")")
 done
 # SwiftUI's interface also requires Apple's UIFoundation_Private clang
-# module, declared in UIFoundation's private modulemap in the SDK.
-for mm in "$SDK/System/Library/Frameworks/UIFoundation.framework/Modules/module.private.modulemap" \
-          "$SDK/System/Library/PrivateFrameworks/UIFoundation.framework/Modules/module.private.modulemap" \
-          "$SDK/System/Library/PrivateFrameworks/UIFoundation.framework/Modules/module.modulemap"; do
-  [ -f "$mm" ] && MODULEMAPS+=(-Xcc "-fmodule-map-file=$mm")
-done
+# module. Xcode's explicit-module scan finds its modulemap in the SDK;
+# plain swiftc does not, so locate the modulemap that declares it.
+mm="$(grep -rl 'module UIFoundation_Private' \
+  "$SDK/System/Library/Frameworks" "$SDK/System/Library/PrivateFrameworks" \
+  2>/dev/null | head -1 || true)"
+if [ -n "$mm" ]; then
+  echo "UIFoundation_Private modulemap: $mm"
+  MODULEMAPS+=(-Xcc "-fmodule-map-file=$mm")
+else
+  echo "WARN: no modulemap declaring UIFoundation_Private found in SDK"
+  find "$SDK" -path '*UIFoundation*' -name '*.modulemap' 2>/dev/null | head -10 || true
+fi
 swiftc -O \
   -target arm64-apple-ios18.0 \
   -sdk "$SDK" \
