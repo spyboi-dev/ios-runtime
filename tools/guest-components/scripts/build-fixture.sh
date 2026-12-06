@@ -28,7 +28,7 @@ fi
 swiftc -O \
   -target arm64-apple-ios18.0 \
   -sdk "$SDK" \
-  "${EXTRA[@]}" \
+  ${EXTRA[@]+"${EXTRA[@]}"} \
   -L "$OUT/foundation" -L "$OUT/swift-runtime" \
   -Xlinker -rpath -Xlinker /usr/lib/swift \
   -o "$OUT/fixture/SwiftFixture-guest" \
