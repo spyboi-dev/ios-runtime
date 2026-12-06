@@ -43,10 +43,13 @@ cp -R "$SRC/swift-foundation/Sources/FoundationMacros/." "$SHIM/Sources/Foundati
 find "$SHIM/Sources" -name CMakeLists.txt -delete
 # Amalgamation patch: a few files qualify names with their origin module
 # (FoundationEssentials.ParseStrategy etc.) in non-framework branches.
-# In the merged Foundation module those qualifiers must go. Defining
-# FOUNDATION_FRAMEWORK instead would enable Apple-private module imports
-# (DarwinPrivate, XPCPrivate, ...) that public SDKs do not ship.
-find "$SHIM/Sources/Foundation" -name '*.swift' -exec perl -pi -e 's/FoundationEssentials\.//g; s/FoundationInternationalization\.//g' {} +
+# Requalify them with this module's name (Foundation.): stripping the
+# qualifier entirely breaks name lookup inside `extension Decimal`,
+# where ParseStrategy/FormatStyle resolve to the nested Decimal types
+# instead of the protocols. Defining FOUNDATION_FRAMEWORK instead would
+# enable Apple-private module imports (DarwinPrivate, XPCPrivate, ...)
+# that public SDKs do not ship.
+find "$SHIM/Sources/Foundation" -name '*.swift' -exec perl -pi -e 's/FoundationEssentials\./Foundation./g; s/FoundationInternationalization\./Foundation./g' {} +
 echo "staged swift files: $(find "$SHIM/Sources/Foundation" -name '*.swift' | wc -l)"
 
 cd "$SHIM"
