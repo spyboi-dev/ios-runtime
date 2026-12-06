@@ -44,6 +44,12 @@ EXTERNAL_DYLIBS = (
     '/System/Library/Frameworks/CoreLocation.framework/CoreLocation',
     '/System/Library/Frameworks/UserNotifications.framework/UserNotifications',
     '/System/Library/Frameworks/AppKit.framework/AppKit',
+    '/System/Library/Frameworks/Accessibility.framework/Accessibility',
+    '/System/Library/Frameworks/CoreTransferable.framework/CoreTransferable',
+    '/System/Library/Frameworks/Network.framework/Network',
+    '/usr/lib/swift/libswiftUniformTypeIdentifiers.dylib',
+    '/usr/lib/swift/libswift_errno.dylib',
+    '/usr/lib/swift/libswiftDemangle.dylib',
 )
 
 FLAT_PREFIXES = ('_OBJC_CLASS_$_NS', '_OBJC_CLASS_$_UI', '_OBJC_CLASS_$_CA',

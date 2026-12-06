@@ -112,12 +112,46 @@ for fw in SwiftUI SwiftUICore; do
   echo "$fw s11OpenSwiftUI exports (must be 0): $(nm -gU "$OUT/swiftui/$fw" | grep -c 's11OpenSwiftUI' || true)"
 done
 
+# Compile-time modules for fixture/client builds: SwiftUI's public
+# interface references the shim/graph modules, so ship every built
+# .swiftmodule alongside (not part of the guest image).
+find "$OUT/swiftui-derived" -name "*.swiftmodule" -type d \
+  -not -path "*dSYM*" | while read -r mod; do
+  base="$(basename "$mod")"
+  [ -d "$OUT/swiftui/modules/$base" ] || cp -R "$mod" "$OUT/swiftui/modules/"
+done
+ls "$OUT/swiftui/modules"
+
+# Dynamic shim frameworks SwiftUI/SwiftUICore load at runtime
+# (OpenRenderBoxShims, OpenCoreGraphicsShims). Ship them as guest
+# frameworks and point the SwiftUI dylibs at their image paths.
+for shimdir in "$PROD/PackageFrameworks"/OpenRenderBoxShims.framework \
+               "$PROD/PackageFrameworks"/OpenCoreGraphicsShims*.framework; do
+  [ -d "$shimdir" ] || continue
+  name="$(basename "$shimdir" .framework)"
+  cp "$shimdir/$name" "$OUT/swiftui/$name"
+  install_name_tool -id "/System/Library/Frameworks/$name.framework/$name" "$OUT/swiftui/$name"
+  strip -x "$OUT/swiftui/$name" || true
+  for fw in SwiftUI SwiftUICore; do
+    install_name_tool -change "@rpath/$name.framework/$name" \
+      "/System/Library/Frameworks/$name.framework/$name" "$OUT/swiftui/$fw" || true
+  done
+  echo "shim $name bytes: $(stat -f%z "$OUT/swiftui/$name")"
+  otool -L "$OUT/swiftui/$name"
+done
+
 # Licenses for OpenSwiftUI + every resolved dependency checkout.
 cp "$SRC/OpenSwiftUI/LICENSE" "$OUT/swiftui/licenses/OpenSwiftUI.txt"
-for co in "$SRC/OpenSwiftUI/.build/checkouts"/*/; do
+CHECKOUTS="$OUT/swiftui-derived/SourcePackages/checkouts"
+[ -d "$CHECKOUTS" ] || CHECKOUTS="$SRC/OpenSwiftUI/.build/checkouts"
+for co in "$CHECKOUTS"/*/; do
+  [ -d "$co" ] || continue
   name="$(basename "$co")"
-  for f in "$co"LICENSE*; do
-    [ -f "$f" ] && cp "$f" "$OUT/swiftui/licenses/$name.txt" && break
+  for f in "$co"LICENSE* "$co"COPYING* "$co"License*; do
+    if [ -f "$f" ]; then
+      cp "$f" "$OUT/swiftui/licenses/$name.txt"
+      break
+    fi
   done
 done
 ls "$OUT/swiftui/licenses"

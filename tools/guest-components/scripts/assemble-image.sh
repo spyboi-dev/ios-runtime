@@ -28,6 +28,12 @@ for fw in SwiftUI SwiftUICore; do
     cp "$OUT/swiftui/$fw" "$IMG/System/Library/Frameworks/$fw.framework/$fw"
   fi
 done
+for shim in "$OUT/swiftui"/OpenRenderBoxShims "$OUT/swiftui"/OpenCoreGraphicsShims*; do
+  [ -f "$shim" ] || continue
+  name="$(basename "$shim")"
+  mkdir -p "$IMG/System/Library/Frameworks/$name.framework"
+  cp "$shim" "$IMG/System/Library/Frameworks/$name.framework/$name"
+done
 
 # Licenses
 mkdir -p "$IMG/usr/share/licenses"
@@ -62,6 +68,9 @@ manifest = {"target": "arm64-apple-ios (C libraries 16.5, Foundation 18.0)", "fi
                 "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics (P1/P3)",
                 "/System/Library/Frameworks/QuartzCore.framework/QuartzCore (P1/P3)",
                 "/System/Library/Frameworks/Combine.framework/Combine (P3 stub or OpenCombine guest build)",
+                "/System/Library/Frameworks/Accessibility.framework/Accessibility (P3 stub)",
+                "/System/Library/Frameworks/CoreTransferable.framework/CoreTransferable (P3 stub)",
+                "/System/Library/Frameworks/Network.framework/Network (P3 stub)",
                 "/usr/lib/libMobileGestalt.dylib (host bridge stub)"]}
 json.dump(manifest, open(out, 'w'), indent=2)
 print(f"manifest: {len(entries)} files")

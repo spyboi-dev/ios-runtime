@@ -11,6 +11,10 @@ FIXTURE_DIR="$GC_DIR/fixture-swiftui"
 mkdir -p "$OUT/swiftui-fixture"
 
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+SHIMS=()
+for shim in "$OUT/swiftui"/OpenRenderBoxShims "$OUT/swiftui"/OpenCoreGraphicsShims*; do
+  [ -f "$shim" ] && SHIMS+=("$shim")
+done
 swiftc -O \
   -target arm64-apple-ios18.0 \
   -sdk "$SDK" \
@@ -19,6 +23,7 @@ swiftc -O \
   -L "$OUT/swift-runtime" \
   "$OUT/swiftui/SwiftUI" \
   "$OUT/swiftui/SwiftUICore" \
+  "${SHIMS[@]}" \
   "$OUT/foundation/libswiftFoundation.dylib" \
   -Xlinker -rpath -Xlinker /usr/lib/swift \
   -o "$OUT/swiftui-fixture/SwiftUIFixture-guest" \
