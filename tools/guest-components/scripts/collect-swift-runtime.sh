@@ -97,7 +97,8 @@ echo "collected: $(ls "$OUT/swift-runtime" | wc -l) libs, missing: $missing"
 for core in libswiftCore.dylib libswift_Concurrency.dylib libswift_Builtin_float.dylib; do
   [ -f "$OUT/swift-runtime/$core" ] || { echo "FAIL: core runtime lib $core not collected"; exit 1; }
 done
-nm -gU "$OUT/swift-runtime/libswiftCore.dylib" | grep -q '_swift_getTypeByMangledNameInContext2' \
+nm -gU "$OUT/swift-runtime/libswiftCore.dylib" > "$OUT/core-symbols.txt"
+grep -q '_swift_getTypeByMangledNameInContext2' "$OUT/core-symbols.txt" \
   || { echo "FAIL: collected libswiftCore lacks swift_getTypeByMangledNameInContext2 (wrong runtime vintage)"; exit 1; }
 ls -lh "$OUT/swift-runtime" | head -40
 # Record provenance
