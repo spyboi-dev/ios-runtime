@@ -8,7 +8,7 @@ open-source reuse, app-driven gates.
 ## Route
 
 GitHub Actions macOS workflow (`.github/workflows/build-guest-components.yml`,
-`macos-15`, Xcode 16.4 / Swift 6.1). The local VM is x86_64 Linux with no
+`macos-26`, Xcode 26 / Swift 6.2). The local VM is x86_64 Linux with no
 Swift toolchain and no Mach-O linker, so guest Swift components cannot be
 built locally; the macOS runner is the build route. Binaries ship as CI
 artifacts, never committed. Sources, scripts, pins and manifests live here.
@@ -17,9 +17,9 @@ artifacts, never committed. Sources, scripts, pins and manifests live here.
 
 | Component | Pin | License | Product |
 |---|---|---|---|
-| swift-corelibs-foundation | swift-6.1-RELEASE `056b77b` | Apache-2.0 | `libswiftFoundation.dylib` (module `Foundation`) |
-| swift-foundation | swift-6.1-RELEASE `7d4817b` | Apache-2.0 | Essentials/Internationalization sources compiled into module Foundation |
-| Swift runtime libraries | Xcode 16.4 toolchain (Swift 6.1.x) | Apache-2.0 | `libswiftCore`, `libswift_Concurrency`, overlays, … |
+| swift-corelibs-foundation | swift-6.2-RELEASE `edfa17d` | Apache-2.0 | `libswiftFoundation.dylib` (module `Foundation`) |
+| swift-foundation | swift-6.2-RELEASE `a1c611f` | Apache-2.0 | Essentials/Internationalization sources compiled into module Foundation |
+| Swift runtime libraries | Xcode 26 toolchain (Swift 6.2.x) | Apache-2.0 | `libswiftCore`, `libswift_Concurrency`, overlays, … |
 | ICU | 76.1 | ICU License | `libicucore.A.dylib`, `icudt76l.dat` |
 | libxml2 | 2.13.5 | MIT | `libxml2.2.dylib` |
 | libiconv | 1.17 | LGPL-2.1+ | `libiconv.2.dylib` |

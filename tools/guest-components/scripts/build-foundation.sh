@@ -1,13 +1,13 @@
 #!/bin/bash
 # Build swift-corelibs-foundation (module Foundation) for arm64-apple-ios.
-# Pin: swift-6.1-RELEASE (056b77bdb958f410a3dbf9a619619d1fb28b3fc8).
+# Pin: swift-6.2-RELEASE (edfa17dd3623877a38967ae3edd356942fe4f655).
 set -euo pipefail
 OUT="${OUT:-$PWD/out}"
 SRC="${SRC:-$PWD/src}"
 mkdir -p "$OUT/foundation" "$SRC"
 cd "$SRC"
 if [ ! -d swift-corelibs-foundation ]; then
-  git clone --depth 1 --branch swift-6.1-RELEASE \
+  git clone --depth 1 --branch swift-6.2-RELEASE \
     https://github.com/swiftlang/swift-corelibs-foundation.git
 fi
 cd swift-corelibs-foundation

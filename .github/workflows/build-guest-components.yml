@@ -13,14 +13,14 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 
-      - name: Select Xcode 16.4 (Swift 6.1)
+      - name: Select Xcode 26 (Swift 6.2)
         run: |
-          for x in /Applications/Xcode_16.4.app /Applications/Xcode_16.3.app /Applications/Xcode_16.2.app; do
+          for x in /Applications/Xcode_26.2.app /Applications/Xcode_26.1.app /Applications/Xcode_26.0.app /Applications/Xcode_16.4.app; do
             if [ -d "$x" ]; then sudo xcode-select -s "$x"; break; fi
           done
           xcodebuild -version
@@ -39,7 +39,7 @@ jobs:
           OUT: ${{ github.workspace }}/tools/guest-components/out
         run: bash scripts/collect-swift-runtime.sh
 
-      - name: Build Foundation (swift-corelibs-foundation swift-6.1-RELEASE)
+      - name: Build Foundation (swift-corelibs-foundation swift-6.2-RELEASE)
         working-directory: tools/guest-components
         env:
           OUT: ${{ github.workspace }}/tools/guest-components/out

@@ -4,21 +4,21 @@
    "build": "xcodebuild SwiftPM, generic/platform=iOS, arm64",
    "license": "Apache-2.0",
    "name": "swift-corelibs-foundation",
-   "pin": "swift-6.1-RELEASE",
+   "pin": "swift-6.2-RELEASE",
    "products": [
     "libswiftFoundation.dylib (module Foundation)"
    ],
    "repo": "https://github.com/swiftlang/swift-corelibs-foundation",
-   "sha": "056b77bdb958f410a3dbf9a619619d1fb28b3fc8"
+   "sha": "edfa17dd3623877a38967ae3edd356942fe4f655"
   },
   {
    "build": "pulled in as corelibs dependency (FoundationEssentials/FoundationInternationalization sources compiled into module Foundation)",
    "license": "Apache-2.0",
    "name": "swift-foundation",
-   "pin": "swift-6.1-RELEASE",
+   "pin": "swift-6.2-RELEASE",
    "products": [],
    "repo": "https://github.com/swiftlang/swift-foundation",
-   "sha": "7d4817bc3786f8b1f0a2f91b11a3d126d9283b15"
+   "sha": "a1c611f6ecc0164b5a489f23013e5c637e9e5cd1"
   },
   {
    "build": "SwiftPM dependency, builds _FoundationICU",
@@ -32,7 +32,7 @@
    "build": "collected from the pinned Xcode toolchain iphoneos runtime dir; these are the Swift project's own builds of the upstream swiftlang/swift source and are redistributable as Swift runtime libraries. A from-source stdlib build is tracked as follow-up (see README).",
    "license": "Apache-2.0",
    "name": "swift runtime libraries",
-   "pin": "Swift 6.1.x toolchain runtime (Xcode 16.4)",
+   "pin": "Swift 6.2.x toolchain runtime (Xcode 26)",
    "products": [
     "libswiftCore.dylib",
     "libswift_Concurrency.dylib",
@@ -116,7 +116,7 @@
    "repo": "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz"
   },
   {
-   "build": "xcodebuild SwiftPM, generic/platform=iOS. 0.18.0 uses swift-tools 6.1 matching Xcode 16.4; 0.26.0 requires swift-tools 6.3 (no released toolchain on macos-15 runner), recorded as blocker for latest.",
+   "build": "xcodebuild SwiftPM, generic/platform=iOS. 0.18.0 uses swift-tools 6.1, builds under Swift 6.2; 0.26.0 requires swift-tools 6.3 (no released toolchain), recorded as blocker for latest.",
    "license": "MIT",
    "name": "OpenSwiftUI",
    "pin": "0.18.0",
@@ -127,5 +127,5 @@
   }
  ],
  "target": "arm64-apple-ios16.5",
- "xcode": "16.4 (Swift 6.1.x) on macos-15 runner; script records exact swift --version"
+ "xcode": "26 (Swift 6.2.x) on macos-26 runner; script records exact swift --version"
 }
