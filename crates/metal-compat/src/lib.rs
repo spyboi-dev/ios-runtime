@@ -27,6 +27,7 @@ pub mod round13;
 pub mod round14;
 pub mod round15;
 pub mod round16;
+pub mod round17;
 pub mod spirv;
 pub mod states;
 #[cfg(target_arch = "x86_64")]

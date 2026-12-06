@@ -10398,4 +10398,113 @@ mod tests {
 
         assert_eq!((datagrams + policies + replays + controllers) / 2, 42);
     }
+
+    #[test]
+    fn groups_emitters_buffers_sessions_return_42() {
+        use avfoundation::round16::{AudioCategory16, AudioPort16, AudioSession16};
+        use coreanimation::round16::{EmitterCell16, EmitterSim16, Point16, Rgba16};
+        use coregraphics::round17::{
+            OcConfiguration17, OcMembership17, OptionalContentGroup17, VisibilityExpr17,
+        };
+        use metal_compat::round17::{
+            IndirectCommand17, IndirectCommandBuffer17, IndirectCommandType17,
+        };
+
+        // 21 groups: 21 optional content groups each make
+        // their membership layer visible in the render list.
+        let mut groups = 0u64;
+        for i in 0..21 {
+            let mut config = OcConfiguration17::new();
+            config
+                .add_group17(OptionalContentGroup17 {
+                    id: format!("group{i}"),
+                    name: format!("Group {i}"),
+                    default_on: true,
+                    usage: vec![],
+                    locked: false,
+                })
+                .unwrap();
+            let membership = OcMembership17 {
+                groups: vec![],
+                expression: Some(VisibilityExpr17::Group(format!("group{i}"))),
+            };
+            let rendered = config
+                .render_layers17(&[(format!("layer{i}"), membership)])
+                .unwrap();
+            assert_eq!(rendered.len(), 1);
+            groups += 1;
+        }
+        assert_eq!(groups, 21);
+
+        // 21 emitters: 21 emitter simulations each birth
+        // exactly one particle in their first step.
+        let mut emitters = 0u64;
+        for i in 0..21u64 {
+            let cell = EmitterCell16 {
+                birth_rate: 10.0,
+                lifetime: 2.0,
+                lifetime_range: 0.0,
+                velocity: 5.0,
+                velocity_range: 0.0,
+                emission_longitude: 0.0,
+                emission_range: 0.0,
+                spin: 0.0,
+                scale: 1.0,
+                scale_speed: 0.0,
+                alpha_speed: 0.0,
+                color: Rgba16 {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
+            };
+            let mut sim = EmitterSim16::new(cell, Point16 { x: 0.0, y: 0.0 }, 100 + i).unwrap();
+            sim.step16(0.1).unwrap();
+            assert_eq!(sim.total_born16(), 1);
+            assert_eq!(sim.live_count16(), 1);
+            emitters += 1;
+        }
+        assert_eq!(emitters, 21);
+
+        // 21 buffers: 21 indirect command buffers each
+        // record and execute one draw command.
+        let mut buffers = 0u64;
+        for _ in 0..21 {
+            let mut buffer = IndirectCommandBuffer17::new(
+                vec![IndirectCommandType17::Draw],
+                4,
+                true,
+            )
+            .unwrap();
+            buffer
+                .set_command17(
+                    0,
+                    IndirectCommand17 {
+                        command_type: IndirectCommandType17::Draw,
+                        vertex_or_thread_count: 3,
+                        instance_count: 1,
+                        base_offset: 0,
+                        resource_addresses: vec![0x1000],
+                    },
+                )
+                .unwrap();
+            assert_eq!(buffer.execute_range17(0, 1).unwrap(), [0]);
+            buffers += 1;
+        }
+        assert_eq!(buffers, 21);
+
+        // 21 sessions: 21 audio sessions each activate
+        // onto the built-in speaker route.
+        let mut sessions = 0u64;
+        for _ in 0..21 {
+            let mut session = AudioSession16::new(AudioCategory16::Playback);
+            assert_eq!(session.activate16().unwrap(), AudioPort16::BuiltInSpeaker);
+            assert!(session.active);
+            sessions += 1;
+        }
+        assert_eq!(sessions, 21);
+
+        assert_eq!((groups + emitters + buffers + sessions) / 2, 42);
+    }
 }
