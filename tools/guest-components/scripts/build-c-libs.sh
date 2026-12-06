@@ -60,6 +60,7 @@ mkdir -p icu-host icu-cross
   make -j"$(sysctl -n hw.ncpu)" -C stubdata >/dev/null && \
   make -j"$(sysctl -n hw.ncpu)" -C common >/dev/null && \
   make -j"$(sysctl -n hw.ncpu)" -C i18n >/dev/null && \
+  mkdir -p data/out/tmp data/out/build && \
   make -j"$(sysctl -n hw.ncpu)" -C data >/dev/null && \
   make -C common install >/dev/null && make -C i18n install >/dev/null && \
   make -C data install >/dev/null && make -C stubdata install >/dev/null)
