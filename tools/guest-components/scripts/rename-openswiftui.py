@@ -53,6 +53,12 @@ for dirpath, _, files in os.walk(os.path.join(root, "Sources")):
         new = import_core.sub("import SwiftUICore", text)
         new = import_main.sub("import SwiftUI", new)
         new = new.replace('"OpenSwiftUICore.EnvironmentKey"', '"SwiftUICore.EnvironmentKey"')
+        # Module-qualified references (OpenSwiftUI.View, @OpenSwiftUI.Binding,
+        # OpenSwiftUICore.UniqueID). The lookbehind keeps string literals
+        # such as "OpenSwiftUI.updateSchedule" and org.OpenSwiftUIProject.*
+        # identifiers untouched.
+        new = re.sub(r"(?<![\w\".])OpenSwiftUICore\.", "SwiftUICore.", new)
+        new = re.sub(r"(?<![\w\".])OpenSwiftUI\.", "SwiftUI.", new)
         if new != text:
             open(path, "w").write(new)
             changed += 1
@@ -67,6 +73,8 @@ for dirpath, _, files in os.walk(os.path.join(root, "Sources")):
         path = os.path.join(dirpath, name)
         for i, line in enumerate(open(path), 1):
             if re.search(r"\bimport OpenSwiftUI(Core)?\b", line):
+                leftovers.append(f"{path}:{i}: {line.strip()}")
+            if re.search(r"(?<![\w\".])OpenSwiftUI(Core)?\.[A-Z]", line):
                 leftovers.append(f"{path}:{i}: {line.strip()}")
 if leftovers:
     print("LEFTOVER imports:")

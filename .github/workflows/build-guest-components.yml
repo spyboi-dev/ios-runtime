@@ -119,4 +119,5 @@ jobs:
             tools/guest-components/out/fixture/SwiftFixture.ipa
             tools/guest-components/out/swiftui-fixture/SwiftUIFixture.ipa
             tools/guest-components/out/swiftui/swiftui-report.txt
+            tools/guest-components/out/swiftui/xcodebuild.log
           retention-days: 30

@@ -78,9 +78,12 @@ xcodebuild build \
   -derivedDataPath "$OUT/swiftui-derived" \
   -skipMacroValidation \
   -skipPackagePluginValidation \
-  BUILD_LIBRARY_FOR_DISTRIBUTION=YES 2>&1 | tail -80
-status=${PIPESTATUS[0]}
+  BUILD_LIBRARY_FOR_DISTRIBUTION=YES > "$OUT/swiftui/xcodebuild.log" 2>&1
+status=$?
 set -e
+tail -40 "$OUT/swiftui/xcodebuild.log"
+echo "== compiler errors"
+grep -E 'error:' "$OUT/swiftui/xcodebuild.log" | sort | uniq -c | sort -rn | head -30 || true
 echo "xcodebuild SwiftUI exit: $status"
 if [ "$status" -ne 0 ]; then
   xcodebuild -list 2>&1 | head -40
