@@ -46,7 +46,7 @@ import_main = re.compile(r"\bimport OpenSwiftUI\b")
 changed = 0
 for dirpath, _, files in os.walk(os.path.join(root, "Sources")):
     for name in files:
-        if not name.endswith(".swift"):
+        if not name.endswith((".swift", ".c", ".h", ".m", ".mm", ".cpp", ".hpp", ".cc")):
             continue
         path = os.path.join(dirpath, name)
         text = open(path).read()
@@ -59,6 +59,13 @@ for dirpath, _, files in os.walk(os.path.join(root, "Sources")):
         # identifiers untouched.
         new = re.sub(r"(?<![\w\".])OpenSwiftUICore\.", "SwiftUICore.", new)
         new = re.sub(r"(?<![\w\".])OpenSwiftUI\.", "SwiftUI.", new)
+        # Hardcoded mangled names (@_silgen_name, C protocol-descriptor
+        # tables). ABI symbols use the module ABI name (OpenSwiftUI ->
+        # SwiftUI); internal symbols use the real module name
+        # (OpenSwiftUICore -> SwiftUICore). Substitution indices are
+        # unaffected by the name-length change.
+        new = new.replace("$s11OpenSwiftUI", "$s7SwiftUI")
+        new = new.replace("$s15OpenSwiftUICore", "$s11SwiftUICore")
         if new != text:
             open(path, "w").write(new)
             changed += 1
@@ -68,13 +75,15 @@ print(f"imports rewritten in {changed} files")
 leftovers = []
 for dirpath, _, files in os.walk(os.path.join(root, "Sources")):
     for name in files:
-        if not name.endswith(".swift"):
+        if not name.endswith((".swift", ".c", ".h", ".m", ".mm", ".cpp", ".hpp", ".cc")):
             continue
         path = os.path.join(dirpath, name)
         for i, line in enumerate(open(path), 1):
             if re.search(r"\bimport OpenSwiftUI(Core)?\b", line):
                 leftovers.append(f"{path}:{i}: {line.strip()}")
             if re.search(r"(?<![\w\".])OpenSwiftUI(Core)?\.[A-Z]", line):
+                leftovers.append(f"{path}:{i}: {line.strip()}")
+            if "s11OpenSwiftUI" in line or "s15OpenSwiftUICore" in line:
                 leftovers.append(f"{path}:{i}: {line.strip()}")
 if leftovers:
     print("LEFTOVER imports:")
