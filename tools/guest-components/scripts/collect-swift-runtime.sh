@@ -53,7 +53,9 @@ CANDIDATES="$(find "$(xcode-select -p)" -name 'libswift*.dylib' -path '*iphoneos
 echo "candidate runtime libs found: $(echo "$CANDIDATES" | grep -c . || true)"
 echo "$CANDIDATES" | sed 's|/[^/]*$||' | sort -u
 for lib in $LIBS; do
-  src="$(echo "$CANDIDATES" | grep "/$lib\$" | head -1)"
+  # Prefer the newest swift-<version> dir; || true keeps pipefail+set -e
+  # from killing the script on a library that is simply absent.
+  src="$(echo "$CANDIDATES" | grep "/$lib\$" | sort -r | head -1 || true)"
   if [ -n "$src" ]; then
     cp "$src" "$OUT/swift-runtime/$lib"
   else
