@@ -22,11 +22,13 @@ MODULEMAPS=()
 for mm in "$OUT/swiftui-derived/Build/Intermediates.noindex/GeneratedModuleMaps-iphoneos"/*.modulemap; do
   [ -f "$mm" ] && MODULEMAPS+=(-Xcc "-fmodule-map-file=$mm")
 done
-# ComputeCxx ships its own modulemap in the checkout (Xcode does not
-# copy it into GeneratedModuleMaps). Add only that one: blanket-adding
-# checkout modulemaps redefines Platform/Utilities across packages.
-mm="$OUT/swiftui-derived/SourcePackages/checkouts/Compute/Sources/ComputeCxx/include/module.modulemap"
-[ -f "$mm" ] && MODULEMAPS+=(-Xcc "-fmodule-map-file=$mm" -Xcc "-I$(dirname "$mm")")
+# Cxx targets ship their own modulemaps in the checkouts (Xcode does
+# not copy them into GeneratedModuleMaps). Add only the *Cxx ones:
+# blanket-adding checkout modulemaps redefines Platform/Utilities
+# across packages.
+for mm in "$OUT/swiftui-derived/SourcePackages/checkouts"/*/Sources/*Cxx/include/module.modulemap; do
+  [ -f "$mm" ] && MODULEMAPS+=(-Xcc "-fmodule-map-file=$mm" -Xcc "-I$(dirname "$mm")")
+done
 swiftc -O \
   -target arm64-apple-ios18.0 \
   -sdk "$SDK" \
