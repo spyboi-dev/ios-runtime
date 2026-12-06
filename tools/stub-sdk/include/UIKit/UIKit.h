@@ -147,4 +147,193 @@ int UIApplicationMain(int argc, char *argv[], NSString *principalClassName, NSSt
 - (CGRect)bounds;
 @end
 
+// --- Wave 2 fixture surface ---
+
+typedef enum {
+    UITableViewStylePlain = 0,
+    UITableViewStyleGrouped = 1
+} UITableViewStyle;
+
+typedef enum {
+    UITableViewCellStyleDefault = 0,
+    UITableViewCellStyleSubtitle = 1
+} UITableViewCellStyle;
+
+typedef enum {
+    UILayoutConstraintAxisHorizontal = 0,
+    UILayoutConstraintAxisVertical = 1
+} UILayoutConstraintAxis;
+
+enum {
+    UIControlEventValueChanged = 1 << 12,
+    UIControlEventEditingChanged = 1 << 17
+};
+
+typedef struct CGContext *CGContextRef;
+CGContextRef UIGraphicsGetCurrentContext(void);
+void CGContextSetRGBFillColor(CGContextRef c, CGFloat r, CGFloat g, CGFloat b, CGFloat a);
+void CGContextSetRGBStrokeColor(CGContextRef c, CGFloat r, CGFloat g, CGFloat b, CGFloat a);
+void CGContextFillRect(CGContextRef c, CGRect rect);
+void CGContextStrokeRectWithWidth(CGContextRef c, CGRect rect, CGFloat width);
+
+@class UIImage;
+@class NSLayoutAnchor;
+@class NSLayoutConstraint;
+@class UITableView;
+@class UITableViewCell;
+@class UITextField;
+
+@interface UIImage : NSObject
++ (UIImage *)systemImageNamed:(NSString *)name;
++ (UIImage *)imageNamed:(NSString *)name;
+@end
+
+@interface NSLayoutConstraint : NSObject
++ (void)activateConstraints:(NSArray *)constraints;
+@property (nonatomic) BOOL active;
+@end
+
+@interface NSLayoutAnchor : NSObject
+- (NSLayoutConstraint *)constraintEqualToAnchor:(NSLayoutAnchor *)anchor;
+- (NSLayoutConstraint *)constraintEqualToAnchor:(NSLayoutAnchor *)anchor constant:(CGFloat)c;
+- (NSLayoutConstraint *)constraintEqualToConstant:(CGFloat)c;
+@end
+
+@interface UIView (Wave2)
+@property (nonatomic) BOOL translatesAutoresizingMaskIntoConstraints;
+@property (nonatomic, readonly) NSLayoutAnchor *centerXAnchor;
+@property (nonatomic, readonly) NSLayoutAnchor *centerYAnchor;
+@property (nonatomic, readonly) NSLayoutAnchor *widthAnchor;
+@property (nonatomic, readonly) NSLayoutAnchor *heightAnchor;
+@property (nonatomic, readonly) NSLayoutAnchor *topAnchor;
+@property (nonatomic, readonly) NSLayoutAnchor *leadingAnchor;
+- (void)drawRect:(CGRect)rect;
+- (void)setNeedsDisplay;
+- (void)layoutSubviews;
+@end
+
+@interface UILabel (Wave2)
+@property (nonatomic) NSInteger numberOfLines;
+@end
+
+@interface UIImageView (Wave2)
+- (instancetype)initWithImage:(UIImage *)image;
+@property (nonatomic, strong) UIImage *image;
+@end
+
+@interface UIControl : UIView
+- (void)addTarget:(id)target action:(SEL)action forControlEvents:(UIControlEvents)events;
+@property (nonatomic) BOOL enabled;
+@end
+
+@interface UISwitch : UIControl
+@property (nonatomic, getter=isOn) BOOL on;
+- (void)setOn:(BOOL)on animated:(BOOL)animated;
+@end
+
+@interface UISlider : UIControl
+@property (nonatomic) float value;
+@property (nonatomic) float minimumValue;
+@property (nonatomic) float maximumValue;
+@end
+
+@interface UIStackView (Wave2)
+- (instancetype)initWithArrangedSubviews:(NSArray *)views;
+@property (nonatomic) UILayoutConstraintAxis axis;
+@property (nonatomic) CGFloat spacing;
+@end
+
+@protocol UITextFieldDelegate <NSObject>
+@optional
+- (BOOL)textFieldShouldBeginEditing:(UITextField *)textField;
+- (BOOL)textField:(UITextField *)textField shouldChangeCharactersInRange:(NSRange)range replacementString:(NSString *)string;
+- (BOOL)textFieldShouldReturn:(UITextField *)textField;
+@end
+
+@interface UITextField : UIControl
+@property (nonatomic, strong) NSString *text;
+@property (nonatomic, strong) NSString *placeholder;
+@property (nonatomic, assign) id<UITextFieldDelegate> delegate;
+@end
+
+@protocol UITableViewDataSource <NSObject>
+@required
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section;
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath;
+@optional
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView;
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section;
+@end
+
+@protocol UITableViewDelegate <NSObject>
+@optional
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath;
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath;
+@end
+
+@interface UITableViewCell : UIView
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier;
+@property (nonatomic, readonly) UILabel *textLabel;
+@property (nonatomic, readonly) UIView *contentView;
+@property (nonatomic, readonly) NSString *reuseIdentifier;
+@end
+
+@interface UITableView (Wave2)
+- (instancetype)initWithFrame:(CGRect)frame style:(UITableViewStyle)style;
+@property (nonatomic, assign) id<UITableViewDataSource> dataSource;
+@property (nonatomic, assign) id<UITableViewDelegate> delegate;
+- (void)registerClass:(Class)cellClass forCellReuseIdentifier:(NSString *)identifier;
+- (UITableViewCell *)dequeueReusableCellWithIdentifier:(NSString *)identifier forIndexPath:(NSIndexPath *)indexPath;
+- (void)deselectRowAtIndexPath:(NSIndexPath *)indexPath animated:(BOOL)animated;
+@end
+
+@interface UINavigationItem : NSObject
+@property (nonatomic, strong) NSString *title;
+@end
+
+@interface UITabBarItem : NSObject
+- (instancetype)initWithTitle:(NSString *)title image:(UIImage *)image selectedImage:(UIImage *)selectedImage;
+@property (nonatomic, strong) NSString *title;
+@end
+
+@interface UIViewController (Wave2)
+@property (nonatomic, strong) NSString *title;
+@property (nonatomic, readonly) UINavigationItem *navigationItem;
+@property (nonatomic, strong) UITabBarItem *tabBarItem;
+@property (nonatomic, readonly) UINavigationController *navigationController;
+@end
+
+@interface UINavigationController (Wave2)
+- (instancetype)initWithRootViewController:(UIViewController *)rootViewController;
+@end
+
+@interface UITabBarController : UIViewController
+@property (nonatomic, strong) NSArray *viewControllers;
+@property (nonatomic) NSUInteger selectedIndex;
+@end
+
+@interface UIColor (Wave2)
++ (UIColor *)redColor;
++ (UIColor *)blueColor;
++ (UIColor *)orangeColor;
++ (UIColor *)systemBlueColor;
++ (UIColor *)colorWithRed:(CGFloat)red green:(CGFloat)green blue:(CGFloat)blue alpha:(CGFloat)alpha;
+- (void)setFill;
+- (void)setStroke;
+@end
+
+@interface UIFont (Wave2)
++ (UIFont *)boldSystemFontOfSize:(CGFloat)fontSize;
++ (UIFont *)systemFontOfSize:(CGFloat)fontSize weight:(CGFloat)weight;
+@end
+
+@interface UIScreen (Wave2)
+@property (nonatomic, readonly) CGFloat scale;
+@end
+
+@interface NSString (Wave2Drawing)
+- (void)drawAtPoint:(CGPoint)point withAttributes:(NSDictionary *)attrs;
+- (void)drawInRect:(CGRect)rect withAttributes:(NSDictionary *)attrs;
+@end
+
 #endif

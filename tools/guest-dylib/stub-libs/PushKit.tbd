@@ -1,0 +1,8 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/PushKit.framework/PushKit'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _guest_survey_total, _guest_survey_distinct, _guest_survey_hits_for, _PKPushTypeComplication, _PKPushTypeFileProvider, _PKPushTypeVoIP, _OBJC_CLASS_$_PKPushCredentials, _OBJC_METACLASS_$_PKPushCredentials, _OBJC_CLASS_$_PKPushPayload, _OBJC_METACLASS_$_PKPushPayload, _OBJC_CLASS_$_PKPushRegistry, _OBJC_METACLASS_$_PKPushRegistry ]
+...

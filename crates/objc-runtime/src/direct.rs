@@ -244,7 +244,7 @@ const STUB_FRAME: u32 = 336;
 /// rounded up to a 16-byte slot.
 const STUB_SLOT: usize = 240;
 /// C-function stub slots pre-emitted for the caller's table.
-pub const C_FN_SLOTS: u64 = 64;
+pub const C_FN_SLOTS: u64 = 512;
 /// Bulk-trap stub slots pre-emitted for unimplemented imports.
 /// Each slot is assigned to one symbol name at bind time.
 pub const BULK_SLOTS: u64 = 512;
@@ -429,6 +429,12 @@ pub struct BridgeCore {
     pub fatal: Option<String>,
     /// Every dispatch: (class, selector, succeeded).
     pub dispatch_log: Vec<(String, String, bool)>,
+    /// Dispatches that executed a guest IMP: (class, selector).
+    /// A (class, selector) present here was served by guest
+    /// code, not by host HLE routing; the launch report
+    /// subtracts these from the dispatch log to name the
+    /// host-routed remainder.
+    pub guest_imp_dispatches: Vec<(String, String)>,
     /// Dispatches that found no implementation: (class, selector).
     pub unknown_dispatches: Vec<(String, String)>,
     /// Typed trap messages (stack check, stub binder, ...).
@@ -450,7 +456,7 @@ pub struct BridgeCore {
     bulk_data_slots: HashMap<String, u64>,
 }
 
-const STUB_REGION_BYTES: usize = 256 * 1024;
+const STUB_REGION_BYTES: usize = 512 * 1024;
 const DATA_REGION_BYTES: usize = 4 * 1024 * 1024;
 const OBJECT_REGION_BYTES: usize = 256 * 1024;
 const GUEST_OBJECT_REGION_BYTES: usize = 1024 * 1024;
@@ -509,6 +515,12 @@ impl BridgeCore {
             stub_bytes.extend_from_slice(&w.to_le_bytes());
         }
         stub_bytes.extend_from_slice(&shim_slot.to_le_bytes());
+        debug_assert!(
+            stub_bytes.len() <= STUB_REGION_BYTES,
+            "stub region overflow: {} > {}",
+            stub_bytes.len(),
+            STUB_REGION_BYTES
+        );
         stub_bytes.resize(STUB_REGION_BYTES, 0);
         let stubs = RealMapping::new_with_prot(
             &stub_bytes,
@@ -567,6 +579,7 @@ impl BridgeCore {
             abort_lr: 0,
             fatal: None,
             dispatch_log: Vec::new(),
+            guest_imp_dispatches: Vec::new(),
             unknown_dispatches: Vec::new(),
             traps: Vec::new(),
             calls: 0,
@@ -900,7 +913,8 @@ impl BridgeCore {
             core.write_u64(ro + 16, 0);
             core.write_u64(ro + 24, name_addr);
         };
-        write_ro(self, class_ro, if is_root { 2 } else { 0 }, 16);
+        let layout_size = if name == "NSObject" { 8 } else { 16 };
+        write_ro(self, class_ro, if is_root { 2 } else { 0 }, layout_size);
         write_ro(self, meta_ro, 1, 40);
 
         self.classes.insert(
@@ -910,7 +924,7 @@ impl BridgeCore {
                 metaclass_addr,
                 superclass: superclass.map(|s| s.to_string()),
                 is_guest: false,
-                instance_size: 16,
+                instance_size: layout_size as u64,
             },
         );
         self.class_by_addr.insert(class_addr, name.to_string());
@@ -1139,6 +1153,11 @@ impl BridgeCore {
         };
         let data = self.read_u64(class_addr + 32)?;
         let ro = data & !7;
+        // instanceStart: the superclass size clang assumed at
+        // compile time. Emitted ivar offsets are relative to
+        // it; realization shifts by the delta to the actual
+        // superclass size.
+        let instance_start = (self.read_u64(ro)? >> 32) as u32 as u64;
         let ivars = self.read_u64(ro + 48)?;
         if ivars == 0 {
             return Ok(superclass_size);
@@ -1155,8 +1174,9 @@ impl BridgeCore {
             if offset_var == 0 {
                 continue;
             }
-            let relative = self.read_u64(offset_var)? as u32 as i32 as i64;
-            let relative = if relative < 0 { 0 } else { relative as u64 };
+            let emitted = self.read_u64(offset_var)? as u32 as i32 as i64;
+            let emitted = if emitted < 0 { 0 } else { emitted as u64 };
+            let relative = emitted.saturating_sub(instance_start);
             let final_offset = superclass_size + relative;
             // Offset variables are packed int32s; write 4
             // bytes so the neighboring variable survives.
@@ -1951,7 +1971,10 @@ impl DirectBridge {
                     .bulk_stub_name(gate.index)
                     .unwrap_or("<bulk slot>")
                     .to_string();
-                *self.core.bulk_trap_hits.entry(name).or_insert(0) += 1;
+                let hits = self.core.bulk_trap_hits.entry(name.clone()).or_insert(0);
+                *hits += 1;
+                if *hits == 1 || *hits % 10000 == 0 {
+                }
                 let dest = gate.x[8];
                 gate.x[0] = 0;
                 gate.x[1] = 0;
@@ -1980,6 +2003,7 @@ impl DirectBridge {
     }
 
     fn handle_msgsend(&mut self, gate: &mut DirectGate, is_super: bool, stret: bool, super2: bool) {
+
         // Resolve receiver and super start class.
         let (receiver, super_start) = if is_super {
             let super_ptr = gate.x[0];
@@ -2170,6 +2194,14 @@ impl DirectBridge {
                     gate.x[0] = dest;
                 } else {
                     gate.v[0] = d.to_bits() as u128;
+                }
+            }
+            MsgSendResult::Float(f) => {
+                if stret {
+                    write_struct(&self.core, &[f64::from(f)]);
+                    gate.x[0] = dest;
+                } else {
+                    gate.v[0] = f.to_bits() as u128;
                 }
             }
             MsgSendResult::Point(x, y) => {

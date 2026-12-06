@@ -14,6 +14,7 @@ uikit = { path = "../uikit" }
 coregraphics = { path = "../coregraphics" }
 ipa-loader = { path = "../ipa-loader" }
 api-registry = { path = "../api-registry" }
+erofs-reader = { path = "../erofs-reader" }
 foundation = { path = "../foundation" }
 networking = { path = "../networking" }
 objc-runtime = { path = "../objc-runtime" }

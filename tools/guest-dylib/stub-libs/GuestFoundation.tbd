@@ -1,0 +1,8 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/GuestFoundation.framework/GuestFoundation'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _guest_foundation_version, _guest_string_checksum, _OBJC_CLASS_$_NSString, _OBJC_METACLASS_$_NSString, _OBJC_CLASS_$_NSMutableString, _OBJC_METACLASS_$_NSMutableString, _OBJC_CLASS_$_NSNumber, _OBJC_METACLASS_$_NSNumber, _OBJC_CLASS_$_GuestFoundationInfo, _OBJC_METACLASS_$_GuestFoundationInfo, _OBJC_CLASS_$_NSArray, _OBJC_METACLASS_$_NSArray, _OBJC_CLASS_$_NSMutableArray, _OBJC_METACLASS_$_NSMutableArray, _OBJC_CLASS_$_NSDictionary, _OBJC_METACLASS_$_NSDictionary, _OBJC_CLASS_$_NSMutableDictionary, _OBJC_METACLASS_$_NSMutableDictionary, _OBJC_CLASS_$_NSUUID, _OBJC_METACLASS_$_NSUUID, _OBJC_CLASS_$_NSNull, _OBJC_METACLASS_$_NSNull ]
+...

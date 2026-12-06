@@ -113,6 +113,22 @@ pub struct RealLaunchReport {
     /// Shipped images skipped because the binary is
     /// FairPlay-encrypted (nonzero cryptid).
     pub shipped_skipped_images: Vec<String>,
+    /// Install names of guest system images loaded from the
+    /// guest system image directory, in load order. Empty
+    /// when no system image was supplied.
+    pub system_images: Vec<String>,
+    /// Symbols bound from guest system images through the
+    /// export graph, sorted. These definitions are guest
+    /// dylib code, not HLE stubs.
+    pub system_bound_symbols: Vec<String>,
+    /// Dispatches served by guest IMPs: (class, selector,
+    /// count), most-used first. A covered (class, selector)
+    /// appears here and not in `host_dispatches`.
+    pub guest_imp_dispatches: Vec<(String, String, u64)>,
+    /// Dispatches served by host HLE routing: (class,
+    /// selector, count), most-used first. Computed as the
+    /// successful dispatch log minus guest IMP dispatches.
+    pub host_dispatches: Vec<(String, String, u64)>,
 }
 
 struct GroupState {
@@ -123,15 +139,33 @@ struct GroupState {
 /// Shared runtime state behind the dispatcher and the C-function
 /// handler (both hold the same `Rc`).
 pub struct HleState {
-    uikit: UIKitRuntime,
-    foundation: FoundationRuntime,
+    pub(crate) uikit: UIKitRuntime,
+    pub(crate) foundation: FoundationRuntime,
     app: UIApplication,
     app_delegate_addr: u64,
-    app_window_addr: u64,
-    root_controller_addr: u64,
+    pub(crate) app_window_addr: u64,
+    pub(crate) root_controller_addr: u64,
+    /// Guest UIWindow address and its mirror window handle
+    /// when the guest UIKit dylib owns the window (the host
+    /// lookup_object path cannot resolve guest addresses).
+    pub(crate) guest_window_addr: u64,
+    pub(crate) guest_window_handle: u64,
+    /// Guest view kind per guest view address (guest UIKit
+    /// mirror dispatch needs the mirror's class).
+    pub(crate) guest_view_kinds: HashMap<u64, u64>,
     /// Guest view controller address to its UIKit controller
     /// handle: the HLE half of a guest controller.
     guest_controllers: HashMap<u64, u64>,
+    /// Classes registered from survey stub images (P3 guest
+    /// system image). Their IMPs are census traps, so alloc
+    /// keeps host allocation: a stub UIWindow must become a
+    /// host window object or no window state ever exists.
+    stub_classes: HashSet<String>,
+    /// Memoized superclass walks and method type encodings:
+    /// dispatch resolves both per message, and the walks are
+    /// the hot path under emulation.
+    superclass_cache: std::cell::RefCell<HashMap<String, Option<String>>>,
+    method_types_cache: std::cell::RefCell<HashMap<(String, String), Option<String>>>,
     /// Guest controllers currently inside loadView/viewDidLoad.
     guest_views_loading: HashSet<u64>,
     /// Guest controllers whose view finished loading.
@@ -165,6 +199,96 @@ pub struct HleState {
     /// NSMutableData mutableBytes slots: object to
     /// (slot address, byte length).
     mutable_data_slots: HashMap<ObjectId, (u64, usize)>,
+    /// Guest view address to its UIKit view handle: the HLE
+    /// half of a guest view or cell.
+    pub(crate) guest_views: HashMap<u64, u64>,
+    /// Registered guest cell classes by (table or collection
+    /// handle, reuse identifier).
+    cell_registrations: HashMap<(u64, String), String>,
+    /// Foundation object ids handed to UIKit as opaque
+    /// handles, so results convert back to the same objects.
+    uikit_foundation_ids: HashSet<u64>,
+    /// Foundation paragraph styles mirrored to UIKit aux
+    /// handles (and back).
+    foundation_paragraph_styles: HashMap<ObjectId, u64>,
+    /// CGContext tokens handed to guest code.
+    cg_contexts: HashMap<u64, CgContextSlot>,
+    next_cg_token: u64,
+    /// Per-context text state for CGContext text drawing:
+    /// token to (font handle, font size).
+    cg_text: HashMap<u64, (u64, f32)>,
+    /// Tracked fill/stroke colors and alpha per CG token.
+    cg_colors: HashMap<u64, (coregraphics::CGColor, coregraphics::CGColor, f32)>,
+    /// Color-space model per context token.
+    cg_color_space: HashMap<u64, u64>,
+    /// Shadow per context token: offset, blur, color.
+    cg_shadow: HashMap<u64, ((f32, f32), f32, coregraphics::CGColor)>,
+    /// Flattened path points per context token.
+    cg_path_points: HashMap<u64, Vec<Vec<coregraphics::CGPoint>>>,
+    /// Current point per context token.
+    cg_current_point: HashMap<u64, coregraphics::CGPoint>,
+    /// Text position per context token.
+    cg_text_position: HashMap<u64, coregraphics::CGPoint>,
+    /// Guest component buffers for CGColorGetComponents.
+    cg_color_components: HashMap<u64, u64>,
+    /// Data provider bytes per token.
+    cg_data_providers: HashMap<u64, Vec<u8>>,
+    /// Guest pixel buffers for bitmap contexts.
+    cg_bitmap_data: HashMap<u64, u64>,
+    /// Gradient stops per token.
+    cg_gradients: HashMap<u64, Vec<(f32, coregraphics::CGColor)>>,
+    /// UIGraphicsPushContext stack of tokens.
+    cg_push_stack: Vec<u64>,
+    /// The guest NSMutableData receiving PDF output, 0 = none.
+    pdf_data_target: u64,
+    /// Guest UIApplication principal object, 0 = host app.
+    app_object_addr: u64,
+    /// NSPrincipalClass from the bundle Info.plist.
+    principal_class_name: Option<String>,
+    /// Reentrancy guard for the UIKit event drain.
+    uikit_draining: bool,
+    /// Logical touch clock in milliseconds.
+    clock_ms: u64,
+    /// The in-flight touch sequence, when a finger is down.
+    touch_state: Option<BridgeTouch>,
+}
+
+/// A CGContext behind a guest token.
+enum CgContextSlot {
+    /// Index into the UIKit graphics stack.
+    Stack(usize),
+    /// The current PDF page context.
+    PdfCurrent,
+    /// A context owned by the token (CGBitmapContextCreate).
+    Owned(coregraphics::CGContext),
+}
+
+impl PartialEq for CgContextSlot {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (CgContextSlot::Stack(a), CgContextSlot::Stack(b)) => a == b,
+            (CgContextSlot::PdfCurrent, CgContextSlot::PdfCurrent) => true,
+            _ => false,
+        }
+    }
+}
+
+/// One in-flight touch sequence on the guest window.
+struct BridgeTouch {
+    hit_view: uikit::ViewId,
+    start: (f32, f32),
+    last: (f32, f32),
+    start_ms: u64,
+    scroll_view: Option<uikit::ViewId>,
+    touch_handle: u64,
+    gesture_cancelled_control: bool,
+    control_view: Option<uikit::ViewId>,
+    /// (table or collection, section, row, is_collection).
+    cell_ref: Option<(uikit::ViewId, usize, usize, bool)>,
+    bar: Option<(uikit::ViewId, BarTap)>,
+    alert: Option<(uikit::ControllerId, u64)>,
+    scroll_started: bool,
+    last_ms: u64,
 }
 
 impl HleState {
@@ -176,7 +300,13 @@ impl HleState {
             app_delegate_addr: 0,
             app_window_addr: 0,
             root_controller_addr: 0,
+            guest_window_addr: 0,
+            guest_window_handle: 0,
+            guest_view_kinds: HashMap::new(),
             guest_controllers: HashMap::new(),
+            stub_classes: HashSet::new(),
+            superclass_cache: std::cell::RefCell::new(HashMap::new()),
+            method_types_cache: std::cell::RefCell::new(HashMap::new()),
             guest_views_loading: HashSet::new(),
             guest_views_loaded: HashSet::new(),
             cf_ids: HashMap::new(),
@@ -198,6 +328,30 @@ impl HleState {
             encodings_addr: 0,
             cf_runloop_addr: 0,
             mutable_data_slots: HashMap::new(),
+            guest_views: HashMap::new(),
+            cell_registrations: HashMap::new(),
+            uikit_foundation_ids: HashSet::new(),
+            foundation_paragraph_styles: HashMap::new(),
+            cg_contexts: HashMap::new(),
+            next_cg_token: 0xC600_0000,
+            cg_text: HashMap::new(),
+            cg_colors: HashMap::new(),
+            cg_color_space: HashMap::new(),
+            cg_shadow: HashMap::new(),
+            cg_path_points: HashMap::new(),
+            cg_current_point: HashMap::new(),
+            cg_text_position: HashMap::new(),
+            cg_color_components: HashMap::new(),
+            cg_data_providers: HashMap::new(),
+            cg_bitmap_data: HashMap::new(),
+            cg_gradients: HashMap::new(),
+            cg_push_stack: Vec::new(),
+            pdf_data_target: 0,
+            app_object_addr: 0,
+            principal_class_name: None,
+            uikit_draining: false,
+            clock_ms: 0,
+            touch_state: None,
         }
     }
 
@@ -222,18 +376,22 @@ impl HleState {
     }
 
     fn superclass_of(&self, name: &str) -> Option<String> {
+        if let Some(cached) = self.superclass_cache.borrow().get(name) {
+            return cached.clone();
+        }
+        let result = self.superclass_of_uncached(name);
+        self.superclass_cache
+            .borrow_mut()
+            .insert(name.to_string(), result.clone());
+        result
+    }
+
+    fn superclass_of_uncached(&self, name: &str) -> Option<String> {
         if name == "NSObject" {
             return None;
         }
-        for class in &self.uikit.objc.classes {
-            if class.name == name {
-                if let Some(superclass) = &class.superclass {
-                    return Some(superclass.clone());
-                }
-            }
-        }
-        for class in &self.foundation.objc.classes {
-            if class.name == name {
+        for registry in [&self.uikit.objc, &self.foundation.objc] {
+            if let Some(class) = registry.class_id(name).and_then(|id| registry.class(id)) {
                 if let Some(superclass) = &class.superclass {
                     return Some(superclass.clone());
                 }
@@ -251,7 +409,11 @@ impl HleState {
     /// Foundation object id for a guest object address: bridge
     /// objects map to their handle; CF constant strings intern
     /// into Foundation on demand.
-    fn foundation_id_of(&mut self, core: &mut BridgeCore, addr: u64) -> Option<ObjectId> {
+    pub(crate) fn foundation_id_of(
+        &mut self,
+        core: &mut BridgeCore,
+        addr: u64,
+    ) -> Option<ObjectId> {
         if addr == 0 {
             return None;
         }
@@ -314,6 +476,9 @@ impl HleState {
             return None;
         }
         if let Some(value) = core.cf_string_value(addr) {
+            return Some(value);
+        }
+        if let Some(value) = guest_string_value(core, addr) {
             return Some(value);
         }
         let (class, handle) = core.lookup_object(addr)?;
@@ -768,12 +933,20 @@ fn dispatch_call(
         if call.selector == "view" && is_guest_controller(core, call) {
             drive_guest_view_load(cell, core, call.object_addr)?;
         }
-        if call.selector == "setRootViewController:" && call.class == "UIWindow" {
+        // A guest UIWindow (guest UIKit dylib) serves these
+        // itself and bridges presentation to the host mirror;
+        // the host special cases below are for bridge-object
+        // windows only.
+        if call.selector == "setRootViewController:" && call.class == "UIWindow"
+            && !is_guest_receiver(core, call)
+        {
             if let Some(result) = set_root_view_controller(cell, core, call)? {
                 return Ok(result);
             }
         }
-        if call.selector == "makeKeyAndVisible" && call.class == "UIWindow" {
+        if call.selector == "makeKeyAndVisible" && call.class == "UIWindow"
+            && !is_guest_receiver(core, call)
+        {
             return make_key_and_visible(cell, core, call);
         }
     }
@@ -784,11 +957,23 @@ fn dispatch_call(
         .unwrap_or_else(|| call.class.clone());
     let mut class = start;
     loop {
-        if let Some((imp, types)) = core
-            .guest_imp_in_class(&class, &call.selector, call.is_class_method)
-            .map(|m| (m.imp, m.types.clone()))
-        {
-            return call_guest_imp(core, call, imp, &types);
+        // Real guest IMPs read guest ivar layout, so they run
+        // only on guest receivers. A bridge object (host
+        // NSString from currentTitle, say) keeps host routing
+        // even when a guest dylib implements its class.
+        // Survey trap IMPs ignore the receiver layout and
+        // still fire on bridge objects for the census.
+        let bridge_receiver =
+            !call.is_class_method && core.lookup_object(call.object_addr).is_some();
+        let imp_allowed =
+            !bridge_receiver || cell.borrow().stub_classes.contains(&class);
+        if imp_allowed {
+            if let Some((imp, types)) = core
+                .guest_imp_in_class(&class, &call.selector, call.is_class_method)
+                .map(|m| (m.imp, m.types.clone()))
+            {
+                return call_guest_imp(core, call, imp, &types);
+            }
         }
         let result = try_class(cell, core, &class, call);
         match result {
@@ -829,7 +1014,13 @@ fn alloc_dispatch(
     core: &mut BridgeCore,
     call: &MsgCall,
 ) -> Result<MsgSendResult, BridgeError> {
-    if core.is_guest_class(&call.class) {
+    // Survey stub classes keep host allocation: their trap
+    // IMPs still fire for uncovered selectors, but covered
+    // behavior (windows, views, strings) needs a host object
+    // behind the receiver. Real guest classes allocate in
+    // guest memory as before.
+    let is_stub = cell.borrow().stub_classes.contains(&call.class);
+    if core.is_guest_class(&call.class) && !is_stub {
         return Ok(MsgSendResult::Value(core.alloc_guest_object(&call.class)?));
     }
     let mut state = cell.borrow_mut();
@@ -866,6 +1057,8 @@ fn call_guest_imp(
     imp: u64,
     types: &str,
 ) -> Result<MsgSendResult, BridgeError> {
+    core.guest_imp_dispatches
+        .push((call.class.clone(), call.selector.clone()));
     let sel = core.intern_selector(&call.selector);
     let ret = core.call_guest_method(imp, call.object_addr, sel, &call.args, call.stret_dest)?;
     Ok(convert_guest_return(core, types, &ret, call.stret_dest))
@@ -946,23 +1139,23 @@ fn is_guest_controller(core: &BridgeCore, call: &MsgCall) -> bool {
 
 /// The UIKit controller handle hosting a guest view
 /// controller, created on first use.
-fn guest_controller_handle(cell: &Rc<RefCell<HleState>>, addr: u64) -> u64 {
+pub(crate) fn guest_controller_handle(
+    cell: &Rc<RefCell<HleState>>,
+    core: &BridgeCore,
+    addr: u64,
+) -> u64 {
     {
-        let state = cell.borrow_mut();
+        let state = cell.borrow();
         if let Some(handle) = state.guest_controllers.get(&addr) {
             return *handle;
         }
     }
-    let mut state = cell.borrow_mut();
-    let handle = match state.uikit.dispatch_class("UIViewController", "alloc", &[]) {
-        Ok(DispatchValue::Object(handle)) => handle,
-        _ => return 0,
+    let guest_class = match core.resolve_receiver(addr) {
+        Ok(objc_runtime::direct::ResolvedReceiver::GuestObject { class, .. }) => class,
+        _ => "UIViewController".to_string(),
     };
-    let _ = state
-        .uikit
-        .dispatch_value("UIViewController", "init", handle, &[]);
-    state.guest_controllers.insert(addr, handle);
-    handle
+    let mut state = cell.borrow_mut();
+    guest_controller_handle_for(&mut state, core, addr, &guest_class)
 }
 
 /// Drive a guest view controller's view loading: guest
@@ -970,7 +1163,7 @@ fn guest_controller_handle(cell: &Rc<RefCell<HleState>>, addr: u64) -> u64 {
 /// otherwise, then the guest viewDidLoad IMP. Reentrant view
 /// access from inside loadView/viewDidLoad returns at once
 /// (the loading set guards it).
-fn drive_guest_view_load(
+pub(crate) fn drive_guest_view_load(
     cell: &Rc<RefCell<HleState>>,
     core: &mut BridgeCore,
     addr: u64,
@@ -986,7 +1179,7 @@ fn drive_guest_view_load(
         _ => return Ok(()),
     };
     cell.borrow_mut().guest_views_loading.insert(addr);
-    let handle = guest_controller_handle(cell, addr);
+    let handle = guest_controller_handle(cell, core, addr);
     let empty = MsgSendArgs {
         ints: [0; 6],
         floats: [0; 8],
@@ -994,10 +1187,79 @@ fn drive_guest_view_load(
     };
     if let Some(method) = core.guest_imp(&class, "loadView", false) {
         let imp = method.imp;
+        // Direct lifecycle IMP calls record their guest
+        // route like call_guest_imp does, so dispatch
+        // splits credit the guest code that ran.
+        core.guest_imp_dispatches
+            .push((class.clone(), "loadView".to_string()));
         let sel = core.intern_selector("loadView");
         core.call_guest_method(imp, addr, sel, &empty, 0)?;
     }
-    {
+    if core.is_guest_class("UIView") && !cell.borrow().stub_classes.contains("UIView") {
+        // Guest UIKit dylib: the view lives in guest code.
+        // loadView's guest IMP sets it through the bridge;
+        // create a default guest view through dispatch when
+        // it did not, so the mirror follows from the guest
+        // initWithFrame: bridge call.
+        let guest_view = match core.guest_imp(&class, "view", false) {
+            Some(method) => {
+                let imp = method.imp;
+                core.guest_imp_dispatches
+                    .push((class.clone(), "view".to_string()));
+                let sel = core.intern_selector("view");
+                core.call_guest_method(imp, addr, sel, &empty, 0)
+                    .map(|ret| ret.x0)
+                    .unwrap_or(0)
+            }
+            None => 0,
+        };
+        if guest_view == 0 {
+            let alloc_call = MsgCall {
+                class: "UIView".to_string(),
+                is_class_method: true,
+                object: None,
+                object_addr: core.guest_class("UIView").map(|g| g.class_addr).unwrap_or(0),
+                selector: "alloc".to_string(),
+                args: empty.clone(),
+                super_class: None,
+                stret_dest: 0,
+            };
+            let allocated = dispatch_call(cell, core, &alloc_call)?;
+            let view_addr = result_addr(core, &allocated);
+            if view_addr != 0 {
+                let bounds = uikit::main_screen_bounds();
+                let mut args = empty.clone();
+                args.floats[0] = (bounds.origin.x as f64).to_bits() as u128;
+                args.floats[1] = (bounds.origin.y as f64).to_bits() as u128;
+                args.floats[2] = (bounds.size.width as f64).to_bits() as u128;
+                args.floats[3] = (bounds.size.height as f64).to_bits() as u128;
+                let init_call = MsgCall {
+                    class: "UIView".to_string(),
+                    is_class_method: false,
+                    object: None,
+                    object_addr: view_addr,
+                    selector: "initWithFrame:".to_string(),
+                    args,
+                    super_class: None,
+                    stret_dest: 0,
+                };
+                let _ = dispatch_call(cell, core, &init_call)?;
+                let mut set_args = empty.clone();
+                set_args.ints[0] = view_addr;
+                let set_call = MsgCall {
+                    class: class.clone(),
+                    is_class_method: false,
+                    object: None,
+                    object_addr: addr,
+                    selector: "setView:".to_string(),
+                    args: set_args,
+                    super_class: None,
+                    stret_dest: 0,
+                };
+                let _ = dispatch_call(cell, core, &set_call)?;
+            }
+        }
+    } else {
         let mut state = cell.borrow_mut();
         let has_view = matches!(
             state.uikit.dispatch_value("UIViewController", "view", handle, &[]),
@@ -1024,6 +1286,8 @@ fn drive_guest_view_load(
     }
     if let Some(method) = core.guest_imp(&class, "viewDidLoad", false) {
         let imp = method.imp;
+        core.guest_imp_dispatches
+            .push((class.clone(), "viewDidLoad".to_string()));
         let sel = core.intern_selector("viewDidLoad");
         core.call_guest_method(imp, addr, sel, &empty, 0)?;
     }
@@ -1048,7 +1312,7 @@ fn set_root_view_controller(
     if arg == 0 || core.lookup_object(arg).is_some() {
         return Ok(None);
     }
-    let handle = guest_controller_handle(cell, arg);
+    let handle = guest_controller_handle(cell, core, arg);
     if handle == 0 {
         cell.borrow_mut().root_controller_addr = arg;
         return Ok(Some(MsgSendResult::Void));
@@ -1084,24 +1348,9 @@ fn make_key_and_visible(
         let mut state = cell.borrow_mut();
         uikit_dispatch(&mut state, core, "UIWindow", call)
     }?;
-    if root != 0 {
-        if let Ok(objc_runtime::direct::ResolvedReceiver::GuestObject { class, .. }) =
-            core.resolve_receiver(root)
-        {
-            for selector in ["viewWillAppear:", "viewDidAppear:"] {
-                if let Some(method) = core.guest_imp(&class, selector, false) {
-                    let imp = method.imp;
-                    let sel = core.intern_selector(selector);
-                    let args = MsgSendArgs {
-                        ints: [0; 6],
-                        floats: [0; 8],
-                        stack: [0; 8],
-                    };
-                    core.call_guest_method(imp, root, sel, &args, 0)?;
-                }
-            }
-        }
-    }
+    // Appearance transitions queued by the host reach the
+    // guest lifecycle IMPs through the drain.
+    drain_uikit_pending(cell, core);
     Ok(result)
 }
 
@@ -1376,10 +1625,13 @@ fn try_class(
     class: &str,
     call: &MsgCall,
 ) -> Result<MsgSendResult, BridgeError> {
-    if core.is_guest_class(class) {
-        // Guest IMPs run in the chain walk before this step;
-        // no IMP here means the walk continues to the
-        // superclass.
+    // Real guest classes: guest IMPs run in the chain walk
+    // before this step; no IMP here means the walk continues
+    // to the superclass. Survey stub classes are partial:
+    // selectors the stub excludes are host-real, so the walk
+    // falls through to host routing at this step instead.
+    let is_stub = cell.borrow().stub_classes.contains(class);
+    if core.is_guest_class(class) && !is_stub {
         return Err(unknown_selector(&call.class, &call.selector));
     }
     // NSObject basics run before registry routing: the UIKit
@@ -1406,8 +1658,23 @@ fn try_class(
         return foundation_dispatch(cell, core, class, call);
     }
     if cell.borrow().is_uikit_class(class) {
+        let result = {
+            let mut state = cell.borrow_mut();
+            uikit_dispatch(&mut state, core, class, call)
+        };
+        if result.is_ok() {
+            drain_uikit_pending(cell, core);
+        }
+        return result;
+    }
+    if matches!(
+        class,
+        "NSString" | "NSMutableString" | "NSAttributedString" | "NSMutableAttributedString"
+    ) {
         let mut state = cell.borrow_mut();
-        return uikit_dispatch(&mut state, core, class, call);
+        if let Some(result) = string_drawing_interception(&mut state, core, class, call) {
+            return result;
+        }
     }
     if cell.borrow().is_foundation_class(class) {
         return foundation_dispatch(cell, core, class, call);
@@ -1434,18 +1701,18 @@ fn resolve_uikit_handle(state: &mut HleState, core: &BridgeCore, call: &MsgCall)
     if let Some(handle) = state.guest_controllers.get(&call.object_addr) {
         return *handle;
     }
-    if is_guest_controller(core, call) {
-        if let Ok(DispatchValue::Object(handle)) =
-            state.uikit.dispatch_class("UIViewController", "alloc", &[])
-        {
-            let _ = state
-                .uikit
-                .dispatch_value("UIViewController", "init", handle, &[]);
-            state.guest_controllers.insert(call.object_addr, handle);
-            return handle;
-        }
+    if let Some(handle) = state.guest_views.get(&call.object_addr) {
+        return *handle;
     }
-    call.object.unwrap_or(0)
+    if is_guest_controller(core, call) {
+        return guest_controller_handle_for(state, core, call.object_addr, &call.class);
+    }
+    if is_guest_receiver(core, call) && guest_class_inherits(core, &call.class, "UIView") {
+        return guest_view_handle(state, core, call.object_addr);
+    }
+    call.object
+        .or_else(|| core.lookup_object(call.object_addr).map(|(_, handle)| handle))
+        .unwrap_or(0)
 }
 
 fn uikit_handle_of(core: &BridgeCore, addr: u64) -> u64 {
@@ -1464,7 +1731,838 @@ fn rect_arg(call: &MsgCall) -> CGRect {
     )
 }
 
-fn convert_uikit_args(
+// --- UIKit guest hosting ---
+
+/// The nearest UIKit-registered ancestor of a guest class
+/// under `root`, so guest subclasses get the specialized host
+/// state of the UIKit class they extend (a guest navigation
+/// controller hosts as UINavigationController, and so on).
+fn nearest_uikit_class(
+    state: &HleState,
+    core: &BridgeCore,
+    guest_class: &str,
+    root: &str,
+) -> String {
+    let mut current = Some(guest_class.to_string());
+    for _ in 0..64 {
+        let Some(name) = current else { break };
+        if state.is_uikit_class(&name) && state.uikit.class_inherits(&name, root) {
+            return name;
+        }
+        current = core.superclass_name(&name).map(|s| s.to_string());
+    }
+    root.to_string()
+}
+
+/// Whether a guest class descends from a UIKit root class.
+fn guest_class_inherits(core: &BridgeCore, guest_class: &str, root: &str) -> bool {
+    let mut current = Some(guest_class.to_string());
+    for _ in 0..64 {
+        let Some(name) = current else { return false };
+        if name == root {
+            return true;
+        }
+        current = core.superclass_name(&name).map(|s| s.to_string());
+    }
+    false
+}
+
+/// The UIKit view handle hosting a guest view, created on
+/// first use with the nearest registered UIView subclass.
+pub(crate) fn guest_view_handle(state: &mut HleState, core: &BridgeCore, addr: u64) -> u64 {
+    if let Some(handle) = state.guest_views.get(&addr) {
+        return *handle;
+    }
+    let guest_class = match core.resolve_receiver(addr) {
+        Ok(objc_runtime::direct::ResolvedReceiver::GuestObject { class, .. }) => class,
+        _ => return 0,
+    };
+    let class = nearest_uikit_class(state, core, &guest_class, "UIView");
+    let handle = match state.uikit.dispatch_class(&class, "alloc", &[]) {
+        Ok(DispatchValue::Object(handle)) => handle,
+        _ => return 0,
+    };
+    state.guest_views.insert(addr, handle);
+    handle
+}
+
+/// The guest address hosting a UIKit handle, when the handle
+/// belongs to a guest controller or guest view.
+fn guest_addr_for_handle(state: &HleState, handle: u64) -> Option<u64> {
+    state
+        .guest_controllers
+        .iter()
+        .find(|(_, h)| **h == handle)
+        .map(|(addr, _)| *addr)
+        .or_else(|| {
+            state
+                .guest_views
+                .iter()
+                .find(|(_, h)| **h == handle)
+                .map(|(addr, _)| *addr)
+        })
+}
+
+/// The guest address a host handle refers to: the guest
+/// object itself for guest-hosted handles, else a bridge
+/// object address of the handle's class.
+fn addr_for_handle(state: &HleState, core: &mut BridgeCore, handle: u64) -> u64 {
+    if handle == 0 {
+        return 0;
+    }
+    if let Some(addr) = guest_addr_for_handle(state, handle) {
+        return addr;
+    }
+    if state.uikit_foundation_ids.contains(&handle) {
+        return foundation_addr_of(state, core, ObjectId(handle));
+    }
+    let class = state
+        .uikit
+        .handle_class(handle)
+        .unwrap_or_else(|| "NSObject".to_string());
+    core.object_addr_for(&class, handle)
+}
+
+/// The guest address of a Foundation object, computed
+/// without a mutable state borrow (the addr_of twin).
+fn foundation_addr_of(state: &HleState, core: &mut BridgeCore, id: ObjectId) -> u64 {
+    if let Some(&addr) = state.unarchived_guest.get(&id) {
+        return addr;
+    }
+    if let Some(addr) = state.foundation.external_addr(id) {
+        if addr != 0 {
+            return addr;
+        }
+        let class = state
+            .foundation
+            .object_class_name(id)
+            .unwrap_or_else(|_| "NSObject".to_string());
+        return core.class_object(&class).unwrap_or(0);
+    }
+    let class = state
+        .foundation
+        .object_class_name(id)
+        .unwrap_or_else(|_| "NSObject".to_string());
+    core.object_addr_for(&class, id.0)
+}
+
+/// The guest address an ObjRef refers to.
+fn objref_addr(state: &HleState, core: &mut BridgeCore, reference: uikit::wave2::ObjRef) -> u64 {
+    if reference.id == 0 {
+        return 0;
+    }
+    if reference.guest {
+        return reference.id;
+    }
+    addr_for_handle(state, core, reference.id)
+}
+
+/// The guest address behind a raw target or delegate value:
+/// guest addresses sit above 4 GiB in the guest address
+/// space, host handles below it.
+fn raw_ref_addr(state: &HleState, core: &mut BridgeCore, value: u64) -> u64 {
+    if value == 0 {
+        return 0;
+    }
+    if core.lookup_object(value).is_some() {
+        return value;
+    }
+    if value >= 0x1_0000_0000 {
+        return value;
+    }
+    addr_for_handle(state, core, value)
+}
+
+/// The declared type encoding for a UIKit method, walking
+/// the superclass chain.
+fn uikit_method_types(state: &HleState, class: &str, selector: &str) -> Option<String> {
+    let key = (class.to_string(), selector.to_string());
+    if let Some(cached) = state.method_types_cache.borrow().get(&key) {
+        return cached.clone();
+    }
+    let result = uikit_method_types_uncached(state, class, selector);
+    state.method_types_cache.borrow_mut().insert(key, result.clone());
+    result
+}
+
+fn uikit_method_types_uncached(state: &HleState, class: &str, selector: &str) -> Option<String> {
+    let mut current = Some(class.to_string());
+    for _ in 0..32 {
+        let name = current?;
+        if let Some(class_id) = state.uikit.objc.class_id(&name) {
+            if let Some(registered) = state.uikit.objc.class(class_id) {
+                if let Some(method) = registered.methods.iter().find(|m| m.name == selector) {
+                    return Some(method.types.clone());
+                }
+            }
+        }
+        current = state.superclass_of(&name);
+    }
+    None
+}
+
+/// Convert one guest object address to a UIKit dispatch
+/// argument: Foundation objects become their UIKit values
+/// (strings to text, arrays to object lists, dates to
+/// timestamps), guest controllers and views become their
+/// host handles, and other guest objects stay guest refs.
+/// String contents of a guest NSString/NSMutableString
+/// object served by a guest dylib (GuestFoundation), read
+/// through its UTF8String IMP. The IMP is a leaf in the
+/// guest string implementation, so calling it while the
+/// state borrow is held does not reenter dispatch.
+fn guest_string_value(core: &mut BridgeCore, addr: u64) -> Option<String> {
+    let class = match core.resolve_receiver(addr) {
+        Ok(objc_runtime::direct::ResolvedReceiver::GuestObject { class, .. }) => class,
+        _ => return None,
+    };
+    if class != "NSString" && class != "NSMutableString" {
+        return None;
+    }
+    let imp = core.guest_imp(&class, "UTF8String", false)?.imp;
+    let sel = core.intern_selector("UTF8String");
+    let args = MsgSendArgs {
+        ints: [0; 6],
+        floats: [0; 8],
+        stack: [0; 8],
+    };
+    let ret = core.call_guest_method(imp, addr, sel, &args, 0).ok()?;
+    if ret.x0 == 0 {
+        return Some(String::new());
+    }
+    core.read_cstr(ret.x0).ok()
+}
+
+fn dispatch_object_arg(state: &mut HleState, core: &mut BridgeCore, addr: u64) -> DispatchArg {
+    if addr == 0 {
+        return DispatchArg::Object(0);
+    }
+    if let Some(value) = core.cf_string_value(addr) {
+        return DispatchArg::Text(value);
+    }
+    if let Some((class, handle)) = core.lookup_object(addr) {
+        if state.is_foundation_class(&class) {
+            return foundation_object_arg(state, core, ObjectId(handle), &class);
+        }
+        return DispatchArg::Object(handle);
+    }
+    match core.resolve_receiver(addr) {
+        Ok(objc_runtime::direct::ResolvedReceiver::Class { name, .. }) => {
+            DispatchArg::Text(name)
+        }
+        Ok(objc_runtime::direct::ResolvedReceiver::GuestObject { class, .. }) => {
+            if class == "NSString" || class == "NSMutableString" {
+                if let Some(value) = guest_string_value(core, addr) {
+                    return DispatchArg::Text(value);
+                }
+            }
+            if guest_class_inherits(core, &class, "UIViewController") {
+                DispatchArg::Object(guest_controller_handle_for(state, core, addr, &class))
+            } else if guest_class_inherits(core, &class, "UIView") {
+                DispatchArg::Object(guest_view_handle(state, core, addr))
+            } else {
+                DispatchArg::Guest(addr)
+            }
+        }
+        _ => DispatchArg::Guest(addr),
+    }
+}
+
+/// The host handle a Foundation array element contributes to
+/// a UIKit object list.
+fn foundation_element_handle(state: &mut HleState, core: &mut BridgeCore, id: ObjectId) -> u64 {
+    if let Some(addr) = state.foundation.external_addr(id) {
+        if addr != 0 {
+            return match dispatch_object_arg(state, core, addr) {
+                DispatchArg::Object(handle) => handle,
+                DispatchArg::Guest(addr) => addr,
+                _ => {
+                    state.uikit_foundation_ids.insert(id.0);
+                    id.0
+                }
+            };
+        }
+    }
+    let class = state
+        .foundation
+        .object_class_name(id)
+        .unwrap_or_else(|_| "NSObject".to_string());
+    match foundation_object_arg(state, core, id, &class) {
+        DispatchArg::Object(handle) => handle,
+        DispatchArg::Guest(addr) => addr,
+        _ => {
+            state.uikit_foundation_ids.insert(id.0);
+            id.0
+        }
+    }
+}
+
+/// Convert a Foundation object to its UIKit dispatch value.
+fn foundation_object_arg(
+    state: &mut HleState,
+    core: &mut BridgeCore,
+    id: ObjectId,
+    class: &str,
+) -> DispatchArg {
+    match class {
+        "NSString" | "NSMutableString" => {
+            DispatchArg::Text(state.foundation.nsstring_value(id).unwrap_or_default())
+        }
+        "NSArray" | "NSMutableArray" => {
+            let count = state.foundation.nsarray_count(id).unwrap_or(0);
+            let mut elements = Vec::new();
+            for index in 0..count {
+                if let Ok(element) = state.foundation.nsarray_object_at(id, index) {
+                    elements.push(element);
+                }
+            }
+            let all_strings = elements.iter().all(|element| {
+                matches!(
+                    state.foundation.object_class_name(*element).as_deref(),
+                    Ok("NSString" | "NSMutableString")
+                )
+            });
+            if all_strings {
+                DispatchArg::Texts(
+                    elements
+                        .iter()
+                        .map(|element| {
+                            state.foundation.nsstring_value(*element).unwrap_or_default()
+                        })
+                        .collect(),
+                )
+            } else {
+                DispatchArg::Objects(
+                    elements
+                        .iter()
+                        .map(|element| foundation_element_handle(state, core, *element))
+                        .collect(),
+                )
+            }
+        }
+        "NSData" | "NSMutableData" => {
+            DispatchArg::Data(state.foundation.nsdata_bytes(id).unwrap_or_default())
+        }
+        "NSDate" => DispatchArg::Date(state.foundation.nsdate_interval(id).unwrap_or(0.0)),
+        "NSIndexPath" => {
+            let section = foundation_int_send(state, "NSIndexPath", "indexAtPosition:", id, 0);
+            let row = foundation_int_send(state, "NSIndexPath", "indexAtPosition:", id, 1);
+            DispatchArg::IndexPath(section, row)
+        }
+        "NSDictionary" | "NSMutableDictionary" => {
+            DispatchArg::Attrs(foundation_dict_to_attrs(state, core, id))
+        }
+        "NSAttributedString" | "NSMutableAttributedString" => {
+            DispatchArg::Attributed(foundation_attributed_runs(state, core, id))
+        }
+        "NSNumber" => match state.foundation.nsnumber_value(id) {
+            Some(foundation::NumberValue::Double(value)) => DispatchArg::Number(value),
+            Some(foundation::NumberValue::Bool(value)) => DispatchArg::Bool(value),
+            Some(foundation::NumberValue::Int(value)) => DispatchArg::Int(value),
+            Some(foundation::NumberValue::UInt(value)) => DispatchArg::Int(value as i64),
+            _ => DispatchArg::Number(
+                state.foundation.nsnumber_double_value(id).unwrap_or(0.0),
+            ),
+        },
+        "NSURL" => DispatchArg::Text(
+            state
+                .foundation
+                .nsurl_absolute_string(id)
+                .unwrap_or_default(),
+        ),
+        "NSValue" => nsvalue_dispatch_arg(state, id),
+        "NSParagraphStyle" | "NSMutableParagraphStyle" => {
+            DispatchArg::Object(uikit_paragraph_style_for(state, id))
+        }
+        "NSNull" => DispatchArg::Object(0),
+        _ => {
+            state.uikit_foundation_ids.insert(id.0);
+            DispatchArg::Object(id.0)
+        }
+    }
+}
+
+/// One integer-returning Foundation send.
+fn foundation_int_send(
+    state: &mut HleState,
+    class: &str,
+    selector: &str,
+    id: ObjectId,
+    arg: i64,
+) -> i64 {
+    match state
+        .foundation
+        .send_message(class, selector, id, &[FoundationValue::Int(arg)])
+    {
+        Ok(FoundationValue::Int(value)) => value,
+        _ => 0,
+    }
+}
+
+/// NSValue payloads become the matching UIKit struct value.
+fn nsvalue_dispatch_arg(state: &mut HleState, id: ObjectId) -> DispatchArg {
+    let types = match state.foundation.send_message("NSValue", "objCType", id, &[]) {
+        Ok(FoundationValue::String(types)) => types,
+        _ => return DispatchArg::Object(0),
+    };
+    let value = |state: &mut HleState, selector: &str| {
+        state.foundation.send_message("NSValue", selector, id, &[])
+    };
+    match types.as_str() {
+        "{CGPoint=dd}" => match value(state, "pointValue") {
+            Ok(FoundationValue::Point(x, y)) => {
+                DispatchArg::Point(coregraphics::CGPoint::new(x as f32, y as f32))
+            }
+            _ => DispatchArg::Object(0),
+        },
+        "{CGSize=dd}" => match value(state, "sizeValue") {
+            Ok(FoundationValue::Size(w, h)) => {
+                DispatchArg::Size(coregraphics::CGSize::new(w as f32, h as f32))
+            }
+            _ => DispatchArg::Object(0),
+        },
+        "{CGRect={CGPoint=dd}{CGSize=dd}}" => match value(state, "rectValue") {
+            Ok(FoundationValue::Rect(x, y, w, h)) => {
+                DispatchArg::Rect(CGRect::new(x as f32, y as f32, w as f32, h as f32))
+            }
+            _ => DispatchArg::Object(0),
+        },
+        "{NSRange=QQ}" => match value(state, "rangeValue") {
+            Ok(FoundationValue::Range { location, length }) => {
+                DispatchArg::Range(location, length)
+            }
+            _ => DispatchArg::Object(0),
+        },
+        "{CGAffineTransform=dddddd}" => match value(state, "CGAffineTransformValue") {
+            Ok(FoundationValue::Transform(t)) => DispatchArg::Transform(t),
+            _ => DispatchArg::Object(0),
+        },
+        "{UIEdgeInsets=dddd}" => match value(state, "UIEdgeInsetsValue") {
+            Ok(FoundationValue::Insets(t, l, b, r)) => {
+                DispatchArg::Insets(t as f32, l as f32, b as f32, r as f32)
+            }
+            _ => DispatchArg::Object(0),
+        },
+        "d" | "f" => match value(state, "doubleValue") {
+            Ok(FoundationValue::Double(v)) => DispatchArg::Number(v),
+            _ => DispatchArg::Object(0),
+        },
+        "c" | "B" => match value(state, "boolValue") {
+            Ok(FoundationValue::Bool(v)) => DispatchArg::Bool(v),
+            _ => DispatchArg::Object(0),
+        },
+        "@" => match value(state, "nonretainedObjectValue") {
+            Ok(FoundationValue::Object(object)) => {
+                state.uikit_foundation_ids.insert(object.0);
+                DispatchArg::Object(object.0)
+            }
+            _ => DispatchArg::Object(0),
+        },
+        _ => match value(state, "longLongValue") {
+            Ok(FoundationValue::Int(v)) => DispatchArg::Int(v),
+            _ => DispatchArg::Object(0),
+        },
+    }
+}
+
+/// The UIKit paragraph-style aux handle mirroring a
+/// Foundation paragraph style, created and synced on demand.
+fn uikit_paragraph_style_for(state: &mut HleState, id: ObjectId) -> u64 {
+    if let Some(handle) = state.foundation_paragraph_styles.get(&id) {
+        return *handle;
+    }
+    let handle = match state.uikit.dispatch_class("NSParagraphStyle", "alloc", &[]) {
+        Ok(DispatchValue::Object(handle)) => handle,
+        _ => return 0,
+    };
+    let field = |state: &mut HleState, selector: &str| -> f64 {
+        match state
+            .foundation
+            .send_message("NSParagraphStyle", selector, id, &[])
+        {
+            Ok(FoundationValue::Double(v)) => v,
+            Ok(FoundationValue::Int(v)) => v as f64,
+            _ => 0.0,
+        }
+    };
+    let alignment = field(state, "alignment") as i64;
+    let line_spacing = field(state, "lineSpacing") as f32;
+    let paragraph_spacing = field(state, "paragraphSpacing") as f32;
+    let first_line = field(state, "firstLineHeadIndent") as f32;
+    let head = field(state, "headIndent") as f32;
+    let tail = field(state, "tailIndent") as f32;
+    let line_break = field(state, "lineBreakMode") as i64;
+    let min_height = field(state, "minimumLineHeight") as f32;
+    let max_height = field(state, "maximumLineHeight") as f32;
+    state.uikit.wave2.textkit.paragraph_styles.insert(
+        handle,
+        uikit::wave2::text::ParagraphStyleState {
+            alignment,
+            line_spacing,
+            paragraph_spacing,
+            first_line_head_indent: first_line,
+            head_indent: head,
+            tail_indent: tail,
+            line_break_mode: line_break,
+            minimum_line_height: min_height,
+            maximum_line_height: max_height,
+        },
+    );
+    state.foundation_paragraph_styles.insert(id, handle);
+    handle
+}
+
+/// A Foundation attribute dictionary as UIKit attribute
+/// pairs: fonts and colors become their real values.
+fn foundation_dict_to_attrs(
+    state: &mut HleState,
+    core: &mut BridgeCore,
+    id: ObjectId,
+) -> Vec<(String, uikit::AttrValue)> {
+    let entries = state.foundation.nsdictionary_entries(id).unwrap_or_default();
+    let mut attrs = Vec::new();
+    for (key, value) in entries {
+        let name = state.foundation.nsstring_value(key).unwrap_or_default();
+        attrs.push((name, foundation_attr_value(state, core, value)));
+    }
+    attrs
+}
+
+fn foundation_attr_value(
+    state: &mut HleState,
+    core: &mut BridgeCore,
+    id: ObjectId,
+) -> uikit::AttrValue {
+    if let Some(addr) = state.foundation.external_addr(id) {
+        if addr != 0 {
+            if let Some((class, handle)) = core.lookup_object(addr) {
+                match class.as_str() {
+                    "UIFont" => {
+                        if let Some(font) = state.uikit.fonts.get(&handle) {
+                            return uikit::AttrValue::Font(font.clone());
+                        }
+                    }
+                    "UIColor" => {
+                        if let Some(color) = state.uikit.resolved_color(handle) {
+                            return uikit::AttrValue::Color(color);
+                        }
+                    }
+                    _ => {}
+                }
+                return uikit::AttrValue::Object(handle);
+            }
+            return uikit::AttrValue::Guest(addr);
+        }
+    }
+    let class = state
+        .foundation
+        .object_class_name(id)
+        .unwrap_or_else(|_| "NSObject".to_string());
+    match class.as_str() {
+        "NSString" | "NSMutableString" => {
+            uikit::AttrValue::Text(state.foundation.nsstring_value(id).unwrap_or_default())
+        }
+        "NSNumber" => {
+            uikit::AttrValue::Number(state.foundation.nsnumber_double_value(id).unwrap_or(0.0))
+        }
+        "NSParagraphStyle" | "NSMutableParagraphStyle" => {
+            uikit::AttrValue::Object(uikit_paragraph_style_for(state, id))
+        }
+        "NSURL" => uikit::AttrValue::Text(
+            state.foundation.nsurl_absolute_string(id).unwrap_or_default(),
+        ),
+        _ => {
+            state.uikit_foundation_ids.insert(id.0);
+            uikit::AttrValue::Object(id.0)
+        }
+    }
+}
+
+/// A Foundation attributed string as UIKit runs: consecutive
+/// UTF-16 units sharing one attribute dictionary form a run.
+fn foundation_attributed_runs(
+    state: &mut HleState,
+    core: &mut BridgeCore,
+    id: ObjectId,
+) -> Vec<uikit::AttrRun> {
+    let class = state
+        .foundation
+        .object_class_name(id)
+        .unwrap_or_else(|_| "NSAttributedString".to_string());
+    let text = match state.foundation.send_message(&class, "string", id, &[]) {
+        Ok(FoundationValue::Object(string_id)) => {
+            state.foundation.nsstring_value(string_id).unwrap_or_default()
+        }
+        _ => String::new(),
+    };
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut runs = Vec::new();
+    let mut start = 0usize;
+    let mut current_dict: Option<ObjectId> = None;
+    let dict_at = |state: &mut HleState, index: usize| -> Option<ObjectId> {
+        match state.foundation.send_message(
+            &class,
+            "attributesAtIndex:effectiveRange:",
+            id,
+            &[
+                FoundationValue::Int(index as i64),
+                FoundationValue::GuestAddr(0),
+            ],
+        ) {
+            Ok(FoundationValue::Object(dict)) => Some(dict),
+            _ => None,
+        }
+    };
+    for index in 0..units.len() {
+        let dict = dict_at(state, index);
+        if index == 0 {
+            current_dict = dict;
+        } else if dict != current_dict {
+            runs.push(attr_run_from_dict(state, core, &units[start..index], current_dict));
+            start = index;
+            current_dict = dict;
+        }
+    }
+    runs.push(attr_run_from_dict(state, core, &units[start..], current_dict));
+    runs
+}
+
+fn attr_run_from_dict(
+    state: &mut HleState,
+    core: &mut BridgeCore,
+    units: &[u16],
+    dict: Option<ObjectId>,
+) -> uikit::AttrRun {
+    let mut run = uikit::AttrRun {
+        text: String::from_utf16_lossy(units),
+        font: None,
+        color: None,
+    };
+    if let Some(dict) = dict {
+        for (name, value) in foundation_dict_to_attrs(state, core, dict) {
+            match (name.as_str(), value) {
+                ("NSFont", uikit::AttrValue::Font(font)) => run.font = Some(font),
+                ("NSColor" | "NSForegroundColor", uikit::AttrValue::Color(color)) => {
+                    run.color = Some(color)
+                }
+                _ => {}
+            }
+        }
+    }
+    run
+}
+
+/// Convert typed UIKit arguments from the declared encoding.
+fn convert_uikit_args_typed(
+    state: &mut HleState,
+    core: &mut BridgeCore,
+    call: &MsgCall,
+    types: &str,
+) -> Vec<DispatchArg> {
+    let (_return_type, arg_types) = parse_method_types(types);
+    let mut cursor = ArgCursor::new();
+    let mut args = Vec::new();
+    for enc in &arg_types {
+        args.push(convert_uikit_arg(state, core, call, enc, &mut cursor));
+    }
+    args
+}
+
+fn convert_uikit_arg(
+    state: &mut HleState,
+    core: &mut BridgeCore,
+    call: &MsgCall,
+    enc: &str,
+    cursor: &mut ArgCursor,
+) -> DispatchArg {
+    match enc.chars().next() {
+        Some('@') => {
+            let addr = cursor.next_int(call);
+            if enc == "@?" {
+                DispatchArg::Object(addr)
+            } else {
+                dispatch_object_arg(state, core, addr)
+            }
+        }
+        Some('#') => {
+            let addr = cursor.next_int(call);
+            if addr == 0 {
+                DispatchArg::Object(0)
+            } else {
+                DispatchArg::Text(core.class_name(addr).unwrap_or("NSObject").to_string())
+            }
+        }
+        Some(':') => {
+            let addr = cursor.next_int(call);
+            DispatchArg::Text(core.selector_name(addr).unwrap_or_default())
+        }
+        Some('c' | 'C' | 'B') => DispatchArg::Bool(cursor.next_int(call) != 0),
+        Some('s') => DispatchArg::Int(cursor.next_int(call) as i16 as i64),
+        Some('S') => DispatchArg::Int(cursor.next_int(call) as u16 as i64),
+        Some('i') => DispatchArg::Int(cursor.next_int(call) as i32 as i64),
+        Some('I') => DispatchArg::Int(cursor.next_int(call) as u32 as i64),
+        Some('f') => DispatchArg::Number(cursor.next_float(call) as f64),
+        Some('d') => DispatchArg::Number(cursor.next_double(call)),
+        Some('*') => {
+            let addr = cursor.next_int(call);
+            if addr == 0 {
+                DispatchArg::Object(0)
+            } else {
+                DispatchArg::Text(core.read_cstr(addr).unwrap_or_default())
+            }
+        }
+        Some('^') => DispatchArg::Object(cursor.next_int(call)),
+        Some('{') => {
+            let name = struct_name(enc).unwrap_or_default();
+            // Known structs read straight from the argument
+            // registers: declared encodings may omit the
+            // member list ({CGRect} with no '=').
+            match name.as_str() {
+                "CGRect" => {
+                    return DispatchArg::Rect(CGRect::new(
+                        cursor.next_double(call) as f32,
+                        cursor.next_double(call) as f32,
+                        cursor.next_double(call) as f32,
+                        cursor.next_double(call) as f32,
+                    ));
+                }
+                "CGPoint" | "CGVector" | "UIOffset" => {
+                    return DispatchArg::Point(coregraphics::CGPoint::new(
+                        cursor.next_double(call) as f32,
+                        cursor.next_double(call) as f32,
+                    ));
+                }
+                "CGSize" => {
+                    return DispatchArg::Size(coregraphics::CGSize::new(
+                        cursor.next_double(call) as f32,
+                        cursor.next_double(call) as f32,
+                    ));
+                }
+                "UIEdgeInsets" | "NSDirectionalEdgeInsets" => {
+                    return DispatchArg::Insets(
+                        cursor.next_double(call) as f32,
+                        cursor.next_double(call) as f32,
+                        cursor.next_double(call) as f32,
+                        cursor.next_double(call) as f32,
+                    );
+                }
+                "NSRange" | "_NSRange" => {
+                    return DispatchArg::Range(cursor.next_int(call), cursor.next_int(call));
+                }
+                "CGAffineTransform" => {
+                    let ptr = cursor.next_int(call);
+                    let bytes = core.read_bytes(ptr, 48).unwrap_or_else(|_| vec![0u8; 48]);
+                    let mut values = [0.0f64; 6];
+                    for (index, value) in values.iter_mut().enumerate() {
+                        *value = f64::from_le_bytes(
+                            bytes[index * 8..index * 8 + 8].try_into().unwrap(),
+                        );
+                    }
+                    return DispatchArg::Transform(values);
+                }
+                "CATransform3D" => {
+                    let ptr = cursor.next_int(call);
+                    let bytes = core.read_bytes(ptr, 128).unwrap_or_else(|_| vec![0u8; 128]);
+                    let double_at = |index: usize| -> f64 {
+                        f64::from_le_bytes(bytes[index * 8..index * 8 + 8].try_into().unwrap())
+                    };
+                    return DispatchArg::Transform([
+                        double_at(0),
+                        double_at(1),
+                        double_at(4),
+                        double_at(5),
+                        double_at(12),
+                        double_at(13),
+                    ]);
+                }
+                _ => {}
+            }
+            let bytes = read_struct_bytes(core, call, enc, cursor);
+            let double_at = |index: usize| -> f64 {
+                let start = index * 8;
+                if start + 8 <= bytes.len() {
+                    f64::from_le_bytes(bytes[start..start + 8].try_into().unwrap())
+                } else {
+                    0.0
+                }
+            };
+            let int_at = |index: usize| -> u64 {
+                let start = index * 8;
+                if start + 8 <= bytes.len() {
+                    u64::from_le_bytes(bytes[start..start + 8].try_into().unwrap())
+                } else {
+                    0
+                }
+            };
+            match name.as_str() {
+                "CGRect" => DispatchArg::Rect(CGRect::new(
+                    double_at(0) as f32,
+                    double_at(1) as f32,
+                    double_at(2) as f32,
+                    double_at(3) as f32,
+                )),
+                "CGPoint" | "CGVector" | "UIOffset" => DispatchArg::Point(
+                    coregraphics::CGPoint::new(double_at(0) as f32, double_at(1) as f32),
+                ),
+                "CGSize" => DispatchArg::Size(coregraphics::CGSize::new(
+                    double_at(0) as f32,
+                    double_at(1) as f32,
+                )),
+                "UIEdgeInsets" | "NSDirectionalEdgeInsets" => DispatchArg::Insets(
+                    double_at(0) as f32,
+                    double_at(1) as f32,
+                    double_at(2) as f32,
+                    double_at(3) as f32,
+                ),
+                "CGAffineTransform" => DispatchArg::Transform([
+                    double_at(0),
+                    double_at(1),
+                    double_at(2),
+                    double_at(3),
+                    double_at(4),
+                    double_at(5),
+                ]),
+                "CATransform3D" => DispatchArg::Transform([
+                    double_at(0),
+                    double_at(1),
+                    double_at(4),
+                    double_at(5),
+                    double_at(12),
+                    double_at(13),
+                ]),
+                "NSRange" | "_NSRange" => DispatchArg::Range(int_at(0), int_at(1)),
+                _ => {
+                    if bytes.len() >= 32 {
+                        DispatchArg::Rect(CGRect::new(
+                            double_at(0) as f32,
+                            double_at(1) as f32,
+                            double_at(2) as f32,
+                            double_at(3) as f32,
+                        ))
+                    } else if bytes.len() >= 16 {
+                        DispatchArg::Point(coregraphics::CGPoint::new(
+                            double_at(0) as f32,
+                            double_at(1) as f32,
+                        ))
+                    } else {
+                        DispatchArg::Int(int_at(0) as i64)
+                    }
+                }
+            }
+        }
+        Some('[') => {
+            let _ = read_struct_bytes(core, call, enc, cursor);
+            DispatchArg::Object(0)
+        }
+        Some('v') => DispatchArg::Int(0),
+        _ => DispatchArg::Int(cursor.next_int(call) as i64),
+    }
+}
+
+fn convert_uikit_args_legacy(
     state: &mut HleState,
     core: &mut BridgeCore,
     call: &MsgCall,
@@ -1531,16 +2629,580 @@ fn convert_uikit_args(
     }
 }
 
-fn uikit_result_class(class: &str, selector: &str, call: &MsgCall) -> String {
-    match (class, selector) {
-        ("UIButton", "buttonWithType:") => "UIButton".into(),
-        ("UIColor", _) => "UIColor".into(),
-        ("UIFont", _) => "UIFont".into(),
-        ("UIScreen", "mainScreen") => "UIScreen".into(),
-        (_, "backgroundColor") => "UIColor".into(),
-        (_, "view") => "UIView".into(),
-        (_, "rootViewController") => "UIViewController".into(),
-        _ => call.class.clone(),
+/// The Foundation paragraph style mirroring a UIKit
+/// paragraph-style handle, created and synced on demand.
+fn foundation_paragraph_style_for(state: &mut HleState, handle: u64) -> ObjectId {
+    if let Some(id) = state
+        .foundation_paragraph_styles
+        .iter()
+        .find(|(_, h)| **h == handle)
+        .map(|(id, _)| *id)
+    {
+        return id;
+    }
+    let id = foundation_alloc(state, "NSParagraphStyle");
+    if let Some(style) = state
+        .uikit
+        .wave2
+        .textkit
+        .paragraph_styles
+        .get(&handle)
+        .cloned()
+    {
+        let set_int = |state: &mut HleState, selector: &str, value: i64| {
+            let _ = state.foundation.send_message(
+                "NSMutableParagraphStyle",
+                selector,
+                id,
+                &[FoundationValue::Int(value)],
+            );
+        };
+        let set_double = |state: &mut HleState, selector: &str, value: f32| {
+            let _ = state.foundation.send_message(
+                "NSMutableParagraphStyle",
+                selector,
+                id,
+                &[FoundationValue::Double(value as f64)],
+            );
+        };
+        set_int(state, "setAlignment:", style.alignment);
+        set_double(state, "setLineSpacing:", style.line_spacing);
+        set_double(state, "setParagraphSpacing:", style.paragraph_spacing);
+        set_double(state, "setFirstLineHeadIndent:", style.first_line_head_indent);
+        set_double(state, "setHeadIndent:", style.head_indent);
+        set_double(state, "setTailIndent:", style.tail_indent);
+        set_int(state, "setLineBreakMode:", style.line_break_mode);
+        set_double(state, "setMinimumLineHeight:", style.minimum_line_height);
+        set_double(state, "setMaximumLineHeight:", style.maximum_line_height);
+    }
+    state.foundation_paragraph_styles.insert(id, handle);
+    id
+}
+
+/// A Foundation NSIndexPath for a section and row.
+fn foundation_indexpath(state: &mut HleState, section: i64, row: i64) -> ObjectId {
+    match state.foundation.send_class_message(
+        "NSIndexPath",
+        "indexPathForRow:inSection:",
+        &[FoundationValue::Int(row), FoundationValue::Int(section)],
+    ) {
+        Ok(FoundationValue::Object(id)) => id,
+        _ => foundation_alloc(state, "NSIndexPath"),
+    }
+}
+
+/// UIKit attribute pairs as a Foundation dictionary: fonts
+/// and colors become external stand-ins for their bridge
+/// objects so a later read recovers the same values.
+fn foundation_dict_from_attrs(
+    state: &mut HleState,
+    core: &mut BridgeCore,
+    attrs: &[(String, uikit::AttrValue)],
+) -> ObjectId {
+    let mut pairs = Vec::new();
+    for (name, value) in attrs {
+        let key = state.foundation.nsstring(name);
+        let value_id = match value {
+            uikit::AttrValue::Font(font) => {
+                let handle = state.uikit.register_font(font.clone());
+                let addr = core.object_addr_for("UIFont", handle);
+                state.foundation.external_object(addr, "UIFont")
+            }
+            uikit::AttrValue::Color(color) => {
+                let handle = state.uikit.register_color(*color);
+                let addr = core.object_addr_for("UIColor", handle);
+                state.foundation.external_object(addr, "UIColor")
+            }
+            uikit::AttrValue::Text(text) => state.foundation.nsstring(text),
+            uikit::AttrValue::Number(number) => state.foundation.nsnumber_double(*number),
+            uikit::AttrValue::Object(handle) => {
+                let addr = addr_for_handle(state, core, *handle);
+                match state.foundation_id_or_external(core, addr) {
+                    Some(id) => id,
+                    None => foundation_alloc(state, "NSNull"),
+                }
+            }
+            uikit::AttrValue::Guest(addr) => state.foundation.external_object(*addr, "NSObject"),
+        };
+        pairs.push((key, value_id));
+    }
+    state
+        .foundation
+        .nsdictionary(&pairs)
+        .unwrap_or_else(|_| foundation_alloc(state, "NSDictionary"))
+}
+
+/// UIKit runs as a Foundation attributed string.
+fn foundation_attributed_from_runs(
+    state: &mut HleState,
+    core: &mut BridgeCore,
+    runs: &[uikit::AttrRun],
+) -> ObjectId {
+    let text: String = runs.iter().map(|run| run.text.clone()).collect();
+    let id = foundation_alloc(state, "NSMutableAttributedString");
+    let string_id = state.foundation.nsstring(&text);
+    let _ = state.foundation.send_message(
+        "NSMutableAttributedString",
+        "initWithString:",
+        id,
+        &[FoundationValue::Object(string_id)],
+    );
+    let mut location = 0u64;
+    for run in runs {
+        let length = run.text.encode_utf16().count() as u64;
+        if length == 0 {
+            continue;
+        }
+        let mut attrs: Vec<(String, uikit::AttrValue)> = Vec::new();
+        if let Some(font) = &run.font {
+            attrs.push(("NSFont".to_string(), uikit::AttrValue::Font(font.clone())));
+        }
+        if let Some(color) = &run.color {
+            attrs.push(("NSColor".to_string(), uikit::AttrValue::Color(*color)));
+        }
+        if !attrs.is_empty() {
+            let dict = foundation_dict_from_attrs(state, core, &attrs);
+            let _ = state.foundation.send_message(
+                "NSMutableAttributedString",
+                "addAttributes:range:",
+                id,
+                &[
+                    FoundationValue::Object(dict),
+                    FoundationValue::Range { location, length },
+                ],
+            );
+        }
+        location += length;
+    }
+    id
+}
+
+/// A dispatch result for one UIKit object handle: guest
+/// identity for guest-hosted handles, Foundation objects for
+/// Foundation-class handles, else a bridge object of the
+/// handle's registered class.
+fn uikit_object_result(
+    state: &mut HleState,
+    core: &mut BridgeCore,
+    handle: u64,
+    return_class: Option<&str>,
+    selector: &str,
+    receiver_class: &str,
+) -> MsgSendResult {
+    if handle == 0 {
+        return MsgSendResult::Value(0);
+    }
+    if let Some(addr) = guest_addr_for_handle(state, handle) {
+        return MsgSendResult::Value(addr);
+    }
+    if handle == uikit::wave2::misc::APP_HANDLE && state.app_object_addr != 0 {
+        return MsgSendResult::Value(state.app_object_addr);
+    }
+    if state.uikit_foundation_ids.contains(&handle) {
+        return state.object_result(core, ObjectId(handle));
+    }
+    let class = state.uikit.handle_class(handle);
+    if let Some(class) = &class {
+        if class == "NSIndexPath" {
+            let (section, row) = state
+                .uikit
+                .wave2
+                .index_paths
+                .get(&handle)
+                .copied()
+                .unwrap_or((0, 0));
+            let id = foundation_indexpath(state, section as i64, row as i64);
+            return state.object_result(core, id);
+        }
+        if class == "NSParagraphStyle" || class == "NSMutableParagraphStyle" {
+            let id = foundation_paragraph_style_for(state, handle);
+            return state.object_result(core, id);
+        }
+    }
+    let class = match selector {
+        "layer" | "presentationLayer" | "modelLayer" | "superlayer" | "mask" => {
+            "CALayer".to_string()
+        }
+        _ => class
+            .or_else(|| return_class.map(|c| c.to_string()))
+            .unwrap_or_else(|| receiver_class.to_string()),
+    };
+    MsgSendResult::Object { class, handle }
+}
+
+/// Convert a UIKit dispatch value to a message result.
+fn uikit_value_result(
+    state: &mut HleState,
+    core: &mut BridgeCore,
+    value: DispatchValue,
+    types: Option<&str>,
+    call: &MsgCall,
+) -> MsgSendResult {
+    let return_class = types.and_then(|types| {
+        let (return_type, _) = parse_method_types(types);
+        return_type
+            .strip_prefix("@\"")
+            .and_then(|rest| rest.strip_suffix('"'))
+            .map(|name| name.to_string())
+    });
+    match value {
+        DispatchValue::Void => MsgSendResult::Void,
+        DispatchValue::Int(v) => MsgSendResult::Value(v),
+        DispatchValue::Double(d) => {
+            let is_float = types
+                .map(|t| parse_method_types(t).0 == "f")
+                .unwrap_or(false);
+            if is_float {
+                MsgSendResult::Float(d as f32)
+            } else {
+                MsgSendResult::Double(d)
+            }
+        }
+        DispatchValue::Object(handle) => uikit_object_result(
+            state,
+            core,
+            handle,
+            return_class.as_deref(),
+            &call.selector,
+            &call.class,
+        ),
+        DispatchValue::Rect(r) => MsgSendResult::Rect(
+            r.origin.x as f64,
+            r.origin.y as f64,
+            r.size.width as f64,
+            r.size.height as f64,
+        ),
+        DispatchValue::Point(p) => MsgSendResult::Point(p.x as f64, p.y as f64),
+        DispatchValue::Size(s) => MsgSendResult::Size(s.width as f64, s.height as f64),
+        DispatchValue::Insets(t, l, b, r) => {
+            MsgSendResult::Rect(t as f64, l as f64, b as f64, r as f64)
+        }
+        DispatchValue::Range(location, length) => MsgSendResult::Pair(location, length),
+        DispatchValue::Transform(t) => {
+            MsgSendResult::AffineTransform(t[0], t[1], t[2], t[3], t[4], t[5])
+        }
+        DispatchValue::Data(bytes) => {
+            let id = state.foundation.nsdata(&bytes);
+            state.object_result(core, id)
+        }
+        DispatchValue::Objects(handles) => {
+            let mut ids = Vec::new();
+            for handle in handles {
+                if handle == 0 {
+                    ids.push(foundation_alloc(state, "NSNull"));
+                    continue;
+                }
+                let result = uikit_object_result(
+                    state,
+                    core,
+                    handle,
+                    None,
+                    &call.selector,
+                    &call.class,
+                );
+                let addr = result_addr(core, &result);
+                match state.foundation_id_or_external(core, addr) {
+                    Some(id) => ids.push(id),
+                    None => ids.push(foundation_alloc(state, "NSNull")),
+                }
+            }
+            let id = state.foundation.nsarray(&ids);
+            state.object_result(core, id)
+        }
+        DispatchValue::Texts(texts) => {
+            let ids: Vec<ObjectId> = texts
+                .iter()
+                .map(|text| state.foundation.nsstring(text))
+                .collect();
+            let id = state.foundation.nsarray(&ids);
+            state.object_result(core, id)
+        }
+        DispatchValue::IndexPath(section, row) => {
+            let id = foundation_indexpath(state, section, row);
+            state.object_result(core, id)
+        }
+        DispatchValue::Guest(addr) => MsgSendResult::Value(addr),
+        DispatchValue::Attributed(runs) => {
+            let id = foundation_attributed_from_runs(state, core, &runs);
+            state.object_result(core, id)
+        }
+        DispatchValue::Attrs(attrs) => {
+            let id = foundation_dict_from_attrs(state, core, &attrs);
+            state.object_result(core, id)
+        }
+        DispatchValue::Date(timestamp) => {
+            let id = state.foundation.nsdate(timestamp);
+            state.object_result(core, id)
+        }
+        DispatchValue::Text(t) => {
+            let id = state.foundation.nsstring(&t);
+            state.object_result(core, id)
+        }
+    }
+}
+
+/// Renderer drawing actions run the guest block between the
+/// host begin and finish, so the returned image or PDF
+/// carries the guest's drawing.
+fn renderer_interception(
+    state: &mut HleState,
+    core: &mut BridgeCore,
+    call: &MsgCall,
+) -> Result<MsgSendResult, BridgeError> {
+    let handle = resolve_uikit_handle(state, core, call);
+    let selector = call.selector.as_str();
+    let is_pdf = matches!(
+        selector,
+        "pdfDataWithActions:" | "writePDFToURL:withActions:" | "writePDFToFile:withActions:"
+    ) || state.uikit.class_inherits(&call.class, "UIGraphicsPDFRenderer")
+        && selector == "runDrawingActions:";
+    let block = match selector {
+        "jpegDataWithCompressionQuality:actions:" => call.args.ints[0],
+        "writePDFToURL:withActions:" | "writePDFToFile:withActions:" => call.args.ints[1],
+        _ => call.args.ints[0],
+    };
+    let context = if is_pdf {
+        uikit::wave2::misc::pdf_renderer_begin(&mut state.uikit, handle)
+    } else {
+        uikit::wave2::misc::image_renderer_begin(&mut state.uikit, handle)
+    };
+    if block != 0 {
+        let context_class = if is_pdf {
+            "UIGraphicsPDFRendererContext"
+        } else {
+            "UIGraphicsImageRendererContext"
+        };
+        let context_addr = core.object_addr_for(context_class, context);
+        let copied = core.copy_block(block)?;
+        core.call_guest_block(copied, &[context_addr], &[])?;
+    }
+    match selector {
+        "imageWithActions:" => {
+            let image = uikit::wave2::misc::image_renderer_finish(&mut state.uikit);
+            Ok(uikit_object_result(state, core, image, Some("UIImage"), selector, &call.class))
+        }
+        "pngDataWithActions:" => {
+            let image = uikit::wave2::misc::image_renderer_finish(&mut state.uikit);
+            let bytes = state
+                .uikit
+                .wave2
+                .images
+                .get(&image)
+                .map(|state_image| state_image.image.to_png_bytes())
+                .unwrap_or_default();
+            let id = state.foundation.nsdata(&bytes);
+            Ok(state.object_result(core, id))
+        }
+        "jpegDataWithCompressionQuality:actions:" => {
+            let image = uikit::wave2::misc::image_renderer_finish(&mut state.uikit);
+            let quality = call.args.double(0).clamp(0.0, 1.0) as f32;
+            let bytes = state
+                .uikit
+                .wave2
+                .images
+                .get(&image)
+                .map(|state_image| state_image.image.to_jpeg_bytes(quality))
+                .unwrap_or_default();
+            let id = state.foundation.nsdata(&bytes);
+            Ok(state.object_result(core, id))
+        }
+        "pdfDataWithActions:" => {
+            let bytes = uikit::wave2::misc::pdf_renderer_finish(&mut state.uikit);
+            let id = state.foundation.nsdata(&bytes);
+            Ok(state.object_result(core, id))
+        }
+        "writePDFToURL:withActions:" | "writePDFToFile:withActions:" => {
+            let bytes = uikit::wave2::misc::pdf_renderer_finish(&mut state.uikit);
+            let target = if selector == "writePDFToURL:withActions:" {
+                state
+                    .nsstring_value_of(core, call.args.ints[0])
+                    .map(|url| url.strip_prefix("file://").unwrap_or(&url).to_string())
+                    .unwrap_or_default()
+            } else {
+                state.nsstring_value_of(core, call.args.ints[0]).unwrap_or_default()
+            };
+            let data_id = state.foundation.nsdata(&bytes);
+            let path_id = state.foundation.nsstring(&target);
+            let written = state.foundation.send_message(
+                "NSData",
+                "writeToFile:atomically:",
+                data_id,
+                &[
+                    FoundationValue::Object(path_id),
+                    FoundationValue::Bool(true),
+                ],
+            );
+            Ok(MsgSendResult::Value(match written {
+                Ok(FoundationValue::Bool(true)) => 1,
+                _ => 0,
+            }))
+        }
+        _ => {
+            if is_pdf {
+                let _ = uikit::wave2::misc::pdf_renderer_finish(&mut state.uikit);
+            } else {
+                let _ = uikit::wave2::misc::image_renderer_finish(&mut state.uikit);
+            }
+            Ok(MsgSendResult::Void)
+        }
+    }
+}
+
+/// UIColor component getters write through guest pointers.
+fn color_components_interception(
+    state: &mut HleState,
+    core: &mut BridgeCore,
+    call: &MsgCall,
+) -> Result<MsgSendResult, BridgeError> {
+    let handle = resolve_uikit_handle(state, core, call);
+    let pattern = state
+        .uikit
+        .wave2
+        .color_ext
+        .get(&handle)
+        .map(|ext| ext.pattern_image != 0)
+        .unwrap_or(false);
+    let color = state.uikit.resolved_color(handle);
+    let write = |core: &mut BridgeCore, ptr: u64, value: f64| {
+        if ptr != 0 {
+            let _ = core.write_bytes(ptr, &value.to_le_bytes());
+        }
+    };
+    let Some(color) = color.filter(|_| !pattern) else {
+        return Ok(MsgSendResult::Value(0));
+    };
+    let (r, g, b, a) = (color.r as f64, color.g as f64, color.b as f64, color.a as f64);
+    match call.selector.as_str() {
+        "getRed:green:blue:alpha:" => {
+            write(core, call.args.ints[0], r);
+            write(core, call.args.ints[1], g);
+            write(core, call.args.ints[2], b);
+            write(core, call.args.ints[3], a);
+        }
+        "getWhite:alpha:" => {
+            write(core, call.args.ints[0], 0.299 * r + 0.587 * g + 0.114 * b);
+            write(core, call.args.ints[1], a);
+        }
+        _ => {
+            let max = r.max(g).max(b);
+            let min = r.min(g).min(b);
+            let delta = max - min;
+            let hue = if delta == 0.0 {
+                0.0
+            } else if max == r {
+                ((g - b) / delta).rem_euclid(6.0) / 6.0
+            } else if max == g {
+                ((b - r) / delta + 2.0) / 6.0
+            } else {
+                ((r - g) / delta + 4.0) / 6.0
+            };
+            let saturation = if max == 0.0 { 0.0 } else { delta / max };
+            write(core, call.args.ints[0], hue);
+            write(core, call.args.ints[1], saturation);
+            write(core, call.args.ints[2], max);
+            write(core, call.args.ints[3], a);
+        }
+    }
+    Ok(MsgSendResult::Value(1))
+}
+
+/// Dequeue returns the guest cell object when the guest
+/// registered a cell class for the identifier, so guest
+/// ivars and IMPs live on the returned object.
+fn dequeue_interception(
+    state: &mut HleState,
+    core: &mut BridgeCore,
+    class: &str,
+    call: &MsgCall,
+) -> Result<MsgSendResult, BridgeError> {
+    let handle = resolve_uikit_handle(state, core, call);
+    let args = convert_uikit_args(state, core, call, class);
+    let result = state
+        .uikit
+        .dispatch_value(class, &call.selector, handle, &args)
+        .map_err(|e| BridgeError::Dispatch(format!("uikit {class} {}: {e}", call.selector)))?;
+    let DispatchValue::Object(cell_view) = result else {
+        return Ok(MsgSendResult::Value(0));
+    };
+    if cell_view == 0 {
+        return Ok(MsgSendResult::Value(0));
+    }
+    if let Some(addr) = guest_addr_for_handle(state, cell_view) {
+        return Ok(MsgSendResult::Value(addr));
+    }
+    let identifier = match call.selector.as_str() {
+        "dequeueReusableSupplementaryViewOfKind:withReuseIdentifier:forIndexPath:" => {
+            state.nsstring_value_of(core, call.args.ints[1]).unwrap_or_default()
+        }
+        _ => state.nsstring_value_of(core, call.args.ints[0]).unwrap_or_default(),
+    };
+    let registered = state
+        .cell_registrations
+        .get(&(handle, identifier.clone()))
+        .cloned()
+        .or_else(|| {
+            state
+                .uikit
+                .wave2
+                .table_ext
+                .get(&uikit::ViewId(handle as u32))
+                .and_then(|t| t.cell_classes.get(&identifier).cloned())
+        })
+        .or_else(|| {
+            state
+                .uikit
+                .wave2
+                .collection_ext
+                .get(&uikit::ViewId(handle as u32))
+                .and_then(|c| c.cell_classes.get(&identifier).cloned())
+        });
+    if let Some(guest_class) = registered.filter(|name| core.is_guest_class(name)) {
+        let addr = core.alloc_guest_object(&guest_class)?;
+        state.guest_views.insert(addr, cell_view);
+        if let Some(ext) = state
+            .uikit
+            .wave2
+            .cell_ext
+            .get_mut(&uikit::ViewId(cell_view as u32))
+        {
+            ext.guest_addr = addr;
+        }
+        return Ok(MsgSendResult::Value(addr));
+    }
+    Ok(uikit_object_result(state, core, cell_view, None, &call.selector, &call.class))
+}
+
+/// The UIKit controller handle hosting a guest view
+/// controller of the given guest class, created on first use
+/// with the nearest registered UIViewController subclass.
+fn guest_controller_handle_for(
+    state: &mut HleState,
+    core: &BridgeCore,
+    addr: u64,
+    guest_class: &str,
+) -> u64 {
+    if let Some(handle) = state.guest_controllers.get(&addr) {
+        return *handle;
+    }
+    let class = nearest_uikit_class(state, core, guest_class, "UIViewController");
+    let handle = match state.uikit.dispatch_class(&class, "alloc", &[]) {
+        Ok(DispatchValue::Object(handle)) => handle,
+        _ => return 0,
+    };
+    let _ = state.uikit.dispatch_value(&class, "init", handle, &[]);
+    state.guest_controllers.insert(addr, handle);
+    handle
+}
+
+fn convert_uikit_args(
+    state: &mut HleState,
+    core: &mut BridgeCore,
+    call: &MsgCall,
+    class: &str,
+) -> Vec<DispatchArg> {
+    match uikit_method_types(state, class, &call.selector) {
+        Some(types) => convert_uikit_args_typed(state, core, call, &types),
+        None => convert_uikit_args_legacy(state, core, call),
     }
 }
 
@@ -1550,7 +3212,65 @@ fn uikit_dispatch(
     class: &str,
     call: &MsgCall,
 ) -> Result<MsgSendResult, BridgeError> {
-    let args = convert_uikit_args(state, core, call);
+    // Interceptions that need guest memory or guest code.
+    if !call.is_class_method {
+        match call.selector.as_str() {
+            "imageWithActions:" | "pngDataWithActions:"
+            | "jpegDataWithCompressionQuality:actions:" | "pdfDataWithActions:"
+            | "writePDFToURL:withActions:" | "writePDFToFile:withActions:"
+            | "runDrawingActions:"
+                if state.uikit.class_inherits(class, "UIGraphicsRenderer") =>
+            {
+                return renderer_interception(state, core, call);
+            }
+            "cgContext"
+                if class == "UIGraphicsImageRendererContext"
+                    || class == "UIGraphicsPDFRendererContext" =>
+            {
+                return Ok(MsgSendResult::Value(cg_current_token(state)));
+            }
+            "getRed:green:blue:alpha:" | "getWhite:alpha:"
+            | "getHue:saturation:brightness:alpha:"
+                if state.uikit.class_inherits(class, "UIColor") =>
+            {
+                return color_components_interception(state, core, call);
+            }
+            "dequeueReusableCellWithIdentifier:"
+            | "dequeueReusableCellWithIdentifier:forIndexPath:"
+            | "dequeueReusableCellWithReuseIdentifier:forIndexPath:"
+            | "dequeueReusableSupplementaryViewOfKind:withReuseIdentifier:forIndexPath:" => {
+                return dequeue_interception(state, core, class, call);
+            }
+            _ => {}
+        }
+    }
+    let args = convert_uikit_args(state, core, call, class);
+    // Cell-class registrations name guest classes; record
+    // them for dequeue identity.
+    if matches!(
+        call.selector.as_str(),
+        "registerClass:forCellReuseIdentifier:"
+            | "registerClass:forSupplementaryViewOfKind:withReuseIdentifier:"
+    ) {
+        let handle = resolve_uikit_handle(state, core, call);
+        let class_name = match args.first() {
+            Some(DispatchArg::Text(name)) => name.clone(),
+            _ => String::new(),
+        };
+        let identifier = match args.get(1) {
+            Some(DispatchArg::Text(name)) => name.clone(),
+            _ => match args.get(2) {
+                Some(DispatchArg::Text(name)) => name.clone(),
+                _ => String::new(),
+            },
+        };
+        if !class_name.is_empty() && !identifier.is_empty() {
+            state
+                .cell_registrations
+                .insert((handle, identifier), class_name);
+        }
+    }
+    let types = uikit_method_types(state, class, &call.selector);
     let result = if call.is_class_method {
         state.uikit.dispatch_class(class, &call.selector, &args)
     } else {
@@ -1564,6 +3284,9 @@ fn uikit_dispatch(
             if call.selector == "makeKeyAndVisible" {
                 state.app_window_addr = call.object_addr;
             }
+            if class == "UIApplication" && call.selector == "setDelegate:" {
+                state.app_delegate_addr = call.args.ints[0];
+            }
             // An init-family message on a guest object returns
             // the guest object itself, never a bridge object:
             // `[super init]` in a guest init must keep the
@@ -1576,29 +3299,7 @@ fn uikit_dispatch(
             if call.selector == "rootViewController" && state.root_controller_addr != 0 {
                 return Ok(MsgSendResult::Value(state.root_controller_addr));
             }
-            Ok(match value {
-                DispatchValue::Void => MsgSendResult::Void,
-                DispatchValue::Int(v) => MsgSendResult::Value(v),
-                DispatchValue::Double(d) => MsgSendResult::Double(d),
-                DispatchValue::Object(0) => MsgSendResult::Value(0),
-                DispatchValue::Object(handle) => MsgSendResult::Object {
-                    class: uikit_result_class(class, &call.selector, call),
-                    handle,
-                },
-                DispatchValue::Rect(r) => MsgSendResult::Rect(
-                    r.origin.x as f64,
-                    r.origin.y as f64,
-                    r.size.width as f64,
-                    r.size.height as f64,
-                ),
-                DispatchValue::Point(p) => {
-                    MsgSendResult::Point(p.x as f64, p.y as f64)
-                }
-                DispatchValue::Text(t) => {
-                    let id = state.foundation.nsstring(&t);
-                    state.object_result(core, id)
-                }
-            })
+            Ok(uikit_value_result(state, core, value, types.as_deref(), call))
         }
         Err(UIKitError::UnknownClass(name)) => Err(BridgeError::UnknownClass(name)),
         // Unknown-selector errors must stay UnknownSelector
@@ -1612,6 +3313,61 @@ fn uikit_dispatch(
             "uikit {class} {}: {e}",
             call.selector
         ))),
+    }
+}
+
+/// The CGContext token for the current graphics context
+/// (image stack top, else the PDF page context).
+fn cg_current_token(state: &mut HleState) -> u64 {
+    if !state.uikit.wave2.graphics_stack.is_empty() {
+        let index = state.uikit.wave2.graphics_stack.len() - 1;
+        return cg_token_for(state, CgContextSlot::Stack(index));
+    }
+    if state
+        .uikit
+        .wave2
+        .pdf_stack
+        .last()
+        .map(|pdf| pdf.current.is_some())
+        .unwrap_or(false)
+    {
+        return cg_token_for(state, CgContextSlot::PdfCurrent);
+    }
+    0
+}
+
+fn cg_token_for(state: &mut HleState, slot: CgContextSlot) -> u64 {
+    if let Some((token, _)) = state
+        .cg_contexts
+        .iter()
+        .find(|(_, existing)| **existing == slot)
+    {
+        return *token;
+    }
+    let token = state.next_cg_token;
+    state.next_cg_token += 1;
+    state.cg_contexts.insert(token, slot);
+    token
+}
+
+/// The context behind a CGContext token.
+fn cg_context_mut(state: &mut HleState, token: u64) -> Option<&mut coregraphics::CGContext> {
+    match state.cg_contexts.get(&token) {
+        Some(CgContextSlot::Stack(index)) => {
+            let index = *index;
+            state.uikit.wave2.graphics_stack.get_mut(index)
+        }
+        Some(CgContextSlot::PdfCurrent) => state
+            .uikit
+            .wave2
+            .pdf_stack
+            .last_mut()
+            .and_then(|pdf| pdf.current.as_mut()),
+        Some(CgContextSlot::Owned(_)) => match state.cg_contexts.get_mut(&token) {
+            Some(CgContextSlot::Owned(context)) => Some(context),
+            _ => None,
+        },
+        None => None,
     }
 }
 
@@ -1638,7 +3394,7 @@ fn parse_method_types(types: &str) -> (String, Vec<String>) {
 }
 
 fn parse_one_type(chars: &[char], pos: &mut usize) -> String {
-    while *pos < chars.len() && "rnNoORV".contains(chars[*pos]) {
+    while *pos < chars.len() && "rnNoORV ".contains(chars[*pos]) {
         *pos += 1;
     }
     if *pos >= chars.len() {
@@ -2110,7 +3866,13 @@ fn foundation_result(
     let return_type = types.map(|t| parse_method_types(t).0);
     match value {
         FoundationValue::Int(v) => MsgSendResult::Value(v as u64),
-        FoundationValue::Double(d) => MsgSendResult::Double(d),
+        FoundationValue::Double(d) => {
+            if return_type.as_deref() == Some("f") {
+                MsgSendResult::Float(d as f32)
+            } else {
+                MsgSendResult::Double(d)
+            }
+        }
         FoundationValue::Bool(b) => MsgSendResult::Value(u64::from(b)),
         FoundationValue::String(s) => match return_type.as_deref() {
             Some(":") => MsgSendResult::Value(core.intern_selector(&s)),
@@ -5928,6 +7690,9 @@ fn encode_result_bytes(
                 bytes[..8].copy_from_slice(&d.to_le_bytes());
             }
         }
+        MsgSendResult::Float(f) => {
+            bytes[..4].copy_from_slice(&f.to_le_bytes());
+        }
         MsgSendResult::Object { .. } => {
             let addr = result_addr(core, result);
             bytes[..8].copy_from_slice(&addr.to_le_bytes());
@@ -7970,10 +9735,16 @@ fn application_dispatch(
     call: &MsgCall,
 ) -> Result<MsgSendResult, BridgeError> {
     match call.selector.as_str() {
-        "sharedApplication" => Ok(MsgSendResult::Object {
-            class: "UIApplication".into(),
-            handle: 1,
-        }),
+        "sharedApplication" => {
+            if state.app_object_addr != 0 {
+                Ok(MsgSendResult::Value(state.app_object_addr))
+            } else {
+                Ok(MsgSendResult::Object {
+                    class: "UIApplication".into(),
+                    handle: 1,
+                })
+            }
+        }
         "delegate" => Ok(MsgSendResult::Value(state.app_delegate_addr)),
         "setDelegate:" => {
             state.app_delegate_addr = call.args.ints[0];
@@ -8044,18 +9815,266 @@ mod c_fn {
     pub const OBJC_PERSONALITY_V0: u32 = 24;
     pub const DYLD_STUB_BINDER: u32 = 25;
     pub const NS_LOG: u32 = 26;
+    pub const CG_AFFINE_TRANSFORM_CONCAT: u32 = 27;
+    pub const CG_AFFINE_TRANSFORM_EQUAL: u32 = 28;
+    pub const CG_AFFINE_TRANSFORM_FROM_STRING: u32 = 29;
+    pub const CG_AFFINE_TRANSFORM_INVERT: u32 = 30;
+    pub const CG_AFFINE_TRANSFORM_IS_IDENTITY: u32 = 31;
+    pub const CG_AFFINE_TRANSFORM_MAKE: u32 = 32;
+    pub const CG_AFFINE_TRANSFORM_MAKE_ROTATION: u32 = 33;
+    pub const CG_AFFINE_TRANSFORM_ROTATE: u32 = 34;
+    pub const CG_AFFINE_TRANSFORM_SCALE: u32 = 35;
+    pub const CG_AFFINE_TRANSFORM_TRANSLATE: u32 = 36;
+    pub const CG_BITMAP_CONTEXT_CREATE: u32 = 37;
+    pub const CG_BITMAP_CONTEXT_CREATE_IMAGE: u32 = 38;
+    pub const CG_BITMAP_CONTEXT_GET_ALPHA_INFO: u32 = 39;
+    pub const CG_BITMAP_CONTEXT_GET_BITMAP_INFO: u32 = 40;
+    pub const CG_BITMAP_CONTEXT_GET_BITS_PER_COMPONENT: u32 = 41;
+    pub const CG_BITMAP_CONTEXT_GET_BITS_PER_PIXEL: u32 = 42;
+    pub const CG_BITMAP_CONTEXT_GET_BYTES_PER_ROW: u32 = 43;
+    pub const CG_BITMAP_CONTEXT_GET_COLOR_SPACE: u32 = 44;
+    pub const CG_BITMAP_CONTEXT_GET_DATA: u32 = 45;
+    pub const CG_BITMAP_CONTEXT_GET_HEIGHT: u32 = 46;
+    pub const CG_BITMAP_CONTEXT_GET_WIDTH: u32 = 47;
+    pub const CG_COLOR_CREATE: u32 = 48;
+    pub const CG_COLOR_CREATE_COPY: u32 = 49;
+    pub const CG_COLOR_CREATE_COPY_WITH_ALPHA: u32 = 50;
+    pub const CG_COLOR_CREATE_GENERIC_CMYK: u32 = 51;
+    pub const CG_COLOR_CREATE_GENERIC_GRAY: u32 = 52;
+    pub const CG_COLOR_CREATE_GENERIC_RGB: u32 = 53;
+    pub const CG_COLOR_CREATE_WITH_PATTERN: u32 = 54;
+    pub const CG_COLOR_EQUAL_TO_COLOR: u32 = 55;
+    pub const CG_COLOR_GET_ALPHA: u32 = 56;
+    pub const CG_COLOR_GET_COLOR_SPACE: u32 = 57;
+    pub const CG_COLOR_GET_COMPONENTS: u32 = 58;
+    pub const CG_COLOR_GET_NUMBER_OF_COMPONENTS: u32 = 59;
+    pub const CG_COLOR_SPACE_COPY_NAME: u32 = 60;
+    pub const CG_COLOR_SPACE_CREATE_DEVICE_CMYK: u32 = 61;
+    pub const CG_COLOR_SPACE_CREATE_DEVICE_GRAY: u32 = 62;
+    pub const CG_COLOR_SPACE_CREATE_DEVICE_RGB: u32 = 63;
+    pub const CG_COLOR_SPACE_GET_MODEL: u32 = 64;
+    pub const CG_COLOR_SPACE_GET_NUMBER_OF_COMPONENTS: u32 = 65;
+    pub const CG_CONTEXT_ADD_ARC: u32 = 66;
+    pub const CG_CONTEXT_ADD_ARC_TO_POINT: u32 = 67;
+    pub const CG_CONTEXT_ADD_CURVE_TO_POINT: u32 = 68;
+    pub const CG_CONTEXT_ADD_ELLIPSE: u32 = 69;
+    pub const CG_CONTEXT_ADD_LINES: u32 = 70;
+    pub const CG_CONTEXT_ADD_LINE_TO_POINT: u32 = 71;
+    pub const CG_CONTEXT_ADD_PATH: u32 = 72;
+    pub const CG_CONTEXT_ADD_QUAD_CURVE_TO_POINT: u32 = 73;
+    pub const CG_CONTEXT_ADD_RECT: u32 = 74;
+    pub const CG_CONTEXT_ADD_RECTS: u32 = 75;
+    pub const CG_CONTEXT_BEGIN_PATH: u32 = 76;
+    pub const CG_CONTEXT_CLEAR_RECT: u32 = 77;
+    pub const CG_CONTEXT_CLIP: u32 = 78;
+    pub const CG_CONTEXT_CLIP_TO_RECT: u32 = 79;
+    pub const CG_CONTEXT_CLIP_TO_RECTS: u32 = 80;
+    pub const CG_CONTEXT_CLOSE_PATH: u32 = 81;
+    pub const CG_CONTEXT_CONCAT_CTM: u32 = 82;
+    pub const CG_CONTEXT_CONVERT_POINT_TO_DEVICE: u32 = 83;
+    pub const CG_CONTEXT_CONVERT_POINT_TO_USER: u32 = 84;
+    pub const CG_CONTEXT_CONVERT_RECT_TO_DEVICE: u32 = 85;
+    pub const CG_CONTEXT_CONVERT_RECT_TO_USER: u32 = 86;
+    pub const CG_CONTEXT_CONVERT_SIZE_TO_DEVICE: u32 = 87;
+    pub const CG_CONTEXT_CONVERT_SIZE_TO_USER: u32 = 88;
+    pub const CG_CONTEXT_COPY_PATH: u32 = 89;
+    pub const CG_CONTEXT_DRAW_IMAGE: u32 = 90;
+    pub const CG_CONTEXT_DRAW_LINEAR_GRADIENT: u32 = 91;
+    pub const CG_CONTEXT_DRAW_PATH: u32 = 92;
+    pub const CG_CONTEXT_DRAW_RADIAL_GRADIENT: u32 = 93;
+    pub const CG_CONTEXT_DRAW_TILED_IMAGE: u32 = 94;
+    pub const CG_CONTEXT_FILL_ELLIPSE: u32 = 95;
+    pub const CG_CONTEXT_FILL_PATH: u32 = 96;
+    pub const CG_CONTEXT_FILL_RECT: u32 = 97;
+    pub const CG_CONTEXT_FILL_RECTS: u32 = 98;
+    pub const CG_CONTEXT_GET_CLIP_BOUNDING_BOX: u32 = 99;
+    pub const CG_CONTEXT_GET_CTM: u32 = 100;
+    pub const CG_CONTEXT_GET_PATH_BOUNDING_BOX: u32 = 101;
+    pub const CG_CONTEXT_GET_PATH_CURRENT_POINT: u32 = 102;
+    pub const CG_CONTEXT_GET_TEXT_MATRIX: u32 = 103;
+    pub const CG_CONTEXT_GET_TEXT_POSITION: u32 = 104;
+    pub const CG_CONTEXT_IS_PATH_EMPTY: u32 = 105;
+    pub const CG_CONTEXT_MOVE_TO_POINT: u32 = 106;
+    pub const CG_CONTEXT_PATH_CONTAINS_POINT: u32 = 107;
+    pub const CG_CONTEXT_RELEASE: u32 = 108;
+    pub const CG_CONTEXT_RESTORE_GSTATE: u32 = 109;
+    pub const CG_CONTEXT_RETAIN: u32 = 110;
+    pub const CG_CONTEXT_ROTATE_CTM: u32 = 111;
+    pub const CG_CONTEXT_SAVE_GSTATE: u32 = 112;
+    pub const CG_CONTEXT_SCALE_CTM: u32 = 113;
+    pub const CG_CONTEXT_SELECT_FONT: u32 = 114;
+    pub const CG_CONTEXT_SET_ALPHA: u32 = 115;
+    pub const CG_CONTEXT_SET_BLEND_MODE: u32 = 116;
+    pub const CG_CONTEXT_SET_CMYK_FILL_COLOR: u32 = 117;
+    pub const CG_CONTEXT_SET_CMYK_STROKE_COLOR: u32 = 118;
+    pub const CG_CONTEXT_SET_FILL_COLOR: u32 = 119;
+    pub const CG_CONTEXT_SET_FILL_COLOR_SPACE: u32 = 120;
+    pub const CG_CONTEXT_SET_FILL_COLOR_WITH_COLOR: u32 = 121;
+    pub const CG_CONTEXT_SET_FONT: u32 = 122;
+    pub const CG_CONTEXT_SET_FONT_SIZE: u32 = 123;
+    pub const CG_CONTEXT_SET_GRAY_FILL_COLOR: u32 = 124;
+    pub const CG_CONTEXT_SET_GRAY_STROKE_COLOR: u32 = 125;
+    pub const CG_CONTEXT_SET_LINE_WIDTH: u32 = 126;
+    pub const CG_CONTEXT_SET_RGB_FILL_COLOR: u32 = 127;
+    pub const CG_CONTEXT_SET_RGB_STROKE_COLOR: u32 = 128;
+    pub const CG_CONTEXT_SET_SHADOW: u32 = 129;
+    pub const CG_CONTEXT_SET_SHADOW_WITH_COLOR: u32 = 130;
+    pub const CG_CONTEXT_SET_STROKE_COLOR: u32 = 131;
+    pub const CG_CONTEXT_SET_STROKE_COLOR_SPACE: u32 = 132;
+    pub const CG_CONTEXT_SET_STROKE_COLOR_WITH_COLOR: u32 = 133;
+    pub const CG_CONTEXT_SET_TEXT_POSITION: u32 = 134;
+    pub const CG_CONTEXT_SHOW_TEXT: u32 = 135;
+    pub const CG_CONTEXT_SHOW_TEXT_AT_POINT: u32 = 136;
+    pub const CG_CONTEXT_STROKE_ELLIPSE: u32 = 137;
+    pub const CG_CONTEXT_STROKE_LINE_SEGMENTS: u32 = 138;
+    pub const CG_CONTEXT_STROKE_PATH: u32 = 139;
+    pub const CG_CONTEXT_STROKE_RECT: u32 = 140;
+    pub const CG_CONTEXT_STROKE_RECT_WITH_WIDTH: u32 = 141;
+    pub const CG_CONTEXT_TRANSLATE_CTM: u32 = 142;
+    pub const CG_DATA_PROVIDER_COPY_DATA: u32 = 143;
+    pub const CG_DATA_PROVIDER_CREATE_WITH_CF_DATA: u32 = 144;
+    pub const CG_DATA_PROVIDER_CREATE_WITH_DATA: u32 = 145;
+    pub const CG_DATA_PROVIDER_CREATE_WITH_FILENAME: u32 = 146;
+    pub const CG_DATA_PROVIDER_CREATE_WITH_URL: u32 = 147;
+    pub const CG_FONT_COPY_NAME: u32 = 148;
+    pub const CG_FONT_CREATE_WITH_DATA_PROVIDER: u32 = 149;
+    pub const CG_FONT_CREATE_WITH_FONT_NAME: u32 = 150;
+    pub const CG_FONT_GET_ASCENT: u32 = 151;
+    pub const CG_FONT_GET_CAP_HEIGHT: u32 = 152;
+    pub const CG_FONT_GET_DESCENT: u32 = 153;
+    pub const CG_FONT_GET_GLYPH_COUNT: u32 = 154;
+    pub const CG_FONT_GET_UNITS_PER_EM: u32 = 155;
+    pub const CG_FONT_GET_X_HEIGHT: u32 = 156;
+    pub const CG_GET_TYPE_ID: u32 = 157;
+    pub const CG_GRADIENT_CREATE_WITH_COLORS: u32 = 158;
+    pub const CG_GRADIENT_CREATE_WITH_COLOR_COMPONENTS: u32 = 159;
+    pub const CG_IMAGE_CREATE: u32 = 160;
+    pub const CG_IMAGE_CREATE_COPY: u32 = 161;
+    pub const CG_IMAGE_CREATE_WITH_IMAGE_IN_RECT: u32 = 162;
+    pub const CG_IMAGE_CREATE_WITH_JPEG_DATA_PROVIDER: u32 = 163;
+    pub const CG_IMAGE_CREATE_WITH_PNG_DATA_PROVIDER: u32 = 164;
+    pub const CG_IMAGE_GET_ALPHA_INFO: u32 = 165;
+    pub const CG_IMAGE_GET_BITMAP_INFO: u32 = 166;
+    pub const CG_IMAGE_GET_BITS_PER_COMPONENT: u32 = 167;
+    pub const CG_IMAGE_GET_BITS_PER_PIXEL: u32 = 168;
+    pub const CG_IMAGE_GET_BYTES_PER_ROW: u32 = 169;
+    pub const CG_IMAGE_GET_COLOR_SPACE: u32 = 170;
+    pub const CG_IMAGE_GET_HEIGHT: u32 = 171;
+    pub const CG_IMAGE_GET_WIDTH: u32 = 172;
+    pub const CG_NOOP: u32 = 173;
+    pub const CG_PATH_ADD_ARC: u32 = 174;
+    pub const CG_PATH_ADD_ARC_TO_POINT: u32 = 175;
+    pub const CG_PATH_ADD_CURVE_TO_POINT: u32 = 176;
+    pub const CG_PATH_ADD_ELLIPSE: u32 = 177;
+    pub const CG_PATH_ADD_LINES: u32 = 178;
+    pub const CG_PATH_ADD_LINE_TO_POINT: u32 = 179;
+    pub const CG_PATH_ADD_PATH: u32 = 180;
+    pub const CG_PATH_ADD_QUAD_CURVE_TO_POINT: u32 = 181;
+    pub const CG_PATH_ADD_RECT: u32 = 182;
+    pub const CG_PATH_ADD_RECTS: u32 = 183;
+    pub const CG_PATH_ADD_ROUNDED_RECT: u32 = 184;
+    pub const CG_PATH_APPLY: u32 = 185;
+    pub const CG_PATH_CLOSE_SUBPATH: u32 = 186;
+    pub const CG_PATH_CONTAINS_POINT: u32 = 187;
+    pub const CG_PATH_CREATE_COPY: u32 = 188;
+    pub const CG_PATH_CREATE_MUTABLE: u32 = 189;
+    pub const CG_PATH_CREATE_MUTABLE_COPY: u32 = 190;
+    pub const CG_PATH_CREATE_WITH_ELLIPSE: u32 = 191;
+    pub const CG_PATH_CREATE_WITH_RECT: u32 = 192;
+    pub const CG_PATH_CREATE_WITH_ROUNDED_RECT: u32 = 193;
+    pub const CG_PATH_CREATE_WITH_TRANSFORMING_PATH: u32 = 194;
+    pub const CG_PATH_EQUAL_TO_PATH: u32 = 195;
+    pub const CG_PATH_GET_BOUNDING_BOX: u32 = 196;
+    pub const CG_PATH_GET_CURRENT_POINT: u32 = 197;
+    pub const CG_PATH_IS_EMPTY: u32 = 198;
+    pub const CG_PATH_MOVE_TO_POINT: u32 = 199;
+    pub const CG_PDF_CONTEXT_CREATE_WITH_URL: u32 = 200;
+    pub const CG_POINT_APPLY_AFFINE_TRANSFORM: u32 = 201;
+    pub const CG_POINT_EQUAL_TO_POINT: u32 = 202;
+    pub const CG_POINT_FROM_STRING: u32 = 203;
+    pub const CG_RECT_APPLY_AFFINE_TRANSFORM: u32 = 204;
+    pub const CG_RECT_CONTAINS_POINT: u32 = 205;
+    pub const CG_RECT_CONTAINS_RECT: u32 = 206;
+    pub const CG_RECT_DIVIDE: u32 = 207;
+    pub const CG_RECT_EQUAL_TO_RECT: u32 = 208;
+    pub const CG_RECT_FROM_STRING: u32 = 209;
+    pub const CG_RECT_GET_HEIGHT: u32 = 210;
+    pub const CG_RECT_GET_MAX_X: u32 = 211;
+    pub const CG_RECT_GET_MAX_Y: u32 = 212;
+    pub const CG_RECT_GET_MID_X: u32 = 213;
+    pub const CG_RECT_GET_MID_Y: u32 = 214;
+    pub const CG_RECT_GET_MIN_X: u32 = 215;
+    pub const CG_RECT_GET_MIN_Y: u32 = 216;
+    pub const CG_RECT_GET_WIDTH: u32 = 217;
+    pub const CG_RECT_INSET: u32 = 218;
+    pub const CG_RECT_INTEGRAL: u32 = 219;
+    pub const CG_RECT_INTERSECTION: u32 = 220;
+    pub const CG_RECT_INTERSECTS_RECT: u32 = 221;
+    pub const CG_RECT_IS_EMPTY: u32 = 222;
+    pub const CG_RECT_IS_INFINITE: u32 = 223;
+    pub const CG_RECT_IS_NULL: u32 = 224;
+    pub const CG_RECT_OFFSET: u32 = 225;
+    pub const CG_RECT_STANDARDIZE: u32 = 226;
+    pub const CG_RECT_UNION: u32 = 227;
+    pub const CG_SIZE_APPLY_AFFINE_TRANSFORM: u32 = 228;
+    pub const CG_SIZE_EQUAL_TO_SIZE: u32 = 229;
+    pub const CG_SIZE_FROM_STRING: u32 = 230;
+    pub const NS_STRING_FROM_CG_AFFINE_TRANSFORM: u32 = 231;
+    pub const NS_STRING_FROM_CG_POINT: u32 = 232;
+    pub const NS_STRING_FROM_CG_RECT: u32 = 233;
+    pub const NS_STRING_FROM_CG_SIZE: u32 = 234;
+    pub const NS_STRING_FROM_UI_EDGE_INSETS: u32 = 235;
+    pub const UI_ACCESSIBILITY_IS_ENABLED: u32 = 236;
+    pub const UI_ACCESSIBILITY_IS_ENABLED_1: u32 = 237;
+    pub const UI_ACCESSIBILITY_IS_ENABLED_2: u32 = 238;
+    pub const UI_ACCESSIBILITY_IS_ENABLED_3: u32 = 239;
+    pub const UI_ACCESSIBILITY_IS_ENABLED_4: u32 = 240;
+    pub const UI_ACCESSIBILITY_IS_ENABLED_5: u32 = 241;
+    pub const UI_ACCESSIBILITY_IS_ENABLED_6: u32 = 242;
+    pub const UI_ACCESSIBILITY_IS_ENABLED_7: u32 = 243;
+    pub const UI_ACCESSIBILITY_IS_ENABLED_8: u32 = 244;
+    pub const UI_ACCESSIBILITY_IS_ENABLED_9: u32 = 245;
+    pub const UI_ACCESSIBILITY_IS_ENABLED_10: u32 = 246;
+    pub const UI_ACCESSIBILITY_IS_ENABLED_11: u32 = 247;
+    pub const UI_ACCESSIBILITY_IS_ENABLED_12: u32 = 248;
+    pub const UI_ACCESSIBILITY_IS_ENABLED_13: u32 = 249;
+    pub const UI_ACCESSIBILITY_IS_ENABLED_14: u32 = 250;
+    pub const UI_ACCESSIBILITY_IS_ENABLED_15: u32 = 251;
+    pub const UI_ACCESSIBILITY_IS_ENABLED_16: u32 = 252;
+    pub const UI_ACCESSIBILITY_IS_ENABLED_17: u32 = 253;
+    pub const UI_ACCESSIBILITY_IS_ENABLED_18: u32 = 254;
+    pub const UI_ACCESSIBILITY_IS_ENABLED_19: u32 = 255;
+    pub const UI_ACCESSIBILITY_POST_NOTIFICATION: u32 = 257;
+    pub const UI_EDGE_INSETS_EQUAL: u32 = 258;
+    pub const UI_EDGE_INSETS_FROM_STRING: u32 = 259;
+    pub const UI_EDGE_INSETS_INSET_RECT: u32 = 260;
+    pub const UI_GRAPHICS_ADD_PDF_DESTINATION: u32 = 261;
+    pub const UI_GRAPHICS_BEGIN_IMAGE_CONTEXT: u32 = 262;
+    pub const UI_GRAPHICS_BEGIN_IMAGE_CONTEXT_WITH_OPTIONS: u32 = 263;
+    pub const UI_GRAPHICS_BEGIN_PDF_CONTEXT_TO_DATA: u32 = 264;
+    pub const UI_GRAPHICS_BEGIN_PDF_CONTEXT_TO_FILE: u32 = 265;
+    pub const UI_GRAPHICS_BEGIN_PDF_PAGE: u32 = 266;
+    pub const UI_GRAPHICS_BEGIN_PDF_PAGE_WITH_INFO: u32 = 267;
+    pub const UI_GRAPHICS_END_IMAGE_CONTEXT: u32 = 268;
+    pub const UI_GRAPHICS_END_PDF_CONTEXT: u32 = 269;
+    pub const UI_GRAPHICS_GET_CURRENT_CONTEXT: u32 = 270;
+    pub const UI_GRAPHICS_GET_IMAGE_FROM_CURRENT_CONTEXT: u32 = 271;
+    pub const UI_GRAPHICS_GET_PDF_CONTEXT_BOUNDS: u32 = 272;
+    pub const UI_GRAPHICS_POP_CONTEXT: u32 = 273;
+    pub const UI_GRAPHICS_PUSH_CONTEXT: u32 = 274;
 }
 
 fn c_fn_for_symbol(name: &str) -> Option<u32> {
+    if let Some(index) = crate::guest_uikit::guest_fn_for_symbol(name) {
+        return Some(index);
+    }
     Some(match name {
         "_UIApplicationMain" => c_fn::UI_APPLICATION_MAIN,
         "_NSStringFromClass" => c_fn::NS_STRING_FROM_CLASS,
         "_NSClassFromString" => c_fn::NS_CLASS_FROM_STRING,
         "_CGAffineTransformMakeScale" => c_fn::CG_AFFINE_TRANSFORM_MAKE_SCALE,
         "_CGAffineTransformMakeTranslation" => c_fn::CG_AFFINE_TRANSFORM_MAKE_TRANSLATION,
-        "_UIAccessibilityIsReduceMotionEnabled" => {
-            c_fn::UI_ACCESSIBILITY_IS_REDUCE_MOTION_ENABLED
-        }
+        "_UIAccessibilityIsReduceMotionEnabled" => c_fn::UI_ACCESSIBILITY_IS_ENABLED_5,
         "_arc4random_uniform" => c_fn::ARC4RANDOM_UNIFORM,
         "_dispatch_async" => c_fn::DISPATCH_ASYNC,
         "_dispatch_sync" => c_fn::DISPATCH_SYNC,
@@ -8077,6 +10096,289 @@ fn c_fn_for_symbol(name: &str) -> Option<u32> {
         "___objc_personality_v0" => c_fn::OBJC_PERSONALITY_V0,
         "dyld_stub_binder" => c_fn::DYLD_STUB_BINDER,
         "_NSLog" => c_fn::NS_LOG,
+        "_CGAffineTransformConcat" => c_fn::CG_AFFINE_TRANSFORM_CONCAT,
+        "_CGAffineTransformEqual" => c_fn::CG_AFFINE_TRANSFORM_EQUAL,
+        "_CGAffineTransformFromString" => c_fn::CG_AFFINE_TRANSFORM_FROM_STRING,
+        "_CGAffineTransformInvert" => c_fn::CG_AFFINE_TRANSFORM_INVERT,
+        "_CGAffineTransformIsIdentity" => c_fn::CG_AFFINE_TRANSFORM_IS_IDENTITY,
+        "_CGAffineTransformMake" => c_fn::CG_AFFINE_TRANSFORM_MAKE,
+        "_CGAffineTransformMakeRotation" => c_fn::CG_AFFINE_TRANSFORM_MAKE_ROTATION,
+        "_CGAffineTransformRotate" => c_fn::CG_AFFINE_TRANSFORM_ROTATE,
+        "_CGAffineTransformScale" => c_fn::CG_AFFINE_TRANSFORM_SCALE,
+        "_CGAffineTransformTranslate" => c_fn::CG_AFFINE_TRANSFORM_TRANSLATE,
+        "_CGBitmapContextCreate" => c_fn::CG_BITMAP_CONTEXT_CREATE,
+        "_CGBitmapContextCreateImage" => c_fn::CG_BITMAP_CONTEXT_CREATE_IMAGE,
+        "_CGBitmapContextGetAlphaInfo" => c_fn::CG_BITMAP_CONTEXT_GET_ALPHA_INFO,
+        "_CGBitmapContextGetBitmapInfo" => c_fn::CG_BITMAP_CONTEXT_GET_BITMAP_INFO,
+        "_CGBitmapContextGetBitsPerComponent" => c_fn::CG_BITMAP_CONTEXT_GET_BITS_PER_COMPONENT,
+        "_CGBitmapContextGetBitsPerPixel" => c_fn::CG_BITMAP_CONTEXT_GET_BITS_PER_PIXEL,
+        "_CGBitmapContextGetBytesPerRow" => c_fn::CG_BITMAP_CONTEXT_GET_BYTES_PER_ROW,
+        "_CGBitmapContextGetColorSpace" => c_fn::CG_BITMAP_CONTEXT_GET_COLOR_SPACE,
+        "_CGBitmapContextGetData" => c_fn::CG_BITMAP_CONTEXT_GET_DATA,
+        "_CGBitmapContextGetHeight" => c_fn::CG_BITMAP_CONTEXT_GET_HEIGHT,
+        "_CGBitmapContextGetWidth" => c_fn::CG_BITMAP_CONTEXT_GET_WIDTH,
+        "_CGColorCreate" => c_fn::CG_COLOR_CREATE,
+        "_CGColorCreateCopy" => c_fn::CG_COLOR_CREATE_COPY,
+        "_CGColorCreateCopyWithAlpha" => c_fn::CG_COLOR_CREATE_COPY_WITH_ALPHA,
+        "_CGColorCreateGenericCMYK" => c_fn::CG_COLOR_CREATE_GENERIC_CMYK,
+        "_CGColorCreateGenericGray" => c_fn::CG_COLOR_CREATE_GENERIC_GRAY,
+        "_CGColorCreateGenericRGB" => c_fn::CG_COLOR_CREATE_GENERIC_RGB,
+        "_CGColorCreateWithPattern" => c_fn::CG_COLOR_CREATE_WITH_PATTERN,
+        "_CGColorEqualToColor" => c_fn::CG_COLOR_EQUAL_TO_COLOR,
+        "_CGColorGetAlpha" => c_fn::CG_COLOR_GET_ALPHA,
+        "_CGColorGetColorSpace" => c_fn::CG_COLOR_GET_COLOR_SPACE,
+        "_CGColorGetComponents" => c_fn::CG_COLOR_GET_COMPONENTS,
+        "_CGColorGetNumberOfComponents" => c_fn::CG_COLOR_GET_NUMBER_OF_COMPONENTS,
+        "_CGColorSpaceCopyName" => c_fn::CG_COLOR_SPACE_COPY_NAME,
+        "_CGColorSpaceCreateDeviceCMYK" => c_fn::CG_COLOR_SPACE_CREATE_DEVICE_CMYK,
+        "_CGColorSpaceCreateDeviceGray" => c_fn::CG_COLOR_SPACE_CREATE_DEVICE_GRAY,
+        "_CGColorSpaceCreateDeviceRGB" => c_fn::CG_COLOR_SPACE_CREATE_DEVICE_RGB,
+        "_CGColorSpaceGetModel" => c_fn::CG_COLOR_SPACE_GET_MODEL,
+        "_CGColorSpaceGetNumberOfComponents" => c_fn::CG_COLOR_SPACE_GET_NUMBER_OF_COMPONENTS,
+        "_CGContextAddArc" => c_fn::CG_CONTEXT_ADD_ARC,
+        "_CGContextAddArcToPoint" => c_fn::CG_CONTEXT_ADD_ARC_TO_POINT,
+        "_CGContextAddCurveToPoint" => c_fn::CG_CONTEXT_ADD_CURVE_TO_POINT,
+        "_CGContextAddEllipse" => c_fn::CG_CONTEXT_ADD_ELLIPSE,
+        "_CGContextAddLines" => c_fn::CG_CONTEXT_ADD_LINES,
+        "_CGContextAddLineToPoint" => c_fn::CG_CONTEXT_ADD_LINE_TO_POINT,
+        "_CGContextAddPath" => c_fn::CG_CONTEXT_ADD_PATH,
+        "_CGContextAddQuadCurveToPoint" => c_fn::CG_CONTEXT_ADD_QUAD_CURVE_TO_POINT,
+        "_CGContextAddRect" => c_fn::CG_CONTEXT_ADD_RECT,
+        "_CGContextAddRects" => c_fn::CG_CONTEXT_ADD_RECTS,
+        "_CGContextBeginPath" => c_fn::CG_CONTEXT_BEGIN_PATH,
+        "_CGContextClearRect" => c_fn::CG_CONTEXT_CLEAR_RECT,
+        "_CGContextClip" => c_fn::CG_CONTEXT_CLIP,
+        "_CGContextClipToRect" => c_fn::CG_CONTEXT_CLIP_TO_RECT,
+        "_CGContextClipToRects" => c_fn::CG_CONTEXT_CLIP_TO_RECTS,
+        "_CGContextClosePath" => c_fn::CG_CONTEXT_CLOSE_PATH,
+        "_CGContextConcatCTM" => c_fn::CG_CONTEXT_CONCAT_CTM,
+        "_CGContextConvertPointToDevice" => c_fn::CG_CONTEXT_CONVERT_POINT_TO_DEVICE,
+        "_CGContextConvertPointToUser" => c_fn::CG_CONTEXT_CONVERT_POINT_TO_USER,
+        "_CGContextConvertRectToDevice" => c_fn::CG_CONTEXT_CONVERT_RECT_TO_DEVICE,
+        "_CGContextConvertRectToUser" => c_fn::CG_CONTEXT_CONVERT_RECT_TO_USER,
+        "_CGContextConvertSizeToDevice" => c_fn::CG_CONTEXT_CONVERT_SIZE_TO_DEVICE,
+        "_CGContextConvertSizeToUser" => c_fn::CG_CONTEXT_CONVERT_SIZE_TO_USER,
+        "_CGContextCopyPath" => c_fn::CG_CONTEXT_COPY_PATH,
+        "_CGContextDrawImage" => c_fn::CG_CONTEXT_DRAW_IMAGE,
+        "_CGContextDrawLinearGradient" => c_fn::CG_CONTEXT_DRAW_LINEAR_GRADIENT,
+        "_CGContextDrawPath" => c_fn::CG_CONTEXT_DRAW_PATH,
+        "_CGContextDrawRadialGradient" => c_fn::CG_CONTEXT_DRAW_RADIAL_GRADIENT,
+        "_CGContextDrawTiledImage" => c_fn::CG_CONTEXT_DRAW_TILED_IMAGE,
+        "_CGContextFillEllipse" => c_fn::CG_CONTEXT_FILL_ELLIPSE,
+        "_CGContextFillPath" => c_fn::CG_CONTEXT_FILL_PATH,
+        "_CGContextFillRect" => c_fn::CG_CONTEXT_FILL_RECT,
+        "_CGContextFillRects" => c_fn::CG_CONTEXT_FILL_RECTS,
+        "_CGContextGetClipBoundingBox" => c_fn::CG_CONTEXT_GET_CLIP_BOUNDING_BOX,
+        "_CGContextGetCTM" => c_fn::CG_CONTEXT_GET_CTM,
+        "_CGContextGetPathBoundingBox" => c_fn::CG_CONTEXT_GET_PATH_BOUNDING_BOX,
+        "_CGContextGetPathCurrentPoint" => c_fn::CG_CONTEXT_GET_PATH_CURRENT_POINT,
+        "_CGContextGetTextMatrix" => c_fn::CG_CONTEXT_GET_TEXT_MATRIX,
+        "_CGContextGetTextPosition" => c_fn::CG_CONTEXT_GET_TEXT_POSITION,
+        "_CGContextIsPathEmpty" => c_fn::CG_CONTEXT_IS_PATH_EMPTY,
+        "_CGContextMoveToPoint" => c_fn::CG_CONTEXT_MOVE_TO_POINT,
+        "_CGContextPathContainsPoint" => c_fn::CG_CONTEXT_PATH_CONTAINS_POINT,
+        "_CGContextRelease" => c_fn::CG_CONTEXT_RELEASE,
+        "_CGContextRestoreGstate" => c_fn::CG_CONTEXT_RESTORE_GSTATE,
+        "_CGContextRetain" => c_fn::CG_CONTEXT_RETAIN,
+        "_CGContextRotateCTM" => c_fn::CG_CONTEXT_ROTATE_CTM,
+        "_CGContextSaveGstate" => c_fn::CG_CONTEXT_SAVE_GSTATE,
+        "_CGContextScaleCTM" => c_fn::CG_CONTEXT_SCALE_CTM,
+        "_CGContextSelectFont" => c_fn::CG_CONTEXT_SELECT_FONT,
+        "_CGContextSetAlpha" => c_fn::CG_CONTEXT_SET_ALPHA,
+        "_CGContextSetBlendMode" => c_fn::CG_CONTEXT_SET_BLEND_MODE,
+        "_CGContextSetCMYKFillColor" => c_fn::CG_CONTEXT_SET_CMYK_FILL_COLOR,
+        "_CGContextSetCMYKStrokeColor" => c_fn::CG_CONTEXT_SET_CMYK_STROKE_COLOR,
+        "_CGContextSetFillColor" => c_fn::CG_CONTEXT_SET_FILL_COLOR,
+        "_CGContextSetFillColorSpace" => c_fn::CG_CONTEXT_SET_FILL_COLOR_SPACE,
+        "_CGContextSetFillColorWithColor" => c_fn::CG_CONTEXT_SET_FILL_COLOR_WITH_COLOR,
+        "_CGContextSetFont" => c_fn::CG_CONTEXT_SET_FONT,
+        "_CGContextSetFontSize" => c_fn::CG_CONTEXT_SET_FONT_SIZE,
+        "_CGContextSetGrayFillColor" => c_fn::CG_CONTEXT_SET_GRAY_FILL_COLOR,
+        "_CGContextSetGrayStrokeColor" => c_fn::CG_CONTEXT_SET_GRAY_STROKE_COLOR,
+        "_CGContextSetLineWidth" => c_fn::CG_CONTEXT_SET_LINE_WIDTH,
+        "_CGContextSetRGBFillColor" => c_fn::CG_CONTEXT_SET_RGB_FILL_COLOR,
+        "_CGContextSetRGBStrokeColor" => c_fn::CG_CONTEXT_SET_RGB_STROKE_COLOR,
+        "_CGContextSetShadow" => c_fn::CG_CONTEXT_SET_SHADOW,
+        "_CGContextSetShadowWithColor" => c_fn::CG_CONTEXT_SET_SHADOW_WITH_COLOR,
+        "_CGContextSetStrokeColor" => c_fn::CG_CONTEXT_SET_STROKE_COLOR,
+        "_CGContextSetStrokeColorSpace" => c_fn::CG_CONTEXT_SET_STROKE_COLOR_SPACE,
+        "_CGContextSetStrokeColorWithColor" => c_fn::CG_CONTEXT_SET_STROKE_COLOR_WITH_COLOR,
+        "_CGContextSetTextPosition" => c_fn::CG_CONTEXT_SET_TEXT_POSITION,
+        "_CGContextShowText" => c_fn::CG_CONTEXT_SHOW_TEXT,
+        "_CGContextShowTextAtPoint" => c_fn::CG_CONTEXT_SHOW_TEXT_AT_POINT,
+        "_CGContextStrokeEllipse" => c_fn::CG_CONTEXT_STROKE_ELLIPSE,
+        "_CGContextStrokeLineSegments" => c_fn::CG_CONTEXT_STROKE_LINE_SEGMENTS,
+        "_CGContextStrokePath" => c_fn::CG_CONTEXT_STROKE_PATH,
+        "_CGContextStrokeRect" => c_fn::CG_CONTEXT_STROKE_RECT,
+        "_CGContextStrokeRectWithWidth" => c_fn::CG_CONTEXT_STROKE_RECT_WITH_WIDTH,
+        "_CGContextTranslateCTM" => c_fn::CG_CONTEXT_TRANSLATE_CTM,
+        "_CGDataProviderCopyData" => c_fn::CG_DATA_PROVIDER_COPY_DATA,
+        "_CGDataProviderCreateWithCFData" => c_fn::CG_DATA_PROVIDER_CREATE_WITH_CF_DATA,
+        "_CGDataProviderCreateWithData" => c_fn::CG_DATA_PROVIDER_CREATE_WITH_DATA,
+        "_CGDataProviderCreateWithFilename" => c_fn::CG_DATA_PROVIDER_CREATE_WITH_FILENAME,
+        "_CGDataProviderCreateWithURL" => c_fn::CG_DATA_PROVIDER_CREATE_WITH_URL,
+        "_CGFontCopyName" => c_fn::CG_FONT_COPY_NAME,
+        "_CGFontCreateWithDataProvider" => c_fn::CG_FONT_CREATE_WITH_DATA_PROVIDER,
+        "_CGFontCreateWithFontName" => c_fn::CG_FONT_CREATE_WITH_FONT_NAME,
+        "_CGFontGetAscent" => c_fn::CG_FONT_GET_ASCENT,
+        "_CGFontGetCapHeight" => c_fn::CG_FONT_GET_CAP_HEIGHT,
+        "_CGFontGetDescent" => c_fn::CG_FONT_GET_DESCENT,
+        "_CGFontGetGlyphCount" => c_fn::CG_FONT_GET_GLYPH_COUNT,
+        "_CGFontGetUnitsPerEm" => c_fn::CG_FONT_GET_UNITS_PER_EM,
+        "_CGFontGetXHeight" => c_fn::CG_FONT_GET_X_HEIGHT,
+        "_CGGradientCreateWithColors" => c_fn::CG_GRADIENT_CREATE_WITH_COLORS,
+        "_CGGradientCreateWithColorComponents" => c_fn::CG_GRADIENT_CREATE_WITH_COLOR_COMPONENTS,
+        "_CGImageCreate" => c_fn::CG_IMAGE_CREATE,
+        "_CGImageCreateCopy" => c_fn::CG_IMAGE_CREATE_COPY,
+        "_CGImageCreateWithImageInRect" => c_fn::CG_IMAGE_CREATE_WITH_IMAGE_IN_RECT,
+        "_CGImageCreateWithJPEGDataProvider" => c_fn::CG_IMAGE_CREATE_WITH_JPEG_DATA_PROVIDER,
+        "_CGImageCreateWithPNGDataProvider" => c_fn::CG_IMAGE_CREATE_WITH_PNG_DATA_PROVIDER,
+        "_CGImageGetAlphaInfo" => c_fn::CG_IMAGE_GET_ALPHA_INFO,
+        "_CGImageGetBitmapInfo" => c_fn::CG_IMAGE_GET_BITMAP_INFO,
+        "_CGImageGetBitsPerComponent" => c_fn::CG_IMAGE_GET_BITS_PER_COMPONENT,
+        "_CGImageGetBitsPerPixel" => c_fn::CG_IMAGE_GET_BITS_PER_PIXEL,
+        "_CGImageGetBytesPerRow" => c_fn::CG_IMAGE_GET_BYTES_PER_ROW,
+        "_CGImageGetColorSpace" => c_fn::CG_IMAGE_GET_COLOR_SPACE,
+        "_CGImageGetHeight" => c_fn::CG_IMAGE_GET_HEIGHT,
+        "_CGImageGetWidth" => c_fn::CG_IMAGE_GET_WIDTH,
+        "_CGPathAddArc" => c_fn::CG_PATH_ADD_ARC,
+        "_CGPathAddArcToPoint" => c_fn::CG_PATH_ADD_ARC_TO_POINT,
+        "_CGPathAddCurveToPoint" => c_fn::CG_PATH_ADD_CURVE_TO_POINT,
+        "_CGPathAddEllipse" => c_fn::CG_PATH_ADD_ELLIPSE,
+        "_CGPathAddLines" => c_fn::CG_PATH_ADD_LINES,
+        "_CGPathAddLineToPoint" => c_fn::CG_PATH_ADD_LINE_TO_POINT,
+        "_CGPathAddPath" => c_fn::CG_PATH_ADD_PATH,
+        "_CGPathAddQuadCurveToPoint" => c_fn::CG_PATH_ADD_QUAD_CURVE_TO_POINT,
+        "_CGPathAddRect" => c_fn::CG_PATH_ADD_RECT,
+        "_CGPathAddRects" => c_fn::CG_PATH_ADD_RECTS,
+        "_CGPathAddRoundedRect" => c_fn::CG_PATH_ADD_ROUNDED_RECT,
+        "_CGPathApply" => c_fn::CG_PATH_APPLY,
+        "_CGPathCloseSubpath" => c_fn::CG_PATH_CLOSE_SUBPATH,
+        "_CGPathContainsPoint" => c_fn::CG_PATH_CONTAINS_POINT,
+        "_CGPathCreateCopy" => c_fn::CG_PATH_CREATE_COPY,
+        "_CGPathCreateMutable" => c_fn::CG_PATH_CREATE_MUTABLE,
+        "_CGPathCreateMutableCopy" => c_fn::CG_PATH_CREATE_MUTABLE_COPY,
+        "_CGPathCreateWithEllipse" => c_fn::CG_PATH_CREATE_WITH_ELLIPSE,
+        "_CGPathCreateWithRect" => c_fn::CG_PATH_CREATE_WITH_RECT,
+        "_CGPathCreateWithRoundedRect" => c_fn::CG_PATH_CREATE_WITH_ROUNDED_RECT,
+        "_CGPathCreateWithTransformingPath" => c_fn::CG_PATH_CREATE_WITH_TRANSFORMING_PATH,
+        "_CGPathEqualToPath" => c_fn::CG_PATH_EQUAL_TO_PATH,
+        "_CGPathGetBoundingBox" => c_fn::CG_PATH_GET_BOUNDING_BOX,
+        "_CGPathGetCurrentPoint" => c_fn::CG_PATH_GET_CURRENT_POINT,
+        "_CGPathIsEmpty" => c_fn::CG_PATH_IS_EMPTY,
+        "_CGPathMoveToPoint" => c_fn::CG_PATH_MOVE_TO_POINT,
+        "_CGPDFContextCreateWithURL" => c_fn::CG_PDF_CONTEXT_CREATE_WITH_URL,
+        "_CGPointApplyAffineTransform" => c_fn::CG_POINT_APPLY_AFFINE_TRANSFORM,
+        "_CGPointEqualToPoint" => c_fn::CG_POINT_EQUAL_TO_POINT,
+        "_CGPointFromString" => c_fn::CG_POINT_FROM_STRING,
+        "_CGRectApplyAffineTransform" => c_fn::CG_RECT_APPLY_AFFINE_TRANSFORM,
+        "_CGRectContainsPoint" => c_fn::CG_RECT_CONTAINS_POINT,
+        "_CGRectContainsRect" => c_fn::CG_RECT_CONTAINS_RECT,
+        "_CGRectDivide" => c_fn::CG_RECT_DIVIDE,
+        "_CGRectEqualToRect" => c_fn::CG_RECT_EQUAL_TO_RECT,
+        "_CGRectFromString" => c_fn::CG_RECT_FROM_STRING,
+        "_CGRectGetHeight" => c_fn::CG_RECT_GET_HEIGHT,
+        "_CGRectGetMaxX" => c_fn::CG_RECT_GET_MAX_X,
+        "_CGRectGetMaxY" => c_fn::CG_RECT_GET_MAX_Y,
+        "_CGRectGetMidX" => c_fn::CG_RECT_GET_MID_X,
+        "_CGRectGetMidY" => c_fn::CG_RECT_GET_MID_Y,
+        "_CGRectGetMinX" => c_fn::CG_RECT_GET_MIN_X,
+        "_CGRectGetMinY" => c_fn::CG_RECT_GET_MIN_Y,
+        "_CGRectGetWidth" => c_fn::CG_RECT_GET_WIDTH,
+        "_CGRectInset" => c_fn::CG_RECT_INSET,
+        "_CGRectIntegral" => c_fn::CG_RECT_INTEGRAL,
+        "_CGRectIntersection" => c_fn::CG_RECT_INTERSECTION,
+        "_CGRectIntersectsRect" => c_fn::CG_RECT_INTERSECTS_RECT,
+        "_CGRectIsEmpty" => c_fn::CG_RECT_IS_EMPTY,
+        "_CGRectIsInfinite" => c_fn::CG_RECT_IS_INFINITE,
+        "_CGRectIsNull" => c_fn::CG_RECT_IS_NULL,
+        "_CGRectOffset" => c_fn::CG_RECT_OFFSET,
+        "_CGRectStandardize" => c_fn::CG_RECT_STANDARDIZE,
+        "_CGRectUnion" => c_fn::CG_RECT_UNION,
+        "_CGSizeApplyAffineTransform" => c_fn::CG_SIZE_APPLY_AFFINE_TRANSFORM,
+        "_CGSizeEqualToSize" => c_fn::CG_SIZE_EQUAL_TO_SIZE,
+        "_CGSizeFromString" => c_fn::CG_SIZE_FROM_STRING,
+        "_NSStringFromCGAffineTransform" => c_fn::NS_STRING_FROM_CG_AFFINE_TRANSFORM,
+        "_NSStringFromCGPoint" => c_fn::NS_STRING_FROM_CG_POINT,
+        "_NSStringFromCGRect" => c_fn::NS_STRING_FROM_CG_RECT,
+        "_NSStringFromCGSize" => c_fn::NS_STRING_FROM_CG_SIZE,
+        "_NSStringFromUIEdgeInsets" => c_fn::NS_STRING_FROM_UI_EDGE_INSETS,
+        "_UIAccessibilityPostNotification" => c_fn::UI_ACCESSIBILITY_POST_NOTIFICATION,
+        "_UIEdgeInsetsEqual" => c_fn::UI_EDGE_INSETS_EQUAL,
+        "_UIEdgeInsetsFromString" => c_fn::UI_EDGE_INSETS_FROM_STRING,
+        "_UIEdgeInsetsInsetRect" => c_fn::UI_EDGE_INSETS_INSET_RECT,
+        "_UIGraphicsAddPDFDestination" => c_fn::UI_GRAPHICS_ADD_PDF_DESTINATION,
+        "_UIGraphicsBeginImageContext" => c_fn::UI_GRAPHICS_BEGIN_IMAGE_CONTEXT,
+        "_UIGraphicsBeginImageContextWithOptions" => c_fn::UI_GRAPHICS_BEGIN_IMAGE_CONTEXT_WITH_OPTIONS,
+        "_UIGraphicsBeginPDFContextToData" => c_fn::UI_GRAPHICS_BEGIN_PDF_CONTEXT_TO_DATA,
+        "_UIGraphicsBeginPDFContextToFile" => c_fn::UI_GRAPHICS_BEGIN_PDF_CONTEXT_TO_FILE,
+        "_UIGraphicsBeginPDFPage" => c_fn::UI_GRAPHICS_BEGIN_PDF_PAGE,
+        "_UIGraphicsBeginPDFPageWithInfo" => c_fn::UI_GRAPHICS_BEGIN_PDF_PAGE_WITH_INFO,
+        "_UIGraphicsEndImageContext" => c_fn::UI_GRAPHICS_END_IMAGE_CONTEXT,
+        "_UIGraphicsEndPDFContext" => c_fn::UI_GRAPHICS_END_PDF_CONTEXT,
+        "_UIGraphicsGetCurrentContext" => c_fn::UI_GRAPHICS_GET_CURRENT_CONTEXT,
+        "_UIGraphicsGetImageFromCurrentImageContext" => c_fn::UI_GRAPHICS_GET_IMAGE_FROM_CURRENT_CONTEXT,
+        "_UIGraphicsGetPDFContextBounds" => c_fn::UI_GRAPHICS_GET_PDF_CONTEXT_BOUNDS,
+        "_UIGraphicsPopContext" => c_fn::UI_GRAPHICS_POP_CONTEXT,
+        "_UIGraphicsPushContext" => c_fn::UI_GRAPHICS_PUSH_CONTEXT,
+        "_UIAccessibilityIsVoiceOverRunning" => c_fn::UI_ACCESSIBILITY_IS_ENABLED,
+        "_UIAccessibilityIsBoldTextEnabled" => c_fn::UI_ACCESSIBILITY_IS_ENABLED_1,
+        "_UIAccessibilityIsDarkerSystemColorsEnabled" => c_fn::UI_ACCESSIBILITY_IS_ENABLED_2,
+        "_UIAccessibilityIsGrayscaleEnabled" => c_fn::UI_ACCESSIBILITY_IS_ENABLED_3,
+        "_UIAccessibilityIsInvertColorsEnabled" => c_fn::UI_ACCESSIBILITY_IS_ENABLED_4,
+        "_UIAccessibilityIsReduceTransparencyEnabled" => c_fn::UI_ACCESSIBILITY_IS_ENABLED_6,
+        "_UIAccessibilityIsButtonShapesEnabled" => c_fn::UI_ACCESSIBILITY_IS_ENABLED_7,
+        "_UIAccessibilityIsDifferentiateWithoutColorEnabled" => c_fn::UI_ACCESSIBILITY_IS_ENABLED_8,
+        "_UIAccessibilityIsShakeToUndoEnabled" => c_fn::UI_ACCESSIBILITY_IS_ENABLED_9,
+        "_UIAccessibilityIsClosedCaptioningEnabled" => c_fn::UI_ACCESSIBILITY_IS_ENABLED_10,
+        "_UIAccessibilityIsMonoAudioEnabled" => c_fn::UI_ACCESSIBILITY_IS_ENABLED_11,
+        "_UIAccessibilityIsSpeakScreenEnabled" => c_fn::UI_ACCESSIBILITY_IS_ENABLED_12,
+        "_UIAccessibilityIsSpeakSelectionEnabled" => c_fn::UI_ACCESSIBILITY_IS_ENABLED_13,
+        "_UIAccessibilityIsAssistiveTouchRunning" => c_fn::UI_ACCESSIBILITY_IS_ENABLED_14,
+        "_UIAccessibilityIsGuidedAccessEnabled" => c_fn::UI_ACCESSIBILITY_IS_ENABLED_15,
+        "_UIAccessibilityIsSwitchControlRunning" => c_fn::UI_ACCESSIBILITY_IS_ENABLED_16,
+        "_UIAccessibilityIsOnOffSwitchLabelsEnabled" => c_fn::UI_ACCESSIBILITY_IS_ENABLED_17,
+        "_UIAccessibilityIsVideoAutoplayEnabled" => c_fn::UI_ACCESSIBILITY_IS_ENABLED_18,
+        "_UIAccessibilityPrefersCrossFadeTransitions" => c_fn::UI_ACCESSIBILITY_IS_ENABLED_19,
+        "_CGColorGetTypeID" => c_fn::CG_GET_TYPE_ID,
+        "_CGContextGetTypeID" => c_fn::CG_GET_TYPE_ID,
+        "_CGImageGetTypeID" => c_fn::CG_GET_TYPE_ID,
+        "_CGPathGetTypeID" => c_fn::CG_GET_TYPE_ID,
+        "_CGColorSpaceGetTypeID" => c_fn::CG_GET_TYPE_ID,
+        "_CGFontGetTypeID" => c_fn::CG_GET_TYPE_ID,
+        "_CGGradientGetTypeID" => c_fn::CG_GET_TYPE_ID,
+        "_CGDataProviderGetTypeID" => c_fn::CG_GET_TYPE_ID,
+        "_CGContextSetLineCap" => c_fn::CG_NOOP,
+        "_CGContextSetLineJoin" => c_fn::CG_NOOP,
+        "_CGContextSetMiterLimit" => c_fn::CG_NOOP,
+        "_CGContextSetLineDash" => c_fn::CG_NOOP,
+        "_CGContextSetShouldAntialias" => c_fn::CG_NOOP,
+        "_CGContextSetTextDrawingMode" => c_fn::CG_NOOP,
+        "_CGContextSetInterpolationQuality" => c_fn::CG_NOOP,
+        "_CGContextSetFlatness" => c_fn::CG_NOOP,
+        "_CGContextSetAllowsAntialiasing" => c_fn::CG_NOOP,
+        "_CGContextSetAllowsFontSmoothing" => c_fn::CG_NOOP,
+        "_CGContextSetShouldSmoothFonts" => c_fn::CG_NOOP,
+        "_CGContextSetShouldSubpixelPositionFonts" => c_fn::CG_NOOP,
+        "_CGContextSetShouldSubpixelQuantizeFonts" => c_fn::CG_NOOP,
+        "_CGContextSetTextMatrix" => c_fn::CG_NOOP,
+        "_CGContextSetCharacterSpacing" => c_fn::CG_NOOP,
+        "_CGColorSpaceRelease" => c_fn::CG_NOOP,
+        "_CGColorRelease" => c_fn::CG_NOOP,
+        "_CGImageRelease" => c_fn::CG_NOOP,
+        "_CGPathRelease" => c_fn::CG_NOOP,
+        "_CGFontRelease" => c_fn::CG_NOOP,
+        "_CGGradientRelease" => c_fn::CG_NOOP,
+        "_CGDataProviderRelease" => c_fn::CG_NOOP,
+        "_CGContextSetRenderingIntent" => c_fn::CG_NOOP,
+        "_CGContextSetShouldUseFontSmoothing" => c_fn::CG_NOOP,
+        "_CGColorRetain" => c_fn::CG_CONTEXT_RETAIN,
+        "_CGImageRetain" => c_fn::CG_CONTEXT_RETAIN,
+        "_CGPathRetain" => c_fn::CG_CONTEXT_RETAIN,
+        "_CGFontRetain" => c_fn::CG_CONTEXT_RETAIN,
+        "_CGGradientRetain" => c_fn::CG_CONTEXT_RETAIN,
+        "_CGDataProviderRetain" => c_fn::CG_CONTEXT_RETAIN,
+        "_CGColorSpaceRetain" => c_fn::CG_CONTEXT_RETAIN,
         _ => return None,
     })
 }
@@ -8160,8 +10462,32 @@ fn ui_application_main(
         });
         (principal, delegate)
     };
-    let _ = principal;
-    let app_addr = core.object_addr_for("UIApplication", 1);
+    let principal = principal.or_else(|| cell.borrow().principal_class_name.clone());
+    let mut app_addr = core.object_addr_for("UIApplication", 1);
+    if let Some(name) = &principal {
+        if core.is_guest_class(name) && guest_class_inherits(core, name, "UIApplication") {
+            let guest_app = core.alloc_guest_object(name)?;
+            let guest_app = if let Some(method) = core.guest_imp(name, "init", false) {
+                let imp = method.imp;
+                let sel = core.intern_selector("init");
+                let args = MsgSendArgs {
+                    ints: [0; 6],
+                    floats: [0; 8],
+                    stack: [0; 8],
+                };
+                let ret = core.call_guest_method(imp, guest_app, sel, &args, 0)?;
+                if ret.x0 != 0 {
+                    ret.x0
+                } else {
+                    guest_app
+                }
+            } else {
+                guest_app
+            };
+            cell.borrow_mut().app_object_addr = guest_app;
+            app_addr = guest_app;
+        }
+    }
     let mut launched_guest = false;
     if let Some(name) = &delegate_name {
         if core.is_guest_class(name) {
@@ -8219,6 +10545,45 @@ fn ui_application_main(
         }
     }
     if !launched_guest {
+        let existing = cell.borrow().app_delegate_addr;
+        if existing != 0 {
+            if let Some(class) = core.class_name(existing).map(|s| s.to_string()) {
+                launched_guest = true;
+                let options = {
+                    let mut state = cell.borrow_mut();
+                    let id = state.foundation.nsdictionary(&[]).unwrap_or(ObjectId(0));
+                    if id.0 == 0 {
+                        0
+                    } else {
+                        core.object_addr_for("NSDictionary", id.0)
+                    }
+                };
+                call_delegate_method(
+                    core,
+                    &class,
+                    existing,
+                    "application:willFinishLaunchingWithOptions:",
+                    &[app_addr, options],
+                )?;
+                call_delegate_method(
+                    core,
+                    &class,
+                    existing,
+                    "application:didFinishLaunchingWithOptions:",
+                    &[app_addr, options],
+                )?;
+                cell.borrow_mut().app.launch();
+                call_delegate_method(
+                    core,
+                    &class,
+                    existing,
+                    "applicationDidBecomeActive:",
+                    &[app_addr],
+                )?;
+            }
+        }
+    }
+    if !launched_guest {
         cell.borrow_mut().app.launch();
     }
     gate.x[0] = 0;
@@ -8237,6 +10602,13 @@ fn call_c_fn(
     match index {
         c_fn::UI_APPLICATION_MAIN => {
             return ui_application_main(cell, core, gate);
+        }
+        crate::guest_uikit::guest_fn::APPLICATION_MAIN => {
+            return ui_application_main(cell, core, gate);
+        }
+        crate::guest_uikit::guest_fn::VIEW_CREATED
+            ..=crate::guest_uikit::guest_fn::VIEW_SET_TINT_COLOR => {
+            return crate::guest_uikit::call_guest_fn(cell, core, index, gate);
         }
         // GCD runs synchronously on the calling path: blocks
         // execute before the dispatch call returns. Real queue
@@ -8439,6 +10811,11 @@ fn call_c_fn(
             gate.x[0] = 0;
         }
         other => {
+            if cg_c_fn(&mut *state, core, other, gate)?
+                || cg_c_fn_extra(&mut *state, core, other, gate)?
+            {
+                return Ok(());
+            }
             return Err(BridgeError::Dispatch(format!(
                 "unknown C function index {other}"
             )));
@@ -8455,69 +10832,3720 @@ fn write_transform(core: &BridgeCore, dest: u64, values: [f64; 6]) {
     let _ = core.write_bytes(dest, &bytes);
 }
 
-/// NSString constant symbols and their values.
-fn nsstring_constant(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "_NSFontAttributeName" => "NSFont",
-        "_NSForegroundColorAttributeName" => "NSForegroundColor",
-        "_NSBackgroundColorAttributeName" => "NSBackgroundColor",
-        "_NSStrokeColorAttributeName" => "NSStrokeColor",
-        "_NSStrokeWidthAttributeName" => "NSStrokeWidth",
-        "_NSParagraphStyleAttributeName" => "NSParagraphStyle",
-        "_NSUnderlineStyleAttributeName" => "NSUnderlineStyle",
-        "_NSUnderlineColorAttributeName" => "NSUnderlineColor",
-        "_NSStrikethroughStyleAttributeName" => "NSStrikethrough",
-        "_NSStrikethroughColorAttributeName" => "NSStrikethroughColor",
-        "_NSKernAttributeName" => "NSKern",
-        "_NSLigatureAttributeName" => "NSLigature",
-        "_NSObliquenessAttributeName" => "NSObliqueness",
-        "_NSExpansionAttributeName" => "NSExpansion",
-        "_NSShadowAttributeName" => "NSShadow",
-        "_NSVerticalGlyphFormAttributeName" => "NSVerticalGlyphForm",
-        "_NSAttachmentAttributeName" => "NSAttachment",
-        "_NSLinkAttributeName" => "NSLink",
-        "_NSBaselineOffsetAttributeName" => "NSBaselineOffset",
-        "_NSWritingDirectionAttributeName" => "NSWritingDirection",
-        "_NSTextEffectAttributeName" => "NSTextEffect",
-        "_NSLocalizedDescriptionKey" => "NSLocalizedDescription",
-        "_NSURLSessionDownloadTaskResumeData" => "NSURLSessionDownloadTaskResumeData",
-        "_AVAudioSessionCategoryPlayback" => "AVAudioSessionCategoryPlayback",
-        "_AVAudioSessionCategoryAmbient" => "AVAudioSessionCategoryAmbient",
-        "_AVAudioSessionCategorySoloAmbient" => "AVAudioSessionCategorySoloAmbient",
-        "_AVAudioSessionCategoryRecord" => "AVAudioSessionCategoryRecord",
-        "_AVAudioSessionCategoryPlayAndRecord" => "AVAudioSessionCategoryPlayAndRecord",
-        "_UIApplicationLaunchOptionsURLKey" => "UIApplicationLaunchOptionsURLKey",
-        "_UIApplicationLaunchOptionsSourceApplicationKey" => {
-            "UIApplicationLaunchOptionsSourceApplicationKey"
+// --- CoreGraphics and UIGraphics C functions ---
+
+fn gate_double(gate: &DirectGate, index: usize) -> f64 {
+    f64::from_bits(gate.v[index] as u64)
+}
+
+fn gate_rect(gate: &DirectGate) -> CGRect {
+    CGRect::new(
+        gate_double(gate, 0) as f32,
+        gate_double(gate, 1) as f32,
+        gate_double(gate, 2) as f32,
+        gate_double(gate, 3) as f32,
+    )
+}
+
+fn gate_point(gate: &DirectGate) -> coregraphics::CGPoint {
+    coregraphics::CGPoint::new(gate_double(gate, 0) as f32, gate_double(gate, 1) as f32)
+}
+
+fn gate_size(gate: &DirectGate) -> coregraphics::CGSize {
+    coregraphics::CGSize::new(gate_double(gate, 0) as f32, gate_double(gate, 1) as f32)
+}
+
+fn write_doubles_stret(core: &BridgeCore, gate: &mut DirectGate, values: &[f64]) {
+    let mut bytes = Vec::with_capacity(values.len() * 8);
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    let _ = core.write_bytes(gate.x[8], &bytes);
+    gate.x[0] = gate.x[8];
+}
+
+fn read_transform_ptr(core: &BridgeCore, ptr: u64) -> [f64; 6] {
+    let bytes = core.read_bytes(ptr, 48).unwrap_or_else(|_| vec![0u8; 48]);
+    let mut values = [0.0f64; 6];
+    for (index, value) in values.iter_mut().enumerate() {
+        *value = f64::from_le_bytes(bytes[index * 8..index * 8 + 8].try_into().unwrap());
+    }
+    values
+}
+
+fn transform_apply(t: [f64; 6], x: f64, y: f64) -> (f64, f64) {
+    (t[0] * x + t[2] * y + t[4], t[1] * x + t[3] * y + t[5])
+}
+
+/// The color behind a CGColor token (a UIKit color handle).
+fn cg_color_of(state: &HleState, token: u64) -> coregraphics::CGColor {
+    state
+        .uikit
+        .resolved_color(token)
+        .unwrap_or_else(coregraphics::CGColor::black)
+}
+
+/// Apply the token's tracked fill/stroke colors and alpha
+/// to its context before a draw operation.
+fn cg_apply_colors(state: &mut HleState, token: u64) {
+    let (fill, stroke, alpha) = state
+        .cg_colors
+        .get(&token)
+        .copied()
+        .unwrap_or((coregraphics::CGColor::black(), coregraphics::CGColor::black(), 1.0));
+    if let Some(context) = cg_context_mut(state, token) {
+        context.set_fill_color(fill.with_alpha(fill.a * alpha));
+        context.set_stroke_color(stroke.with_alpha(stroke.a * alpha));
+    }
+}
+
+fn cg_set_fill(state: &mut HleState, token: u64, color: coregraphics::CGColor) {
+    let entry = state
+        .cg_colors
+        .entry(token)
+        .or_insert((coregraphics::CGColor::black(), coregraphics::CGColor::black(), 1.0));
+    entry.0 = color;
+    cg_apply_colors(state, token);
+}
+
+fn cg_set_stroke(state: &mut HleState, token: u64, color: coregraphics::CGColor) {
+    let entry = state
+        .cg_colors
+        .entry(token)
+        .or_insert((coregraphics::CGColor::black(), coregraphics::CGColor::black(), 1.0));
+    entry.1 = color;
+    cg_apply_colors(state, token);
+}
+
+/// Flatten a cubic bezier into line segments on the token's
+/// context path and tracked points.
+fn cg_curve_to(
+    state: &mut HleState,
+    token: u64,
+    control1: coregraphics::CGPoint,
+    control2: coregraphics::CGPoint,
+    end: coregraphics::CGPoint,
+) {
+    let start = state
+        .cg_current_point
+        .get(&token)
+        .copied()
+        .unwrap_or(end);
+    let steps = 16;
+    for step in 1..=steps {
+        let t = step as f32 / steps as f32;
+        let u = 1.0 - t;
+        let x = u * u * u * start.x
+            + 3.0 * u * u * t * control1.x
+            + 3.0 * u * t * t * control2.x
+            + t * t * t * end.x;
+        let y = u * u * u * start.y
+            + 3.0 * u * u * t * control1.y
+            + 3.0 * u * t * t * control2.y
+            + t * t * t * end.y;
+        cg_line_to(state, token, coregraphics::CGPoint::new(x, y));
+    }
+}
+
+fn cg_move_to(state: &mut HleState, token: u64, point: coregraphics::CGPoint) {
+    if let Some(context) = cg_context_mut(state, token) {
+        context.move_to(point);
+    }
+    state.cg_current_point.insert(token, point);
+    state
+        .cg_path_points
+        .entry(token)
+        .or_default()
+        .push(vec![point]);
+}
+
+fn cg_line_to(state: &mut HleState, token: u64, point: coregraphics::CGPoint) {
+    if let Some(context) = cg_context_mut(state, token) {
+        context.line_to(point);
+    }
+    state.cg_current_point.insert(token, point);
+    let subpaths = state.cg_path_points.entry(token).or_default();
+    if subpaths.is_empty() {
+        subpaths.push(vec![point]);
+    } else if let Some(last) = subpaths.last_mut() {
+        last.push(point);
+    }
+}
+
+fn cg_close_path(state: &mut HleState, token: u64) {
+    if let Some(context) = cg_context_mut(state, token) {
+        context.close_path();
+    }
+    if let Some(subpaths) = state.cg_path_points.get_mut(&token) {
+        if let Some(last) = subpaths.last_mut() {
+            if let Some(first) = last.first().copied() {
+                last.push(first);
+                state.cg_current_point.insert(token, first);
+            }
         }
-        "_UIApplicationLaunchOptionsRemoteNotificationKey" => {
-            "UIApplicationLaunchOptionsRemoteNotificationKey"
+    }
+}
+
+/// Flatten an arc into the token's path.
+fn cg_arc_to(
+    state: &mut HleState,
+    token: u64,
+    center: coregraphics::CGPoint,
+    radius: f32,
+    start_angle: f32,
+    end_angle: f32,
+    clockwise: bool,
+) {
+    let mut sweep = end_angle - start_angle;
+    if clockwise {
+        while sweep > 0.0 {
+            sweep -= std::f32::consts::TAU;
         }
-        "_UIApplicationLaunchOptionsLocalNotificationKey" => {
-            "UIApplicationLaunchOptionsLocalNotificationKey"
+    } else {
+        while sweep < 0.0 {
+            sweep += std::f32::consts::TAU;
         }
-        "_UIApplicationLaunchOptionsAnnotationKey" => {
-            "UIApplicationLaunchOptionsAnnotationKey"
+    }
+    let steps = ((sweep.abs() / (std::f32::consts::PI / 16.0)).ceil() as usize).max(2);
+    for step in 0..=steps {
+        let angle = start_angle + sweep * (step as f32 / steps as f32);
+        let point = coregraphics::CGPoint::new(
+            center.x + radius * angle.cos(),
+            center.y + radius * angle.sin(),
+        );
+        if step == 0 {
+            cg_move_to(state, token, point);
+        } else {
+            cg_line_to(state, token, point);
         }
-        "_UIApplicationLaunchOptionsOpenInPlaceKey" => {
-            "UIApplicationLaunchOptionsOpenInPlaceKey"
+    }
+}
+
+/// The bounds of the token's tracked path points.
+fn cg_path_bounds(state: &HleState, token: u64) -> CGRect {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    if let Some(subpaths) = state.cg_path_points.get(&token) {
+        for subpath in subpaths {
+            for point in subpath {
+                min_x = min_x.min(point.x);
+                min_y = min_y.min(point.y);
+                max_x = max_x.max(point.x);
+                max_y = max_y.max(point.y);
+            }
         }
-        "_UIApplicationLaunchOptionsUserActivityDictionaryKey" => {
-            "UIApplicationLaunchOptionsUserActivityDictionaryKey"
+    }
+    if min_x.is_infinite() {
+        return CGRect::new(0.0, 0.0, 0.0, 0.0);
+    }
+    CGRect::new(min_x, min_y, max_x - min_x, max_y - min_y)
+}
+
+/// Whether a point lies inside the token's tracked path
+/// (even-odd ray casting over flattened subpaths).
+fn cg_path_contains(state: &HleState, token: u64, point: coregraphics::CGPoint) -> bool {
+    let Some(subpaths) = state.cg_path_points.get(&token) else {
+        return false;
+    };
+    let mut inside = false;
+    for subpath in subpaths {
+        for pair in subpath.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if (a.y > point.y) != (b.y > point.y) {
+                let x = a.x + (point.y - a.y) * (b.x - a.x) / (b.y - a.y);
+                if point.x < x {
+                    inside = !inside;
+                }
+            }
         }
-        "_UIApplicationLaunchOptionsUserActivityTypeKey" => {
-            "UIApplicationLaunchOptionsUserActivityTypeKey"
+    }
+    inside
+}
+
+/// Fill the token's current path, honoring a tracked shadow
+/// by replaying the flattened path offset underneath.
+fn cg_fill_path(state: &mut HleState, token: u64) {
+    let shadow = state.cg_shadow.get(&token).copied();
+    if let Some((offset, _blur, shadow_color)) = shadow {
+        let subpaths = state.cg_path_points.get(&token).cloned().unwrap_or_default();
+        if let Some(context) = cg_context_mut(state, token) {
+            context.save_state();
+            context.translate_ctm(offset.0, offset.1);
+            context.set_fill_color(shadow_color);
+            for subpath in &subpaths {
+                for (index, point) in subpath.iter().enumerate() {
+                    if index == 0 {
+                        context.move_to(*point);
+                    } else {
+                        context.line_to(*point);
+                    }
+                }
+            }
+            context.fill_path();
+            context.restore_state();
         }
-        "_UIApplicationLaunchOptionsShortcutItemKey" => {
-            "UIApplicationLaunchOptionsShortcutItemKey"
+        cg_apply_colors(state, token);
+        if let Some(context) = cg_context_mut(state, token) {
+            for subpath in &subpaths {
+                for (index, point) in subpath.iter().enumerate() {
+                    if index == 0 {
+                        context.move_to(*point);
+                    } else {
+                        context.line_to(*point);
+                    }
+                }
+            }
+            context.fill_path();
         }
-        "_NSUserActivityTypeBrowsingWeb" => "NSUserActivityTypeBrowsingWeb",
-        "_NSHTTPCookieName" => "Name",
-        "_NSHTTPCookieValue" => "Value",
-        "_NSHTTPCookiePath" => "Path",
-        "_NSHTTPCookieDomain" => "Domain",
-        "_NSHTTPCookieExpires" => "Expires",
+    } else if let Some(context) = cg_context_mut(state, token) {
+        context.fill_path();
+    }
+    state.cg_path_points.insert(token, Vec::new());
+}
+
+/// Register a CGImage as a UIKit image and return its token.
+fn cg_register_image(state: &mut HleState, image: coregraphics::CGImage) -> u64 {
+    state.uikit.register_image(uikit::wave2::ImageState {
+        image,
+        scale: 1.0,
+        orientation: 0,
+        rendering_mode: 0,
+        cap_insets: (0.0, 0.0, 0.0, 0.0),
+        resizing_mode: 0,
+        alignment_insets: (0.0, 0.0, 0.0, 0.0),
+        symbol: None,
+        tint: None,
+        name: String::new(),
+    })
+}
+
+/// Handle one CoreGraphics/UIGraphics C function. Returns
+/// false when the index is not a graphics function.
+fn cg_c_fn(
+    state: &mut HleState,
+    core: &mut BridgeCore,
+    index: u32,
+    gate: &mut DirectGate,
+) -> Result<bool, BridgeError> {
+    let x = gate.x;
+    macro_rules! done {
+        () => {
+            return Ok(true)
+        };
+    }
+    match index {
+        c_fn::UI_GRAPHICS_BEGIN_IMAGE_CONTEXT => {
+            let size = gate_size(gate);
+            uikit::wave2::misc::graphics_begin_image(&mut state.uikit, size, false, 1.0);
+            gate.x[0] = 0;
+        }
+        c_fn::UI_GRAPHICS_BEGIN_IMAGE_CONTEXT_WITH_OPTIONS => {
+            let size = gate_size(gate);
+            let opaque = x[0] != 0;
+            let scale = gate_double(gate, 2) as f32;
+            uikit::wave2::misc::graphics_begin_image(&mut state.uikit, size, opaque, scale);
+            gate.x[0] = 0;
+        }
+        c_fn::UI_GRAPHICS_GET_IMAGE_FROM_CURRENT_CONTEXT => {
+            let image = uikit::wave2::misc::graphics_snapshot_image(&mut state.uikit);
+            gate.x[0] = if image == 0 {
+                0
+            } else {
+                core.object_addr_for("UIImage", image)
+            };
+        }
+        c_fn::UI_GRAPHICS_END_IMAGE_CONTEXT => {
+            let _ = uikit::wave2::misc::graphics_end_image(&mut state.uikit);
+            gate.x[0] = 0;
+        }
+        c_fn::UI_GRAPHICS_GET_CURRENT_CONTEXT => {
+            gate.x[0] = cg_current_token(state);
+        }
+        c_fn::UI_GRAPHICS_BEGIN_PDF_CONTEXT_TO_DATA => {
+            let bounds = gate_rect(gate);
+            state.pdf_data_target = x[0];
+            uikit::wave2::misc::graphics_begin_pdf(
+                &mut state.uikit,
+                String::new(),
+                x[0],
+                (bounds.size.width, bounds.size.height),
+            );
+            gate.x[0] = 0;
+        }
+        c_fn::UI_GRAPHICS_BEGIN_PDF_CONTEXT_TO_FILE => {
+            let bounds = gate_rect(gate);
+            let path = state.nsstring_value_of(core, x[0]).unwrap_or_default();
+            state.pdf_data_target = 0;
+            uikit::wave2::misc::graphics_begin_pdf(
+                &mut state.uikit,
+                path,
+                0,
+                (bounds.size.width, bounds.size.height),
+            );
+            gate.x[0] = 0;
+        }
+        c_fn::UI_GRAPHICS_BEGIN_PDF_PAGE => {
+            uikit::wave2::misc::graphics_begin_pdf_page(&mut state.uikit, (0.0, 0.0));
+            gate.x[0] = 0;
+        }
+        c_fn::UI_GRAPHICS_BEGIN_PDF_PAGE_WITH_INFO => {
+            let bounds = gate_rect(gate);
+            uikit::wave2::misc::graphics_begin_pdf_page(
+                &mut state.uikit,
+                (bounds.size.width, bounds.size.height),
+            );
+            gate.x[0] = 0;
+        }
+        c_fn::UI_GRAPHICS_END_PDF_CONTEXT => {
+            let (bytes, to_file) = {
+                let to_file = state
+                    .uikit
+                    .wave2
+                    .pdf_stack
+                    .last()
+                    .map(|pdf| pdf.to_file.clone())
+                    .unwrap_or_default();
+                (
+                    uikit::wave2::misc::pdf_renderer_finish(&mut state.uikit),
+                    to_file,
+                )
+            };
+            let data_id = state.foundation.nsdata(&bytes);
+            if state.pdf_data_target != 0 {
+                if let Some(target_id) = state.foundation_id_of(core, state.pdf_data_target) {
+                    let _ = state.foundation.send_message(
+                        "NSMutableData",
+                        "setData:",
+                        target_id,
+                        &[FoundationValue::Object(data_id)],
+                    );
+                }
+                state.pdf_data_target = 0;
+            } else if !to_file.is_empty() {
+                let path_id = state.foundation.nsstring(&to_file);
+                let _ = state.foundation.send_message(
+                    "NSData",
+                    "writeToFile:atomically:",
+                    data_id,
+                    &[
+                        FoundationValue::Object(path_id),
+                        FoundationValue::Bool(true),
+                    ],
+                );
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::UI_GRAPHICS_GET_PDF_CONTEXT_BOUNDS => {
+            let bounds = uikit::wave2::misc::graphics_pdf_bounds(&state.uikit);
+            write_doubles_stret(
+                core,
+                gate,
+                &[
+                    bounds.origin.x as f64,
+                    bounds.origin.y as f64,
+                    bounds.size.width as f64,
+                    bounds.size.height as f64,
+                ],
+            );
+        }
+        c_fn::UI_GRAPHICS_PUSH_CONTEXT => {
+            let token = x[0];
+            let snapshot = match cg_context_mut(state, token) {
+                Some(context) => Some(coregraphics::CGImage::from_context(context)),
+                None => None,
+            };
+            if let Some(image) = snapshot {
+                let size = coregraphics::CGSize::new(image.width as f32, image.height as f32);
+                uikit::wave2::misc::graphics_begin_image(&mut state.uikit, size, false, 1.0);
+                if let Some(context) = state.uikit.wave2.graphics_stack.last_mut() {
+                    context.draw_image(&image, CGRect::new(0.0, 0.0, size.width, size.height));
+                }
+                state.cg_push_stack.push(token);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::UI_GRAPHICS_POP_CONTEXT => {
+            if let Some(token) = state.cg_push_stack.pop() {
+                if let Some(context) = state.uikit.wave2.graphics_stack.last() {
+                    let image = coregraphics::CGImage::from_context(context);
+                    if let Some(target) = cg_context_mut(state, token) {
+                        let size = coregraphics::CGSize::new(
+                            image.width as f32,
+                            image.height as f32,
+                        );
+                        target.draw_image(
+                            &image,
+                            CGRect::new(0.0, 0.0, size.width, size.height),
+                        );
+                    }
+                }
+                let _ = uikit::wave2::misc::graphics_end_image(&mut state.uikit);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_SET_FILL_COLOR_WITH_COLOR => {
+            let color = cg_color_of(state, x[1]);
+            cg_set_fill(state, x[0], color);
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_SET_STROKE_COLOR_WITH_COLOR => {
+            let color = cg_color_of(state, x[1]);
+            cg_set_stroke(state, x[0], color);
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_SET_RGB_FILL_COLOR => {
+            cg_set_fill(
+                state,
+                x[0],
+                coregraphics::CGColor::new(
+                    gate_double(gate, 0) as f32,
+                    gate_double(gate, 1) as f32,
+                    gate_double(gate, 2) as f32,
+                    gate_double(gate, 3) as f32,
+                ),
+            );
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_SET_RGB_STROKE_COLOR => {
+            cg_set_stroke(
+                state,
+                x[0],
+                coregraphics::CGColor::new(
+                    gate_double(gate, 0) as f32,
+                    gate_double(gate, 1) as f32,
+                    gate_double(gate, 2) as f32,
+                    gate_double(gate, 3) as f32,
+                ),
+            );
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_SET_GRAY_FILL_COLOR => {
+            let gray = gate_double(gate, 0) as f32;
+            cg_set_fill(
+                state,
+                x[0],
+                coregraphics::CGColor::new(gray, gray, gray, gate_double(gate, 1) as f32),
+            );
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_SET_GRAY_STROKE_COLOR => {
+            let gray = gate_double(gate, 0) as f32;
+            cg_set_stroke(
+                state,
+                x[0],
+                coregraphics::CGColor::new(gray, gray, gray, gate_double(gate, 1) as f32),
+            );
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_SET_CMYK_FILL_COLOR | c_fn::CG_CONTEXT_SET_CMYK_STROKE_COLOR => {
+            let (c, m, y, k, a) = (
+                gate_double(gate, 0) as f32,
+                gate_double(gate, 1) as f32,
+                gate_double(gate, 2) as f32,
+                gate_double(gate, 3) as f32,
+                gate_double(gate, 4) as f32,
+            );
+            let color = coregraphics::CGColor::new(
+                (1.0 - c) * (1.0 - k),
+                (1.0 - m) * (1.0 - k),
+                (1.0 - y) * (1.0 - k),
+                a,
+            );
+            if index == c_fn::CG_CONTEXT_SET_CMYK_FILL_COLOR {
+                cg_set_fill(state, x[0], color);
+            } else {
+                cg_set_stroke(state, x[0], color);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_SET_FILL_COLOR | c_fn::CG_CONTEXT_SET_STROKE_COLOR => {
+            let space = state.cg_color_space.get(&x[0]).copied().unwrap_or(1);
+            let components: Vec<f64> = (0..5)
+                .map(|i| {
+                    core.read_f64(x[1] + (i as u64) * 8).unwrap_or(0.0)
+                })
+                .collect();
+            let color = match space {
+                2 => coregraphics::CGColor::new(
+                    components[0] as f32,
+                    components[0] as f32,
+                    components[0] as f32,
+                    components[1] as f32,
+                ),
+                3 => coregraphics::CGColor::new(
+                    ((1.0 - components[0]) * (1.0 - components[3])) as f32,
+                    ((1.0 - components[1]) * (1.0 - components[3])) as f32,
+                    ((1.0 - components[2]) * (1.0 - components[3])) as f32,
+                    components[4] as f32,
+                ),
+                _ => coregraphics::CGColor::new(
+                    components[0] as f32,
+                    components[1] as f32,
+                    components[2] as f32,
+                    components[3] as f32,
+                ),
+            };
+            if index == c_fn::CG_CONTEXT_SET_FILL_COLOR {
+                cg_set_fill(state, x[0], color);
+            } else {
+                cg_set_stroke(state, x[0], color);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_SET_FILL_COLOR_SPACE | c_fn::CG_CONTEXT_SET_STROKE_COLOR_SPACE => {
+            state.cg_color_space.insert(x[0], x[1]);
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_SET_ALPHA => {
+            let entry = state.cg_colors.entry(x[0]).or_insert((
+                coregraphics::CGColor::black(),
+                coregraphics::CGColor::black(),
+                1.0,
+            ));
+            entry.2 = (gate_double(gate, 0) as f32).clamp(0.0, 1.0);
+            cg_apply_colors(state, x[0]);
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_SET_BLEND_MODE => {
+            let mode = match x[1] {
+                1 => coregraphics::CGBlendMode::Multiply,
+                2 => coregraphics::CGBlendMode::Screen,
+                3 => coregraphics::CGBlendMode::Overlay,
+                _ => coregraphics::CGBlendMode::Normal,
+            };
+            if let Some(context) = cg_context_mut(state, x[0]) {
+                context.set_blend_mode(mode);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_SET_LINE_WIDTH => {
+            if let Some(context) = cg_context_mut(state, x[0]) {
+                context.set_line_width(gate_double(gate, 0) as f32);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_SET_SHADOW_WITH_COLOR | c_fn::CG_CONTEXT_SET_SHADOW => {
+            let offset = gate_size(gate);
+            let blur = gate_double(gate, 2) as f32;
+            let color = if index == c_fn::CG_CONTEXT_SET_SHADOW_WITH_COLOR {
+                cg_color_of(state, x[1])
+            } else {
+                coregraphics::CGColor::new(0.0, 0.0, 0.0, 0.33)
+            };
+            state
+                .cg_shadow
+                .insert(x[0], ((offset.width, offset.height), blur, color));
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_FILL_RECT => {
+            let rect = gate_rect(gate);
+            cg_apply_colors(state, x[0]);
+            let shadow = state.cg_shadow.get(&x[0]).copied();
+            if let Some(context) = cg_context_mut(state, x[0]) {
+                match shadow {
+                    Some((offset, blur, color)) => {
+                        context.fill_rect_with_shadow(rect, offset, blur, color)
+                    }
+                    None => context.fill_rect(rect),
+                }
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_STROKE_RECT => {
+            let rect = gate_rect(gate);
+            cg_apply_colors(state, x[0]);
+            if let Some(context) = cg_context_mut(state, x[0]) {
+                context.stroke_rect(rect);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_STROKE_RECT_WITH_WIDTH => {
+            let rect = gate_rect(gate);
+            cg_apply_colors(state, x[0]);
+            if let Some(context) = cg_context_mut(state, x[0]) {
+                context.set_line_width(gate_double(gate, 4) as f32);
+                context.stroke_rect(rect);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_FILL_ELLIPSE => {
+            let rect = gate_rect(gate);
+            cg_apply_colors(state, x[0]);
+            if let Some(context) = cg_context_mut(state, x[0]) {
+                context.fill_ellipse(rect);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_STROKE_ELLIPSE => {
+            let rect = gate_rect(gate);
+            cg_apply_colors(state, x[0]);
+            let center = coregraphics::CGPoint::new(
+                rect.origin.x + rect.size.width / 2.0,
+                rect.origin.y + rect.size.height / 2.0,
+            );
+            let steps = 32;
+            for step in 0..=steps {
+                let angle = std::f32::consts::TAU * (step as f32 / steps as f32);
+                let point = coregraphics::CGPoint::new(
+                    center.x + rect.size.width / 2.0 * angle.cos(),
+                    center.y + rect.size.height / 2.0 * angle.sin(),
+                );
+                if step == 0 {
+                    cg_move_to(state, x[0], point);
+                } else {
+                    cg_line_to(state, x[0], point);
+                }
+            }
+            cg_close_path(state, x[0]);
+            if let Some(context) = cg_context_mut(state, x[0]) {
+                context.stroke_path();
+            }
+            state.cg_path_points.insert(x[0], Vec::new());
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_MOVE_TO_POINT => {
+            cg_move_to(state, x[0], gate_point(gate));
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_ADD_LINE_TO_POINT => {
+            cg_line_to(state, x[0], gate_point(gate));
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_ADD_CURVE_TO_POINT => {
+            cg_curve_to(
+                state,
+                x[0],
+                coregraphics::CGPoint::new(gate_double(gate, 0) as f32, gate_double(gate, 1) as f32),
+                coregraphics::CGPoint::new(gate_double(gate, 2) as f32, gate_double(gate, 3) as f32),
+                coregraphics::CGPoint::new(gate_double(gate, 4) as f32, gate_double(gate, 5) as f32),
+            );
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_ADD_QUAD_CURVE_TO_POINT => {
+            let control = coregraphics::CGPoint::new(
+                gate_double(gate, 0) as f32,
+                gate_double(gate, 1) as f32,
+            );
+            let end = coregraphics::CGPoint::new(
+                gate_double(gate, 2) as f32,
+                gate_double(gate, 3) as f32,
+            );
+            cg_curve_to(state, x[0], control, control, end);
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_ADD_ARC => {
+            cg_arc_to(
+                state,
+                x[0],
+                coregraphics::CGPoint::new(gate_double(gate, 0) as f32, gate_double(gate, 1) as f32),
+                gate_double(gate, 2) as f32,
+                gate_double(gate, 3) as f32,
+                gate_double(gate, 4) as f32,
+                x[1] != 0,
+            );
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_ADD_ARC_TO_POINT => {
+            let p1 = coregraphics::CGPoint::new(
+                gate_double(gate, 0) as f32,
+                gate_double(gate, 1) as f32,
+            );
+            let p2 = coregraphics::CGPoint::new(
+                gate_double(gate, 2) as f32,
+                gate_double(gate, 3) as f32,
+            );
+            let radius = gate_double(gate, 4) as f32;
+            let current = state.cg_current_point.get(&x[0]).copied().unwrap_or(p1);
+            let v1 = (current.x - p1.x, current.y - p1.y);
+            let v2 = (p2.x - p1.x, p2.y - p1.y);
+            let len1 = (v1.0 * v1.0 + v1.1 * v1.1).sqrt();
+            let len2 = (v2.0 * v2.0 + v2.1 * v2.1).sqrt();
+            if len1 > 0.0 && len2 > 0.0 && radius > 0.0 {
+                let u1 = (v1.0 / len1, v1.1 / len1);
+                let u2 = (v2.0 / len2, v2.1 / len2);
+                let cos_angle = (u1.0 * u2.0 + u1.1 * u2.1).clamp(-1.0, 1.0);
+                let angle = cos_angle.acos();
+                let tangent = radius / (angle / 2.0).tan();
+                let t1 = coregraphics::CGPoint::new(p1.x + u1.0 * tangent, p1.y + u1.1 * tangent);
+                let t2 = coregraphics::CGPoint::new(p1.x + u2.0 * tangent, p1.y + u2.1 * tangent);
+                let bisector = (u1.0 + u2.0, u1.1 + u2.1);
+                let bisector_len = (bisector.0 * bisector.0 + bisector.1 * bisector.1).sqrt();
+                if bisector_len > 0.0 {
+                    let center_distance = radius / (angle / 2.0).sin();
+                    let center = coregraphics::CGPoint::new(
+                        p1.x + bisector.0 / bisector_len * center_distance,
+                        p1.y + bisector.1 / bisector_len * center_distance,
+                    );
+                    cg_line_to(state, x[0], t1);
+                    let start = (t1.y - center.y).atan2(t1.x - center.x);
+                    let end = (t2.y - center.y).atan2(t2.x - center.x);
+                    let cross = u1.0 * u2.1 - u1.1 * u2.0;
+                    cg_arc_to(state, x[0], center, radius, start, end, cross > 0.0);
+                } else {
+                    cg_line_to(state, x[0], p2);
+                }
+            } else {
+                cg_line_to(state, x[0], p2);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_CLOSE_PATH => {
+            cg_close_path(state, x[0]);
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_BEGIN_PATH => {
+            if let Some(context) = cg_context_mut(state, x[0]) {
+                context.begin_path();
+            }
+            state.cg_path_points.insert(x[0], Vec::new());
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_FILL_PATH => {
+            cg_apply_colors(state, x[0]);
+            cg_fill_path(state, x[0]);
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_STROKE_PATH => {
+            cg_apply_colors(state, x[0]);
+            if let Some(context) = cg_context_mut(state, x[0]) {
+                context.stroke_path();
+            }
+            state.cg_path_points.insert(x[0], Vec::new());
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_DRAW_PATH => {
+            cg_apply_colors(state, x[0]);
+            match x[1] {
+                2 => {
+                    if let Some(context) = cg_context_mut(state, x[0]) {
+                        context.stroke_path();
+                    }
+                    state.cg_path_points.insert(x[0], Vec::new());
+                }
+                3 | 4 => {
+                    let subpaths = state.cg_path_points.get(&x[0]).cloned().unwrap_or_default();
+                    cg_fill_path(state, x[0]);
+                    if let Some(context) = cg_context_mut(state, x[0]) {
+                        for subpath in &subpaths {
+                            for (index, point) in subpath.iter().enumerate() {
+                                if index == 0 {
+                                    context.move_to(*point);
+                                } else {
+                                    context.line_to(*point);
+                                }
+                            }
+                        }
+                        context.stroke_path();
+                    }
+                }
+                _ => cg_fill_path(state, x[0]),
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_ADD_RECT => {
+            let rect = gate_rect(gate);
+            cg_move_to(state, x[0], rect.origin);
+            cg_line_to(
+                state,
+                x[0],
+                coregraphics::CGPoint::new(rect.origin.x + rect.size.width, rect.origin.y),
+            );
+            cg_line_to(
+                state,
+                x[0],
+                coregraphics::CGPoint::new(
+                    rect.origin.x + rect.size.width,
+                    rect.origin.y + rect.size.height,
+                ),
+            );
+            cg_line_to(
+                state,
+                x[0],
+                coregraphics::CGPoint::new(rect.origin.x, rect.origin.y + rect.size.height),
+            );
+            cg_close_path(state, x[0]);
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_ADD_RECTS => {
+            let count = x[2] as usize;
+            for index in 0..count.min(1024) {
+                let base = x[1] + (index as u64) * 32;
+                let read = |offset: u64| core.read_f64(base + offset).unwrap_or(0.0) as f32;
+                let rect = CGRect::new(read(0), read(8), read(16), read(24));
+                cg_move_to(state, x[0], rect.origin);
+                cg_line_to(
+                    state,
+                    x[0],
+                    coregraphics::CGPoint::new(rect.origin.x + rect.size.width, rect.origin.y),
+                );
+                cg_line_to(
+                    state,
+                    x[0],
+                    coregraphics::CGPoint::new(
+                        rect.origin.x + rect.size.width,
+                        rect.origin.y + rect.size.height,
+                    ),
+                );
+                cg_line_to(
+                    state,
+                    x[0],
+                    coregraphics::CGPoint::new(rect.origin.x, rect.origin.y + rect.size.height),
+                );
+                cg_close_path(state, x[0]);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_ADD_LINES => {
+            let count = x[2] as usize;
+            for index in 0..count.min(4096) {
+                let base = x[1] + (index as u64) * 16;
+                let point = coregraphics::CGPoint::new(
+                    core.read_f64(base).unwrap_or(0.0) as f32,
+                    core.read_f64(base + 8).unwrap_or(0.0) as f32,
+                );
+                if index == 0 {
+                    cg_move_to(state, x[0], point);
+                } else {
+                    cg_line_to(state, x[0], point);
+                }
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_ADD_ELLIPSE => {
+            let rect = gate_rect(gate);
+            let center = coregraphics::CGPoint::new(
+                rect.origin.x + rect.size.width / 2.0,
+                rect.origin.y + rect.size.height / 2.0,
+            );
+            let steps = 32;
+            for step in 0..=steps {
+                let angle = std::f32::consts::TAU * (step as f32 / steps as f32);
+                let point = coregraphics::CGPoint::new(
+                    center.x + rect.size.width / 2.0 * angle.cos(),
+                    center.y + rect.size.height / 2.0 * angle.sin(),
+                );
+                if step == 0 {
+                    cg_move_to(state, x[0], point);
+                } else {
+                    cg_line_to(state, x[0], point);
+                }
+            }
+            cg_close_path(state, x[0]);
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_ADD_PATH => {
+            let subpaths = state
+                .uikit
+                .wave2
+                .paths
+                .get(&x[1])
+                .map(|path| path.path.flattened_subpaths())
+                .unwrap_or_default();
+            for subpath in subpaths {
+                for (index, point) in subpath.iter().enumerate() {
+                    if index == 0 {
+                        cg_move_to(state, x[0], *point);
+                    } else {
+                        cg_line_to(state, x[0], *point);
+                    }
+                }
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_CLIP => {
+            let bounds = cg_path_bounds(state, x[0]);
+            if let Some(context) = cg_context_mut(state, x[0]) {
+                context.clip_to_user_rect(bounds);
+                context.begin_path();
+            }
+            state.cg_path_points.insert(x[0], Vec::new());
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_CLIP_TO_RECT => {
+            let rect = gate_rect(gate);
+            if let Some(context) = cg_context_mut(state, x[0]) {
+                context.clip_to_user_rect(rect);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_SAVE_GSTATE => {
+            if let Some(context) = cg_context_mut(state, x[0]) {
+                context.save_state();
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_RESTORE_GSTATE => {
+            if let Some(context) = cg_context_mut(state, x[0]) {
+                context.restore_state();
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_TRANSLATE_CTM => {
+            if let Some(context) = cg_context_mut(state, x[0]) {
+                context.translate_ctm(gate_double(gate, 0) as f32, gate_double(gate, 1) as f32);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_SCALE_CTM => {
+            if let Some(context) = cg_context_mut(state, x[0]) {
+                context.scale_ctm(gate_double(gate, 0) as f32, gate_double(gate, 1) as f32);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_ROTATE_CTM => {
+            if let Some(context) = cg_context_mut(state, x[0]) {
+                context.rotate_ctm(gate_double(gate, 0) as f32);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_CONCAT_CTM => {
+            let t = read_transform_ptr(core, x[1]);
+            if let Some(context) = cg_context_mut(state, x[0]) {
+                context.concat_ctm(coregraphics::CGAffineTransform {
+                    a: t[0] as f32,
+                    b: t[1] as f32,
+                    c: t[2] as f32,
+                    d: t[3] as f32,
+                    tx: t[4] as f32,
+                    ty: t[5] as f32,
+                });
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_GET_CTM => {
+            let t = cg_context_mut(state, x[0])
+                .map(|context| context.ctm())
+                .unwrap_or_else(coregraphics::CGAffineTransform::identity);
+            write_transform(
+                core,
+                gate.x[8],
+                [t.a as f64, t.b as f64, t.c as f64, t.d as f64, t.tx as f64, t.ty as f64],
+            );
+            gate.x[0] = gate.x[8];
+        }
+        c_fn::CG_CONTEXT_GET_CLIP_BOUNDING_BOX => {
+            let bounds = cg_context_mut(state, x[0])
+                .and_then(|context| context.clip_rect())
+                .unwrap_or_else(|| CGRect::new(0.0, 0.0, 0.0, 0.0));
+            write_doubles_stret(
+                core,
+                gate,
+                &[
+                    bounds.origin.x as f64,
+                    bounds.origin.y as f64,
+                    bounds.size.width as f64,
+                    bounds.size.height as f64,
+                ],
+            );
+        }
+        c_fn::CG_CONTEXT_DRAW_IMAGE => {
+            let rect = gate_rect(gate);
+            cg_apply_colors(state, x[0]);
+            let image = state
+                .uikit
+                .wave2
+                .images
+                .get(&x[1])
+                .map(|image| image.image.clone());
+            if let (Some(image), Some(context)) = (image, cg_context_mut(state, x[0])) {
+                context.draw_image(&image, rect);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_DRAW_TILED_IMAGE => {
+            let rect = gate_rect(gate);
+            let image = state
+                .uikit
+                .wave2
+                .images
+                .get(&x[1])
+                .map(|image| image.image.clone());
+            if let (Some(image), Some(context)) = (image, cg_context_mut(state, x[0])) {
+                let bounds = CGRect::new(
+                    0.0,
+                    0.0,
+                    context.width as f32,
+                    context.height as f32,
+                );
+                let mut tile_y = bounds.origin.y;
+                while tile_y < bounds.origin.y + bounds.size.height {
+                    let mut tile_x = bounds.origin.x;
+                    while tile_x < bounds.origin.x + bounds.size.width {
+                        context.draw_image(
+                            &image,
+                            CGRect::new(tile_x, tile_y, rect.size.width, rect.size.height),
+                        );
+                        tile_x += rect.size.width.max(1.0);
+                    }
+                    tile_y += rect.size.height.max(1.0);
+                }
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_CLEAR_RECT => {
+            let rect = gate_rect(gate);
+            if let Some(context) = cg_context_mut(state, x[0]) {
+                context.set_fill_color(coregraphics::CGColor::clear());
+                context.fill_rect(rect);
+            }
+            cg_apply_colors(state, x[0]);
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_SET_FONT => {
+            let entry = state.cg_text.entry(x[0]).or_insert((0, 12.0));
+            entry.0 = x[1];
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_SET_FONT_SIZE => {
+            let entry = state.cg_text.entry(x[0]).or_insert((0, 12.0));
+            entry.1 = gate_double(gate, 0) as f32;
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_SET_TEXT_POSITION => {
+            state.cg_text_position.insert(x[0], gate_point(gate));
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_GET_TEXT_POSITION => {
+            let point = state
+                .cg_text_position
+                .get(&x[0])
+                .copied()
+                .unwrap_or(coregraphics::CGPoint::new(0.0, 0.0));
+            write_doubles_stret(core, gate, &[point.x as f64, point.y as f64]);
+        }
+        c_fn::CG_CONTEXT_SHOW_TEXT_AT_POINT | c_fn::CG_CONTEXT_SHOW_TEXT => {
+            let (point, text_ptr, length) = if index == c_fn::CG_CONTEXT_SHOW_TEXT_AT_POINT {
+                (gate_point(gate), x[1], x[2] as usize)
+            } else {
+                (
+                    state
+                        .cg_text_position
+                        .get(&x[0])
+                        .copied()
+                        .unwrap_or(coregraphics::CGPoint::new(0.0, 0.0)),
+                    x[1],
+                    x[2] as usize,
+                )
+            };
+            let bytes = core
+                .read_bytes(text_ptr, length.min(65536))
+                .unwrap_or_default();
+            let text = String::from_utf8_lossy(&bytes).to_string();
+            let (font_handle, size) = state.cg_text.get(&x[0]).copied().unwrap_or((0, 12.0));
+            let font = state
+                .uikit
+                .fonts
+                .get(&font_handle)
+                .cloned()
+                .unwrap_or_else(|| coregraphics::CGFont::test_font(size))
+                .with_size(size);
+            let fill = state
+                .cg_colors
+                .get(&x[0])
+                .map(|colors| colors.0)
+                .unwrap_or_else(coregraphics::CGColor::black);
+            if let Some(context) = cg_context_mut(state, x[0]) {
+                context.draw_text(
+                    &text,
+                    coregraphics::CGPoint::new(point.x, point.y - font.ascent()),
+                    &font,
+                    fill,
+                );
+            }
+            let advance = font.measure_text(&text);
+            state.cg_text_position.insert(
+                x[0],
+                coregraphics::CGPoint::new(point.x + advance, point.y),
+            );
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_GET_PATH_CURRENT_POINT => {
+            let point = state
+                .cg_current_point
+                .get(&x[0])
+                .copied()
+                .unwrap_or(coregraphics::CGPoint::new(0.0, 0.0));
+            write_doubles_stret(core, gate, &[point.x as f64, point.y as f64]);
+        }
+        c_fn::CG_CONTEXT_IS_PATH_EMPTY => {
+            gate.x[0] = u64::from(
+                state
+                    .cg_path_points
+                    .get(&x[0])
+                    .map(|subpaths| subpaths.iter().all(|s| s.is_empty()))
+                    .unwrap_or(true),
+            );
+        }
+        c_fn::CG_CONTEXT_GET_PATH_BOUNDING_BOX => {
+            let bounds = cg_path_bounds(state, x[0]);
+            write_doubles_stret(
+                core,
+                gate,
+                &[
+                    bounds.origin.x as f64,
+                    bounds.origin.y as f64,
+                    bounds.size.width as f64,
+                    bounds.size.height as f64,
+                ],
+            );
+        }
+        c_fn::CG_CONTEXT_PATH_CONTAINS_POINT => {
+            let point = gate_point(gate);
+            gate.x[0] = u64::from(cg_path_contains(state, x[0], point));
+        }
+        c_fn::CG_BITMAP_CONTEXT_CREATE => {
+            let width = x[1] as usize;
+            let height = x[2] as usize;
+            match coregraphics::CGContext::new(width.max(1), height.max(1)) {
+                Ok(context) => {
+                    let token = state.next_cg_token;
+                    state.next_cg_token += 1;
+                    state.cg_contexts.insert(token, CgContextSlot::Owned(context));
+                    gate.x[0] = token;
+                }
+                Err(_) => gate.x[0] = 0,
+            }
+        }
+        c_fn::CG_BITMAP_CONTEXT_CREATE_IMAGE => {
+            cg_sync_bitmap_in(state, core, x[0]);
+            let image = cg_context_mut(state, x[0])
+                .map(|context| coregraphics::CGImage::from_context(context));
+            gate.x[0] = match image {
+                Some(image) => cg_register_image(state, image),
+                None => 0,
+            };
+        }
+        c_fn::CG_BITMAP_CONTEXT_GET_DATA => {
+            gate.x[0] = cg_bitmap_data_ptr(state, core, x[0]);
+        }
+        c_fn::CG_BITMAP_CONTEXT_GET_WIDTH => {
+            gate.x[0] = cg_context_mut(state, x[0])
+                .map(|context| context.width as u64)
+                .unwrap_or(0);
+        }
+        c_fn::CG_BITMAP_CONTEXT_GET_HEIGHT => {
+            gate.x[0] = cg_context_mut(state, x[0])
+                .map(|context| context.height as u64)
+                .unwrap_or(0);
+        }
+        c_fn::CG_BITMAP_CONTEXT_GET_BYTES_PER_ROW => {
+            gate.x[0] = cg_context_mut(state, x[0])
+                .map(|context| (context.width * 4) as u64)
+                .unwrap_or(0);
+        }
+        c_fn::CG_CONTEXT_RELEASE => {
+            if matches!(state.cg_contexts.get(&x[0]), Some(CgContextSlot::Owned(_))) {
+                state.cg_contexts.remove(&x[0]);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_RETAIN => {
+            gate.x[0] = x[0];
+        }
+        c_fn::CG_COLOR_CREATE => {
+            let space = x[0];
+            let components: Vec<f64> = (0..5)
+                .map(|i| core.read_f64(x[1] + (i as u64) * 8).unwrap_or(0.0))
+                .collect();
+            let color = match space {
+                2 => coregraphics::CGColor::new(
+                    components[0] as f32,
+                    components[0] as f32,
+                    components[0] as f32,
+                    components[1] as f32,
+                ),
+                3 => coregraphics::CGColor::new(
+                    ((1.0 - components[0]) * (1.0 - components[3])) as f32,
+                    ((1.0 - components[1]) * (1.0 - components[3])) as f32,
+                    ((1.0 - components[2]) * (1.0 - components[3])) as f32,
+                    components[4] as f32,
+                ),
+                _ => coregraphics::CGColor::new(
+                    components[0] as f32,
+                    components[1] as f32,
+                    components[2] as f32,
+                    components[3] as f32,
+                ),
+            };
+            gate.x[0] = state.uikit.register_color(color);
+        }
+        c_fn::CG_COLOR_CREATE_GENERIC_RGB => {
+            gate.x[0] = state.uikit.register_color(coregraphics::CGColor::new(
+                gate_double(gate, 0) as f32,
+                gate_double(gate, 1) as f32,
+                gate_double(gate, 2) as f32,
+                gate_double(gate, 3) as f32,
+            ));
+        }
+        c_fn::CG_COLOR_CREATE_GENERIC_GRAY => {
+            let gray = gate_double(gate, 0) as f32;
+            gate.x[0] = state.uikit.register_color(coregraphics::CGColor::new(
+                gray,
+                gray,
+                gray,
+                gate_double(gate, 1) as f32,
+            ));
+        }
+        c_fn::CG_COLOR_CREATE_GENERIC_CMYK => {
+            let (c, m, y, k, a) = (
+                gate_double(gate, 0) as f32,
+                gate_double(gate, 1) as f32,
+                gate_double(gate, 2) as f32,
+                gate_double(gate, 3) as f32,
+                gate_double(gate, 4) as f32,
+            );
+            gate.x[0] = state.uikit.register_color(coregraphics::CGColor::new(
+                (1.0 - c) * (1.0 - k),
+                (1.0 - m) * (1.0 - k),
+                (1.0 - y) * (1.0 - k),
+                a,
+            ));
+        }
+        c_fn::CG_COLOR_CREATE_COPY => {
+            gate.x[0] = x[0];
+        }
+        c_fn::CG_COLOR_CREATE_COPY_WITH_ALPHA => {
+            let color = cg_color_of(state, x[0]).with_alpha(gate_double(gate, 0) as f32);
+            gate.x[0] = state.uikit.register_color(color);
+        }
+        c_fn::CG_COLOR_GET_COMPONENTS => {
+            let color = cg_color_of(state, x[0]);
+            let ptr = match state.cg_color_components.get(&x[0]) {
+                Some(ptr) => *ptr,
+                None => {
+                    let mut bytes = Vec::new();
+                    for value in [color.r, color.g, color.b, color.a] {
+                        bytes.extend_from_slice(&(value as f64).to_le_bytes());
+                    }
+                    let ptr = core.data_slot(&bytes);
+                    state.cg_color_components.insert(x[0], ptr);
+                    ptr
+                }
+            };
+            gate.x[0] = ptr;
+        }
+        c_fn::CG_COLOR_GET_NUMBER_OF_COMPONENTS => {
+            gate.x[0] = 4;
+        }
+        c_fn::CG_COLOR_GET_ALPHA => {
+            gate.v[0] = (cg_color_of(state, x[0]).a as f64).to_bits() as u128;
+            gate.x[0] = 0;
+        }
+        c_fn::CG_COLOR_EQUAL_TO_COLOR => {
+            gate.x[0] = u64::from(cg_color_of(state, x[0]) == cg_color_of(state, x[1]));
+        }
+        c_fn::CG_COLOR_SPACE_CREATE_DEVICE_RGB => gate.x[0] = 1,
+        c_fn::CG_COLOR_SPACE_CREATE_DEVICE_GRAY => gate.x[0] = 2,
+        c_fn::CG_COLOR_SPACE_CREATE_DEVICE_CMYK => gate.x[0] = 3,
+        c_fn::CG_COLOR_SPACE_GET_MODEL => {
+            gate.x[0] = match x[0] {
+                2 => 0,
+                3 => 2,
+                _ => 1,
+            };
+        }
+        c_fn::CG_IMAGE_GET_WIDTH => {
+            gate.x[0] = state
+                .uikit
+                .wave2
+                .images
+                .get(&x[0])
+                .map(|image| image.image.width as u64)
+                .unwrap_or(0);
+        }
+        c_fn::CG_IMAGE_GET_HEIGHT => {
+            gate.x[0] = state
+                .uikit
+                .wave2
+                .images
+                .get(&x[0])
+                .map(|image| image.image.height as u64)
+                .unwrap_or(0);
+        }
+        c_fn::CG_IMAGE_CREATE_WITH_IMAGE_IN_RECT => {
+            let rect = gate_rect(gate);
+            let cropped = state
+                .uikit
+                .wave2
+                .images
+                .get(&x[0])
+                .and_then(|image| image.image.cropped(rect).ok());
+            gate.x[0] = match cropped {
+                Some(image) => cg_register_image(state, image),
+                None => 0,
+            };
+        }
+        c_fn::CG_IMAGE_CREATE_COPY => {
+            gate.x[0] = x[0];
+        }
+        c_fn::CG_IMAGE_CREATE_WITH_JPEG_DATA_PROVIDER
+        | c_fn::CG_IMAGE_CREATE_WITH_PNG_DATA_PROVIDER => {
+            let bytes = state.cg_data_providers.get(&x[0]).cloned().unwrap_or_default();
+            gate.x[0] = state
+                .uikit
+                .image_from_data(&bytes, 1.0)
+                .unwrap_or(0);
+        }
+        c_fn::CG_IMAGE_CREATE => {
+            let width = x[0] as usize;
+            let height = x[1] as usize;
+            let bytes_per_row = x[4] as usize;
+            let provider = x[7];
+            let raw = state.cg_data_providers.get(&provider).cloned().unwrap_or_default();
+            let mut pixels = Vec::with_capacity(width * height * 4);
+            for row in 0..height {
+                let start = row * bytes_per_row;
+                let end = (start + width * 4).min(raw.len());
+                if start < raw.len() {
+                    pixels.extend_from_slice(&raw[start..end]);
+                }
+                while pixels.len() < (row + 1) * width * 4 {
+                    pixels.push(0);
+                }
+            }
+            gate.x[0] = match coregraphics::CGImage::new(width.max(1), height.max(1), pixels) {
+                Ok(image) => cg_register_image(state, image),
+                Err(_) => 0,
+            };
+        }
+        c_fn::CG_IMAGE_GET_BITS_PER_COMPONENT => gate.x[0] = 8,
+        c_fn::CG_IMAGE_GET_BITS_PER_PIXEL => gate.x[0] = 32,
+        c_fn::CG_IMAGE_GET_BYTES_PER_ROW => {
+            gate.x[0] = state
+                .uikit
+                .wave2
+                .images
+                .get(&x[0])
+                .map(|image| (image.image.width * 4) as u64)
+                .unwrap_or(0);
+        }
+        c_fn::CG_IMAGE_GET_COLOR_SPACE => gate.x[0] = 1,
+        c_fn::CG_IMAGE_GET_ALPHA_INFO => gate.x[0] = 1,
+        c_fn::CG_IMAGE_GET_BITMAP_INFO => gate.x[0] = 0,
+        c_fn::CG_DATA_PROVIDER_CREATE_WITH_CF_DATA => {
+            let bytes = state
+                .foundation_id_of(core, x[0])
+                .and_then(|id| state.foundation.nsdata_bytes(id))
+                .unwrap_or_default();
+            let token = state.next_cg_token;
+            state.next_cg_token += 1;
+            state.cg_data_providers.insert(token, bytes);
+            gate.x[0] = token;
+        }
+        c_fn::CG_DATA_PROVIDER_CREATE_WITH_DATA => {
+            let bytes = core.read_bytes(x[1], (x[2] as usize).min(1 << 26)).unwrap_or_default();
+            let token = state.next_cg_token;
+            state.next_cg_token += 1;
+            state.cg_data_providers.insert(token, bytes);
+            gate.x[0] = token;
+        }
+        c_fn::CG_DATA_PROVIDER_CREATE_WITH_URL => {
+            let url = state
+                .foundation_id_of(core, x[0])
+                .and_then(|id| state.foundation.nsurl_absolute_string(id).ok())
+                .unwrap_or_default();
+            let path = url.strip_prefix("file://").unwrap_or(&url).to_string();
+            let path_id = state.foundation.nsstring(&path);
+            let bytes = match state.foundation.send_class_message(
+                "NSData",
+                "dataWithContentsOfFile:",
+                &[FoundationValue::Object(path_id)],
+            ) {
+                Ok(FoundationValue::Object(id)) => {
+                    state.foundation.nsdata_bytes(id).unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
+            let token = state.next_cg_token;
+            state.next_cg_token += 1;
+            state.cg_data_providers.insert(token, bytes);
+            gate.x[0] = token;
+        }
+        c_fn::CG_DATA_PROVIDER_COPY_DATA => {
+            let bytes = state.cg_data_providers.get(&x[0]).cloned().unwrap_or_default();
+            let id = state.foundation.nsdata(&bytes);
+            gate.x[0] = state.addr_of(core, id);
+        }
+        c_fn::CG_FONT_CREATE_WITH_FONT_NAME => {
+            let name = state.nsstring_value_of(core, x[0]).unwrap_or_default();
+            gate.x[0] = state.uikit.register_font(coregraphics::CGFont::styled(
+                &name, 12.0, 0.0, false, false, false,
+            ));
+        }
+        c_fn::CG_FONT_CREATE_WITH_DATA_PROVIDER => {
+            let bytes = state.cg_data_providers.get(&x[0]).cloned().unwrap_or_default();
+            gate.x[0] = match coregraphics::CGFont::from_bytes("Custom", 12.0, &bytes) {
+                Ok(font) => state.uikit.register_font(font),
+                Err(_) => 0,
+            };
+        }
+        c_fn::CG_FONT_GET_UNITS_PER_EM => {
+            gate.x[0] = 1000;
+        }
+        c_fn::CG_FONT_GET_ASCENT | c_fn::CG_FONT_GET_DESCENT => {
+            let font = state.uikit.fonts.get(&x[0]).cloned();
+            let value = font
+                .map(|font| {
+                    let raw = if index == c_fn::CG_FONT_GET_ASCENT {
+                        font.ascent()
+                    } else {
+                        font.descent()
+                    };
+                    if font.size > 0.0 {
+                        (raw / font.size * 1000.0) as i64
+                    } else {
+                        0
+                    }
+                })
+                .unwrap_or(0);
+            gate.x[0] = value as u64;
+        }
+        c_fn::CG_PATH_CREATE_MUTABLE => {
+            gate.x[0] = uikit::wave2::misc::path_new(&mut state.uikit);
+        }
+        c_fn::CG_PATH_MOVE_TO_POINT => {
+            let point = path_transformed_point(core, x[1], gate_point(gate));
+            if let Some(path) = state.uikit.wave2.paths.get_mut(&x[0]) {
+                path.path.move_to(point);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_PATH_ADD_LINE_TO_POINT => {
+            let point = path_transformed_point(core, x[1], gate_point(gate));
+            if let Some(path) = state.uikit.wave2.paths.get_mut(&x[0]) {
+                path.path.add_line_to(point);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_PATH_ADD_CURVE_TO_POINT => {
+            let c1 = path_transformed_point(
+                core,
+                x[1],
+                coregraphics::CGPoint::new(gate_double(gate, 0) as f32, gate_double(gate, 1) as f32),
+            );
+            let c2 = path_transformed_point(
+                core,
+                x[1],
+                coregraphics::CGPoint::new(gate_double(gate, 2) as f32, gate_double(gate, 3) as f32),
+            );
+            let end = path_transformed_point(
+                core,
+                x[1],
+                coregraphics::CGPoint::new(gate_double(gate, 4) as f32, gate_double(gate, 5) as f32),
+            );
+            if let Some(path) = state.uikit.wave2.paths.get_mut(&x[0]) {
+                path.path.add_curve_to(c1, c2, end);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_PATH_ADD_QUAD_CURVE_TO_POINT => {
+            let control = path_transformed_point(
+                core,
+                x[1],
+                coregraphics::CGPoint::new(gate_double(gate, 0) as f32, gate_double(gate, 1) as f32),
+            );
+            let end = path_transformed_point(
+                core,
+                x[1],
+                coregraphics::CGPoint::new(gate_double(gate, 2) as f32, gate_double(gate, 3) as f32),
+            );
+            if let Some(path) = state.uikit.wave2.paths.get_mut(&x[0]) {
+                path.path.add_quad_curve_to(control, end);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_PATH_CLOSE_SUBPATH => {
+            if let Some(path) = state.uikit.wave2.paths.get_mut(&x[0]) {
+                path.path.close();
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_PATH_ADD_RECT => {
+            let rect = gate_rect(gate);
+            if let Some(path) = state.uikit.wave2.paths.get_mut(&x[0]) {
+                path.path.add_rect(rect);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_PATH_ADD_ELLIPSE => {
+            let rect = gate_rect(gate);
+            if let Some(path) = state.uikit.wave2.paths.get_mut(&x[0]) {
+                path.path.add_ellipse_in_rect(rect);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_PATH_ADD_ARC => {
+            let center = coregraphics::CGPoint::new(
+                gate_double(gate, 0) as f32,
+                gate_double(gate, 1) as f32,
+            );
+            let radius = gate_double(gate, 2) as f32;
+            let start = gate_double(gate, 3) as f32;
+            let end = gate_double(gate, 4) as f32;
+            let clockwise = x[2] != 0;
+            let mut sweep = end - start;
+            if clockwise {
+                while sweep > 0.0 {
+                    sweep -= std::f32::consts::TAU;
+                }
+            } else {
+                while sweep < 0.0 {
+                    sweep += std::f32::consts::TAU;
+                }
+            }
+            if let Some(path) = state.uikit.wave2.paths.get_mut(&x[0]) {
+                let steps = 24;
+                for step in 0..=steps {
+                    let angle = start + sweep * (step as f32 / steps as f32);
+                    let point = coregraphics::CGPoint::new(
+                        center.x + radius * angle.cos(),
+                        center.y + radius * angle.sin(),
+                    );
+                    if step == 0 {
+                        path.path.move_to(point);
+                    } else {
+                        path.path.add_line_to(point);
+                    }
+                }
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_PATH_ADD_LINES => {
+            let count = x[3] as usize;
+            if let Some(path) = state.uikit.wave2.paths.get_mut(&x[0]) {
+                for index in 0..count.min(4096) {
+                    let base = x[2] + (index as u64) * 16;
+                    let point = coregraphics::CGPoint::new(
+                        core.read_f64(base).unwrap_or(0.0) as f32,
+                        core.read_f64(base + 8).unwrap_or(0.0) as f32,
+                    );
+                    if index == 0 {
+                        path.path.move_to(point);
+                    } else {
+                        path.path.add_line_to(point);
+                    }
+                }
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_PATH_CREATE_COPY | c_fn::CG_PATH_CREATE_MUTABLE_COPY => {
+            let source = state.uikit.wave2.paths.get(&x[0]).cloned();
+            gate.x[0] = match source {
+                Some(source) => {
+                    let token = uikit::wave2::misc::path_new(&mut state.uikit);
+                    state.uikit.wave2.paths.insert(token, source);
+                    token
+                }
+                None => 0,
+            };
+        }
+        c_fn::CG_PATH_IS_EMPTY => {
+            gate.x[0] = u64::from(
+                state
+                    .uikit
+                    .wave2
+                    .paths
+                    .get(&x[0])
+                    .map(|path| path.path.flattened_subpaths().iter().all(|s| s.is_empty()))
+                    .unwrap_or(true),
+            );
+        }
+        c_fn::CG_PATH_GET_BOUNDING_BOX => {
+            let bounds = state
+                .uikit
+                .wave2
+                .paths
+                .get(&x[0])
+                .map(|path| {
+                    let mut min_x = f32::INFINITY;
+                    let mut min_y = f32::INFINITY;
+                    let mut max_x = f32::NEG_INFINITY;
+                    let mut max_y = f32::NEG_INFINITY;
+                    for subpath in path.path.flattened_subpaths() {
+                        for point in subpath {
+                            min_x = min_x.min(point.x);
+                            min_y = min_y.min(point.y);
+                            max_x = max_x.max(point.x);
+                            max_y = max_y.max(point.y);
+                        }
+                    }
+                    if min_x.is_infinite() {
+                        CGRect::new(0.0, 0.0, 0.0, 0.0)
+                    } else {
+                        CGRect::new(min_x, min_y, max_x - min_x, max_y - min_y)
+                    }
+                })
+                .unwrap_or_else(|| CGRect::new(0.0, 0.0, 0.0, 0.0));
+            write_doubles_stret(
+                core,
+                gate,
+                &[
+                    bounds.origin.x as f64,
+                    bounds.origin.y as f64,
+                    bounds.size.width as f64,
+                    bounds.size.height as f64,
+                ],
+            );
+        }
+        c_fn::CG_PATH_CONTAINS_POINT => {
+            let point = gate_point(gate);
+            let inside = state
+                .uikit
+                .wave2
+                .paths
+                .get(&x[0])
+                .map(|path| {
+                    let mut inside = false;
+                    for subpath in path.path.flattened_subpaths() {
+                        for pair in subpath.windows(2) {
+                            let (a, b) = (pair[0], pair[1]);
+                            if (a.y > point.y) != (b.y > point.y) {
+                                let px = a.x + (point.y - a.y) * (b.x - a.x) / (b.y - a.y);
+                                if point.x < px {
+                                    inside = !inside;
+                                }
+                            }
+                        }
+                    }
+                    inside
+                })
+                .unwrap_or(false);
+            gate.x[0] = u64::from(inside);
+        }
+        c_fn::CG_AFFINE_TRANSFORM_MAKE => {
+            write_transform(
+                core,
+                gate.x[8],
+                [
+                    gate_double(gate, 0),
+                    gate_double(gate, 1),
+                    gate_double(gate, 2),
+                    gate_double(gate, 3),
+                    gate_double(gate, 4),
+                    gate_double(gate, 5),
+                ],
+            );
+            gate.x[0] = gate.x[8];
+        }
+        c_fn::CG_AFFINE_TRANSFORM_MAKE_ROTATION => {
+            let angle = gate_double(gate, 0);
+            write_transform(
+                core,
+                gate.x[8],
+                [angle.cos(), angle.sin(), -angle.sin(), angle.cos(), 0.0, 0.0],
+            );
+            gate.x[0] = gate.x[8];
+        }
+        c_fn::CG_AFFINE_TRANSFORM_CONCAT => {
+            let t1 = read_transform_ptr(core, x[0]);
+            let t2 = read_transform_ptr(core, x[1]);
+            write_transform(
+                core,
+                gate.x[8],
+                [
+                    t1[0] * t2[0] + t1[1] * t2[2],
+                    t1[0] * t2[1] + t1[1] * t2[3],
+                    t1[2] * t2[0] + t1[3] * t2[2],
+                    t1[2] * t2[1] + t1[3] * t2[3],
+                    t1[4] * t2[0] + t1[5] * t2[2] + t2[4],
+                    t1[4] * t2[1] + t1[5] * t2[3] + t2[5],
+                ],
+            );
+            gate.x[0] = gate.x[8];
+        }
+        c_fn::CG_AFFINE_TRANSFORM_INVERT => {
+            let t = read_transform_ptr(core, x[0]);
+            let det = t[0] * t[3] - t[1] * t[2];
+            let inverse = if det == 0.0 {
+                t
+            } else {
+                [
+                    t[3] / det,
+                    -t[1] / det,
+                    -t[2] / det,
+                    t[0] / det,
+                    (t[2] * t[5] - t[3] * t[4]) / det,
+                    (t[1] * t[4] - t[0] * t[5]) / det,
+                ]
+            };
+            write_transform(core, gate.x[8], inverse);
+            gate.x[0] = gate.x[8];
+        }
+        c_fn::CG_AFFINE_TRANSFORM_IS_IDENTITY => {
+            let t = read_transform_ptr(core, x[0]);
+            gate.x[0] = u64::from(t == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        }
+        c_fn::CG_AFFINE_TRANSFORM_EQUAL => {
+            gate.x[0] = u64::from(read_transform_ptr(core, x[0]) == read_transform_ptr(core, x[1]));
+        }
+        c_fn::CG_POINT_APPLY_AFFINE_TRANSFORM => {
+            let t = read_transform_ptr(core, x[0]);
+            let (px, py) = transform_apply(t, gate_double(gate, 0), gate_double(gate, 1));
+            write_doubles_stret(core, gate, &[px, py]);
+        }
+        c_fn::CG_SIZE_APPLY_AFFINE_TRANSFORM => {
+            let t = read_transform_ptr(core, x[0]);
+            let w = gate_double(gate, 0);
+            let h = gate_double(gate, 1);
+            write_doubles_stret(
+                core,
+                gate,
+                &[
+                    (t[0] * w + t[2] * h).abs(),
+                    (t[1] * w + t[3] * h).abs(),
+                ],
+            );
+        }
+        c_fn::CG_RECT_APPLY_AFFINE_TRANSFORM => {
+            let rect = gate_rect(gate);
+            let t = read_transform_ptr(core, x[0]);
+            let corners = [
+                transform_apply(t, rect.origin.x as f64, rect.origin.y as f64),
+                transform_apply(
+                    t,
+                    (rect.origin.x + rect.size.width) as f64,
+                    rect.origin.y as f64,
+                ),
+                transform_apply(
+                    t,
+                    rect.origin.x as f64,
+                    (rect.origin.y + rect.size.height) as f64,
+                ),
+                transform_apply(
+                    t,
+                    (rect.origin.x + rect.size.width) as f64,
+                    (rect.origin.y + rect.size.height) as f64,
+                ),
+            ];
+            let min_x = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+            let min_y = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+            let max_x = corners.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
+            let max_y = corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
+            write_doubles_stret(core, gate, &[min_x, min_y, max_x - min_x, max_y - min_y]);
+        }
+        c_fn::CG_RECT_CONTAINS_POINT => {
+            let rect = gate_rect(gate);
+            let point = coregraphics::CGPoint::new(
+                gate_double(gate, 4) as f32,
+                gate_double(gate, 5) as f32,
+            );
+            gate.x[0] = u64::from(rect.contains(point));
+        }
+        c_fn::CG_RECT_INTERSECTS_RECT => {
+            let a = gate_rect(gate);
+            let b = CGRect::new(
+                gate_double(gate, 4) as f32,
+                gate_double(gate, 5) as f32,
+                gate_double(gate, 6) as f32,
+                gate_double(gate, 7) as f32,
+            );
+            gate.x[0] = u64::from(a.intersects(&b));
+        }
+        c_fn::CG_RECT_INTERSECTION => {
+            let a = gate_rect(gate);
+            let b = CGRect::new(
+                gate_double(gate, 4) as f32,
+                gate_double(gate, 5) as f32,
+                gate_double(gate, 6) as f32,
+                gate_double(gate, 7) as f32,
+            );
+            let x0 = a.origin.x.max(b.origin.x);
+            let y0 = a.origin.y.max(b.origin.y);
+            let x1 = (a.origin.x + a.size.width).min(b.origin.x + b.size.width);
+            let y1 = (a.origin.y + a.size.height).min(b.origin.y + b.size.height);
+            let result = if x1 > x0 && y1 > y0 {
+                [x0 as f64, y0 as f64, (x1 - x0) as f64, (y1 - y0) as f64]
+            } else {
+                [f64::INFINITY, f64::INFINITY, 0.0, 0.0]
+            };
+            write_doubles_stret(core, gate, &result);
+        }
+        c_fn::CG_RECT_UNION => {
+            let a = gate_rect(gate);
+            let b = CGRect::new(
+                gate_double(gate, 4) as f32,
+                gate_double(gate, 5) as f32,
+                gate_double(gate, 6) as f32,
+                gate_double(gate, 7) as f32,
+            );
+            let x0 = a.origin.x.min(b.origin.x);
+            let y0 = a.origin.y.min(b.origin.y);
+            let x1 = (a.origin.x + a.size.width).max(b.origin.x + b.size.width);
+            let y1 = (a.origin.y + a.size.height).max(b.origin.y + b.size.height);
+            write_doubles_stret(
+                core,
+                gate,
+                &[x0 as f64, y0 as f64, (x1 - x0) as f64, (y1 - y0) as f64],
+            );
+        }
+        c_fn::CG_RECT_INSET => {
+            let rect = gate_rect(gate);
+            let dx = gate_double(gate, 4);
+            let dy = gate_double(gate, 5);
+            write_doubles_stret(
+                core,
+                gate,
+                &[
+                    rect.origin.x as f64 + dx,
+                    rect.origin.y as f64 + dy,
+                    rect.size.width as f64 - 2.0 * dx,
+                    rect.size.height as f64 - 2.0 * dy,
+                ],
+            );
+        }
+        c_fn::CG_RECT_OFFSET => {
+            let rect = gate_rect(gate);
+            write_doubles_stret(
+                core,
+                gate,
+                &[
+                    rect.origin.x as f64 + gate_double(gate, 4),
+                    rect.origin.y as f64 + gate_double(gate, 5),
+                    rect.size.width as f64,
+                    rect.size.height as f64,
+                ],
+            );
+        }
+        c_fn::CG_RECT_IS_EMPTY => {
+            let rect = gate_rect(gate);
+            gate.x[0] = u64::from(rect.size.width <= 0.0 || rect.size.height <= 0.0);
+        }
+        c_fn::CG_RECT_EQUAL_TO_RECT => {
+            let a = gate_rect(gate);
+            let b = CGRect::new(
+                gate_double(gate, 4) as f32,
+                gate_double(gate, 5) as f32,
+                gate_double(gate, 6) as f32,
+                gate_double(gate, 7) as f32,
+            );
+            gate.x[0] = u64::from(a == b);
+        }
+        c_fn::CG_POINT_EQUAL_TO_POINT => {
+            gate.x[0] = u64::from(
+                gate_double(gate, 0) == gate_double(gate, 2)
+                    && gate_double(gate, 1) == gate_double(gate, 3),
+            );
+        }
+        c_fn::CG_SIZE_EQUAL_TO_SIZE => {
+            gate.x[0] = u64::from(
+                gate_double(gate, 0) == gate_double(gate, 2)
+                    && gate_double(gate, 1) == gate_double(gate, 3),
+            );
+        }
+        c_fn::CG_RECT_GET_MIN_X => gate.v[0] = gate_double(gate, 0).to_bits() as u128,
+        c_fn::CG_RECT_GET_MIN_Y => gate.v[0] = gate_double(gate, 1).to_bits() as u128,
+        c_fn::CG_RECT_GET_MAX_X => {
+            gate.v[0] = (gate_double(gate, 0) + gate_double(gate, 2)).to_bits() as u128
+        }
+        c_fn::CG_RECT_GET_MAX_Y => {
+            gate.v[0] = (gate_double(gate, 1) + gate_double(gate, 3)).to_bits() as u128
+        }
+        c_fn::CG_RECT_GET_MID_X => {
+            gate.v[0] = (gate_double(gate, 0) + gate_double(gate, 2) / 2.0).to_bits() as u128
+        }
+        c_fn::CG_RECT_GET_MID_Y => {
+            gate.v[0] = (gate_double(gate, 1) + gate_double(gate, 3) / 2.0).to_bits() as u128
+        }
+        c_fn::CG_RECT_GET_WIDTH => gate.v[0] = gate_double(gate, 2).to_bits() as u128,
+        c_fn::CG_RECT_GET_HEIGHT => gate.v[0] = gate_double(gate, 3).to_bits() as u128,
+        c_fn::NS_STRING_FROM_CG_POINT => {
+            let text = format!("{{{}, {}}}", gate_double(gate, 0), gate_double(gate, 1));
+            let id = state.foundation.nsstring(&text);
+            gate.x[0] = state.addr_of(core, id);
+        }
+        c_fn::NS_STRING_FROM_CG_SIZE => {
+            let text = format!("{{{}, {}}}", gate_double(gate, 0), gate_double(gate, 1));
+            let id = state.foundation.nsstring(&text);
+            gate.x[0] = state.addr_of(core, id);
+        }
+        c_fn::NS_STRING_FROM_CG_RECT => {
+            let text = format!(
+                "{{{{{}, {}}}, {{{}, {}}}}}",
+                gate_double(gate, 0),
+                gate_double(gate, 1),
+                gate_double(gate, 2),
+                gate_double(gate, 3)
+            );
+            let id = state.foundation.nsstring(&text);
+            gate.x[0] = state.addr_of(core, id);
+        }
+        c_fn::NS_STRING_FROM_CG_AFFINE_TRANSFORM => {
+            let t = read_transform_ptr(core, x[0]);
+            let text = format!(
+                "[{}, {}, {}, {}, {}, {}]",
+                t[0], t[1], t[2], t[3], t[4], t[5]
+            );
+            let id = state.foundation.nsstring(&text);
+            gate.x[0] = state.addr_of(core, id);
+        }
+        c_fn::NS_STRING_FROM_UI_EDGE_INSETS => {
+            let text = format!(
+                "{{{}, {}, {}, {}}}",
+                gate_double(gate, 0),
+                gate_double(gate, 1),
+                gate_double(gate, 2),
+                gate_double(gate, 3)
+            );
+            let id = state.foundation.nsstring(&text);
+            gate.x[0] = state.addr_of(core, id);
+        }
+        c_fn::CG_POINT_FROM_STRING => {
+            let values = string_numbers(state, core, x[0]);
+            write_doubles_stret(core, gate, &[values[0], values[1]]);
+        }
+        c_fn::CG_SIZE_FROM_STRING => {
+            let values = string_numbers(state, core, x[0]);
+            write_doubles_stret(core, gate, &[values[0], values[1]]);
+        }
+        c_fn::CG_RECT_FROM_STRING => {
+            let values = string_numbers(state, core, x[0]);
+            write_doubles_stret(core, gate, &values[..4]);
+        }
+        c_fn::CG_AFFINE_TRANSFORM_FROM_STRING => {
+            let values = string_numbers(state, core, x[0]);
+            write_transform(core, gate.x[8], values[..6].try_into().unwrap());
+            gate.x[0] = gate.x[8];
+        }
+        c_fn::UI_EDGE_INSETS_FROM_STRING => {
+            let values = string_numbers(state, core, x[0]);
+            write_doubles_stret(core, gate, &values[..4]);
+        }
+        c_fn::UI_EDGE_INSETS_INSET_RECT => {
+            let rect = gate_rect(gate);
+            let (top, left, bottom, right) = (
+                gate_double(gate, 4),
+                gate_double(gate, 5),
+                gate_double(gate, 6),
+                gate_double(gate, 7),
+            );
+            write_doubles_stret(
+                core,
+                gate,
+                &[
+                    rect.origin.x as f64 + left,
+                    rect.origin.y as f64 + top,
+                    rect.size.width as f64 - left - right,
+                    rect.size.height as f64 - top - bottom,
+                ],
+            );
+        }
+        c_fn::UI_EDGE_INSETS_EQUAL => {
+            gate.x[0] = u64::from(
+                gate_double(gate, 0) == gate_double(gate, 4)
+                    && gate_double(gate, 1) == gate_double(gate, 5)
+                    && gate_double(gate, 2) == gate_double(gate, 6)
+                    && gate_double(gate, 3) == gate_double(gate, 7),
+            );
+        }
+        c_fn::UI_ACCESSIBILITY_POST_NOTIFICATION => {
+            let text = state.nsstring_value_of(core, x[1]).unwrap_or_default();
+            if !text.is_empty() {
+                state.uikit.announcements.push(text);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::UI_ACCESSIBILITY_IS_ENABLED..=c_fn::UI_ACCESSIBILITY_IS_ENABLED_19 => {
+            let settings = &state.uikit.wave2.accessibility_settings;
+            gate.x[0] = u64::from(match index - c_fn::UI_ACCESSIBILITY_IS_ENABLED {
+                0 => settings.voice_over,
+                1 => settings.bold_text,
+                2 => settings.darker_colors,
+                3 => settings.grayscale,
+                4 => settings.invert_colors,
+                5 => settings.reduce_motion,
+                6 => settings.reduce_transparency,
+                7 => settings.button_shapes,
+                8 => settings.differentiate_without_color,
+                9 => settings.shake_to_undo,
+                10 => settings.closed_captioning,
+                11 => settings.mono_audio,
+                12 => settings.speak_screen,
+                13 => settings.speak_selection,
+                14 => settings.assistive_touch,
+                15 => settings.guided_access,
+                16 => settings.switch_control,
+                17 => settings.on_off_labels,
+                18 => settings.video_autoplay,
+                19 => settings.prefers_cross_fade,
+                _ => false,
+            });
+        }
+        c_fn::CG_NOOP => {
+            gate.x[0] = 0;
+        }
+        _ => return Ok(false),
+    }
+    done!()
+}
+
+/// Numbers scanned from a geometry string ("{{1, 2}, {3, 4}}").
+fn string_numbers(state: &mut HleState, core: &mut BridgeCore, addr: u64) -> [f64; 6] {
+    let text = state.nsstring_value_of(core, addr).unwrap_or_default();
+    let mut values = [0.0f64; 6];
+    let mut index = 0;
+    let mut current = String::new();
+    let mut in_number = false;
+    for ch in text.chars() {
+        if ch.is_ascii_digit() || ch == '.' || (ch == '-' && !in_number) {
+            current.push(ch);
+            in_number = true;
+        } else if in_number {
+            if index < 6 {
+                values[index] = current.parse().unwrap_or(0.0);
+                index += 1;
+            }
+            current.clear();
+            in_number = false;
+        }
+    }
+    if in_number && index < 6 {
+        values[index] = current.parse().unwrap_or(0.0);
+    }
+    values
+}
+
+/// Apply an optional CGPath transform pointer to a point.
+fn path_transformed_point(
+    core: &BridgeCore,
+    transform_ptr: u64,
+    point: coregraphics::CGPoint,
+) -> coregraphics::CGPoint {
+    if transform_ptr == 0 {
+        return point;
+    }
+    let t = read_transform_ptr(core, transform_ptr);
+    let (x, y) = transform_apply(t, point.x as f64, point.y as f64);
+    coregraphics::CGPoint::new(x as f32, y as f32)
+}
+
+/// The guest pixel buffer for a bitmap context, allocated
+/// and filled from the context on first use.
+fn cg_bitmap_data_ptr(state: &mut HleState, core: &mut BridgeCore, token: u64) -> u64 {
+    let pixels = match cg_context_mut(state, token) {
+        Some(context) => context.rgba_pixels().to_vec(),
+        None => return 0,
+    };
+    match state.cg_bitmap_data.get(&token) {
+        Some(ptr) => {
+            let _ = core.write_bytes(*ptr, &pixels);
+            *ptr
+        }
+        None => {
+            let ptr = core.data_slot(&pixels);
+            state.cg_bitmap_data.insert(token, ptr);
+            ptr
+        }
+    }
+}
+
+/// Pull guest-written bitmap pixels back into the context.
+fn cg_sync_bitmap_in(state: &mut HleState, core: &mut BridgeCore, token: u64) {
+    let Some(ptr) = state.cg_bitmap_data.get(&token).copied() else {
+        return;
+    };
+    let (width, height) = match cg_context_mut(state, token) {
+        Some(context) => (context.width, context.height),
+        None => return,
+    };
+    let Ok(bytes) = core.read_bytes(ptr, width * height * 4) else {
+        return;
+    };
+    if let Some(context) = cg_context_mut(state, token) {
+        for y in 0..height {
+            for x in 0..width {
+                let offset = (y * width + x) * 4;
+                context.set_pixel(
+                    x,
+                    y,
+                    coregraphics::CGColor::new(
+                        bytes[offset] as f32 / 255.0,
+                        bytes[offset + 1] as f32 / 255.0,
+                        bytes[offset + 2] as f32 / 255.0,
+                        bytes[offset + 3] as f32 / 255.0,
+                    ),
+                );
+            }
+        }
+    }
+}
+
+/// Rounded-rect path points (flattened corners).
+fn rounded_rect_points(rect: CGRect, corner_w: f32, corner_h: f32) -> Vec<coregraphics::CGPoint> {
+    let rx = corner_w.min(rect.size.width / 2.0).max(0.0);
+    let ry = corner_h.min(rect.size.height / 2.0).max(0.0);
+    let (x, y, w, h) = (rect.origin.x, rect.origin.y, rect.size.width, rect.size.height);
+    let mut points = Vec::new();
+    let corners = [
+        (x + w - rx, y + ry, -std::f32::consts::FRAC_PI_2, 0.0),
+        (x + w - rx, y + h - ry, 0.0, std::f32::consts::FRAC_PI_2),
+        (x + rx, y + h - ry, std::f32::consts::FRAC_PI_2, std::f32::consts::PI),
+        (x + rx, y + ry, std::f32::consts::PI, 3.0 * std::f32::consts::FRAC_PI_2),
+    ];
+    for (cx, cy, start, end) in corners {
+        for step in 0..=6 {
+            let angle = start + (end - start) * (step as f32 / 6.0);
+            points.push(coregraphics::CGPoint::new(
+                cx + rx * angle.cos(),
+                cy + ry * angle.sin(),
+            ));
+        }
+    }
+    points
+}
+
+/// The second half of the graphics C functions (paths,
+/// gradients, conversions, type ids).
+fn cg_c_fn_extra(
+    state: &mut HleState,
+    core: &mut BridgeCore,
+    index: u32,
+    gate: &mut DirectGate,
+) -> Result<bool, BridgeError> {
+    let x = gate.x;
+    match index {
+        c_fn::CG_CONTEXT_GET_TEXT_MATRIX => {
+            write_transform(core, gate.x[8], [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+            gate.x[0] = gate.x[8];
+        }
+        c_fn::CG_COLOR_CREATE_WITH_PATTERN => {
+            gate.x[0] = state.uikit.register_color(coregraphics::CGColor::clear());
+        }
+        c_fn::CG_PDF_CONTEXT_CREATE_WITH_URL => {
+            let url = state
+                .foundation_id_of(core, x[0])
+                .and_then(|id| state.foundation.nsurl_absolute_string(id).ok())
+                .unwrap_or_default();
+            let path = url.strip_prefix("file://").unwrap_or(&url).to_string();
+            let bounds = if x[1] != 0 {
+                let read = |offset: u64| core.read_f64(x[1] + offset).unwrap_or(0.0) as f32;
+                (read(16), read(24))
+            } else {
+                (612.0, 792.0)
+            };
+            uikit::wave2::misc::graphics_begin_pdf(&mut state.uikit, path, 0, bounds);
+            gate.x[0] = cg_current_token(state);
+        }
+        c_fn::CG_CONTEXT_COPY_PATH => {
+            let subpaths = state.cg_path_points.get(&x[0]).cloned().unwrap_or_default();
+            let token = uikit::wave2::misc::path_new(&mut state.uikit);
+            if let Some(path) = state.uikit.wave2.paths.get_mut(&token) {
+                for subpath in &subpaths {
+                    for (i, point) in subpath.iter().enumerate() {
+                        if i == 0 {
+                            path.path.move_to(*point);
+                        } else {
+                            path.path.add_line_to(*point);
+                        }
+                    }
+                }
+            }
+            gate.x[0] = token;
+        }
+        c_fn::CG_PATH_CREATE_WITH_RECT => {
+            let rect = gate_rect(gate);
+            let token = uikit::wave2::misc::path_new(&mut state.uikit);
+            if let Some(path) = state.uikit.wave2.paths.get_mut(&token) {
+                path.path.add_rect(rect);
+            }
+            gate.x[0] = token;
+        }
+        c_fn::CG_PATH_CREATE_WITH_ELLIPSE => {
+            let rect = gate_rect(gate);
+            let token = uikit::wave2::misc::path_new(&mut state.uikit);
+            if let Some(path) = state.uikit.wave2.paths.get_mut(&token) {
+                path.path.add_ellipse_in_rect(rect);
+            }
+            gate.x[0] = token;
+        }
+        c_fn::CG_PATH_CREATE_WITH_ROUNDED_RECT => {
+            let rect = gate_rect(gate);
+            let points = rounded_rect_points(
+                rect,
+                gate_double(gate, 4) as f32,
+                gate_double(gate, 5) as f32,
+            );
+            let token = uikit::wave2::misc::path_new(&mut state.uikit);
+            if let Some(path) = state.uikit.wave2.paths.get_mut(&token) {
+                for (i, point) in points.iter().enumerate() {
+                    if i == 0 {
+                        path.path.move_to(*point);
+                    } else {
+                        path.path.add_line_to(*point);
+                    }
+                }
+                path.path.close();
+            }
+            gate.x[0] = token;
+        }
+        c_fn::CG_PATH_ADD_ROUNDED_RECT => {
+            let rect = gate_rect(gate);
+            let points = rounded_rect_points(
+                rect,
+                gate_double(gate, 4) as f32,
+                gate_double(gate, 5) as f32,
+            );
+            if let Some(path) = state.uikit.wave2.paths.get_mut(&x[0]) {
+                for (i, point) in points.iter().enumerate() {
+                    if i == 0 {
+                        path.path.move_to(*point);
+                    } else {
+                        path.path.add_line_to(*point);
+                    }
+                }
+                path.path.close();
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_PATH_ADD_ARC_TO_POINT => {
+            let p1 = coregraphics::CGPoint::new(
+                gate_double(gate, 0) as f32,
+                gate_double(gate, 1) as f32,
+            );
+            let p2 = coregraphics::CGPoint::new(
+                gate_double(gate, 2) as f32,
+                gate_double(gate, 3) as f32,
+            );
+            let radius = gate_double(gate, 4) as f32;
+            if let Some(path) = state.uikit.wave2.paths.get_mut(&x[0]) {
+                let current = path
+                    .path
+                    .flattened_subpaths()
+                    .last()
+                    .and_then(|s| s.last().copied())
+                    .unwrap_or(p1);
+                let v1 = (current.x - p1.x, current.y - p1.y);
+                let v2 = (p2.x - p1.x, p2.y - p1.y);
+                let len1 = (v1.0 * v1.0 + v1.1 * v1.1).sqrt();
+                let len2 = (v2.0 * v2.0 + v2.1 * v2.1).sqrt();
+                if len1 > 0.0 && len2 > 0.0 && radius > 0.0 {
+                    let u1 = (v1.0 / len1, v1.1 / len1);
+                    let u2 = (v2.0 / len2, v2.1 / len2);
+                    let angle = (u1.0 * u2.0 + u1.1 * u2.1).clamp(-1.0, 1.0).acos();
+                    let tangent = radius / (angle / 2.0).tan();
+                    let t1 = coregraphics::CGPoint::new(p1.x + u1.0 * tangent, p1.y + u1.1 * tangent);
+                    let t2 = coregraphics::CGPoint::new(p1.x + u2.0 * tangent, p1.y + u2.1 * tangent);
+                    let bisector = (u1.0 + u2.0, u1.1 + u2.1);
+                    let bisector_len = (bisector.0 * bisector.0 + bisector.1 * bisector.1).sqrt();
+                    if bisector_len > 0.0 {
+                        let center_distance = radius / (angle / 2.0).sin();
+                        let center = coregraphics::CGPoint::new(
+                            p1.x + bisector.0 / bisector_len * center_distance,
+                            p1.y + bisector.1 / bisector_len * center_distance,
+                        );
+                        path.path.add_line_to(t1);
+                        let start = (t1.y - center.y).atan2(t1.x - center.x);
+                        let end = (t2.y - center.y).atan2(t2.x - center.x);
+                        let cross = u1.0 * u2.1 - u1.1 * u2.0;
+                        let mut sweep = end - start;
+                        if cross > 0.0 {
+                            while sweep > 0.0 {
+                                sweep -= std::f32::consts::TAU;
+                            }
+                        } else {
+                            while sweep < 0.0 {
+                                sweep += std::f32::consts::TAU;
+                            }
+                        }
+                        for step in 1..=12 {
+                            let a = start + sweep * (step as f32 / 12.0);
+                            path.path.add_line_to(coregraphics::CGPoint::new(
+                                center.x + radius * a.cos(),
+                                center.y + radius * a.sin(),
+                            ));
+                        }
+                    } else {
+                        path.path.add_line_to(p2);
+                    }
+                } else {
+                    path.path.add_line_to(p2);
+                }
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_PATH_ADD_RECTS => {
+            let count = x[3] as usize;
+            if let Some(path) = state.uikit.wave2.paths.get_mut(&x[0]) {
+                for index in 0..count.min(1024) {
+                    let base = x[2] + (index as u64) * 32;
+                    let read = |offset: u64| core.read_f64(base + offset).unwrap_or(0.0) as f32;
+                    path.path.add_rect(CGRect::new(read(0), read(8), read(16), read(24)));
+                }
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_PATH_ADD_PATH => {
+            let subpaths = state
+                .uikit
+                .wave2
+                .paths
+                .get(&x[2])
+                .map(|path| path.path.flattened_subpaths())
+                .unwrap_or_default();
+            if let Some(path) = state.uikit.wave2.paths.get_mut(&x[0]) {
+                for subpath in subpaths {
+                    for (i, point) in subpath.iter().enumerate() {
+                        if i == 0 {
+                            path.path.move_to(*point);
+                        } else {
+                            path.path.add_line_to(*point);
+                        }
+                    }
+                }
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_PATH_GET_CURRENT_POINT => {
+            let point = state
+                .uikit
+                .wave2
+                .paths
+                .get(&x[0])
+                .and_then(|path| {
+                    path.path
+                        .flattened_subpaths()
+                        .last()
+                        .and_then(|s| s.last().copied())
+                })
+                .unwrap_or(coregraphics::CGPoint::new(0.0, 0.0));
+            write_doubles_stret(core, gate, &[point.x as f64, point.y as f64]);
+        }
+        c_fn::CG_PATH_EQUAL_TO_PATH => {
+            let a = state
+                .uikit
+                .wave2
+                .paths
+                .get(&x[0])
+                .map(|p| p.path.flattened_subpaths());
+            let b = state
+                .uikit
+                .wave2
+                .paths
+                .get(&x[1])
+                .map(|p| p.path.flattened_subpaths());
+            gate.x[0] = u64::from(a.is_some() && a == b);
+        }
+        c_fn::CG_CONTEXT_SELECT_FONT => {
+            let name = core.read_cstr(x[1]).unwrap_or_default();
+            let size = gate_double(gate, 0) as f32;
+            let handle = state.uikit.register_font(coregraphics::CGFont::styled(
+                &name, size, 0.0, false, false, false,
+            ));
+            state.cg_text.insert(x[0], (handle, size));
+            gate.x[0] = 0;
+        }
+        c_fn::CG_GRADIENT_CREATE_WITH_COLOR_COMPONENTS => {
+            let count = x[3] as usize;
+            let mut stops = Vec::new();
+            for index in 0..count.min(64) {
+                let base = x[1] + (index as u64) * 32;
+                let read = |offset: u64| core.read_f64(base + offset).unwrap_or(0.0) as f32;
+                let location = if x[2] != 0 {
+                    core.read_f64(x[2] + (index as u64) * 8).unwrap_or(0.0) as f32
+                } else if count > 1 {
+                    index as f32 / (count - 1) as f32
+                } else {
+                    0.0
+                };
+                stops.push((
+                    location,
+                    coregraphics::CGColor::new(read(0), read(8), read(16), read(24)),
+                ));
+            }
+            let token = state.next_cg_token;
+            state.next_cg_token += 1;
+            state.cg_gradients.insert(token, stops);
+            gate.x[0] = token;
+        }
+        c_fn::CG_GRADIENT_CREATE_WITH_COLORS => {
+            let mut stops = Vec::new();
+            if let Some(array_id) = state.foundation_id_of(core, x[1]) {
+                let count = state.foundation.nsarray_count(array_id).unwrap_or(0);
+                for index in 0..count.min(64) {
+                    let location = if x[2] != 0 {
+                        core.read_f64(x[2] + (index as u64) * 8).unwrap_or(0.0) as f32
+                    } else if count > 1 {
+                        index as f32 / (count - 1) as f32
+                    } else {
+                        0.0
+                    };
+                    let color = state
+                        .foundation
+                        .nsarray_object_at(array_id, index)
+                        .ok()
+                        .and_then(|element| state.foundation.external_addr(element))
+                        .map(|addr| cg_color_of(state, addr))
+                        .unwrap_or_else(coregraphics::CGColor::black);
+                    stops.push((location, color));
+                }
+            }
+            let token = state.next_cg_token;
+            state.next_cg_token += 1;
+            state.cg_gradients.insert(token, stops);
+            gate.x[0] = token;
+        }
+        c_fn::CG_CONTEXT_DRAW_LINEAR_GRADIENT => {
+            let start = coregraphics::CGPoint::new(
+                gate_double(gate, 0) as f32,
+                gate_double(gate, 1) as f32,
+            );
+            let end = coregraphics::CGPoint::new(
+                gate_double(gate, 2) as f32,
+                gate_double(gate, 3) as f32,
+            );
+            let stops = state.cg_gradients.get(&x[1]).cloned().unwrap_or_default();
+            if let Ok(gradient) = coregraphics::CGGradient::new(stops) {
+                if let Some(context) = cg_context_mut(state, x[0]) {
+                    let bounds = context.clip_rect().unwrap_or_else(|| {
+                        CGRect::new(0.0, 0.0, context.width as f32, context.height as f32)
+                    });
+                    let horizontal = (end.x - start.x).abs() >= (end.y - start.y).abs();
+                    context.fill_linear_gradient(bounds, &gradient, horizontal);
+                }
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_DRAW_RADIAL_GRADIENT => {
+            let center = coregraphics::CGPoint::new(
+                gate_double(gate, 2) as f32,
+                gate_double(gate, 3) as f32,
+            );
+            let end_radius = gate_double(gate, 5) as f32;
+            let stops = state.cg_gradients.get(&x[1]).cloned().unwrap_or_default();
+            if !stops.is_empty() {
+                let steps = 24;
+                for step in (0..steps).rev() {
+                    let t = step as f32 / steps as f32;
+                    let color = gradient_color_at(&stops, t);
+                    let radius = end_radius * (step as f32 + 1.0) / steps as f32;
+                    if let Some(context) = cg_context_mut(state, x[0]) {
+                        context.set_fill_color(color);
+                        context.fill_ellipse(CGRect::new(
+                            center.x - radius,
+                            center.y - radius,
+                            radius * 2.0,
+                            radius * 2.0,
+                        ));
+                    }
+                }
+                cg_apply_colors(state, x[0]);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_CONVERT_POINT_TO_DEVICE => {
+            let point = gate_point(gate);
+            let converted = cg_context_mut(state, x[0])
+                .map(|context| context.ctm().apply(point))
+                .unwrap_or(point);
+            write_doubles_stret(core, gate, &[converted.x as f64, converted.y as f64]);
+        }
+        c_fn::CG_CONTEXT_CONVERT_POINT_TO_USER => {
+            let point = gate_point(gate);
+            let converted = cg_context_mut(state, x[0])
+                .map(|context| {
+                    let t = context.ctm();
+                    let det = t.a * t.d - t.b * t.c;
+                    if det == 0.0 {
+                        point
+                    } else {
+                        coregraphics::CGPoint::new(
+                            (t.d * (point.x - t.tx) - t.c * (point.y - t.ty)) / det,
+                            (-t.b * (point.x - t.tx) + t.a * (point.y - t.ty)) / det,
+                        )
+                    }
+                })
+                .unwrap_or(point);
+            write_doubles_stret(core, gate, &[converted.x as f64, converted.y as f64]);
+        }
+        c_fn::CG_CONTEXT_CONVERT_SIZE_TO_DEVICE => {
+            let size = gate_size(gate);
+            let converted = cg_context_mut(state, x[0])
+                .map(|context| {
+                    let t = context.ctm();
+                    coregraphics::CGSize::new(
+                        (t.a * size.width + t.c * size.height).abs(),
+                        (t.b * size.width + t.d * size.height).abs(),
+                    )
+                })
+                .unwrap_or(size);
+            write_doubles_stret(core, gate, &[converted.width as f64, converted.height as f64]);
+        }
+        c_fn::CG_CONTEXT_CONVERT_SIZE_TO_USER => {
+            let size = gate_size(gate);
+            let converted = cg_context_mut(state, x[0])
+                .map(|context| {
+                    let t = context.ctm();
+                    let det = t.a * t.d - t.b * t.c;
+                    if det == 0.0 {
+                        size
+                    } else {
+                        coregraphics::CGSize::new(
+                            ((t.d * size.width - t.c * size.height) / det).abs(),
+                            ((-t.b * size.width + t.a * size.height) / det).abs(),
+                        )
+                    }
+                })
+                .unwrap_or(size);
+            write_doubles_stret(core, gate, &[converted.width as f64, converted.height as f64]);
+        }
+        c_fn::CG_CONTEXT_CONVERT_RECT_TO_DEVICE | c_fn::CG_CONTEXT_CONVERT_RECT_TO_USER => {
+            let rect = gate_rect(gate);
+            let converted = cg_context_mut(state, x[0])
+                .map(|context| {
+                    let t = context.ctm();
+                    let transform = if index == c_fn::CG_CONTEXT_CONVERT_RECT_TO_DEVICE {
+                        [t.a as f64, t.b as f64, t.c as f64, t.d as f64, t.tx as f64, t.ty as f64]
+                    } else {
+                        let det = (t.a * t.d - t.b * t.c) as f64;
+                        if det == 0.0 {
+                            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+                        } else {
+                            [
+                                t.d as f64 / det,
+                                -t.b as f64 / det,
+                                -t.c as f64 / det,
+                                t.a as f64 / det,
+                                (t.c * t.ty - t.d * t.tx) as f64 / det,
+                                (t.b * t.tx - t.a * t.ty) as f64 / det,
+                            ]
+                        }
+                    };
+                    let corners = [
+                        transform_apply(transform, rect.origin.x as f64, rect.origin.y as f64),
+                        transform_apply(
+                            transform,
+                            (rect.origin.x + rect.size.width) as f64,
+                            rect.origin.y as f64,
+                        ),
+                        transform_apply(
+                            transform,
+                            rect.origin.x as f64,
+                            (rect.origin.y + rect.size.height) as f64,
+                        ),
+                        transform_apply(
+                            transform,
+                            (rect.origin.x + rect.size.width) as f64,
+                            (rect.origin.y + rect.size.height) as f64,
+                        ),
+                    ];
+                    let min_x = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+                    let min_y = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+                    let max_x = corners.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
+                    let max_y = corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
+                    [min_x, min_y, max_x - min_x, max_y - min_y]
+                })
+                .unwrap_or([
+                    rect.origin.x as f64,
+                    rect.origin.y as f64,
+                    rect.size.width as f64,
+                    rect.size.height as f64,
+                ]);
+            write_doubles_stret(core, gate, &converted);
+        }
+        c_fn::CG_CONTEXT_STROKE_LINE_SEGMENTS => {
+            cg_apply_colors(state, x[0]);
+            let count = x[2] as usize;
+            if let Some(context) = cg_context_mut(state, x[0]) {
+                for pair in 0..count / 2 {
+                    let read = |offset: u64| core.read_f64(x[1] + offset).unwrap_or(0.0) as f32;
+                    let base = (pair as u64) * 32;
+                    context.stroke_line(
+                        coregraphics::CGPoint::new(read(base), read(base + 8)),
+                        coregraphics::CGPoint::new(read(base + 16), read(base + 24)),
+                    );
+                }
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_FILL_RECTS => {
+            cg_apply_colors(state, x[0]);
+            let count = x[2] as usize;
+            if let Some(context) = cg_context_mut(state, x[0]) {
+                for index in 0..count.min(1024) {
+                    let base = x[1] + (index as u64) * 32;
+                    let read = |offset: u64| core.read_f64(base + offset).unwrap_or(0.0) as f32;
+                    context.fill_rect(CGRect::new(read(0), read(8), read(16), read(24)));
+                }
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_CONTEXT_CLIP_TO_RECTS => {
+            let count = x[2] as usize;
+            let mut union: Option<CGRect> = None;
+            for index in 0..count.min(1024) {
+                let base = x[1] + (index as u64) * 32;
+                let read = |offset: u64| core.read_f64(base + offset).unwrap_or(0.0) as f32;
+                let rect = CGRect::new(read(0), read(8), read(16), read(24));
+                union = Some(match union {
+                    None => rect,
+                    Some(existing) => {
+                        let x0 = existing.origin.x.min(rect.origin.x);
+                        let y0 = existing.origin.y.min(rect.origin.y);
+                        let x1 = (existing.origin.x + existing.size.width)
+                            .max(rect.origin.x + rect.size.width);
+                        let y1 = (existing.origin.y + existing.size.height)
+                            .max(rect.origin.y + rect.size.height);
+                        CGRect::new(x0, y0, x1 - x0, y1 - y0)
+                    }
+                });
+            }
+            if let (Some(union), Some(context)) = (union, cg_context_mut(state, x[0])) {
+                context.clip_to_user_rect(union);
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_GET_TYPE_ID => {
+            gate.x[0] = 1;
+        }
+        c_fn::CG_COLOR_SPACE_GET_NUMBER_OF_COMPONENTS => {
+            gate.x[0] = match x[0] {
+                2 => 1,
+                3 => 4,
+                _ => 3,
+            };
+        }
+        c_fn::CG_COLOR_SPACE_COPY_NAME => {
+            let id = state.foundation.nsstring("kCGColorSpaceSRGB");
+            gate.x[0] = state.addr_of(core, id);
+        }
+        c_fn::CG_FONT_COPY_NAME => {
+            let name = state
+                .uikit
+                .fonts
+                .get(&x[0])
+                .map(|font| font.name.clone())
+                .unwrap_or_default();
+            let id = state.foundation.nsstring(&name);
+            gate.x[0] = state.addr_of(core, id);
+        }
+        c_fn::CG_FONT_GET_CAP_HEIGHT => {
+            gate.x[0] = state
+                .uikit
+                .fonts
+                .get(&x[0])
+                .map(|font| {
+                    if font.size > 0.0 {
+                        (font.cap_height() / font.size * 1000.0) as i64 as u64
+                    } else {
+                        0
+                    }
+                })
+                .unwrap_or(0);
+        }
+        c_fn::CG_FONT_GET_X_HEIGHT => {
+            gate.x[0] = state
+                .uikit
+                .fonts
+                .get(&x[0])
+                .map(|font| {
+                    if font.size > 0.0 {
+                        (font.x_height() / font.size * 1000.0) as i64 as u64
+                    } else {
+                        0
+                    }
+                })
+                .unwrap_or(0);
+        }
+        c_fn::CG_FONT_GET_GLYPH_COUNT => {
+            gate.x[0] = 1024;
+        }
+        c_fn::CG_PATH_APPLY => {
+            let subpaths = state
+                .uikit
+                .wave2
+                .paths
+                .get(&x[0])
+                .map(|path| path.path.flattened_subpaths())
+                .unwrap_or_default();
+            let applier = x[2];
+            let info = x[1];
+            if applier != 0 {
+                for subpath in &subpaths {
+                    for (i, point) in subpath.iter().enumerate() {
+                        let element_type: u32 = if i == 0 { 0 } else { 1 };
+                        let points_slot = core.data_slot(&[
+                            point.x.to_le_bytes(),
+                            point.y.to_le_bytes(),
+                        ].concat());
+                        let mut element = Vec::new();
+                        element.extend_from_slice(&element_type.to_le_bytes());
+                        element.extend_from_slice(&0u32.to_le_bytes());
+                        element.extend_from_slice(&points_slot.to_le_bytes());
+                        let element_slot = core.data_slot(&element);
+                        let _ = core.call_guest_fn(applier, &[info, element_slot], &[]);
+                    }
+                    let mut element = Vec::new();
+                    element.extend_from_slice(&4u32.to_le_bytes());
+                    element.extend_from_slice(&0u32.to_le_bytes());
+                    element.extend_from_slice(&0u64.to_le_bytes());
+                    let element_slot = core.data_slot(&element);
+                    let _ = core.call_guest_fn(applier, &[info, element_slot], &[]);
+                }
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_PATH_CREATE_WITH_TRANSFORMING_PATH => {
+            let t = if x[1] != 0 {
+                read_transform_ptr(core, x[1])
+            } else {
+                [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+            };
+            let subpaths = state
+                .uikit
+                .wave2
+                .paths
+                .get(&x[0])
+                .map(|path| path.path.flattened_subpaths())
+                .unwrap_or_default();
+            let token = uikit::wave2::misc::path_new(&mut state.uikit);
+            if let Some(path) = state.uikit.wave2.paths.get_mut(&token) {
+                for subpath in subpaths {
+                    for (i, point) in subpath.iter().enumerate() {
+                        let (px, py) = transform_apply(t, point.x as f64, point.y as f64);
+                        let transformed =
+                            coregraphics::CGPoint::new(px as f32, py as f32);
+                        if i == 0 {
+                            path.path.move_to(transformed);
+                        } else {
+                            path.path.add_line_to(transformed);
+                        }
+                    }
+                }
+            }
+            gate.x[0] = token;
+        }
+        c_fn::UI_GRAPHICS_ADD_PDF_DESTINATION => {
+            let name = state.nsstring_value_of(core, x[0]).unwrap_or_default();
+            let point = gate_point(gate);
+            if let Some(pdf) = state.uikit.wave2.pdf_stack.last_mut() {
+                pdf.destinations.push((name, point.x, point.y));
+            }
+            gate.x[0] = 0;
+        }
+        c_fn::CG_RECT_STANDARDIZE => {
+            let rect = gate_rect(gate);
+            let x0 = rect.origin.x.min(rect.origin.x + rect.size.width);
+            let y0 = rect.origin.y.min(rect.origin.y + rect.size.height);
+            write_doubles_stret(
+                core,
+                gate,
+                &[
+                    x0 as f64,
+                    y0 as f64,
+                    rect.size.width.abs() as f64,
+                    rect.size.height.abs() as f64,
+                ],
+            );
+        }
+        c_fn::CG_RECT_INTEGRAL => {
+            let rect = gate_rect(gate);
+            let x0 = rect.origin.x.floor();
+            let y0 = rect.origin.y.floor();
+            let x1 = (rect.origin.x + rect.size.width).ceil();
+            let y1 = (rect.origin.y + rect.size.height).ceil();
+            write_doubles_stret(
+                core,
+                gate,
+                &[x0 as f64, y0 as f64, (x1 - x0) as f64, (y1 - y0) as f64],
+            );
+        }
+        c_fn::CG_RECT_IS_NULL => {
+            let rect = gate_rect(gate);
+            gate.x[0] = u64::from(rect.origin.x.is_infinite() && rect.origin.y.is_infinite());
+        }
+        c_fn::CG_RECT_IS_INFINITE => {
+            let rect = gate_rect(gate);
+            gate.x[0] = u64::from(rect.size.width.is_infinite() || rect.size.height.is_infinite());
+        }
+        c_fn::CG_RECT_DIVIDE => {
+            let rect = gate_rect(gate);
+            let amount = gate_double(gate, 4) as f32;
+            let edge = x[3];
+            let (slice, remainder) = match edge {
+                0 => (
+                    CGRect::new(rect.origin.x, rect.origin.y, amount, rect.size.height),
+                    CGRect::new(
+                        rect.origin.x + amount,
+                        rect.origin.y,
+                        rect.size.width - amount,
+                        rect.size.height,
+                    ),
+                ),
+                1 => (
+                    CGRect::new(rect.origin.x, rect.origin.y, rect.size.width, amount),
+                    CGRect::new(
+                        rect.origin.x,
+                        rect.origin.y + amount,
+                        rect.size.width,
+                        rect.size.height - amount,
+                    ),
+                ),
+                2 => (
+                    CGRect::new(
+                        rect.origin.x + rect.size.width - amount,
+                        rect.origin.y,
+                        amount,
+                        rect.size.height,
+                    ),
+                    CGRect::new(
+                        rect.origin.x,
+                        rect.origin.y,
+                        rect.size.width - amount,
+                        rect.size.height,
+                    ),
+                ),
+                _ => (
+                    CGRect::new(
+                        rect.origin.x,
+                        rect.origin.y + rect.size.height - amount,
+                        rect.size.width,
+                        amount,
+                    ),
+                    CGRect::new(
+                        rect.origin.x,
+                        rect.origin.y,
+                        rect.size.width,
+                        rect.size.height - amount,
+                    ),
+                ),
+            };
+            let write_rect = |core: &BridgeCore, ptr: u64, rect: CGRect| {
+                if ptr != 0 {
+                    let mut bytes = Vec::new();
+                    for value in [
+                        rect.origin.x,
+                        rect.origin.y,
+                        rect.size.width,
+                        rect.size.height,
+                    ] {
+                        bytes.extend_from_slice(&(value as f64).to_le_bytes());
+                    }
+                    let _ = core.write_bytes(ptr, &bytes);
+                }
+            };
+            write_rect(core, x[0], slice);
+            write_rect(core, x[1], remainder);
+            gate.x[0] = 0;
+        }
+        c_fn::CG_RECT_CONTAINS_RECT => {
+            let a = gate_rect(gate);
+            let b = CGRect::new(
+                gate_double(gate, 4) as f32,
+                gate_double(gate, 5) as f32,
+                gate_double(gate, 6) as f32,
+                gate_double(gate, 7) as f32,
+            );
+            gate.x[0] = u64::from(
+                b.origin.x >= a.origin.x
+                    && b.origin.y >= a.origin.y
+                    && b.origin.x + b.size.width <= a.origin.x + a.size.width
+                    && b.origin.y + b.size.height <= a.origin.y + a.size.height,
+            );
+        }
+        c_fn::CG_AFFINE_TRANSFORM_SCALE => {
+            let t = read_transform_ptr(core, x[0]);
+            let sx = gate_double(gate, 0);
+            let sy = gate_double(gate, 1);
+            write_transform(
+                core,
+                gate.x[8],
+                [t[0] * sx, t[1] * sx, t[2] * sy, t[3] * sy, t[4], t[5]],
+            );
+            gate.x[0] = gate.x[8];
+        }
+        c_fn::CG_AFFINE_TRANSFORM_TRANSLATE => {
+            let t = read_transform_ptr(core, x[0]);
+            let tx = gate_double(gate, 0);
+            let ty = gate_double(gate, 1);
+            write_transform(
+                core,
+                gate.x[8],
+                [
+                    t[0],
+                    t[1],
+                    t[2],
+                    t[3],
+                    t[4] + tx * t[0] + ty * t[2],
+                    t[5] + tx * t[1] + ty * t[3],
+                ],
+            );
+            gate.x[0] = gate.x[8];
+        }
+        c_fn::CG_AFFINE_TRANSFORM_ROTATE => {
+            let t = read_transform_ptr(core, x[0]);
+            let angle = gate_double(gate, 0);
+            let (cos, sin) = (angle.cos(), angle.sin());
+            write_transform(
+                core,
+                gate.x[8],
+                [
+                    t[0] * cos + t[2] * sin,
+                    t[1] * cos + t[3] * sin,
+                    -t[0] * sin + t[2] * cos,
+                    -t[1] * sin + t[3] * cos,
+                    t[4],
+                    t[5],
+                ],
+            );
+            gate.x[0] = gate.x[8];
+        }
+        c_fn::CG_BITMAP_CONTEXT_GET_BITS_PER_COMPONENT => gate.x[0] = 8,
+        c_fn::CG_BITMAP_CONTEXT_GET_BITS_PER_PIXEL => gate.x[0] = 32,
+        c_fn::CG_BITMAP_CONTEXT_GET_COLOR_SPACE => gate.x[0] = 1,
+        c_fn::CG_BITMAP_CONTEXT_GET_ALPHA_INFO => gate.x[0] = 1,
+        c_fn::CG_BITMAP_CONTEXT_GET_BITMAP_INFO => gate.x[0] = 0,
+        c_fn::CG_DATA_PROVIDER_CREATE_WITH_FILENAME => {
+            let path = core.read_cstr(x[0]).unwrap_or_default();
+            let path_id = state.foundation.nsstring(&path);
+            let bytes = match state.foundation.send_class_message(
+                "NSData",
+                "dataWithContentsOfFile:",
+                &[FoundationValue::Object(path_id)],
+            ) {
+                Ok(FoundationValue::Object(id)) => {
+                    state.foundation.nsdata_bytes(id).unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
+            let token = state.next_cg_token;
+            state.next_cg_token += 1;
+            state.cg_data_providers.insert(token, bytes);
+            gate.x[0] = token;
+        }
+        c_fn::CG_COLOR_GET_COLOR_SPACE => gate.x[0] = 1,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn gradient_color_at(stops: &[(f32, coregraphics::CGColor)], t: f32) -> coregraphics::CGColor {
+    if stops.is_empty() {
+        return coregraphics::CGColor::black();
+    }
+    let mut sorted = stops.to_vec();
+    sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    if t <= sorted[0].0 {
+        return sorted[0].1;
+    }
+    for pair in sorted.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if t >= a.0 && t <= b.0 {
+            let span = (b.0 - a.0).max(f32::EPSILON);
+            let f = (t - a.0) / span;
+            return coregraphics::CGColor::new(
+                a.1.r + (b.1.r - a.1.r) * f,
+                a.1.g + (b.1.g - a.1.g) * f,
+                a.1.b + (b.1.b - a.1.b) * f,
+                a.1.a + (b.1.a - a.1.a) * f,
+            );
+        }
+    }
+    sorted[sorted.len() - 1].1
+}
+
+
+// --- NSString / NSAttributedString drawing categories ---
+
+/// One laid-out line: styled fragments and its height.
+struct DrawLine {
+    fragments: Vec<(String, coregraphics::CGFont, coregraphics::CGColor)>,
+    width: f32,
+    height: f32,
+}
+
+fn default_draw_font() -> coregraphics::CGFont {
+    coregraphics::CGFont::styled("Helvetica", 12.0, 0.0, false, false, false)
+}
+
+/// Font, color, and paragraph style from an attributes
+/// dictionary address (0 = nil attributes).
+fn draw_style_from_attrs(
+    state: &mut HleState,
+    core: &mut BridgeCore,
+    dict_addr: u64,
+) -> (coregraphics::CGFont, coregraphics::CGColor, Option<uikit::wave2::text::ParagraphStyleState>) {
+    let mut font = default_draw_font();
+    let mut color = coregraphics::CGColor::black();
+    let mut paragraph = None;
+    if dict_addr != 0 {
+        if let Some(id) = state.foundation_id_of(core, dict_addr) {
+            for (name, value) in foundation_dict_to_attrs(state, core, id) {
+                match (name.as_str(), value) {
+                    ("NSFont", uikit::AttrValue::Font(f)) => font = f,
+                    ("NSColor" | "NSForegroundColor", uikit::AttrValue::Color(c)) => color = c,
+                    ("NSParagraphStyle", uikit::AttrValue::Object(handle)) => {
+                        paragraph = state
+                            .uikit
+                            .wave2
+                            .textkit
+                            .paragraph_styles
+                            .get(&handle)
+                            .cloned();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    (font, color, paragraph)
+}
+
+/// Paragraph style of an attributed string (from its first
+/// attribute dictionary).
+fn attributed_paragraph_style(
+    state: &mut HleState,
+    core: &mut BridgeCore,
+    id: ObjectId,
+) -> Option<uikit::wave2::text::ParagraphStyleState> {
+    let class = state
+        .foundation
+        .object_class_name(id)
+        .unwrap_or_else(|_| "NSAttributedString".to_string());
+    let dict = match state.foundation.send_message(
+        &class,
+        "attributesAtIndex:effectiveRange:",
+        id,
+        &[FoundationValue::Int(0), FoundationValue::GuestAddr(0)],
+    ) {
+        Ok(FoundationValue::Object(dict)) => dict,
         _ => return None,
+    };
+    for (name, value) in foundation_dict_to_attrs(state, core, dict) {
+        if name == "NSParagraphStyle" {
+            if let uikit::AttrValue::Object(handle) = value {
+                return state
+                    .uikit
+                    .wave2
+                    .textkit
+                    .paragraph_styles
+                    .get(&handle)
+                    .cloned();
+            }
+        }
+    }
+    None
+}
+
+/// Lay runs into lines. `max_width` wraps at word boundaries
+/// when present; `truncate` clips over-wide lines with an
+/// ellipsis instead of wrapping.
+fn layout_draw_lines(
+    runs: &[uikit::AttrRun],
+    default_font: &coregraphics::CGFont,
+    default_color: coregraphics::CGColor,
+    max_width: Option<f32>,
+    truncate: bool,
+    line_spacing: f32,
+) -> Vec<DrawLine> {
+    // Flatten into words carrying their run style. Newlines
+    // force line breaks.
+    struct Word {
+        text: String,
+        font: coregraphics::CGFont,
+        color: coregraphics::CGColor,
+        width: f32,
+        break_after: bool,
+    }
+    let mut words: Vec<Word> = Vec::new();
+    for run in runs {
+        let font = run.font.clone().unwrap_or_else(|| default_font.clone());
+        let color = run.color.unwrap_or(default_color);
+        let mut current = String::new();
+        let flush = |words: &mut Vec<Word>, text: &mut String, break_after: bool| {
+            if !text.is_empty() || break_after {
+                let width = font.measure_text(text);
+                words.push(Word {
+                    text: std::mem::take(text),
+                    font: font.clone(),
+                    color,
+                    width,
+                    break_after,
+                });
+            }
+        };
+        for ch in run.text.chars() {
+            if ch == '\n' {
+                flush(&mut words, &mut current, true);
+            } else if ch == ' ' {
+                current.push(ch);
+                flush(&mut words, &mut current, false);
+            } else {
+                current.push(ch);
+            }
+        }
+        flush(&mut words, &mut current, false);
+    }
+    if words.is_empty() {
+        return vec![DrawLine {
+            fragments: Vec::new(),
+            width: 0.0,
+            height: default_font.line_height() + line_spacing,
+        }];
+    }
+    let mut lines: Vec<DrawLine> = Vec::new();
+    let mut line: Vec<Word> = Vec::new();
+    let mut line_width = 0.0f32;
+    let finish_line = |lines: &mut Vec<DrawLine>, line: &mut Vec<Word>, width: f32| {
+        let height = line
+            .iter()
+            .map(|w| w.font.line_height())
+            .fold(0.0f32, f32::max)
+            + line_spacing;
+        let height = if height <= line_spacing {
+            default_font.line_height() + line_spacing
+        } else {
+            height
+        };
+        let fragments = std::mem::take(line)
+            .into_iter()
+            .map(|w| (w.text, w.font, w.color))
+            .collect();
+        lines.push(DrawLine {
+            fragments,
+            width,
+            height,
+        });
+    };
+    for word in words {
+        let over = max_width.map(|max| line_width + word.width > max && !line.is_empty());
+        if over == Some(true) && !truncate {
+            finish_line(&mut lines, &mut line, line_width);
+            line_width = 0.0;
+        }
+        line_width += word.width;
+        let brk = word.break_after;
+        line.push(word);
+        if brk {
+            finish_line(&mut lines, &mut line, line_width);
+            line_width = 0.0;
+        }
+    }
+    if !line.is_empty() || lines.is_empty() {
+        finish_line(&mut lines, &mut line, line_width);
+    }
+    if truncate {
+        if let Some(max) = max_width {
+            for line in &mut lines {
+                if line.width <= max {
+                    continue;
+                }
+                // Clip fragments to the width with an ellipsis.
+                let mut kept: Vec<(String, coregraphics::CGFont, coregraphics::CGColor)> =
+                    Vec::new();
+                let mut used = 0.0f32;
+                let ellipsis = "…";
+                for (text, font, color) in std::mem::take(&mut line.fragments) {
+                    let ellipsis_width = font.measure_text(ellipsis);
+                    let mut clipped = String::new();
+                    for ch in text.chars() {
+                        let w = font.measure_text(&ch.to_string());
+                        if used + w + ellipsis_width > max {
+                            break;
+                        }
+                        clipped.push(ch);
+                        used += w;
+                    }
+                    let done = clipped.len() < text.len();
+                    if !clipped.is_empty() {
+                        kept.push((clipped, font.clone(), color));
+                    }
+                    if done {
+                        kept.push((ellipsis.to_string(), font, color));
+                        used += ellipsis_width;
+                        break;
+                    }
+                }
+                line.width = used;
+                line.fragments = kept;
+            }
+        }
+    }
+    lines
+}
+
+fn draw_lines_into(
+    state: &mut HleState,
+    lines: &[DrawLine],
+    origin: coregraphics::CGPoint,
+    rect_width: Option<f32>,
+    alignment: i64,
+    clip_bottom: Option<f32>,
+) {
+    let Some(context) = uikit::wave2::misc::graphics_current(&mut state.uikit) else {
+        return;
+    };
+    let mut y = origin.y;
+    for line in lines {
+        if let Some(bottom) = clip_bottom {
+            if y >= bottom {
+                break;
+            }
+        }
+        let mut x = origin.x;
+        if let Some(width) = rect_width {
+            x += match alignment {
+                1 => (width - line.width) / 2.0,
+                2 => width - line.width,
+                _ => 0.0,
+            };
+        }
+        for (text, font, color) in &line.fragments {
+            if !text.is_empty() {
+                context.draw_text(text, coregraphics::CGPoint::new(x, y), font, *color);
+                x += font.measure_text(text);
+            }
+        }
+        y += line.height;
+    }
+}
+
+fn measure_lines(lines: &[DrawLine]) -> (f64, f64) {
+    let width = lines.iter().map(|l| l.width).fold(0.0f32, f32::max);
+    let height: f32 = lines.iter().map(|l| l.height).sum();
+    (width as f64, height as f64)
+}
+
+/// The UIKit drawing categories on NSString and
+/// NSAttributedString. Returns None for other selectors.
+fn string_drawing_interception(
+    state: &mut HleState,
+    core: &mut BridgeCore,
+    class: &str,
+    call: &MsgCall,
+) -> Option<Result<MsgSendResult, BridgeError>> {
+    let attributed = class.contains("AttributedString");
+    let selector = call.selector.as_str();
+    let drawing = matches!(
+        selector,
+        "drawAtPoint:withAttributes:"
+            | "drawInRect:withAttributes:"
+            | "sizeWithAttributes:"
+            | "boundingRectWithSize:options:attributes:context:"
+            | "drawAtPoint:withFont:"
+            | "sizeWithFont:"
+            | "sizeWithFont:constrainedToSize:"
+            | "sizeWithFont:constrainedToSize:lineBreakMode:"
+            | "drawAtPoint:withFont:constrainedToSize:lineBreakMode:"
+            | "drawInRect:withFont:"
+            | "drawInRect:withFont:lineBreakMode:alignment:"
+            | "drawAtPoint:"
+            | "drawInRect:"
+            | "size"
+            | "boundingRectWithSize:options:context:"
+            | "drawWithRect:options:attributes:context:"
+    );
+    if !drawing {
+        return None;
+    }
+    let id = state.foundation_id_of(core, call.object_addr)?;
+    let runs: Vec<uikit::AttrRun> = if attributed {
+        foundation_attributed_runs(state, core, id)
+    } else {
+        let text = state.foundation.nsstring_value(id).unwrap_or_default();
+        vec![uikit::AttrRun {
+            text,
+            font: None,
+            color: None,
+        }]
+    };
+    let d = |n: usize| call.args.double(n) as f32;
+    let point = coregraphics::CGPoint::new(d(0), d(1));
+    let rect = CGRect::new(d(0), d(1), d(2), d(3));
+    let font_of = |state: &HleState, core: &BridgeCore, addr: u64| -> coregraphics::CGFont {
+        core.lookup_object(addr)
+            .and_then(|(_, handle)| state.uikit.fonts.get(&handle).cloned())
+            .unwrap_or_else(default_draw_font)
+    };
+    let result = match selector {
+        "drawAtPoint:withAttributes:" => {
+            let (font, color, paragraph) =
+                draw_style_from_attrs(state, core, call.args.ints[0]);
+            let spacing = paragraph.as_ref().map(|p| p.line_spacing).unwrap_or(0.0);
+            let lines = layout_draw_lines(&runs, &font, color, None, false, spacing);
+            draw_lines_into(state, &lines, point, None, 0, None);
+            MsgSendResult::Void
+        }
+        "drawInRect:withAttributes:" => {
+            let (font, color, paragraph) =
+                draw_style_from_attrs(state, core, call.args.ints[0]);
+            let spacing = paragraph.as_ref().map(|p| p.line_spacing).unwrap_or(0.0);
+            let alignment = paragraph.as_ref().map(|p| p.alignment).unwrap_or(0);
+            let truncate = paragraph
+                .as_ref()
+                .map(|p| (4..=6).contains(&p.line_break_mode))
+                .unwrap_or(false);
+            let lines = layout_draw_lines(
+                &runs,
+                &font,
+                color,
+                Some(rect.size.width),
+                truncate,
+                spacing,
+            );
+            draw_lines_into(
+                state,
+                &lines,
+                rect.origin,
+                Some(rect.size.width),
+                alignment,
+                Some(rect.origin.y + rect.size.height),
+            );
+            MsgSendResult::Void
+        }
+        "sizeWithAttributes:" => {
+            let (font, color, paragraph) =
+                draw_style_from_attrs(state, core, call.args.ints[0]);
+            let spacing = paragraph.as_ref().map(|p| p.line_spacing).unwrap_or(0.0);
+            let lines = layout_draw_lines(&runs, &font, color, None, false, spacing);
+            let (w, h) = measure_lines(&lines);
+            MsgSendResult::Size(w, h)
+        }
+        "boundingRectWithSize:options:attributes:context:" => {
+            let size = coregraphics::CGSize::new(d(0), d(1));
+            let options = call.args.ints[0];
+            let (font, color, paragraph) =
+                draw_style_from_attrs(state, core, call.args.ints[1]);
+            let spacing = paragraph.as_ref().map(|p| p.line_spacing).unwrap_or(0.0);
+            let wraps = options & 1 != 0 && size.width > 0.0;
+            let truncate = !wraps
+                && paragraph
+                    .as_ref()
+                    .map(|p| (4..=6).contains(&p.line_break_mode))
+                    .unwrap_or(false);
+            let max_width = if wraps || truncate {
+                Some(size.width)
+            } else {
+                None
+            };
+            let lines = layout_draw_lines(&runs, &font, color, max_width, truncate, spacing);
+            let (w, h) = measure_lines(&lines);
+            MsgSendResult::Rect(0.0, 0.0, w, h)
+        }
+        "drawAtPoint:withFont:" => {
+            let font = font_of(state, core, call.args.ints[0]);
+            let lines = layout_draw_lines(
+                &runs,
+                &font,
+                coregraphics::CGColor::black(),
+                None,
+                false,
+                0.0,
+            );
+            draw_lines_into(state, &lines, point, None, 0, None);
+            MsgSendResult::Void
+        }
+        "sizeWithFont:" => {
+            let font = font_of(state, core, call.args.ints[0]);
+            let lines = layout_draw_lines(
+                &runs,
+                &font,
+                coregraphics::CGColor::black(),
+                None,
+                false,
+                0.0,
+            );
+            let (w, h) = measure_lines(&lines);
+            MsgSendResult::Size(w, h)
+        }
+        "sizeWithFont:constrainedToSize:" | "sizeWithFont:constrainedToSize:lineBreakMode:" => {
+            let font = font_of(state, core, call.args.ints[0]);
+            let size = coregraphics::CGSize::new(d(0), d(1));
+            let mode = if selector.ends_with("lineBreakMode:") {
+                call.args.ints[1] as i64
+            } else {
+                0
+            };
+            let truncate = (4..=6).contains(&mode);
+            let max_width = if size.width > 0.0 {
+                Some(size.width)
+            } else {
+                None
+            };
+            let lines = layout_draw_lines(
+                &runs,
+                &font,
+                coregraphics::CGColor::black(),
+                max_width,
+                truncate,
+                0.0,
+            );
+            let (w, h) = measure_lines(&lines);
+            MsgSendResult::Size(w, h)
+        }
+        "drawAtPoint:withFont:constrainedToSize:lineBreakMode:" => {
+            let font = font_of(state, core, call.args.ints[0]);
+            let size = coregraphics::CGSize::new(d(2), d(3));
+            let mode = call.args.ints[1] as i64;
+            let truncate = (4..=6).contains(&mode);
+            let max_width = if size.width > 0.0 {
+                Some(size.width)
+            } else {
+                None
+            };
+            let lines = layout_draw_lines(
+                &runs,
+                &font,
+                coregraphics::CGColor::black(),
+                max_width,
+                truncate,
+                0.0,
+            );
+            draw_lines_into(state, &lines, point, None, 0, None);
+            MsgSendResult::Void
+        }
+        "drawInRect:withFont:" | "drawInRect:withFont:lineBreakMode:alignment:" => {
+            let font = font_of(state, core, call.args.ints[0]);
+            let (mode, alignment) = if selector.ends_with("alignment:") {
+                (call.args.ints[1] as i64, call.args.ints[2] as i64)
+            } else {
+                (0, 0)
+            };
+            let truncate = (4..=6).contains(&mode);
+            let lines = layout_draw_lines(
+                &runs,
+                &font,
+                coregraphics::CGColor::black(),
+                Some(rect.size.width),
+                truncate,
+                0.0,
+            );
+            draw_lines_into(
+                state,
+                &lines,
+                rect.origin,
+                Some(rect.size.width),
+                alignment,
+                Some(rect.origin.y + rect.size.height),
+            );
+            MsgSendResult::Void
+        }
+        "drawAtPoint:" => {
+            let paragraph = attributed_paragraph_style(state, core, id);
+            let spacing = paragraph.as_ref().map(|p| p.line_spacing).unwrap_or(0.0);
+            let lines = layout_draw_lines(
+                &runs,
+                &default_draw_font(),
+                coregraphics::CGColor::black(),
+                None,
+                false,
+                spacing,
+            );
+            draw_lines_into(state, &lines, point, None, 0, None);
+            MsgSendResult::Void
+        }
+        "drawInRect:" => {
+            let paragraph = attributed_paragraph_style(state, core, id);
+            let spacing = paragraph.as_ref().map(|p| p.line_spacing).unwrap_or(0.0);
+            let alignment = paragraph.as_ref().map(|p| p.alignment).unwrap_or(0);
+            let truncate = paragraph
+                .as_ref()
+                .map(|p| (4..=6).contains(&p.line_break_mode))
+                .unwrap_or(false);
+            let lines = layout_draw_lines(
+                &runs,
+                &default_draw_font(),
+                coregraphics::CGColor::black(),
+                Some(rect.size.width),
+                truncate,
+                spacing,
+            );
+            draw_lines_into(
+                state,
+                &lines,
+                rect.origin,
+                Some(rect.size.width),
+                alignment,
+                Some(rect.origin.y + rect.size.height),
+            );
+            MsgSendResult::Void
+        }
+        "size" => {
+            let paragraph = attributed_paragraph_style(state, core, id);
+            let spacing = paragraph.as_ref().map(|p| p.line_spacing).unwrap_or(0.0);
+            let lines = layout_draw_lines(
+                &runs,
+                &default_draw_font(),
+                coregraphics::CGColor::black(),
+                None,
+                false,
+                spacing,
+            );
+            let (w, h) = measure_lines(&lines);
+            MsgSendResult::Size(w, h)
+        }
+        "boundingRectWithSize:options:context:" => {
+            let size = coregraphics::CGSize::new(d(0), d(1));
+            let options = call.args.ints[0];
+            let paragraph = attributed_paragraph_style(state, core, id);
+            let spacing = paragraph.as_ref().map(|p| p.line_spacing).unwrap_or(0.0);
+            let wraps = options & 1 != 0 && size.width > 0.0;
+            let truncate = !wraps
+                && paragraph
+                    .as_ref()
+                    .map(|p| (4..=6).contains(&p.line_break_mode))
+                    .unwrap_or(false);
+            let max_width = if wraps || truncate {
+                Some(size.width)
+            } else {
+                None
+            };
+            let lines = layout_draw_lines(
+                &runs,
+                &default_draw_font(),
+                coregraphics::CGColor::black(),
+                max_width,
+                truncate,
+                spacing,
+            );
+            let (w, h) = measure_lines(&lines);
+            MsgSendResult::Rect(0.0, 0.0, w, h)
+        }
+        "drawWithRect:options:attributes:context:" => {
+            let options = call.args.ints[0];
+            let (font, color, paragraph) =
+                draw_style_from_attrs(state, core, call.args.ints[1]);
+            let spacing = paragraph.as_ref().map(|p| p.line_spacing).unwrap_or(0.0);
+            let alignment = paragraph.as_ref().map(|p| p.alignment).unwrap_or(0);
+            let wraps = options & 1 != 0;
+            let truncate = !wraps
+                && paragraph
+                    .as_ref()
+                    .map(|p| (4..=6).contains(&p.line_break_mode))
+                    .unwrap_or(false);
+            let lines = layout_draw_lines(
+                &runs,
+                &font,
+                color,
+                Some(rect.size.width),
+                truncate,
+                spacing,
+            );
+            draw_lines_into(
+                state,
+                &lines,
+                rect.origin,
+                Some(rect.size.width),
+                alignment,
+                Some(rect.origin.y + rect.size.height),
+            );
+            MsgSendResult::Void
+        }
+        _ => return None,
+    };
+    Some(Ok(result))
+}
+
+/// NSString constant symbols and their values.
+fn nsstring_constant(name: &str) -> Option<String> {
+    let stripped = name.strip_prefix('_').unwrap_or(name);
+    // Font text styles: UIFontTextStyleBody -> UICTFontTextStyleBody.
+    if let Some(suffix) = stripped.strip_prefix("UIFontTextStyle") {
+        return Some(format!("UICTFontTextStyle{suffix}"));
+    }
+    // Content size categories: UIContentSizeCategoryLarge ->
+    // UICTContentSizeCategoryLarge.
+    if let Some(suffix) = stripped.strip_prefix("UIContentSizeCategory") {
+        if suffix != "DidChangeNotification" {
+            return Some(format!("UICTContentSizeCategory{suffix}"));
+        }
+    }
+    // Activity types: UIActivityTypeMail ->
+    // com.apple.UIKit.activity.Mail.
+    if let Some(suffix) = stripped.strip_prefix("UIActivityType") {
+        return Some(format!("com.apple.UIKit.activity.{suffix}"));
+    }
+    // Color space names are their own values.
+    if stripped.starts_with("kCGColorSpace") {
+        return Some(stripped.to_string());
+    }
+    // Key command inputs are their own values.
+    if stripped.starts_with("UIKeyInput") {
+        return Some(stripped.to_string());
+    }
+    Some(match name {
+        "_UIApplicationOpenSettingsURLString" => "app-settings:".to_string(),
+        "_UIApplicationOpenNotificationSettingsURLString" => {
+            "app-settings:notifications".to_string()
+        }
+        "_UIPasteboardNameGeneral" => "Apple CFPasteboard general".to_string(),
+        "_UIMenuApplication" => "com.apple.menu.application".to_string(),
+        "_UIMenuFile" => "com.apple.menu.file".to_string(),
+        "_UIMenuEdit" => "com.apple.menu.edit".to_string(),
+        "_UIMenuView" => "com.apple.menu.view".to_string(),
+        "_UIMenuWindow" => "com.apple.menu.window".to_string(),
+        "_UIMenuHelp" => "com.apple.menu.help".to_string(),
+        "_UIMenuFormat" => "com.apple.menu.format".to_string(),
+        "_UIMenuTextStyle" => "com.apple.menu.textStyle".to_string(),
+        "_UIMenuSpelling" => "com.apple.menu.spelling".to_string(),
+        "_UIMenuSubstitutions" => "com.apple.menu.substitutions".to_string(),
+        "_UIMenuTransformations" => "com.apple.menu.transformations".to_string(),
+        "_UIMenuSpeech" => "com.apple.menu.speech".to_string(),
+        "_UIMenuFind" => "com.apple.menu.find".to_string(),
+        "_UIMenuShare" => "com.apple.menu.share".to_string(),
+        "_UIMenuLearn" => "com.apple.menu.learn".to_string(),
+        "_NSRunLoopCommonModes" => "kCFRunLoopCommonModes".to_string(),
+        "_NSDefaultRunLoopMode" => "kCFRunLoopDefaultMode".to_string(),
+        "_NSOriginalFontAttributeName" => "NSOriginalFont".to_string(),
+        "_NSToolTipAttributeName" => "NSToolTip".to_string(),
+        "_NSCursorAttributeName" => "NSCursor".to_string(),
+        "_NSGlyphInfoAttributeName" => "NSGlyphInfo".to_string(),
+        "_NSCharacterShapeAttributeName" => "NSCharacterShape".to_string(),
+        "_NSMarkedClauseSegmentAttributeName" => "NSMarkedClauseSegment".to_string(),
+        "_NSWritingDirectionAttributeName" => "NSWritingDirection".to_string(),
+        "_NSFontAttributeName" => "NSFont".to_string(),
+        "_NSForegroundColorAttributeName" => "NSForegroundColor".to_string(),
+        "_NSBackgroundColorAttributeName" => "NSBackgroundColor".to_string(),
+        "_NSStrokeColorAttributeName" => "NSStrokeColor".to_string(),
+        "_NSStrokeWidthAttributeName" => "NSStrokeWidth".to_string(),
+        "_NSParagraphStyleAttributeName" => "NSParagraphStyle".to_string(),
+        "_NSUnderlineStyleAttributeName" => "NSUnderlineStyle".to_string(),
+        "_NSUnderlineColorAttributeName" => "NSUnderlineColor".to_string(),
+        "_NSStrikethroughStyleAttributeName" => "NSStrikethrough".to_string(),
+        "_NSStrikethroughColorAttributeName" => "NSStrikethroughColor".to_string(),
+        "_NSKernAttributeName" => "NSKern".to_string(),
+        "_NSLigatureAttributeName" => "NSLigature".to_string(),
+        "_NSObliquenessAttributeName" => "NSObliqueness".to_string(),
+        "_NSExpansionAttributeName" => "NSExpansion".to_string(),
+        "_NSShadowAttributeName" => "NSShadow".to_string(),
+        "_NSVerticalGlyphFormAttributeName" => "NSVerticalGlyphForm".to_string(),
+        "_NSAttachmentAttributeName" => "NSAttachment".to_string(),
+        "_NSLinkAttributeName" => "NSLink".to_string(),
+        "_NSBaselineOffsetAttributeName" => "NSBaselineOffset".to_string(),
+        "_NSTextEffectAttributeName" => "NSTextEffect".to_string(),
+        "_NSLocalizedDescriptionKey" => "NSLocalizedDescription".to_string(),
+        "_NSURLSessionDownloadTaskResumeData" => "NSURLSessionDownloadTaskResumeData".to_string(),
+        "_AVAudioSessionCategoryPlayback" => "AVAudioSessionCategoryPlayback".to_string(),
+        "_AVAudioSessionCategoryAmbient" => "AVAudioSessionCategoryAmbient".to_string(),
+        "_AVAudioSessionCategorySoloAmbient" => "AVAudioSessionCategorySoloAmbient".to_string(),
+        "_AVAudioSessionCategoryRecord" => "AVAudioSessionCategoryRecord".to_string(),
+        "_AVAudioSessionCategoryPlayAndRecord" => "AVAudioSessionCategoryPlayAndRecord".to_string(),
+        "_UIApplicationLaunchOptionsURLKey" => "UIApplicationLaunchOptionsURLKey".to_string(),
+        "_UIApplicationLaunchOptionsSourceApplicationKey" => "UIApplicationLaunchOptionsSourceApplicationKey".to_string(),
+        "_UIApplicationLaunchOptionsRemoteNotificationKey" => "UIApplicationLaunchOptionsRemoteNotificationKey".to_string(),
+        "_UIApplicationLaunchOptionsLocalNotificationKey" => "UIApplicationLaunchOptionsLocalNotificationKey".to_string(),
+        "_UIApplicationLaunchOptionsAnnotationKey" => "UIApplicationLaunchOptionsAnnotationKey".to_string(),
+        "_UIApplicationLaunchOptionsOpenInPlaceKey" => "UIApplicationLaunchOptionsOpenInPlaceKey".to_string(),
+        "_UIApplicationLaunchOptionsUserActivityDictionaryKey" => "UIApplicationLaunchOptionsUserActivityDictionaryKey".to_string(),
+        "_UIApplicationLaunchOptionsUserActivityTypeKey" => "UIApplicationLaunchOptionsUserActivityTypeKey".to_string(),
+        "_UIApplicationLaunchOptionsShortcutItemKey" => "UIApplicationLaunchOptionsShortcutItemKey".to_string(),
+        "_NSUserActivityTypeBrowsingWeb" => "NSUserActivityTypeBrowsingWeb".to_string(),
+        "_NSHTTPCookieName" => "Name".to_string(),
+        "_NSHTTPCookieValue" => "Value".to_string(),
+        "_NSHTTPCookiePath" => "Path".to_string(),
+        "_NSHTTPCookieDomain" => "Domain".to_string(),
+        "_NSHTTPCookieExpires" => "Expires".to_string(),
+        _ => {
+            // UIKit notification and user-info-key constants
+            // are their own values.
+            let identity = stripped.starts_with("UI")
+                && (stripped.ends_with("Notification") || stripped.ends_with("Key"));
+            if identity {
+                stripped.to_string()
+            } else {
+                return None;
+            }
+        }
     })
 }
 
@@ -8572,7 +14600,7 @@ fn resolve_hle_symbol(
         if let Some(&addr) = state.string_constants.get(name) {
             return Some(addr);
         }
-        let id = state.foundation.nsstring(value);
+        let id = state.foundation.nsstring(&value);
         let addr = core.object_addr_for("NSString", id.0);
         state.string_constants.insert(name.to_string(), addr);
         return Some(addr);
@@ -8605,6 +14633,41 @@ fn resolve_hle_symbol(
         "_UIAccessibilityTraitLink" => core.data_slot(&2u64.to_le_bytes()),
         "_UIAccessibilityTraitHeader" => core.data_slot(&(1u64 << 16).to_le_bytes()),
         "_UIAccessibilityTraitImage" => core.data_slot(&4u64.to_le_bytes()),
+        "_UIAccessibilityTraitSelected" => core.data_slot(&8u64.to_le_bytes()),
+        "_UIAccessibilityTraitPlaysSound" => core.data_slot(&16u64.to_le_bytes()),
+        "_UIAccessibilityTraitKeyboardKey" => core.data_slot(&32u64.to_le_bytes()),
+        "_UIAccessibilityTraitStaticText" => core.data_slot(&64u64.to_le_bytes()),
+        "_UIAccessibilityTraitSummaryElement" => core.data_slot(&128u64.to_le_bytes()),
+        "_UIAccessibilityTraitNotEnabled" => core.data_slot(&256u64.to_le_bytes()),
+        "_UIAccessibilityTraitUpdatesFrequently" => core.data_slot(&512u64.to_le_bytes()),
+        "_UIAccessibilityTraitStartsMediaSession" => core.data_slot(&1024u64.to_le_bytes()),
+        "_UIAccessibilityTraitAdjustable" => core.data_slot(&2048u64.to_le_bytes()),
+        "_UIAccessibilityTraitAllowsDirectInteraction" => {
+            core.data_slot(&4096u64.to_le_bytes())
+        }
+        "_UIAccessibilityTraitCausesPageTurn" => core.data_slot(&8192u64.to_le_bytes()),
+        "_UIAccessibilityTraitTabBar" => core.data_slot(&16384u64.to_le_bytes()),
+        "_UIAccessibilityTraitSearchField" => core.data_slot(&2097152u64.to_le_bytes()),
+        "_UILayoutPriorityRequired" => core.data_slot(&1000.0f64.to_le_bytes()),
+        "_UILayoutPriorityDefaultHigh" => core.data_slot(&750.0f64.to_le_bytes()),
+        "_UILayoutPriorityDefaultLow" => core.data_slot(&250.0f64.to_le_bytes()),
+        "_UILayoutPriorityFittingSizeLevel" => core.data_slot(&50.0f64.to_le_bytes()),
+        "_CGRectNull" => {
+            let mut bytes = Vec::new();
+            for v in [f64::INFINITY, f64::INFINITY, 0.0, 0.0] {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            core.data_slot(&bytes)
+        }
+        "_CGRectInfinite" => {
+            let mut bytes = Vec::new();
+            for v in [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY] {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            core.data_slot(&bytes)
+        }
+        "_NSDirectionalEdgeInsetsZero" => core.data_slot(&[0u8; 32]),
+        "_UIOffsetZero" | "_CGVectorZero" => core.data_slot(&[0u8; 16]),
         _ => return None,
     };
     state.data_constants.insert(name.to_string(), slot);
@@ -8777,6 +14840,116 @@ fn discover_shipped_images(
     Ok((images, skipped))
 }
 
+/// Discover guest system images under a plain directory
+/// layout: `System/Library/Frameworks/<F>.framework/<F>` and
+/// `usr/lib/*.dylib`. Install names come from each image's
+/// own LC_ID_DYLIB. Slides come from a cursor at
+/// 0x5_0000_0000, above the shipped-image range, so system,
+/// shipped, and main-executable mappings never collide.
+/// Encrypted images are refused: a system image is ours to
+/// build, never FairPlay content.
+fn discover_system_images(root: &std::path::Path) -> Result<Vec<ShippedImage>, BridgeError> {
+    // P3: the system image may be a directory tree or a packed
+    // EROFS file; guest_image yields the same sorted entries
+    // for both, so parsing and slide assignment below are
+    // packaging-independent.
+    let entries = crate::guest_image::system_image_entries(root)?;
+    let mut images: Vec<ShippedImage> = Vec::new();
+    for (label, bytes) in entries {
+        let image = <macho_parser::Parser as macho_parser::MachOParser>::parse(&bytes)
+            .map_err(|e| BridgeError::Dispatch(format!("system image {label}: {e}")))?;
+        if image.encryption_info.as_ref().map(|e| e.cryptid).unwrap_or(0) != 0 {
+            return Err(BridgeError::Dispatch(format!(
+                "system image {label} is encrypted"
+            )));
+        }
+        let install_name = image.install_name.clone().unwrap_or_else(|| label.clone());
+        images.push(ShippedImage {
+            install_name,
+            image,
+            file: bytes,
+            slide: 0,
+        });
+    }
+    let mut cursor: u64 = 0x5_0000_0000;
+    for shipped in &mut images {
+        let (min_vmaddr, span) = image_span(&shipped.image);
+        shipped.slide = cursor.wrapping_sub(min_vmaddr);
+        let step = span.div_ceil(0x1000_0000).max(1) * 0x1000_0000;
+        cursor = cursor.saturating_add(step);
+    }
+    Ok(images)
+}
+
+/// Order a combined image set dependencies-first. A cycle
+/// falls back to the input order; binding goes through the
+/// export graph either way.
+fn order_images(images: Vec<ShippedImage>) -> Vec<ShippedImage> {
+    let nodes: Vec<ImageNode> = images
+        .iter()
+        .map(|shipped| ImageNode {
+            install_name: shipped.install_name.clone(),
+            dependencies: shipped
+                .image
+                .dependencies
+                .iter()
+                .map(|dep| dep.name.clone())
+                .collect(),
+        })
+        .collect();
+    let mut images = images;
+    if let Ok(plan) = macho_loader::load_order(&nodes) {
+        let mut ordered: Vec<ShippedImage> = Vec::with_capacity(images.len());
+        for name in &plan.order {
+            if let Some(pos) = images.iter().position(|s| &s.install_name == name) {
+                ordered.push(images.remove(pos));
+            }
+        }
+        ordered.extend(images);
+        ordered
+    } else {
+        images
+    }
+}
+
+/// Split a run's dispatches by serving route: guest IMP
+/// dispatches, and host-routed dispatches (successful
+/// dispatch-log entries minus the guest-served ones). Both
+/// come back as (class, selector, count), most-used first.
+fn aggregate_dispatch_routes(
+    core: &BridgeCore,
+) -> (Vec<(String, String, u64)>, Vec<(String, String, u64)>) {
+    let mut guest_counts: HashMap<(String, String), u64> = HashMap::new();
+    for (class, selector) in &core.guest_imp_dispatches {
+        *guest_counts
+            .entry((class.clone(), selector.clone()))
+            .or_insert(0) += 1;
+    }
+    let mut host_counts: HashMap<(String, String), u64> = HashMap::new();
+    for (class, selector, ok) in &core.dispatch_log {
+        if *ok {
+            *host_counts
+                .entry((class.clone(), selector.clone()))
+                .or_insert(0) += 1;
+        }
+    }
+    for (class, selector) in &core.guest_imp_dispatches {
+        if let Some(count) = host_counts.get_mut(&(class.clone(), selector.clone())) {
+            *count = count.saturating_sub(1);
+        }
+    }
+    let finish = |counts: HashMap<(String, String), u64>| {
+        let mut out: Vec<(String, String, u64)> = counts
+            .into_iter()
+            .filter(|(_, count)| *count > 0)
+            .map(|((class, selector), count)| (class, selector, count))
+            .collect();
+        out.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
+        out
+    };
+    (finish(guest_counts), finish(host_counts))
+}
+
 /// Resolve one import against the shipped-image export
 /// graph. Two-level binds (ordinal > 0) look in the named
 /// dependency; flat binds (ordinal -2/-3) search every
@@ -8791,7 +14964,7 @@ fn graph_resolve(
     self_name: &str,
     name: &str,
     ordinal: i64,
-) -> Option<u64> {
+) -> Option<(u64, String)> {
     let resolution = if ordinal > 0 {
         let dep = deps.get((ordinal - 1) as usize)?;
         graph.resolve_in(dep, name)
@@ -8803,8 +14976,8 @@ fn graph_resolve(
         return None;
     };
     match resolution {
-        GraphResolution::Defined { address, .. } => Some(address),
-        GraphResolution::StubAndResolver { stub, .. } => Some(stub),
+        GraphResolution::Defined { image, address, .. } => Some((address, image)),
+        GraphResolution::StubAndResolver { image, stub, .. } => Some((stub, image)),
         GraphResolution::Unresolved { .. } => None,
     }
 }
@@ -8822,11 +14995,17 @@ fn resolve_import(
     state: &mut HleState,
     bulk_bound: &mut Vec<String>,
     shipped_bound: &mut HashSet<String>,
+    system_bound: &mut HashSet<String>,
+    system_names: &HashSet<String>,
     name: &str,
     ordinal: i64,
 ) -> Option<u64> {
-    if let Some(address) = graph_resolve(graph, deps, self_name, name, ordinal) {
-        shipped_bound.insert(name.to_string());
+    if let Some((address, image)) = graph_resolve(graph, deps, self_name, name, ordinal) {
+        if system_names.contains(&image) {
+            system_bound.insert(name.to_string());
+        } else {
+            shipped_bound.insert(name.to_string());
+        }
         return Some(address);
     }
     resolve_hle_symbol(core, state, name).or_else(|| {
@@ -8860,12 +15039,15 @@ fn apply_image_fixups(
     state: &Rc<RefCell<HleState>>,
     bulk_cell: &RefCell<&mut Vec<String>>,
     shipped_cell: &RefCell<&mut HashSet<String>>,
+    system_cell: &RefCell<&mut HashSet<String>>,
+    system_names: &HashSet<String>,
 ) -> Result<(Vec<u8>, usize, Vec<String>), BridgeError> {
     let resolver = |name: &str, ordinal: i64| -> Option<u64> {
         let mut core = core_cell.borrow_mut();
         let mut state = state.borrow_mut();
         let mut bulk = bulk_cell.borrow_mut();
         let mut shipped = shipped_cell.borrow_mut();
+        let mut system = system_cell.borrow_mut();
         resolve_import(
             graph,
             deps,
@@ -8874,6 +15056,8 @@ fn apply_image_fixups(
             &mut state,
             &mut bulk,
             &mut shipped,
+            &mut system,
+            system_names,
             name,
             ordinal,
         )
@@ -8897,9 +15081,1980 @@ pub fn launch_real_ipa(ipa: &[u8]) -> Result<RealLaunchReport, BridgeError> {
     Ok(launch_real_ipa_session(ipa)?.report().clone())
 }
 
+/// Launch a real IPA against a guest system image directory
+/// and return the report. See
+/// `launch_real_ipa_session_with_system`.
+pub fn launch_real_ipa_with_system(
+    ipa: &[u8],
+    system_root: &std::path::Path,
+) -> Result<RealLaunchReport, BridgeError> {
+    Ok(launch_real_ipa_session_with_system(ipa, Some(system_root))?
+        .report()
+        .clone())
+}
+
 /// Launch a real IPA and keep the guest app alive: the
 /// session renders the guest window and injects touches.
+
+// --- Touch orchestration and guest drawRect: delivery ---
+
+/// Advance the logical touch clock one frame and sync the
+/// host clock.
+fn touch_clock_advance(state: &mut HleState) -> u64 {
+    state.clock_ms += 16;
+    state.uikit.wave2.clock_ms = state.clock_ms;
+    state.clock_ms
+}
+
+/// The hit view and its ancestors, frontmost first.
+fn view_chain(state: &HleState, view: uikit::ViewId) -> Vec<uikit::ViewId> {
+    let mut chain = Vec::new();
+    let mut current = Some(view);
+    while let Some(id) = current {
+        chain.push(id);
+        current = state.uikit.views.get(&id).and_then(|v| v.superview);
+    }
+    chain
+}
+
+fn is_control_view(state: &HleState, view: uikit::ViewId) -> bool {
+    let w = &state.uikit.wave2;
+    w.control_ext.contains_key(&view)
+        || state.uikit.buttons.contains_key(&view)
+        || w.switch_ext.contains_key(&view)
+        || w.slider_ext.contains_key(&view)
+        || w.stepper_ext.contains_key(&view)
+        || w.segmented_ext.contains_key(&view)
+        || w.page_ext.contains_key(&view)
+        || w.picker_ext.contains_key(&view)
+        || w.text_field_ext.contains_key(&view)
+        || w.text_view_ext.contains_key(&view)
+        || w.search_bar_ext.contains_key(&view)
+        || w.refresh_ext.contains_key(&view)
+}
+
+fn is_scroll_view(state: &HleState, view: uikit::ViewId) -> bool {
+    let w = &state.uikit.wave2;
+    w.scroll_ext.contains_key(&view)
+        || state.uikit.scroll_views.contains_key(&view)
+        || w.table_ext.contains_key(&view)
+        || w.collection_ext.contains_key(&view)
+}
+
+/// Content size for scroll clamping: the lib scroll model,
+/// or the table's computed height.
+fn scroll_content_size(state: &HleState, view: uikit::ViewId) -> coregraphics::CGSize {
+    if let Some(scroll) = state.uikit.scroll_views.get(&view) {
+        if scroll.content_size.width > 0.0 || scroll.content_size.height > 0.0 {
+            return scroll.content_size;
+        }
+    }
+    if let Some(te) = state.uikit.wave2.table_ext.get(&view) {
+        let mut height = 0.0f32;
+        for (section, count) in te.counts.iter().enumerate() {
+            height += uikit::wave2::controls::table_header_height(&state.uikit, view, section);
+            for row in 0..*count {
+                height += uikit::wave2::controls::table_row_height(&state.uikit, view, section, row);
+            }
+            height += uikit::wave2::controls::table_footer_height(&state.uikit, view, section);
+        }
+        let width = state
+            .uikit
+            .views
+            .get(&view)
+            .map(|v| v.frame.width())
+            .unwrap_or(0.0);
+        return coregraphics::CGSize::new(width, height);
+    }
+    coregraphics::CGSize::new(0.0, 0.0)
+}
+
+fn scroll_offset(state: &HleState, view: uikit::ViewId) -> (f32, f32) {
+    state
+        .uikit
+        .scroll_views
+        .get(&view)
+        .map(|s| (s.content_offset.x, s.content_offset.y))
+        .unwrap_or((0.0, 0.0))
+}
+
+fn set_scroll_offset(state: &mut HleState, view: uikit::ViewId, offset: (f32, f32)) {
+    let viewport = state
+        .uikit
+        .views
+        .get(&view)
+        .map(|v| coregraphics::CGSize::new(v.frame.width(), v.frame.height()))
+        .unwrap_or(coregraphics::CGSize::new(0.0, 0.0));
+    let content = scroll_content_size(state, view);
+    let insets = state
+        .uikit
+        .wave2
+        .scroll_ext
+        .get(&view)
+        .map(|e| e.content_inset)
+        .unwrap_or((0.0, 0.0, 0.0, 0.0));
+    let refreshing = state
+        .uikit
+        .wave2
+        .scroll_ext
+        .get(&view)
+        .and_then(|e| e.refresh_control)
+        .and_then(|rc| state.uikit.wave2.refresh_ext.get(&rc))
+        .map(|r| r.refreshing)
+        .unwrap_or(false);
+    let top_inset = insets.0 + if refreshing { 60.0 } else { 0.0 };
+    let max_x = (content.width - viewport.width).max(0.0) + insets.3;
+    let max_y = (content.height - viewport.height).max(0.0) + insets.2;
+    let bounces = state
+        .uikit
+        .wave2
+        .scroll_ext
+        .get(&view)
+        .map(|e| e.bounces)
+        .unwrap_or(true);
+    let (min_x, min_y) = if bounces {
+        (-insets.1 - 120.0, -top_inset - 120.0)
+    } else {
+        (-insets.1, -top_inset)
+    };
+    let clamped = (
+        offset.0.clamp(min_x, max_x.max(min_x)),
+        offset.1.clamp(min_y, max_y.max(min_y)),
+    );
+    let changed = scroll_offset(state, view) != clamped;
+    if let Some(scroll) = state.uikit.scroll_views.get_mut(&view) {
+        scroll.content_offset = coregraphics::CGPoint::new(clamped.0, clamped.1);
+    }
+    if changed {
+        state
+            .uikit
+            .wave2
+            .pending_events
+            .push(uikit::wave2::Wave2Event::ScrollDidScroll { view });
+    }
+}
+
+/// Whether any gesture on the chain has begun and cancels
+/// touches in its view.
+fn gesture_cancels_control(state: &HleState, chain: &[uikit::ViewId]) -> bool {
+    for view in chain {
+        for handle in state.uikit.view_ext(*view).gestures {
+            let key = uikit::GestureId(handle as u32);
+            if let Some(ext) = state.uikit.wave2.gesture_ext.get(&key) {
+                if ext.cancels_touches && (ext.state == 2 || ext.state == 3) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Build the UITouch/UIEvent pair for one touch phase and
+/// deliver touchesBegan/Moved/Ended/Cancelled to the first
+/// guest responder that implements it.
+fn deliver_touch_responder(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    chain: &[uikit::ViewId],
+    selector: &str,
+    phase: i64,
+    point: (f32, f32),
+    touch_handle: u64,
+) {
+    let (set_addr, event_addr) = {
+        let mut state = cell.borrow_mut();
+        let now_ms = state.clock_ms;
+        let hit = chain.first().copied();
+        let previous = state
+            .uikit
+            .wave2
+            .touches
+            .get(&touch_handle)
+            .map(|t| t.location)
+            .unwrap_or(point);
+        state.uikit.wave2.touches.insert(
+            touch_handle,
+            uikit::wave2::TouchState {
+                phase,
+                tap_count: 1,
+                timestamp: now_ms as f64 / 1000.0,
+                view: hit,
+                window: hit,
+                location: point,
+                previous_location: previous,
+                touch_type: 0,
+                major_radius: 10.0,
+                gesture_handles: Vec::new(),
+            },
+        );
+        let event_handle = state
+            .uikit
+            .wave2
+            .events
+            .keys()
+            .max()
+            .map(|k| k + 1)
+            .unwrap_or(0x7100_0000);
+        state.uikit.wave2.events.insert(
+            event_handle,
+            uikit::wave2::EventState {
+                event_type: 0,
+                subtype: 0,
+                timestamp: now_ms as f64 / 1000.0,
+                touch_handles: vec![touch_handle],
+                press_handles: Vec::new(),
+                button_mask: 0,
+                modifier_flags: 0,
+            },
+        );
+        let touch_addr = core.object_addr_for("UITouch", touch_handle);
+        let event_addr = core.object_addr_for("UIEvent", event_handle);
+        let touch_id = state.foundation.external_object(touch_addr, "UITouch");
+        let set_addr = match state.foundation.send_class_message(
+            "NSSet",
+            "setWithObject:",
+            &[FoundationValue::Object(touch_id)],
+        ) {
+            Ok(FoundationValue::Object(set_id)) => state.addr_of(core, set_id),
+            _ => 0,
+        };
+        (set_addr, event_addr)
+    };
+    if set_addr == 0 {
+        return;
+    }
+    // Responder chain: guest views up the chain, then the
+    // owning guest controller, then the app delegate.
+    let mut candidates: Vec<u64> = Vec::new();
+    {
+        let state = cell.borrow();
+        for view in chain {
+            if let Some(addr) = state
+                .guest_views
+                .iter()
+                .find(|(_, h)| **h == view.0 as u64)
+                .map(|(addr, _)| *addr)
+            {
+                candidates.push(addr);
+            }
+        }
+        for view in chain {
+            if let Some(cid) = state
+                .uikit
+                .controllers
+                .iter()
+                .find(|(_, c)| c.view == Some(*view))
+                .map(|(cid, _)| *cid)
+            {
+                if let Some(addr) = state
+                    .guest_controllers
+                    .iter()
+                    .find(|(_, h)| **h == cid.0 as u64)
+                    .map(|(addr, _)| *addr)
+                {
+                    candidates.push(addr);
+                }
+            }
+        }
+        if state.app_delegate_addr != 0 {
+            candidates.push(state.app_delegate_addr);
+        }
+    }
+    for addr in candidates {
+        let implements = match core.resolve_receiver(addr) {
+            Ok(objc_runtime::direct::ResolvedReceiver::GuestObject { class, .. }) => {
+                core.guest_imp(&class, selector, false).is_some()
+            }
+            _ => false,
+        };
+        if implements {
+            let _ = guest_call_full(cell, core, addr, selector, &[set_addr, event_addr], &[]);
+            return;
+        }
+    }
+}
+
+/// Delegate gate: true when the delegate does not implement
+/// the selector or returns nonzero.
+fn delegate_gate(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    delegate_raw: u64,
+    selector: &str,
+    int_args: &[u64],
+) -> bool {
+    if delegate_raw == 0 {
+        return true;
+    }
+    let addr = {
+        let state = cell.borrow();
+        raw_ref_addr(&state, core, delegate_raw)
+    };
+    if addr == 0 {
+        return true;
+    }
+    let implements = match core.resolve_receiver(addr) {
+        Ok(objc_runtime::direct::ResolvedReceiver::GuestObject { class, .. }) => {
+            core.guest_imp(&class, selector, false).is_some()
+        }
+        _ => false,
+    };
+    if !implements {
+        return true;
+    }
+    match guest_call_full(cell, core, addr, selector, int_args, &[]) {
+        Ok(MsgSendResult::Value(v)) => v != 0,
+        Ok(_) => true,
+        Err(_) => true,
+    }
+}
+
+fn view_addr(cell: &Rc<RefCell<HleState>>, core: &mut BridgeCore, view: uikit::ViewId) -> u64 {
+    let state = cell.borrow();
+    addr_for_handle(&state, core, view.0 as u64)
+}
+
+/// Make a text field or text view first responder with
+/// delegate gates. Returns true when editing began.
+fn focus_text_input(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    view: uikit::ViewId,
+) -> bool {
+    let (is_field, delegate) = {
+        let state = cell.borrow();
+        if let Some(tf) = state.uikit.wave2.text_field_ext.get(&view) {
+            (true, tf.delegate)
+        } else if let Some(tv) = state.uikit.wave2.text_view_ext.get(&view) {
+            (false, tv.delegate)
+        } else {
+            return false;
+        }
+    };
+    let addr = view_addr(cell, core, view);
+    let begin_selector = if is_field {
+        "textFieldShouldBeginEditing:"
+    } else {
+        "textViewShouldBeginEditing:"
+    };
+    if !delegate_gate(cell, core, delegate, begin_selector, &[addr]) {
+        return false;
+    }
+    // Resign the previous responder with its gate.
+    let previous = cell.borrow().uikit.first_responder;
+    if let Some(prev) = previous {
+        if prev != view {
+            let (prev_field, prev_delegate) = {
+                let state = cell.borrow();
+                if let Some(tf) = state.uikit.wave2.text_field_ext.get(&prev) {
+                    (true, tf.delegate)
+                } else if let Some(tv) = state.uikit.wave2.text_view_ext.get(&prev) {
+                    (false, tv.delegate)
+                } else {
+                    (true, 0)
+                }
+            };
+            let prev_addr = view_addr(cell, core, prev);
+            let end_selector = if prev_field {
+                "textFieldShouldEndEditing:"
+            } else {
+                "textViewShouldEndEditing:"
+            };
+            if !delegate_gate(cell, core, prev_delegate, end_selector, &[prev_addr]) {
+                return false;
+            }
+            resign_text_input(cell, core, prev);
+        }
+    }
+    {
+        let mut state = cell.borrow_mut();
+        if is_field {
+            let _ = state.uikit.become_first_responder(view);
+        } else {
+            state.uikit.first_responder = Some(view);
+            state
+                .uikit
+                .show_keyboard(CGRect::new(0.0, 544.0, 390.0, 300.0));
+        }
+        state.uikit.wave2.pending_events.push(if is_field {
+            uikit::wave2::Wave2Event::TextFieldDidBegin { view }
+        } else {
+            uikit::wave2::Wave2Event::TextViewDidBegin { view }
+        });
+    }
+    true
+}
+
+fn resign_text_input(cell: &Rc<RefCell<HleState>>, core: &mut BridgeCore, view: uikit::ViewId) {
+    let _ = core;
+    let mut state = cell.borrow_mut();
+    let is_field = state.uikit.wave2.text_field_ext.contains_key(&view);
+    if is_field {
+        let _ = state.uikit.resign_first_responder(view);
+    } else if state.uikit.first_responder == Some(view) {
+        state.uikit.first_responder = None;
+        state.uikit.hide_keyboard();
+    }
+    state.uikit.wave2.pending_events.push(if is_field {
+        uikit::wave2::Wave2Event::TextFieldDidEnd { view }
+    } else {
+        uikit::wave2::Wave2Event::TextViewDidEnd { view }
+    });
+}
+
+/// The bar tap at a point, when the hit view is a bar.
+enum BarTap {
+    NavBack(uikit::NavigationControllerId),
+    BarItem(u64),
+    TabItem(uikit::TabBarControllerId, usize),
+}
+
+fn bar_tap_of(state: &HleState, view: uikit::ViewId, point: (f32, f32)) -> Option<BarTap> {
+    // Lay out from the window backing view so the bar frame
+    // is in window coordinates.
+    let mut root = view;
+    for _ in 0..512 {
+        match state.uikit.views.get(&root).and_then(|v| v.superview) {
+            Some(parent) => root = parent,
+            None => break,
+        }
+    }
+    let frames = state.uikit.layout_frames(root);
+    let frame = state.uikit.frame_in_window(view, &frames);
+    let p = coregraphics::CGPoint::new(point.0, point.1);
+    if state.uikit.wave2.nav_bar_ext.contains_key(&view) {
+        let (_, back, items) = uikit::wave2::containers::nav_bar_layout(&state.uikit, view, frame);
+        if let Some(back) = back {
+            if back.contains(p) {
+                let nav = state
+                    .uikit
+                    .wave2
+                    .nav_ext
+                    .iter()
+                    .find(|(_, e)| e.nav_bar == Some(view))
+                    .map(|(id, _)| *id)?;
+                return Some(BarTap::NavBack(nav));
+            }
+        }
+        for (handle, rect) in items {
+            if rect.contains(p) {
+                return Some(BarTap::BarItem(handle));
+            }
+        }
+        return None;
+    }
+    if state.uikit.wave2.tab_bar_ext.contains_key(&view) {
+        for (index, rect) in uikit::wave2::containers::tab_bar_layout(&state.uikit, view, frame) {
+            if rect.contains(p) {
+                let tab = state
+                    .uikit
+                    .wave2
+                    .tab_ext
+                    .iter()
+                    .find(|(_, e)| e.tab_bar == Some(view))
+                    .map(|(id, _)| *id)?;
+                return Some(BarTap::TabItem(tab, index));
+            }
+        }
+        return None;
+    }
+    if state.uikit.wave2.toolbar_ext.contains_key(&view) {
+        for (handle, rect) in uikit::wave2::containers::toolbar_layout(&state.uikit, view, frame) {
+            if rect.contains(p) {
+                return Some(BarTap::BarItem(handle));
+            }
+        }
+        return None;
+    }
+    None
+}
+
+fn deliver_bar_item(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    bar: uikit::ViewId,
+    handle: u64,
+) -> bool {
+    let (target, action) = {
+        let state = cell.borrow();
+        match state.uikit.wave2.bar_item_ext.get(&handle) {
+            Some(ext) => (ext.target.id, ext.action.clone()),
+            None => (0, String::new()),
+        }
+    };
+    if action.is_empty() {
+        return false;
+    }
+    deliver_action(cell, core, bar, target, &action)
+}
+
+/// Slider value from a window x coordinate.
+fn slider_set_from_x(state: &mut HleState, view: uikit::ViewId, x: f32, fire: bool) {
+    let frames = state.uikit.layout_frames(view);
+    let frame = state.uikit.frame_in_window(view, &frames);
+    let track_inset = 12.0f32;
+    let track_width = (frame.size.width - track_inset * 2.0).max(1.0);
+    let fraction = ((x - frame.origin.x - track_inset) / track_width).clamp(0.0, 1.0);
+    let (min, max, old) = state
+        .uikit
+        .wave2
+        .slider_ext
+        .get(&view)
+        .map(|s| (s.min, s.max, s.value))
+        .unwrap_or((0.0, 1.0, 0.0));
+    let value = min + fraction * (max - min);
+    if let Some(slider) = state.uikit.wave2.slider_ext.get_mut(&view) {
+        slider.value = value;
+    }
+    if let Some(slider) = state.uikit.sliders.get_mut(&view) {
+        slider.value = value;
+    }
+    if fire && (value - old).abs() > f32::EPSILON {
+        state.uikit.fire_control_events(view, 1 << 12);
+    }
+}
+
+fn stepper_step(state: &mut HleState, view: uikit::ViewId, direction: i32) {
+    let (value, min, max, step, wraps) = state
+        .uikit
+        .wave2
+        .stepper_ext
+        .get(&view)
+        .map(|s| (s.value, s.min, s.max, s.step, s.wraps))
+        .unwrap_or((0.0, 0.0, 100.0, 1.0, false));
+    let mut next = value + direction as f64 * step;
+    if wraps {
+        if next > max {
+            next = min;
+        } else if next < min {
+            next = max;
+        }
+    } else {
+        next = next.clamp(min, max);
+    }
+    if let Some(stepper) = state.uikit.wave2.stepper_ext.get_mut(&view) {
+        stepper.value = next;
+    }
+    if let Some(stepper) = state.uikit.steppers.get_mut(&view) {
+        stepper.value = next;
+    }
+    if (next - value).abs() > f64::EPSILON {
+        state.uikit.fire_control_events(view, 1 << 12);
+    }
+}
+
+/// One touch event through the full UIKit pipeline: hit
+/// test, controls, scroll, cells, bars, gestures, responder
+/// chain. Returns the number of TouchUpInside deliveries
+/// that reached a handler.
+fn bridge_touch(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    window_handle: u64,
+    phase: crate::touch::TouchPhase,
+    x: f32,
+    y: f32,
+) -> Result<usize, BridgeError> {
+    use crate::touch::TouchPhase;
+    let point = (x, y);
+    let now_ms = {
+        let mut state = cell.borrow_mut();
+        touch_clock_advance(&mut state)
+    };
+    let mut presses = 0usize;
+    match phase {
+        TouchPhase::Down => {
+            let (hit, chain) = {
+                let state = cell.borrow();
+                let backing = uikit::ViewId(window_handle as u32);
+                let hit = state
+                    .uikit
+                    .hit_test(backing, coregraphics::CGPoint::new(x, y))
+                    .unwrap_or(backing);
+                let chain = view_chain(&state, hit);
+                (hit, chain)
+            };
+            let control = chain
+                .iter()
+                .copied()
+                .find(|v| is_control_view(&cell.borrow(), *v));
+            let scroll = chain
+                .iter()
+                .copied()
+                .find(|v| is_scroll_view(&cell.borrow(), *v));
+            let bar = chain.iter().copied().find_map(|v| {
+                let state = cell.borrow();
+                bar_tap_of(&state, v, point).map(|tap| (v, tap))
+            });
+            let alert = {
+                let state = cell.borrow();
+                chain.iter().copied().find_map(|v| {
+                    state
+                        .uikit
+                        .wave2
+                        .alert_buttons
+                        .get(&v)
+                        .map(|(alert, action)| (uikit::ControllerId(alert.0), *action))
+                })
+            };
+            let cell_ref = {
+                let state = cell.borrow();
+                let mut found = None;
+                for view in &chain {
+                    if let Some(ce) = state.uikit.wave2.cell_ext.get(view) {
+                        if let Some((s, r)) = ce.index_path {
+                            for ancestor in &chain {
+                                if state.uikit.wave2.table_ext.contains_key(ancestor) {
+                                    found = Some((*ancestor, s, r, false));
+                                    break;
+                                }
+                                if state.uikit.wave2.collection_ext.contains_key(ancestor) {
+                                    found = Some((*ancestor, s, r, true));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                found
+            };
+            let touch_handle = {
+                let state = cell.borrow();
+                state
+                    .uikit
+                    .wave2
+                    .touches
+                    .keys()
+                    .max()
+                    .map(|k| k + 1)
+                    .unwrap_or(0x7000_0000)
+            };
+            {
+                let mut state = cell.borrow_mut();
+                // Gestures see the touch first.
+                for view in &chain {
+                    uikit::wave2::misc::gesture_touch_began(
+                        &mut state.uikit,
+                        *view,
+                        coregraphics::CGPoint::new(x, y),
+                        now_ms,
+                    );
+                }
+                if let Some(control_view) = control {
+                    let enabled = state
+                        .uikit
+                        .wave2
+                        .control_ext
+                        .get(&control_view)
+                        .map(|c| c.enabled)
+                        .unwrap_or(true);
+                    if enabled {
+                        let ext = state
+                            .uikit
+                            .wave2
+                            .control_ext
+                            .entry(control_view)
+                            .or_default();
+                        ext.tracking = true;
+                        ext.touch_inside = true;
+                        ext.highlighted = true;
+                        state.uikit.fire_control_events(control_view, 1 << 0);
+                        // Slider and stepper act on touch down.
+                        if state.uikit.wave2.slider_ext.contains_key(&control_view) {
+                            let continuous = state
+                                .uikit
+                                .wave2
+                                .slider_ext
+                                .get(&control_view)
+                                .map(|s| s.continuous)
+                                .unwrap_or(true);
+                            slider_set_from_x(&mut state, control_view, x, continuous);
+                        }
+                        if state.uikit.wave2.stepper_ext.contains_key(&control_view) {
+                            let frames = state.uikit.layout_frames(control_view);
+                            let frame = state.uikit.frame_in_window(control_view, &frames);
+                            let direction = if x < frame.origin.x + frame.size.width / 2.0 {
+                                -1
+                            } else {
+                                1
+                            };
+                            if let Some(stepper) =
+                                state.uikit.wave2.stepper_ext.get_mut(&control_view)
+                            {
+                                stepper.held_since_ms = now_ms;
+                                stepper.held_direction = direction;
+                            }
+                            stepper_step(&mut state, control_view, direction);
+                        }
+                        if state.uikit.wave2.segmented_ext.contains_key(&control_view) {
+                            let momentary = state
+                                .uikit
+                                .wave2
+                                .segmented_ext
+                                .get(&control_view)
+                                .map(|s| s.momentary)
+                                .unwrap_or(false);
+                            if momentary {
+                                state.uikit.fire_control_events(control_view, 1 << 12);
+                            }
+                        }
+                    }
+                }
+                if let Some((_, s, r, _)) = cell_ref {
+                    let _ = (s, r);
+                    if let Some((table, s, r, _)) = cell_ref {
+                        if let Some(cell_view) = state
+                            .uikit
+                            .wave2
+                            .table_ext
+                            .get(&table)
+                            .and_then(|te| te.cells.get(&(s, r)).copied())
+                            .map(|c| c.view)
+                            .or_else(|| {
+                                state
+                                    .uikit
+                                    .wave2
+                                    .collection_ext
+                                    .get(&table)
+                                    .and_then(|ce| ce.cells.get(&(s, r)).copied())
+                                    .map(|c| c.view)
+                            })
+                        {
+                            if let Some(ce) = state.uikit.wave2.cell_ext.get_mut(&cell_view) {
+                                ce.highlighted = true;
+                            }
+                        }
+                    }
+                }
+                state.touch_state = Some(BridgeTouch {
+                    hit_view: hit,
+                    start: point,
+                    last: point,
+                    start_ms: now_ms,
+                    scroll_view: scroll,
+                    touch_handle,
+                    gesture_cancelled_control: false,
+                    control_view: control,
+                    cell_ref,
+                    bar,
+                    alert,
+                    scroll_started: false,
+                    last_ms: now_ms,
+                });
+            }
+            deliver_touch_responder(cell, core, &chain, "touchesBegan:withEvent:", 0, point, touch_handle);
+            presses += drain_uikit_pending(cell, core);
+        }
+        TouchPhase::Move => {
+            let Some(touch) = cell.borrow_mut().touch_state.take() else {
+                return Ok(0);
+            };
+            let chain = view_chain(&cell.borrow(), touch.hit_view);
+            let mut touch = touch;
+            {
+                let mut state = cell.borrow_mut();
+                for view in &chain {
+                    uikit::wave2::misc::gesture_touch_moved(
+                        &mut state.uikit,
+                        *view,
+                        coregraphics::CGPoint::new(x, y),
+                        now_ms,
+                    );
+                }
+                if gesture_cancels_control(&state, &chain) {
+                    touch.gesture_cancelled_control = true;
+                }
+                let dx = x - touch.start.0;
+                let dy = y - touch.start.1;
+                let distance = (dx * dx + dy * dy).sqrt();
+                // Scroll takeover past the slop threshold.
+                if let Some(scroll_view) = touch.scroll_view {
+                    let scroll_enabled = state
+                        .uikit
+                        .wave2
+                        .scroll_ext
+                        .get(&scroll_view)
+                        .map(|e| e.scroll_enabled)
+                        .unwrap_or(true);
+                    if scroll_enabled && distance > 10.0 {
+                        if !touch.scroll_started {
+                            touch.scroll_started = true;
+                            let offset = scroll_offset(&state, scroll_view);
+                            if let Some(ext) = state.uikit.wave2.scroll_ext.get_mut(&scroll_view) {
+                                ext.drag_start_offset = offset;
+                                ext.drag_start_point = touch.start;
+                                ext.dragging = true;
+                                ext.tracking = true;
+                                ext.decelerating = false;
+                            }
+                            state.uikit.wave2.pending_events.push(
+                                uikit::wave2::Wave2Event::ScrollWillBeginDragging {
+                                    view: scroll_view,
+                                },
+                            );
+                            if let Some(control_view) = touch.control_view {
+                                if let Some(ext) =
+                                    state.uikit.wave2.control_ext.get_mut(&control_view)
+                                {
+                                    if ext.tracking {
+                                        ext.tracking = false;
+                                        ext.highlighted = false;
+                                        state.uikit.fire_control_events(control_view, 1 << 8);
+                                    }
+                                }
+                            }
+                        }
+                        let (start_offset, start_point) = state
+                            .uikit
+                            .wave2
+                            .scroll_ext
+                            .get(&scroll_view)
+                            .map(|e| (e.drag_start_offset, e.drag_start_point))
+                            .unwrap_or(((0.0, 0.0), touch.start));
+                        let dt = (now_ms.saturating_sub(touch.last_ms)) as f32 / 1000.0;
+                        if dt > 0.0 {
+                            if let Some(ext) = state.uikit.wave2.scroll_ext.get_mut(&scroll_view) {
+                                ext.velocity = (
+                                    (touch.last.0 - x) / dt,
+                                    (touch.last.1 - y) / dt,
+                                );
+                                ext.last_move_ms = now_ms;
+                            }
+                        }
+                        set_scroll_offset(
+                            &mut state,
+                            scroll_view,
+                            (
+                                start_offset.0 - (x - start_point.0),
+                                start_offset.1 - (y - start_point.1),
+                            ),
+                        );
+                    }
+                }
+                // Control drag tracking.
+                if let Some(control_view) = touch.control_view {
+                    if !touch.scroll_started {
+                        let frames = state.uikit.layout_frames(control_view);
+                        let frame = state.uikit.frame_in_window(control_view, &frames);
+                        let inside = frame.contains(coregraphics::CGPoint::new(x, y));
+                        if let Some(ext) = state.uikit.wave2.control_ext.get_mut(&control_view) {
+                            if ext.tracking {
+                                ext.touch_inside = inside;
+                                ext.highlighted = inside;
+                            }
+                        }
+                        state.uikit.fire_control_events(
+                            control_view,
+                            if inside { 1 << 2 } else { 1 << 3 },
+                        );
+                        if state.uikit.wave2.slider_ext.contains_key(&control_view) {
+                            let continuous = state
+                                .uikit
+                                .wave2
+                                .slider_ext
+                                .get(&control_view)
+                                .map(|s| s.continuous)
+                                .unwrap_or(true);
+                            slider_set_from_x(&mut state, control_view, x, continuous);
+                        }
+                    }
+                }
+                touch.last = point;
+                touch.last_ms = now_ms;
+                state.touch_state = Some(touch);
+            }
+            let touch_handle = cell
+                .borrow()
+                .touch_state
+                .as_ref()
+                .map(|t| t.touch_handle)
+                .unwrap_or(0);
+            deliver_touch_responder(cell, core, &chain, "touchesMoved:withEvent:", 1, point, touch_handle);
+            presses += drain_uikit_pending(cell, core);
+        }
+        TouchPhase::Up | TouchPhase::Cancel => {
+            let cancelled = phase == TouchPhase::Cancel;
+            let Some(touch) = cell.borrow_mut().touch_state.take() else {
+                return Ok(0);
+            };
+            let chain = view_chain(&cell.borrow(), touch.hit_view);
+            let dx = x - touch.start.0;
+            let dy = y - touch.start.1;
+            let distance = (dx * dx + dy * dy).sqrt();
+            let duration = now_ms.saturating_sub(touch.start_ms);
+            let is_tap = !cancelled && distance < 20.0 && duration < 500;
+            {
+                let mut state = cell.borrow_mut();
+                for view in &chain {
+                    uikit::wave2::misc::gesture_touch_ended(
+                        &mut state.uikit,
+                        *view,
+                        coregraphics::CGPoint::new(x, y),
+                        now_ms,
+                        cancelled,
+                    );
+                }
+                if gesture_cancels_control(&state, &chain) {
+                    // A fired gesture with cancelsTouchesInView
+                    // suppresses the control press.
+                    if let Some(control_view) = touch.control_view {
+                        if let Some(ext) = state.uikit.wave2.control_ext.get_mut(&control_view) {
+                            ext.tracking = false;
+                            ext.highlighted = false;
+                        }
+                        state.uikit.fire_control_events(control_view, 1 << 8);
+                    }
+                }
+            }
+            let gesture_cancelled = touch.gesture_cancelled_control
+                || gesture_cancels_control(&cell.borrow(), &chain);
+            // Scroll end: paging snap or deceleration.
+            if let Some(scroll_view) = touch.scroll_view {
+                let mut state = cell.borrow_mut();
+                if touch.scroll_started {
+                    let (velocity, paging) = state
+                        .uikit
+                        .wave2
+                        .scroll_ext
+                        .get(&scroll_view)
+                        .map(|e| (e.velocity, e.paging))
+                        .unwrap_or(((0.0, 0.0), false));
+                    let offset = scroll_offset(&state, scroll_view);
+                    let viewport = state
+                        .uikit
+                        .views
+                        .get(&scroll_view)
+                        .map(|v| (v.frame.width(), v.frame.height()))
+                        .unwrap_or((0.0, 0.0));
+                    // Refresh control trigger.
+                    let refresh = state
+                        .uikit
+                        .wave2
+                        .scroll_ext
+                        .get(&scroll_view)
+                        .and_then(|e| e.refresh_control);
+                    if let Some(rc) = refresh {
+                        if offset.1 < -60.0 && !cancelled {
+                            let was = state
+                                .uikit
+                                .wave2
+                                .refresh_ext
+                                .get(&rc)
+                                .map(|r| r.refreshing)
+                                .unwrap_or(false);
+                            if !was {
+                                if let Some(ext) = state.uikit.wave2.refresh_ext.get_mut(&rc) {
+                                    ext.refreshing = true;
+                                }
+                                state.uikit.fire_control_events(rc, 1 << 12);
+                            }
+                        }
+                    }
+                    let mut decelerate = false;
+                    if paging && !cancelled {
+                        let page_x = if viewport.0 > 0.0 {
+                            (offset.0 / viewport.0).round() * viewport.0
+                        } else {
+                            offset.0
+                        };
+                        let page_y = if viewport.1 > 0.0 {
+                            (offset.1 / viewport.1).round() * viewport.1
+                        } else {
+                            offset.1
+                        };
+                        set_scroll_offset(&mut state, scroll_view, (page_x, page_y));
+                    } else if !cancelled
+                        && (velocity.0.abs() > 50.0 || velocity.1.abs() > 50.0)
+                    {
+                        decelerate = true;
+                    }
+                    if let Some(ext) = state.uikit.wave2.scroll_ext.get_mut(&scroll_view) {
+                        ext.dragging = false;
+                        ext.tracking = false;
+                        ext.decelerating = decelerate;
+                    }
+                    state.uikit.wave2.pending_events.push(
+                        uikit::wave2::Wave2Event::ScrollDidEndDragging {
+                            view: scroll_view,
+                            decelerate,
+                        },
+                    );
+                    if paging && !cancelled {
+                        state.uikit.wave2.pending_events.push(
+                            uikit::wave2::Wave2Event::ScrollDidEndDecelerating {
+                                view: scroll_view,
+                            },
+                        );
+                    }
+                }
+            }
+            // Alert button.
+            if is_tap {
+                if let Some((alert_cid, action)) = touch.alert {
+                    let mut state = cell.borrow_mut();
+                    uikit::wave2::containers::choose_alert_action(
+                        &mut state.uikit,
+                        alert_cid,
+                        action,
+                    );
+                }
+            }
+            // Bar tap.
+            if is_tap {
+                if let Some((bar_view, tap)) = &touch.bar {
+                    match tap {
+                        BarTap::NavBack(nav) => {
+                            let mut state = cell.borrow_mut();
+                            uikit::wave2::containers::nav_pop(&mut state.uikit, *nav, true);
+                        }
+                        BarTap::BarItem(handle) => {
+                            if deliver_bar_item(cell, core, *bar_view, *handle) {
+                                presses += 1;
+                            }
+                        }
+                        BarTap::TabItem(tab, index) => {
+                            let mut state = cell.borrow_mut();
+                            uikit::wave2::containers::tab_select(
+                                &mut state.uikit,
+                                *tab,
+                                *index,
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+            // Control release.
+            if let Some(control_view) = touch.control_view {
+                let inside = {
+                    let state = cell.borrow();
+                    let frames = state.uikit.layout_frames(control_view);
+                    let frame = state.uikit.frame_in_window(control_view, &frames);
+                    frame.contains(coregraphics::CGPoint::new(x, y))
+                };
+                let tracking = cell
+                    .borrow()
+                    .uikit
+                    .wave2
+                    .control_ext
+                    .get(&control_view)
+                    .map(|c| c.tracking)
+                    .unwrap_or(false);
+                if tracking && !gesture_cancelled && !touch.scroll_started {
+                    {
+                        let mut state = cell.borrow_mut();
+                        if let Some(ext) = state.uikit.wave2.control_ext.get_mut(&control_view) {
+                            ext.tracking = false;
+                            ext.highlighted = false;
+                            ext.touch_inside = inside;
+                        }
+                        if cancelled {
+                            state.uikit.fire_control_events(control_view, 1 << 8);
+                        } else if inside {
+                            if state.uikit.buttons.contains_key(&control_view) {
+                                let _ = state.uikit.press_button(control_view);
+                            } else {
+                                state.uikit.fire_control_events(control_view, 1 << 6);
+                            }
+                            // Switch toggles on release inside.
+                            if state.uikit.wave2.switch_ext.contains_key(&control_view) {
+                                let on = state
+                                    .uikit
+                                    .wave2
+                                    .switch_ext
+                                    .get(&control_view)
+                                    .map(|s| s.on)
+                                    .unwrap_or(false);
+                                if let Some(ext) =
+                                    state.uikit.wave2.switch_ext.get_mut(&control_view)
+                                {
+                                    ext.on = !on;
+                                }
+                                if let Some(sw) = state.uikit.switches.get_mut(&control_view) {
+                                    sw.on = !on;
+                                }
+                                state.uikit.fire_control_events(control_view, 1 << 12);
+                            }
+                            // Slider final value.
+                            if state.uikit.wave2.slider_ext.contains_key(&control_view) {
+                                let continuous = state
+                                    .uikit
+                                    .wave2
+                                    .slider_ext
+                                    .get(&control_view)
+                                    .map(|s| s.continuous)
+                                    .unwrap_or(true);
+                                slider_set_from_x(&mut state, control_view, x, !continuous);
+                            }
+                            // Segmented selection.
+                            if state.uikit.wave2.segmented_ext.contains_key(&control_view) {
+                                let frames = state.uikit.layout_frames(control_view);
+                                let frame =
+                                    state.uikit.frame_in_window(control_view, &frames);
+                                let (count, momentary, widths) = state
+                                    .uikit
+                                    .wave2
+                                    .segmented_ext
+                                    .get(&control_view)
+                                    .map(|s| {
+                                        (
+                                            s.segments.len().max(1),
+                                            s.momentary,
+                                            s.widths.clone(),
+                                        )
+                                    })
+                                    .unwrap_or((1, false, Vec::new()));
+                                let local_x = x - frame.origin.x;
+                                let mut index = count - 1;
+                                if widths.len() == count && widths.iter().all(|w| *w > 0.0) {
+                                    let mut acc = 0.0;
+                                    for (i, w) in widths.iter().enumerate() {
+                                        acc += w;
+                                        if local_x < acc {
+                                            index = i;
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    let seg_width = frame.size.width / count as f32;
+                                    index = ((local_x / seg_width.max(1.0)) as usize)
+                                        .min(count - 1);
+                                }
+                                let enabled = state
+                                    .uikit
+                                    .wave2
+                                    .segmented_ext
+                                    .get(&control_view)
+                                    .and_then(|s| s.enabled_segments.get(index).copied())
+                                    .unwrap_or(true);
+                                if enabled && !momentary {
+                                    if let Some(ext) =
+                                        state.uikit.wave2.segmented_ext.get_mut(&control_view)
+                                    {
+                                        ext.selected = index as i64;
+                                    }
+                                    let _ = state
+                                        .uikit
+                                        .select_segment(control_view, index as i32);
+                                    state.uikit.fire_control_events(control_view, 1 << 12);
+                                    // Search scope sync.
+                                    let search_bar = state
+                                        .uikit
+                                        .wave2
+                                        .search_bar_ext
+                                        .iter()
+                                        .find(|(_, sb)| sb.segmented == control_view)
+                                        .map(|(bar, _)| *bar);
+                                    if let Some(bar) = search_bar {
+                                        if let Some(sb) =
+                                            state.uikit.wave2.search_bar_ext.get_mut(&bar)
+                                        {
+                                            sb.selected_scope = index as i64;
+                                        }
+                                        state.uikit.wave2.pending_events.push(
+                                            uikit::wave2::Wave2Event::SearchScopeChanged {
+                                                bar,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            // Page control side tap.
+                            if state.uikit.wave2.page_ext.contains_key(&control_view) {
+                                let frames = state.uikit.layout_frames(control_view);
+                                let frame =
+                                    state.uikit.frame_in_window(control_view, &frames);
+                                let (pages, current) = state
+                                    .uikit
+                                    .wave2
+                                    .page_ext
+                                    .get(&control_view)
+                                    .map(|p| (p.number_of_pages, p.current_page))
+                                    .unwrap_or((0, 0));
+                                let center_x = frame.origin.x + frame.size.width / 2.0;
+                                let next = if x < center_x {
+                                    current - 1
+                                } else {
+                                    current + 1
+                                }
+                                .clamp(0, (pages - 1).max(0));
+                                if next != current {
+                                    if let Some(ext) =
+                                        state.uikit.wave2.page_ext.get_mut(&control_view)
+                                    {
+                                        ext.current_page = next;
+                                    }
+                                    if let Some(pc) =
+                                        state.uikit.page_controls.get_mut(&control_view)
+                                    {
+                                        pc.current_page = next as u32;
+                                    }
+                                    state.uikit.fire_control_events(control_view, 1 << 12);
+                                }
+                            }
+                            // Picker row tap.
+                            if state.uikit.wave2.picker_ext.contains_key(&control_view) {
+                                let frames = state.uikit.layout_frames(control_view);
+                                let frame =
+                                    state.uikit.frame_in_window(control_view, &frames);
+                                let (counts, selected, widths, heights) = state
+                                    .uikit
+                                    .wave2
+                                    .picker_ext
+                                    .get(&control_view)
+                                    .map(|p| {
+                                        (
+                                            p.component_counts.clone(),
+                                            p.selected.clone(),
+                                            p.component_widths.clone(),
+                                            p.row_heights.clone(),
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                if !counts.is_empty() {
+                                    let local_x = x - frame.origin.x;
+                                    let mut component = counts.len() - 1;
+                                    if widths.len() == counts.len()
+                                        && widths.iter().all(|w| *w > 0.0)
+                                    {
+                                        let mut acc = 0.0;
+                                        for (i, w) in widths.iter().enumerate() {
+                                            acc += w;
+                                            if local_x < acc {
+                                                component = i;
+                                                break;
+                                            }
+                                        }
+                                    } else {
+                                        let cw = frame.size.width / counts.len() as f32;
+                                        component = ((local_x / cw.max(1.0)) as usize)
+                                            .min(counts.len() - 1);
+                                    }
+                                    let row_height = heights
+                                        .get(component)
+                                        .copied()
+                                        .filter(|h| *h > 0.0)
+                                        .unwrap_or(44.0);
+                                    let center_y =
+                                        frame.origin.y + frame.size.height / 2.0;
+                                    let current_row =
+                                        selected.get(component).copied().unwrap_or(0);
+                                    let delta = ((y - center_y) / row_height).round() as i64;
+                                    let row = (current_row + delta)
+                                        .clamp(0, (counts[component] as i64 - 1).max(0));
+                                    if let Some(ext) =
+                                        state.uikit.wave2.picker_ext.get_mut(&control_view)
+                                    {
+                                        if let Some(slot) = ext.selected.get_mut(component) {
+                                            *slot = row;
+                                        }
+                                    }
+                                    let _ = state.uikit.select_picker_row(
+                                        control_view,
+                                        row as i32,
+                                        component,
+                                    );
+                                    state.uikit.wave2.pending_events.push(
+                                        uikit::wave2::Wave2Event::PickerDidSelect {
+                                            view: control_view,
+                                            row,
+                                            component: component as i64,
+                                        },
+                                    );
+                                }
+                            }
+                            // Text input focus.
+                            let is_text = state
+                                .uikit
+                                .wave2
+                                .text_field_ext
+                                .contains_key(&control_view)
+                                || state
+                                    .uikit
+                                    .wave2
+                                    .text_view_ext
+                                    .contains_key(&control_view);
+                            if is_text {
+                                drop(state);
+                                focus_text_input(cell, core, control_view);
+                            } else if state
+                                .uikit
+                                .wave2
+                                .search_bar_ext
+                                .contains_key(&control_view)
+                            {
+                                let (field, cancel, delegate) = state
+                                    .uikit
+                                    .wave2
+                                    .search_bar_ext
+                                    .get(&control_view)
+                                    .map(|sb| (sb.text_field, sb.cancel_button, sb.delegate))
+                                    .unwrap_or((control_view, control_view, 0));
+                                drop(state);
+                                if touch.hit_view == cancel {
+                                    resign_text_input(cell, core, field);
+                                    cell.borrow_mut().uikit.wave2.pending_events.push(
+                                        uikit::wave2::Wave2Event::SearchCancelClicked {
+                                            bar: control_view,
+                                        },
+                                    );
+                                } else {
+                                    let bar_addr = view_addr(cell, core, control_view);
+                                    if delegate_gate(
+                                        cell,
+                                        core,
+                                        delegate,
+                                        "searchBarShouldBeginEditing:",
+                                        &[bar_addr],
+                                    ) {
+                                        focus_text_input(cell, core, field);
+                                    }
+                                }
+                            }
+                        } else {
+                            state.uikit.fire_control_events(control_view, 1 << 7);
+                        }
+                    }
+                }
+            }
+            // Cell selection on tap.
+            if is_tap && !touch.scroll_started {
+                if let Some((table, s, r, is_collection)) = touch.cell_ref {
+                    select_cell_tap(cell, core, table, s, r, is_collection);
+                }
+            }
+            {
+                let mut state = cell.borrow_mut();
+                if let Some((table, s, r, _)) = touch.cell_ref {
+                    if let Some(cell_view) = state
+                        .uikit
+                        .wave2
+                        .table_ext
+                        .get(&table)
+                        .and_then(|te| te.cells.get(&(s, r)).copied())
+                        .map(|c| c.view)
+                        .or_else(|| {
+                            state
+                                .uikit
+                                .wave2
+                                .collection_ext
+                                .get(&table)
+                                .and_then(|ce| ce.cells.get(&(s, r)).copied())
+                                .map(|c| c.view)
+                        })
+                    {
+                        if let Some(ce) = state.uikit.wave2.cell_ext.get_mut(&cell_view) {
+                            ce.highlighted = false;
+                        }
+                    }
+                }
+                state.uikit.wave2.touches.remove(&touch.touch_handle);
+            }
+            deliver_touch_responder(
+                cell,
+                core,
+                &chain,
+                if cancelled {
+                    "touchesCancelled:withEvent:"
+                } else {
+                    "touchesEnded:withEvent:"
+                },
+                if cancelled { 3 } else { 2 },
+                point,
+                touch.touch_handle,
+            );
+            presses += drain_uikit_pending(cell, core);
+        }
+    }
+    Ok(presses)
+}
+
+/// Table/collection cell tap: delegate gate, host selection,
+/// didSelect event.
+fn select_cell_tap(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    table: uikit::ViewId,
+    s: usize,
+    r: usize,
+    is_collection: bool,
+) {
+    let (delegate, allows, multiple, already) = {
+        let state = cell.borrow();
+        if is_collection {
+            state
+                .uikit
+                .wave2
+                .collection_ext
+                .get(&table)
+                .map(|ce| {
+                    (
+                        ce.delegate,
+                        ce.allows_selection,
+                        ce.allows_multiple,
+                        ce.selected_items.contains(&(s, r)),
+                    )
+                })
+                .unwrap_or((0, false, false, false))
+        } else {
+            state
+                .uikit
+                .wave2
+                .table_ext
+                .get(&table)
+                .map(|te| {
+                    (
+                        te.delegate,
+                        te.allows_selection,
+                        te.allows_multiple,
+                        te.selected_rows.contains(&(s, r)),
+                    )
+                })
+                .unwrap_or((0, false, false, false))
+        }
+    };
+    if !allows {
+        return;
+    }
+    let table_addr = view_addr(cell, core, table);
+    let ip_addr = indexpath_addr(cell, core, s, r);
+    if already && multiple {
+        // Tapping a selected item in multiple-selection mode
+        // deselects it.
+        let gate_selector = if is_collection {
+            "collectionView:shouldDeselectItemAtIndexPath:"
+        } else {
+            "tableView:willDeselectRowAtIndexPath:"
+        };
+        if !delegate_gate(cell, core, delegate, gate_selector, &[table_addr, ip_addr]) {
+            return;
+        }
+        let mut state = cell.borrow_mut();
+        if is_collection {
+            uikit::wave2::controls::deselect_collection_item(&mut state.uikit, table, s, r);
+            state.uikit.wave2.pending_events.push(
+                uikit::wave2::Wave2Event::CollectionDidDeselect {
+                    view: table,
+                    section: s,
+                    item: r,
+                },
+            );
+        } else {
+            uikit::wave2::controls::deselect_table_row(&mut state.uikit, table, s, r);
+            state.uikit.wave2.pending_events.push(
+                uikit::wave2::Wave2Event::TableDidDeselect {
+                    view: table,
+                    section: s,
+                    row: r,
+                },
+            );
+        }
+        return;
+    }
+    let gate_selector = if is_collection {
+        "collectionView:shouldSelectItemAtIndexPath:"
+    } else {
+        "tableView:willSelectRowAtIndexPath:"
+    };
+    if !delegate_gate(cell, core, delegate, gate_selector, &[table_addr, ip_addr]) {
+        return;
+    }
+    let mut state = cell.borrow_mut();
+    if is_collection {
+        uikit::wave2::controls::select_collection_item(&mut state.uikit, table, s, r, multiple);
+        state.uikit.wave2.pending_events.push(
+            uikit::wave2::Wave2Event::CollectionDidSelect {
+                view: table,
+                section: s,
+                item: r,
+            },
+        );
+    } else {
+        uikit::wave2::controls::select_table_row(&mut state.uikit, table, s, r, multiple);
+        state.uikit.wave2.pending_events.push(
+            uikit::wave2::Wave2Event::TableDidSelect {
+                view: table,
+                section: s,
+                row: r,
+            },
+        );
+    }
+}
+
+/// Advance time: gesture timers, stepper auto-repeat, scroll
+/// deceleration. Returns TouchUpInside deliveries.
+fn bridge_tick(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    ms: u64,
+) -> Result<usize, BridgeError> {
+    let now_ms = {
+        let mut state = cell.borrow_mut();
+        state.clock_ms += ms;
+        state.uikit.wave2.clock_ms = state.clock_ms;
+        let now = state.clock_ms;
+        uikit::wave2::misc::gesture_tick(&mut state.uikit, now);
+        // Stepper auto-repeat while held.
+        if let Some(touch) = state.touch_state.as_ref() {
+            if let Some(control_view) = touch.control_view {
+                let held = state
+                    .uikit
+                    .wave2
+                    .stepper_ext
+                    .get(&control_view)
+                    .map(|s| (s.held_since_ms, s.held_direction, s.autorepeat));
+                if let Some((since, direction, autorepeat)) = held {
+                    if autorepeat && since > 0 && now.saturating_sub(since) >= 500 {
+                        let repeats = ((now - since - 500) / 100) as usize;
+                        let previous = state
+                            .uikit
+                            .wave2
+                            .stepper_ext
+                            .get(&control_view)
+                            .map(|s| s.value);
+                        for _ in 0..repeats.min(20) {
+                            stepper_step(&mut state, control_view, direction);
+                        }
+                        let _ = previous;
+                        if let Some(stepper) =
+                            state.uikit.wave2.stepper_ext.get_mut(&control_view)
+                        {
+                            stepper.held_since_ms = now - 400;
+                        }
+                    }
+                }
+            }
+        }
+        // Scroll deceleration.
+        let decelerating: Vec<uikit::ViewId> = state
+            .uikit
+            .wave2
+            .scroll_ext
+            .iter()
+            .filter(|(_, e)| e.decelerating)
+            .map(|(id, _)| *id)
+            .collect();
+        for view in decelerating {
+            let (velocity, rate) = state
+                .uikit
+                .wave2
+                .scroll_ext
+                .get(&view)
+                .map(|e| (e.velocity, e.deceleration))
+                .unwrap_or(((0.0, 0.0), 0.998));
+            let dt = ms as f32 / 1000.0;
+            let offset = scroll_offset(&state, view);
+            let next = (offset.0 + velocity.0 * dt, offset.1 + velocity.1 * dt);
+            let decay = rate.powf(ms as f32);
+            let new_velocity = (velocity.0 * decay, velocity.1 * decay);
+            set_scroll_offset(&mut state, view, next);
+            let settled = scroll_offset(&state, view) == offset;
+            if let Some(ext) = state.uikit.wave2.scroll_ext.get_mut(&view) {
+                ext.velocity = new_velocity;
+                if (new_velocity.0.abs() < 10.0 && new_velocity.1.abs() < 10.0) || settled {
+                    ext.decelerating = false;
+                    state.uikit.wave2.pending_events.push(
+                        uikit::wave2::Wave2Event::ScrollDidEndDecelerating { view },
+                    );
+                }
+            }
+        }
+        now
+    };
+    let _ = now_ms;
+    Ok(drain_uikit_pending(cell, core))
+}
+
+/// Keyboard text insertion into the first responder, with
+/// the shouldChange delegate gate.
+fn bridge_keyboard_insert(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    text: &str,
+) -> Result<(), BridgeError> {
+    let Some(view) = cell.borrow().uikit.first_responder else {
+        return Ok(());
+    };
+    let (is_field, delegate, range) = {
+        let state = cell.borrow();
+        if let Some(tf) = state.uikit.wave2.text_field_ext.get(&view) {
+            (true, tf.delegate, tf.selected_range)
+        } else if let Some(tv) = state.uikit.wave2.text_view_ext.get(&view) {
+            if !tv.editable {
+                return Ok(());
+            }
+            (false, tv.delegate, tv.selected_range)
+        } else {
+            return Ok(());
+        }
+    };
+    let addr = view_addr(cell, core, view);
+    let text_addr = {
+        let mut state = cell.borrow_mut();
+        let id = state.foundation.nsstring(text);
+        state.addr_of(core, id)
+    };
+    let selector = if is_field {
+        "textField:shouldChangeCharactersInRange:replacementString:"
+    } else {
+        "textView:shouldChangeTextInRange:replacementText:"
+    };
+    // NSRange travels as two integer registers.
+    if !delegate_gate(
+        cell,
+        core,
+        delegate,
+        selector,
+        &[addr, range.0 as u64, range.1 as u64, text_addr],
+    ) {
+        return Ok(());
+    }
+    {
+        let mut state = cell.borrow_mut();
+        // text_input_insert fires EditingChanged itself.
+        uikit::wave2::controls::text_input_insert(&mut state.uikit, view, text);
+        if is_field {
+            state.uikit.wave2.pending_events.push(
+                uikit::wave2::Wave2Event::TextFieldDidChange { view },
+            );
+        } else {
+            state.uikit.wave2.pending_events.push(
+                uikit::wave2::Wave2Event::TextViewDidChange { view },
+            );
+        }
+        // Search bars report text changes to their delegate.
+        let search_bar = state
+            .uikit
+            .wave2
+            .search_bar_ext
+            .iter()
+            .find(|(_, sb)| sb.text_field == view)
+            .map(|(bar, _)| *bar);
+        if let Some(bar) = search_bar {
+            state.uikit.wave2.pending_events.push(
+                uikit::wave2::Wave2Event::SearchTextChanged { bar },
+            );
+        }
+    }
+    drain_uikit_pending(cell, core);
+    Ok(())
+}
+
+fn bridge_keyboard_delete(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+) -> Result<(), BridgeError> {
+    let Some(view) = cell.borrow().uikit.first_responder else {
+        return Ok(());
+    };
+    let (is_field, delegate, range) = {
+        let state = cell.borrow();
+        if let Some(tf) = state.uikit.wave2.text_field_ext.get(&view) {
+            (true, tf.delegate, tf.selected_range)
+        } else if let Some(tv) = state.uikit.wave2.text_view_ext.get(&view) {
+            if !tv.editable {
+                return Ok(());
+            }
+            (false, tv.delegate, tv.selected_range)
+        } else {
+            return Ok(());
+        }
+    };
+    let delete_range = if range.1 > 0 {
+        range
+    } else if range.0 > 0 {
+        (range.0 - 1, 1)
+    } else {
+        return Ok(());
+    };
+    let addr = view_addr(cell, core, view);
+    let empty_addr = {
+        let mut state = cell.borrow_mut();
+        let id = state.foundation.nsstring("");
+        state.addr_of(core, id)
+    };
+    let selector = if is_field {
+        "textField:shouldChangeCharactersInRange:replacementString:"
+    } else {
+        "textView:shouldChangeTextInRange:replacementText:"
+    };
+    if !delegate_gate(
+        cell,
+        core,
+        delegate,
+        selector,
+        &[addr, delete_range.0 as u64, delete_range.1 as u64, empty_addr],
+    ) {
+        return Ok(());
+    }
+    {
+        let mut state = cell.borrow_mut();
+        uikit::wave2::controls::text_input_delete_backward(&mut state.uikit, view);
+        if is_field {
+            state.uikit.wave2.pending_events.push(
+                uikit::wave2::Wave2Event::TextFieldDidChange { view },
+            );
+        } else {
+            state.uikit.wave2.pending_events.push(
+                uikit::wave2::Wave2Event::TextViewDidChange { view },
+            );
+        }
+        let search_bar = state
+            .uikit
+            .wave2
+            .search_bar_ext
+            .iter()
+            .find(|(_, sb)| sb.text_field == view)
+            .map(|(bar, _)| *bar);
+        if let Some(bar) = search_bar {
+            state.uikit.wave2.pending_events.push(
+                uikit::wave2::Wave2Event::SearchTextChanged { bar },
+            );
+        }
+    }
+    drain_uikit_pending(cell, core);
+    Ok(())
+}
+
+fn bridge_keyboard_return(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+) -> Result<(), BridgeError> {
+    let Some(view) = cell.borrow().uikit.first_responder else {
+        return Ok(());
+    };
+    let (is_field, delegate) = {
+        let state = cell.borrow();
+        if let Some(tf) = state.uikit.wave2.text_field_ext.get(&view) {
+            (true, tf.delegate)
+        } else if state.uikit.wave2.text_view_ext.contains_key(&view) {
+            return bridge_keyboard_insert(cell, core, "\n");
+        } else {
+            return Ok(());
+        }
+    };
+    let _ = is_field;
+    let addr = view_addr(cell, core, view);
+    // Search fields report the search button.
+    let search_bar = {
+        let state = cell.borrow();
+        state
+            .uikit
+            .wave2
+            .search_bar_ext
+            .iter()
+            .find(|(_, sb)| sb.text_field == view)
+            .map(|(bar, _)| *bar)
+    };
+    if let Some(bar) = search_bar {
+        cell.borrow_mut().uikit.wave2.pending_events.push(
+            uikit::wave2::Wave2Event::SearchButtonClicked { bar },
+        );
+        drain_uikit_pending(cell, core);
+        return Ok(());
+    }
+    let _ = delegate_gate(cell, core, delegate, "textFieldShouldReturn:", &[addr]);
+    drain_uikit_pending(cell, core);
+    Ok(())
+}
+
+/// Run guest `drawRect:` for views that need display, into
+/// their draw caches, before rendering.
+fn prepare_guest_draw(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    window_handle: u64,
+) {
+    let targets: Vec<(u64, uikit::ViewId, f32, f32)> = {
+        let state = cell.borrow();
+        let backing = uikit::ViewId(window_handle as u32);
+        let frames = state.uikit.layout_frames(backing);
+        let mut out = Vec::new();
+        let mut stack = vec![backing];
+        while let Some(id) = stack.pop() {
+            let Some(view) = state.uikit.views.get(&id) else {
+                continue;
+            };
+            stack.extend(view.subviews.iter().copied());
+            let Some(addr) = state
+                .guest_views
+                .iter()
+                .find(|(_, h)| **h == id.0 as u64)
+                .map(|(addr, _)| *addr)
+            else {
+                continue;
+            };
+            let ext = state.uikit.view_ext(id);
+            if ext.draw_cache.is_some() && !ext.needs_display {
+                continue;
+            }
+            // The guest UIKit dylib defines an empty
+            // `drawRect:` on UIView itself; only an app class
+            // overriding it draws custom content. A system
+            // class definition means the host mirror renders
+            // the view natively, so no draw cache is taken.
+            let implements = match core.resolve_receiver(addr) {
+                Ok(objc_runtime::direct::ResolvedReceiver::GuestObject { class, .. }) => {
+                    let mut current = Some(class);
+                    let mut app_draws = false;
+                    while let Some(name) = current {
+                        if core.guest_imp_in_class(&name, "drawRect:", false).is_some() {
+                            app_draws = !matches!(
+                                name.as_str(),
+                                "UIView"
+                                    | "UILabel"
+                                    | "UIButton"
+                                    | "UIImageView"
+                                    | "UIControl"
+                                    | "UIWindow"
+                                    | "UIResponder"
+                            );
+                            break;
+                        }
+                        current = core.superclass_name(&name).map(|s| s.to_string());
+                    }
+                    app_draws
+                }
+                _ => false,
+            };
+            if !implements {
+                continue;
+            }
+            let frame = frames.get(&id).copied().unwrap_or(view.frame);
+            if frame.size.width > 0.0 && frame.size.height > 0.0 {
+                out.push((addr, id, frame.size.width, frame.size.height));
+            }
+        }
+        out
+    };
+    for (addr, view, width, height) in targets {
+        {
+            let mut state = cell.borrow_mut();
+            uikit::wave2::misc::graphics_begin_image(
+                &mut state.uikit,
+                coregraphics::CGSize::new(width, height),
+                false,
+                3.0,
+            );
+        }
+        let _ = guest_call_full(
+            cell,
+            core,
+            addr,
+            "drawRect:",
+            &[],
+            &[0.0, 0.0, width as f64, height as f64],
+        );
+        let mut state = cell.borrow_mut();
+        let image_handle = uikit::wave2::misc::graphics_end_image(&mut state.uikit);
+        if image_handle != 0 {
+            let image = state
+                .uikit
+                .wave2
+                .images
+                .get(&image_handle)
+                .map(|i| i.image.clone());
+            let ext = state.uikit.view_ext_mut(view);
+            ext.draw_cache = image;
+            ext.draw_cache_scale = 3.0;
+            ext.needs_display = false;
+        }
+    }
+}
+
+/// URL schemes and the principal class from an Info.plist,
+/// read through Foundation's plist serialization.
+fn bundle_info_facts(state: &mut HleState, info: &[u8]) -> (Vec<String>, Option<String>) {
+    let data = state.foundation.nsdata(info);
+    let root = match state.foundation.send_class_message(
+        "NSPropertyListSerialization",
+        "propertyListWithData:options:format:error:",
+        &[
+            FoundationValue::Object(data),
+            FoundationValue::Int(0),
+            FoundationValue::GuestAddr(0),
+            FoundationValue::GuestAddr(0),
+        ],
+    ) {
+        Ok(FoundationValue::Object(id)) => id,
+        _ => return (Vec::new(), None),
+    };
+    let mut schemes = Vec::new();
+    let mut principal = None;
+    for (key, value) in state.foundation.nsdictionary_entries(root).unwrap_or_default() {
+        match state.foundation.nsstring_value(key).as_deref() {
+            Some("NSPrincipalClass") => {
+                principal = state.foundation.nsstring_value(value);
+            }
+            Some("CFBundleURLTypes") => {
+                let count = state.foundation.nsarray_count(value).unwrap_or(0);
+                for i in 0..count {
+                    let Ok(dict) = state.foundation.nsarray_object_at(value, i) else {
+                        continue;
+                    };
+                    for (k2, v2) in state
+                        .foundation
+                        .nsdictionary_entries(dict)
+                        .unwrap_or_default()
+                    {
+                        if state.foundation.nsstring_value(k2).as_deref()
+                            != Some("CFBundleURLSchemes")
+                        {
+                            continue;
+                        }
+                        let n = state.foundation.nsarray_count(v2).unwrap_or(0);
+                        for j in 0..n {
+                            if let Ok(s) = state.foundation.nsarray_object_at(v2, j) {
+                                if let Some(s) = state.foundation.nsstring_value(s) {
+                                    schemes.push(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (schemes, principal)
+}
+
+/// A stable identifierForVendor for a bundle id: an FNV-1a
+/// hash formatted as a version-5 UUID.
+fn vendor_uuid(bundle_id: &str) -> String {
+    let mut hash: u128 = 0xcbf2_9ce4_8422_2325;
+    for byte in bundle_id.bytes() {
+        hash ^= byte as u128;
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    let mut bytes = hash.to_le_bytes();
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
 pub fn launch_real_ipa_session(ipa: &[u8]) -> Result<RealAppSession, BridgeError> {
+    launch_real_ipa_session_with_system(ipa, None)
+}
+
+/// Launch a real IPA against a guest system image directory:
+/// framework dylibs under the directory load through the same
+/// export-graph path as shipped images, so app imports bind
+/// into guest code and covered selectors run as guest IMPs.
+/// `None` falls back to the `IOS_RUNTIME_SYSTEM_IMAGE`
+/// environment variable, then to no system image.
+pub fn launch_real_ipa_session_with_system(
+    ipa: &[u8],
+    system_root: Option<&std::path::Path>,
+) -> Result<RealAppSession, BridgeError> {
     let parsed = parse_ipa(ipa).map_err(|e| BridgeError::Dispatch(format!("ipa: {e}")))?;
     let image = &parsed.executable_parsed;
     let file = &parsed.executable;
@@ -8918,24 +17073,108 @@ pub fn launch_real_ipa_session(ipa: &[u8]) -> Result<RealAppSession, BridgeError
         pre_register_classes(&mut bridge.core, &state_ref);
     }
 
+    // Bundle resources: every entry under the .app directory,
+    // keyed by bundle-relative path, so NSBundle lookups,
+    // imageNamed:, and bundle fonts read real bytes. Wired
+    // before initializers run, the way dyld maps the bundle
+    // before +load.
+    {
+        let mut files: HashMap<String, Vec<u8>> = HashMap::new();
+        if let Ok(archive) = ipa_loader::IpaArchive::open(ipa.to_vec()) {
+            let app_prefix = if parsed.app_dir.ends_with('/') {
+                parsed.app_dir.clone()
+            } else {
+                format!("{}/", parsed.app_dir)
+            };
+            for name in archive.names() {
+                let Some(rel) = name.strip_prefix(app_prefix.as_str()) else {
+                    continue;
+                };
+                if rel.is_empty() || rel.ends_with('/') {
+                    continue;
+                }
+                if let Ok(Some(bytes)) = archive.read(name) {
+                    files.insert(rel.to_string(), bytes.clone());
+                    files.insert(format!("{}/{rel}", parsed.bundle_name), bytes);
+                }
+            }
+        }
+        let mut state_ref = state.borrow_mut();
+        if let Some(info) = files.get("Info.plist").cloned() {
+            let (schemes, principal) = bundle_info_facts(&mut state_ref, &info);
+            state_ref.uikit.wave2.app.bundle_schemes = schemes;
+            state_ref.principal_class_name = principal;
+        }
+        state_ref.uikit.wave2.app.vendor_identifier = vendor_uuid(&parsed.bundle_id);
+        state_ref
+            .foundation
+            .set_bundle(parsed.bundle_name.clone(), files.clone());
+        state_ref.uikit.set_bundle_files(files);
+    }
+
     // Shipped images (embedded frameworks and dylibs): the
     // export graph resolves imports against their real
     // definitions before HLE and bulk stubs, the way dyld
     // binds the bundle's own code first.
     let (shipped_images, shipped_skipped_images) =
         discover_shipped_images(ipa, &parsed.app_dir)?;
+    // Guest system images: framework dylibs from the guest
+    // system image directory, bound through the same graph.
+    // A shipped image with the same install name wins over
+    // the system copy, the way an embedded framework shadows
+    // the system one.
+    let system_root_owned: Option<std::path::PathBuf> = system_root
+        .map(|path| path.to_path_buf())
+        .or_else(|| std::env::var_os("IOS_RUNTIME_SYSTEM_IMAGE").map(std::path::PathBuf::from));
+    let mut system_images: Vec<ShippedImage> = match &system_root_owned {
+        Some(root) => discover_system_images(root)?,
+        None => Vec::new(),
+    };
+    system_images.retain(|system| {
+        !shipped_images
+            .iter()
+            .any(|shipped| shipped.install_name == system.install_name)
+    });
+    let system_names: HashSet<String> = system_images
+        .iter()
+        .map(|system| system.install_name.clone())
+        .collect();
+    let system_image_names: Vec<String> = system_images
+        .iter()
+        .map(|system| system.install_name.clone())
+        .collect();
+    let shipped_image_names: Vec<String> = shipped_images
+        .iter()
+        .map(|shipped| shipped.install_name.clone())
+        .collect();
+    let mut all_images: Vec<ShippedImage> = Vec::new();
+    all_images.extend(system_images);
+    all_images.extend(shipped_images);
+    let all_images = order_images(all_images);
     let mut graph = ExportGraph::new();
-    for shipped in &shipped_images {
+    // Survey stub images export the census entry points;
+    // their classes are marked at registration so alloc
+    // keeps host allocation for them.
+    let mut stub_images: HashSet<String> = HashSet::new();
+    for shipped in &all_images {
         let exports = ImageExports::from_image(&shipped.file, &shipped.image, shipped.slide)
             .map_err(|e| {
                 BridgeError::Dispatch(format!("exports {}: {e}", shipped.install_name))
             })?;
+        if exports
+            .entries()
+            .iter()
+            .any(|entry| entry.name == "_guest_survey_total")
+        {
+            stub_images.insert(shipped.install_name.clone());
+        }
         graph.add_image(&shipped.install_name, exports);
     }
     let mut bulk_bound_symbols: Vec<String> = Vec::new();
     let mut shipped_bound: HashSet<String> = HashSet::new();
+    let mut system_bound: HashSet<String> = HashSet::new();
     let mut shipped_reals: Vec<macho_loader::RealImage> = Vec::new();
-    for shipped in &shipped_images {
+    for shipped in &all_images {
         let deps: Vec<String> = shipped
             .image
             .dependencies
@@ -8946,6 +17185,7 @@ pub fn launch_real_ipa_session(ipa: &[u8]) -> Result<RealAppSession, BridgeError
             let core_cell = RefCell::new(&mut bridge.core);
             let bulk_cell = RefCell::new(&mut bulk_bound_symbols);
             let shipped_cell = RefCell::new(&mut shipped_bound);
+            let system_cell = RefCell::new(&mut system_bound);
             apply_image_fixups(
                 &shipped.image,
                 &shipped.file,
@@ -8957,6 +17197,8 @@ pub fn launch_real_ipa_session(ipa: &[u8]) -> Result<RealAppSession, BridgeError
                 &state,
                 &bulk_cell,
                 &shipped_cell,
+                &system_cell,
+                &system_names,
             )?
         };
         let mut loader = MachOLoader::with_slide(shipped.slide)
@@ -8993,6 +17235,7 @@ pub fn launch_real_ipa_session(ipa: &[u8]) -> Result<RealAppSession, BridgeError
             let core_cell = RefCell::new(&mut bridge.core);
             let bulk_cell = RefCell::new(&mut bulk_bound_symbols);
             let shipped_cell = RefCell::new(&mut shipped_bound);
+            let system_cell = RefCell::new(&mut system_bound);
             apply_image_fixups(
                 image,
                 file,
@@ -9004,6 +17247,8 @@ pub fn launch_real_ipa_session(ipa: &[u8]) -> Result<RealAppSession, BridgeError
                 &state,
                 &bulk_cell,
                 &shipped_cell,
+                &system_cell,
+                &system_names,
             )?
         };
         let mut loader = MachOLoader::with_slide(slide)
@@ -9033,10 +17278,33 @@ pub fn launch_real_ipa_session(ipa: &[u8]) -> Result<RealAppSession, BridgeError
     // so a framework superclass is realized before the main
     // executable's subclasses.
     let mut categories_merged = 0usize;
-    for shipped in &shipped_images {
+    for shipped in &all_images {
+        let is_stub_image = stub_images.contains(&shipped.install_name);
+        // Stub marking diffs guest registrations, not class
+        // names: UIKit/Foundation stub classes overwrite HLE
+        // class entries of the same name, so a name diff
+        // would miss exactly the classes that need marking.
+        let before: HashSet<String> = if is_stub_image {
+            bridge
+                .core
+                .class_names()
+                .into_iter()
+                .filter(|name| bridge.core.is_guest_class(name))
+                .collect()
+        } else {
+            HashSet::new()
+        };
         bridge
             .core
             .register_guest_classes(&shipped.image, shipped.slide)?;
+        if is_stub_image {
+            let mut state_ref = state.borrow_mut();
+            for name in bridge.core.class_names() {
+                if bridge.core.is_guest_class(&name) && !before.contains(&name) {
+                    state_ref.stub_classes.insert(name);
+                }
+            }
+        }
         categories_merged += bridge
             .core
             .register_guest_categories(&shipped.image, shipped.slide)?;
@@ -9066,7 +17334,7 @@ pub fn launch_real_ipa_session(ipa: &[u8]) -> Result<RealAppSession, BridgeError
             }
         }
     };
-    for shipped in &shipped_images {
+    for shipped in &all_images {
         collect_image_facts(
             &bridge.core,
             &shipped.image,
@@ -9159,7 +17427,12 @@ pub fn launch_real_ipa_session(ipa: &[u8]) -> Result<RealAppSession, BridgeError
         .collect();
     let (selector_census, bulk_trap_hits) = crate::audit::census_from_core(&bridge.core);
     bulk_bound_symbols.sort();
-    let window_handle = if state_ref.app_window_addr != 0 {
+    let window_handle = if state_ref.guest_window_handle != 0 {
+        // Guest UIKit dylib window: the mirror handle is the
+        // session window (guest addresses do not resolve
+        // through lookup_object).
+        state_ref.guest_window_handle
+    } else if state_ref.app_window_addr != 0 {
         bridge
             .core
             .lookup_object(state_ref.app_window_addr)
@@ -9168,12 +17441,24 @@ pub fn launch_real_ipa_session(ipa: &[u8]) -> Result<RealAppSession, BridgeError
     } else {
         0
     };
+    // The guest app made its window key and visible with a
+    // root controller installed. The root may be a guest
+    // controller or an HLE container (tab/nav) hosting guest
+    // controllers.
+    let host_root_present = window_handle != 0
+        && state_ref
+            .uikit
+            .windows
+            .get(&uikit::WindowId(window_handle as u32))
+            .map(|w| w.root_view_controller.is_some())
+            .unwrap_or(false);
     let guest_window_present = window_handle != 0
-        && state_ref.root_controller_addr != 0
-        && matches!(
-            bridge.core.resolve_receiver(state_ref.root_controller_addr),
-            Ok(objc_runtime::direct::ResolvedReceiver::GuestObject { .. })
-        );
+        && (host_root_present
+            || (state_ref.root_controller_addr != 0
+                && matches!(
+                    bridge.core.resolve_receiver(state_ref.root_controller_addr),
+                    Ok(objc_runtime::direct::ResolvedReceiver::GuestObject { .. })
+                )));
     let report = RealLaunchReport {
         bundle_id: parsed.bundle_id.clone(),
         delegate_class_name: main_record
@@ -9213,16 +17498,21 @@ pub fn launch_real_ipa_session(ipa: &[u8]) -> Result<RealAppSession, BridgeError
         guest_imp_calls: bridge.core.guest_imp_calls,
         guest_delegate_instantiated: state_ref.app_delegate_addr != 0,
         guest_window_present,
-        shipped_images: shipped_images
-            .iter()
-            .map(|shipped| shipped.install_name.clone())
-            .collect(),
+        shipped_images: shipped_image_names,
         shipped_bound_symbols: {
             let mut bound: Vec<String> = shipped_bound.into_iter().collect();
             bound.sort();
             bound
         },
         shipped_skipped_images,
+        system_images: system_image_names,
+        system_bound_symbols: {
+            let mut bound: Vec<String> = system_bound.into_iter().collect();
+            bound.sort();
+            bound
+        },
+        guest_imp_dispatches: aggregate_dispatch_routes(&bridge.core).0,
+        host_dispatches: aggregate_dispatch_routes(&bridge.core).1,
     };
     drop(state_ref);
     Ok(RealAppSession {
@@ -9233,14 +17523,1505 @@ pub fn launch_real_ipa_session(ipa: &[u8]) -> Result<RealAppSession, BridgeError
         _shipped_images: shipped_reals,
         window_handle,
         window_is_guest: guest_window_present,
-        touch: crate::touch::TouchInjector::new(),
         guest_presses: 0,
         report,
     })
 }
 
+// --- UIKit pending-event drain ---
+
+/// Call a guest or bridge-object method with integer and
+/// float arguments through the full dispatch chain. Missing
+/// optional delegate methods resolve to a zero result.
+fn guest_call_full(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    addr: u64,
+    selector: &str,
+    int_args: &[u64],
+    float_args: &[f64],
+) -> Result<MsgSendResult, BridgeError> {
+    if addr == 0 {
+        return Ok(MsgSendResult::Value(0));
+    }
+    let class = core
+        .lookup_object(addr)
+        .map(|(class, _)| class)
+        .or_else(|| match core.resolve_receiver(addr) {
+            Ok(objc_runtime::direct::ResolvedReceiver::GuestObject { class, .. }) => {
+                Some(class)
+            }
+            Ok(objc_runtime::direct::ResolvedReceiver::Class { name, .. }) => Some(name),
+            _ => None,
+        })
+        .unwrap_or_else(|| "NSObject".to_string());
+    let mut ints = [0u64; 6];
+    for (i, arg) in int_args.iter().take(6).enumerate() {
+        ints[i] = *arg;
+    }
+    let mut floats = [0u128; 8];
+    for (i, arg) in float_args.iter().take(8).enumerate() {
+        floats[i] = arg.to_bits() as u128;
+    }
+    let call = MsgCall {
+        class,
+        is_class_method: false,
+        object: None,
+        object_addr: addr,
+        selector: selector.to_string(),
+        args: MsgSendArgs {
+            ints,
+            floats,
+            stack: [0; 8],
+        },
+        super_class: None,
+        stret_dest: 0,
+    };
+    match dispatch_call(cell, core, &call) {
+        Err(BridgeError::UnknownSelector { .. }) => Ok(MsgSendResult::Value(0)),
+        other => other,
+    }
+}
+
+/// Whether the object at `addr` implements a selector (guest
+/// IMP, or a routed host class declaring it).
+fn object_implements(
+    cell: &Rc<RefCell<HleState>>,
+    core: &BridgeCore,
+    addr: u64,
+    selector: &str,
+) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    let class = match core.lookup_object(addr) {
+        Some((class, _)) => class,
+        None => match core.resolve_receiver(addr) {
+            Ok(objc_runtime::direct::ResolvedReceiver::GuestObject { class, .. }) => class,
+            _ => return false,
+        },
+    };
+    let mut current = Some(class);
+    for _ in 0..64 {
+        let Some(name) = current else { return false };
+        if core.guest_imp_in_class(&name, selector, false).is_some() {
+            return true;
+        }
+        {
+            let state = cell.borrow();
+            if uikit_method_types(&state, &name, selector).is_some() {
+                return true;
+            }
+        }
+        current = core.superclass_name(&name).map(|s| s.to_string());
+    }
+    false
+}
+
+/// Deliver one target/action pair: to the target when set,
+/// else up the responder chain from the sender (the first
+/// responder implementing the action wins; the app delegate
+/// is the last stop). Returns whether a handler ran.
+fn deliver_action(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    sender: uikit::ViewId,
+    target: u64,
+    action: &str,
+) -> bool {
+    let sender_addr = {
+        let state = cell.borrow();
+        addr_for_handle(&state, core, sender.0 as u64)
+    };
+    if target != 0 {
+        let target_addr = {
+            let state = cell.borrow();
+            raw_ref_addr(&state, core, target)
+        };
+        return deliver_action_to(cell, core, target_addr, action, sender_addr);
+    }
+    // Nil target: walk the responder chain.
+    let mut current = sender.0 as u64;
+    for _ in 0..256 {
+        let (next, candidate_addr) = {
+            let state = cell.borrow();
+            let next = state.uikit.next_responder(current);
+            let candidate = if current == uikit::wave2::misc::APP_HANDLE {
+                state.app_delegate_addr
+            } else {
+                addr_for_handle(&state, core, current)
+            };
+            (next, candidate)
+        };
+        if candidate_addr != 0 && object_implements(cell, core, candidate_addr, action) {
+            return deliver_action_to(cell, core, candidate_addr, action, sender_addr);
+        }
+        if next == 0 || next == current {
+            return false;
+        }
+        current = next;
+    }
+    false
+}
+
+/// Send one action selector to a resolved target address
+/// through the dispatch chain. A handler that runs counts
+/// as delivered; an unimplemented action records a census
+/// miss and delivers nothing.
+fn deliver_action_to(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    target_addr: u64,
+    action: &str,
+    sender_addr: u64,
+) -> bool {
+    if target_addr == 0 {
+        return false;
+    }
+    let class = core
+        .lookup_object(target_addr)
+        .map(|(class, _)| class)
+        .or_else(|| match core.resolve_receiver(target_addr) {
+            Ok(objc_runtime::direct::ResolvedReceiver::GuestObject { class, .. }) => {
+                Some(class)
+            }
+            Ok(objc_runtime::direct::ResolvedReceiver::Class { name, .. }) => Some(name),
+            _ => None,
+        })
+        .unwrap_or_else(|| "NSObject".to_string());
+    let call = MsgCall {
+        class,
+        is_class_method: false,
+        object: None,
+        object_addr: target_addr,
+        selector: action.to_string(),
+        args: MsgSendArgs {
+            ints: [sender_addr, 0, 0, 0, 0, 0],
+            floats: [0; 8],
+            stack: [0; 8],
+        },
+        super_class: None,
+        stret_dest: 0,
+    };
+    match dispatch_call(cell, core, &call) {
+        Ok(_) => true,
+        Err(BridgeError::UnknownSelector { class, selector }) => {
+            core.unknown_dispatches.push((class, selector));
+            false
+        }
+        Err(BridgeError::UnknownClass(name)) => {
+            core.unknown_dispatches.push((name, action.to_string()));
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+/// Run a guest block with one object argument (or none).
+fn run_guest_block(core: &mut BridgeCore, block: u64, arg: Option<u64>) -> Result<u64, BridgeError> {
+    if block == 0 {
+        return Ok(0);
+    }
+    let copied = core.copy_block(block)?;
+    let args: &[u64] = match &arg {
+        Some(value) => std::slice::from_ref(value),
+        None => &[],
+    };
+    core.call_guest_block(copied, args, &[])
+}
+
+/// Drain UIKit pending events and fired control actions to
+/// guest code. Returns how many TouchUpInside deliveries
+/// reached a handler. Reentrant drains return at once; the
+/// outer loop runs until the queues stay empty.
+pub(crate) fn drain_uikit_pending(cell: &Rc<RefCell<HleState>>, core: &mut BridgeCore) -> usize {
+    {
+        let mut state = cell.borrow_mut();
+        if state.uikit_draining {
+            return 0;
+        }
+        state.uikit_draining = true;
+    }
+    let mut presses = 0usize;
+    for _round in 0..64 {
+        let (events, fired) = {
+            let mut state = cell.borrow_mut();
+            (
+                std::mem::take(&mut state.uikit.wave2.pending_events),
+                state.uikit.take_fired_actions(),
+            )
+        };
+        if events.is_empty() && fired.is_empty() {
+            break;
+        }
+        for action in &fired {
+            if deliver_action(cell, core, action.button, action.target, &action.action)
+                && action.events & TOUCH_UP_INSIDE != 0
+            {
+                presses += 1;
+            }
+        }
+        for event in events {
+            deliver_wave2_event(cell, core, event);
+        }
+    }
+    cell.borrow_mut().uikit_draining = false;
+    presses
+}
+
+/// Deliver one UIKit event to guest code.
+fn deliver_wave2_event(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    event: uikit::wave2::Wave2Event,
+) {
+    use uikit::wave2::Wave2Event as E;
+    let view_addr = |cell: &Rc<RefCell<HleState>>, core: &mut BridgeCore, view: uikit::ViewId| {
+        let state = cell.borrow();
+        addr_for_handle(&state, core, view.0 as u64)
+    };
+    let controller_addr =
+        |cell: &Rc<RefCell<HleState>>, core: &mut BridgeCore, cid: uikit::ControllerId| {
+            let state = cell.borrow();
+            addr_for_handle(&state, core, cid.0 as u64)
+        };
+    let delegate_addr = |cell: &Rc<RefCell<HleState>>,
+                         core: &mut BridgeCore,
+                         reference: uikit::wave2::ObjRef| {
+        let state = cell.borrow();
+        objref_addr(&state, core, reference)
+    };
+    match event {
+        E::Action { sender, target, action } => {
+            deliver_action(cell, core, sender, target, &action);
+        }
+        E::Animate { block, completion, .. } => {
+            let _ = run_guest_block(core, block, None);
+            let _ = run_guest_block(core, completion, Some(1));
+        }
+        E::BlockWithArg { block, arg } => {
+            let arg_addr = {
+                let state = cell.borrow();
+                if state.uikit.handle_class(arg).is_some()
+                    || guest_addr_for_handle(&state, arg).is_some()
+                {
+                    addr_for_handle(&state, core, arg)
+                } else {
+                    arg
+                }
+            };
+            let _ = run_guest_block(core, block, Some(arg_addr));
+        }
+        E::ViewDidLoad { controller } => {
+            let addr = controller_addr(cell, core, controller);
+            let loaded = cell.borrow().guest_views_loaded.contains(&addr);
+            if addr != 0 && !loaded && core.lookup_object(addr).is_none() {
+                let _ = drive_guest_view_load(cell, core, addr);
+            }
+        }
+        E::ViewWillAppear { controller, animated } => {
+            let addr = controller_addr(cell, core, controller);
+            let _ = guest_call_full(cell, core, addr, "viewWillAppear:", &[animated as u64], &[]);
+        }
+        E::ViewDidAppear { controller, animated } => {
+            let addr = controller_addr(cell, core, controller);
+            let _ = guest_call_full(cell, core, addr, "viewDidAppear:", &[animated as u64], &[]);
+        }
+        E::ViewWillDisappear { controller, animated } => {
+            let addr = controller_addr(cell, core, controller);
+            let _ = guest_call_full(cell, core, addr, "viewWillDisappear:", &[animated as u64], &[]);
+        }
+        E::ViewDidDisappear { controller, animated } => {
+            let addr = controller_addr(cell, core, controller);
+            let _ = guest_call_full(cell, core, addr, "viewDidDisappear:", &[animated as u64], &[]);
+        }
+        E::ViewWillLayoutSubviews { controller } => {
+            let addr = controller_addr(cell, core, controller);
+            let _ = guest_call_full(cell, core, addr, "viewWillLayoutSubviews", &[], &[]);
+        }
+        E::ViewDidLayoutSubviews { controller } => {
+            let addr = controller_addr(cell, core, controller);
+            let _ = guest_call_full(cell, core, addr, "viewDidLayoutSubviews", &[], &[]);
+        }
+        E::WillMoveToParent { controller, parent } => {
+            let addr = controller_addr(cell, core, controller);
+            let parent_addr = parent
+                .map(|p| controller_addr(cell, core, p))
+                .unwrap_or(0);
+            let _ = guest_call_full(cell, core, addr, "willMoveToParentViewController:", &[parent_addr], &[]);
+        }
+        E::DidMoveToParent { controller, parent } => {
+            let addr = controller_addr(cell, core, controller);
+            let parent_addr = parent
+                .map(|p| controller_addr(cell, core, p))
+                .unwrap_or(0);
+            let _ = guest_call_full(cell, core, addr, "didMoveToParentViewController:", &[parent_addr], &[]);
+        }
+        E::PresentationFinished { completion, .. } => {
+            let _ = run_guest_block(core, completion, None);
+        }
+        E::NavWillShow { nav, controller } => {
+            let (delegate, nav_addr, controller_addr) = {
+                let state = cell.borrow();
+                let delegate = state
+                    .uikit
+                    .wave2
+                    .nav_ext
+                    .get(&nav)
+                    .map(|ext| ext.delegate)
+                    .unwrap_or_default();
+                (
+                    objref_addr(&state, core, delegate),
+                    addr_for_handle(&state, core, nav.0 as u64),
+                    addr_for_handle(&state, core, controller.0 as u64),
+                )
+            };
+            let _ = guest_call_full(cell, core, delegate, "navigationController:willShowViewController:animated:", &[nav_addr, controller_addr, 1], &[]);
+        }
+        E::NavDidShow { nav, controller } => {
+            let (delegate, nav_addr, controller_addr) = {
+                let state = cell.borrow();
+                let delegate = state
+                    .uikit
+                    .wave2
+                    .nav_ext
+                    .get(&nav)
+                    .map(|ext| ext.delegate)
+                    .unwrap_or_default();
+                (
+                    objref_addr(&state, core, delegate),
+                    addr_for_handle(&state, core, nav.0 as u64),
+                    addr_for_handle(&state, core, controller.0 as u64),
+                )
+            };
+            let _ = guest_call_full(cell, core, delegate, "navigationController:didShowViewController:animated:", &[nav_addr, controller_addr, 1], &[]);
+        }
+        E::TabDidSelect { tab, controller } => {
+            let (delegate, tab_addr, controller_addr) = {
+                let state = cell.borrow();
+                let delegate = state
+                    .uikit
+                    .wave2
+                    .tab_ext
+                    .get(&tab)
+                    .map(|ext| ext.delegate)
+                    .unwrap_or_default();
+                (
+                    objref_addr(&state, core, delegate),
+                    addr_for_handle(&state, core, tab.0 as u64),
+                    addr_for_handle(&state, core, controller.0 as u64),
+                )
+            };
+            let _ = guest_call_full(cell, core, delegate, "tabBarController:didSelectViewController:", &[tab_addr, controller_addr], &[]);
+        }
+        E::SplitDisplayChanged { split } => {
+            let (delegate, split_addr, mode) = {
+                let state = cell.borrow();
+                let delegate = state
+                    .uikit
+                    .wave2
+                    .split_ext
+                    .get(&split)
+                    .map(|ext| ext.delegate)
+                    .unwrap_or_default();
+                (
+                    objref_addr(&state, core, delegate),
+                    addr_for_handle(&state, core, split.0 as u64),
+                    uikit::wave2::containers::split_display_mode(
+                        &state.uikit,
+                        split,
+                        state
+                            .uikit
+                            .controllers
+                            .get(&uikit::ControllerId(split.0))
+                            .and_then(|c| c.view)
+                            .and_then(|v| state.uikit.views.get(&v))
+                            .map(|v| v.frame.width())
+                            .unwrap_or(1024.0),
+                    ),
+                )
+            };
+            let _ = guest_call_full(cell, core, delegate, "splitViewController:willChangeToDisplayMode:", &[split_addr, mode as u64], &[]);
+        }
+        E::PageDidFinish { page, completed } => {
+            let (delegate, page_addr, empty) = {
+                let mut state = cell.borrow_mut();
+                let delegate = state
+                    .uikit
+                    .wave2
+                    .page_controller_ext
+                    .get(&page)
+                    .map(|ext| ext.delegate)
+                    .unwrap_or_default();
+                let empty_id = state.foundation.nsarray(&[]);
+                (
+                    objref_addr(&state, core, delegate),
+                    addr_for_handle(&state, core, page.0 as u64),
+                    state.addr_of(core, empty_id),
+                )
+            };
+            let _ = guest_call_full(cell, core, delegate, "pageViewController:didFinishAnimating:previousViewControllers:transitionCompleted:", &[page_addr, 0, empty, completed as u64], &[]);
+        }
+        E::ScrollDidScroll { view } => {
+            scroll_delegate_call(cell, core, view, "scrollViewDidScroll:", &[], &[]);
+        }
+        E::ScrollWillBeginDragging { view } => {
+            scroll_delegate_call(cell, core, view, "scrollViewWillBeginDragging:", &[], &[]);
+        }
+        E::ScrollDidEndDragging { view, decelerate } => {
+            scroll_delegate_call(cell, core, view, "scrollViewDidEndDragging:willDecelerate:", &[decelerate as u64], &[]);
+        }
+        E::ScrollDidEndDecelerating { view } => {
+            scroll_delegate_call(cell, core, view, "scrollViewDidEndDecelerating:", &[], &[]);
+        }
+        E::ScrollDidZoom { view } => {
+            scroll_delegate_call(cell, core, view, "scrollViewDidZoom:", &[], &[]);
+        }
+        E::ScrollWillBeginZooming { view } => {
+            let addr = view_addr(cell, core, view);
+            scroll_delegate_call(cell, core, view, "scrollViewWillBeginZooming:withView:", &[addr], &[]);
+        }
+        E::ScrollDidEndZooming { view, scale } => {
+            let addr = view_addr(cell, core, view);
+            scroll_delegate_call(cell, core, view, "scrollViewDidEndZooming:withView:atScale:", &[addr], &[scale]);
+        }
+        E::TableDidSelect { view, section, row } => {
+            table_delegate_call(cell, core, view, "tableView:didSelectRowAtIndexPath:", section, row, true);
+        }
+        E::TableDidDeselect { view, section, row } => {
+            table_delegate_call(cell, core, view, "tableView:didDeselectRowAtIndexPath:", section, row, true);
+        }
+        E::TableWillDisplayCell { view, section, row } => {
+            table_delegate_call(cell, core, view, "tableView:willDisplayCell:forRowAtIndexPath:", section, row, false);
+        }
+        E::TableDidEndDisplayingCell { view, section, row } => {
+            table_delegate_call(cell, core, view, "tableView:didEndDisplayingCell:forRowAtIndexPath:", section, row, false);
+        }
+        E::CollectionDidSelect { view, section, item } => {
+            collection_delegate_call(cell, core, view, "collectionView:didSelectItemAtIndexPath:", section, item, true);
+        }
+        E::CollectionDidDeselect { view, section, item } => {
+            collection_delegate_call(cell, core, view, "collectionView:didDeselectItemAtIndexPath:", section, item, true);
+        }
+        E::CollectionWillDisplayCell { view, section, item } => {
+            collection_delegate_call(cell, core, view, "collectionView:willDisplayCell:forItemAtIndexPath:", section, item, false);
+        }
+        E::CollectionDidEndDisplayingCell { view, section, item } => {
+            collection_delegate_call(cell, core, view, "collectionView:didEndDisplayingCell:forItemAtIndexPath:", section, item, false);
+        }
+        E::PickerDidSelect { view, row, component } => {
+            let (delegate, picker_addr) = {
+                let state = cell.borrow();
+                let delegate = state
+                    .uikit
+                    .wave2
+                    .picker_ext
+                    .get(&view)
+                    .map(|ext| ext.delegate)
+                    .unwrap_or(0);
+                let delegate_addr = if delegate != 0 && core.lookup_object(delegate).is_none() {
+                    delegate
+                } else {
+                    addr_for_handle(&state, core, delegate)
+                };
+                (delegate_addr, addr_for_handle(&state, core, view.0 as u64))
+            };
+            let _ = guest_call_full(cell, core, delegate, "pickerView:didSelectRow:inComponent:", &[picker_addr, row as u64, component as u64], &[]);
+        }
+        E::AlertActionChosen { action, .. } => {
+            let (block, action_addr) = {
+                let state = cell.borrow();
+                let block = state
+                    .uikit
+                    .wave2
+                    .alert_actions
+                    .get(&action)
+                    .map(|a| a.handler_block)
+                    .unwrap_or(0);
+                (block, addr_for_handle(&state, core, action))
+            };
+            let _ = run_guest_block(core, block, Some(action_addr));
+        }
+        E::MenuActionChosen { action } => {
+            let (block, action_addr) = {
+                let state = cell.borrow();
+                let block = state
+                    .uikit
+                    .wave2
+                    .menu_elements
+                    .get(&action)
+                    .map(|m| m.handler_block)
+                    .unwrap_or(0);
+                (block, addr_for_handle(&state, core, action))
+            };
+            let _ = run_guest_block(core, block, Some(action_addr));
+        }
+        E::DocumentPicked { picker, url } => {
+            let (delegate, picker_addr, urls_addr) = {
+                let mut state = cell.borrow_mut();
+                let delegate = state
+                    .uikit
+                    .wave2
+                    .doc_picker_ext
+                    .get(&picker)
+                    .map(|ext| ext.delegate)
+                    .unwrap_or_default();
+                let url_id = state.foundation.nsurl(&url);
+                let urls_id = state.foundation.nsarray(&[url_id]);
+                (
+                    objref_addr(&state, core, delegate),
+                    addr_for_handle(&state, core, picker.0 as u64),
+                    state.addr_of(core, urls_id),
+                )
+            };
+            let _ = guest_call_full(cell, core, delegate, "documentPicker:didPickDocumentsAtURLs:", &[picker_addr, urls_addr], &[]);
+        }
+        E::DocumentPickerCancelled { picker } => {
+            let (delegate, picker_addr) = {
+                let state = cell.borrow();
+                let delegate = state
+                    .uikit
+                    .wave2
+                    .doc_picker_ext
+                    .get(&picker)
+                    .map(|ext| ext.delegate)
+                    .unwrap_or_default();
+                (
+                    objref_addr(&state, core, delegate),
+                    addr_for_handle(&state, core, picker.0 as u64),
+                )
+            };
+            let _ = guest_call_full(cell, core, delegate, "documentPickerWasCancelled:", &[picker_addr], &[]);
+        }
+        E::ImagePicked { picker } => {
+            let (delegate, picker_addr, info_addr) = {
+                let mut state = cell.borrow_mut();
+                let (delegate, image) = state
+                    .uikit
+                    .wave2
+                    .image_picker_ext
+                    .get(&picker)
+                    .map(|ext| (ext.delegate, ext.picked_image))
+                    .unwrap_or_default();
+                let image_result = uikit_object_result(&mut state, core, image, Some("UIImage"), "image", "UIImagePickerController");
+                let image_addr = result_addr(core, &image_result);
+                let image_id = state
+                    .foundation_id_or_external(core, image_addr)
+                    .unwrap_or_else(|| foundation_alloc(&mut state, "NSNull"));
+                let key = state.foundation.nsstring("UIImagePickerControllerOriginalImage");
+                let type_key = state.foundation.nsstring("UIImagePickerControllerMediaType");
+                let type_value = state.foundation.nsstring("public.image");
+                let info = state
+                    .foundation
+                    .nsdictionary(&[(key, image_id), (type_key, type_value)])
+                    .unwrap_or_else(|_| foundation_alloc(&mut state, "NSDictionary"));
+                (
+                    objref_addr(&state, core, delegate),
+                    addr_for_handle(&state, core, picker.0 as u64),
+                    state.addr_of(core, info),
+                )
+            };
+            let _ = guest_call_full(cell, core, delegate, "imagePickerController:didFinishPickingMediaWithInfo:", &[picker_addr, info_addr], &[]);
+        }
+        E::ImagePickerCancelled { picker } => {
+            let (delegate, picker_addr) = {
+                let state = cell.borrow();
+                let delegate = state
+                    .uikit
+                    .wave2
+                    .image_picker_ext
+                    .get(&picker)
+                    .map(|ext| ext.delegate)
+                    .unwrap_or_default();
+                (
+                    objref_addr(&state, core, delegate),
+                    addr_for_handle(&state, core, picker.0 as u64),
+                )
+            };
+            let _ = guest_call_full(cell, core, delegate, "imagePickerControllerDidCancel:", &[picker_addr], &[]);
+        }
+        E::PopoverDismissed { popover } => {
+            let (delegate, popover_addr) = {
+                let state = cell.borrow();
+                let delegate = state
+                    .uikit
+                    .wave2
+                    .popover_ext
+                    .get(&popover)
+                    .map(|ext| ext.delegate)
+                    .unwrap_or_default();
+                (
+                    objref_addr(&state, core, delegate),
+                    addr_for_handle(&state, core, popover.0 as u64),
+                )
+            };
+            let _ = guest_call_full(cell, core, delegate, "popoverPresentationControllerDidDismissPopover:", &[popover_addr], &[]);
+        }
+        E::ActivityFinished { controller, activity_type } => {
+            let (block, type_addr, completed) = {
+                let mut state = cell.borrow_mut();
+                let aid = uikit::ActivityId(controller.0);
+                let block = state
+                    .uikit
+                    .wave2
+                    .activity_ext
+                    .get(&aid)
+                    .map(|ext| ext.completion_block)
+                    .unwrap_or(0);
+                let completed = state
+                    .uikit
+                    .activities
+                    .get(&aid)
+                    .and_then(|a| a.completed)
+                    .unwrap_or(false);
+                let type_addr = if activity_type.is_empty() {
+                    0
+                } else {
+                    let id = state.foundation.nsstring(&activity_type);
+                    state.addr_of(core, id)
+                };
+                (block, type_addr, completed)
+            };
+            if block != 0 {
+                if let Ok(copied) = core.copy_block(block) {
+                    let _ = core.call_guest_block(copied, &[type_addr, completed as u64, 0, 0], &[]);
+                }
+            }
+        }
+        E::SearchActiveChanged { controller, active } => {
+            let (delegate, sc_addr) = {
+                let state = cell.borrow();
+                let delegate = state
+                    .uikit
+                    .wave2
+                    .search_controller_ext
+                    .get(&uikit::SearchControllerId(controller.0))
+                    .map(|ext| ext.delegate)
+                    .unwrap_or_default();
+                (
+                    objref_addr(&state, core, delegate),
+                    addr_for_handle(&state, core, controller.0 as u64),
+                )
+            };
+            let (will, did) = if active {
+                ("willPresentSearchController:", "didPresentSearchController:")
+            } else {
+                ("willDismissSearchController:", "didDismissSearchController:")
+            };
+            let _ = guest_call_full(cell, core, delegate, will, &[sc_addr], &[]);
+            let _ = guest_call_full(cell, core, delegate, did, &[sc_addr], &[]);
+        }
+        E::SearchTextChanged { bar } => {
+            search_delegate_call(cell, core, bar, "searchBar:textDidChange:", true);
+        }
+        E::SearchButtonClicked { bar } => {
+            search_delegate_call(cell, core, bar, "searchBarSearchButtonClicked:", false);
+        }
+        E::SearchCancelClicked { bar } => {
+            search_delegate_call(cell, core, bar, "searchBarCancelButtonClicked:", false);
+        }
+        E::SearchScopeChanged { bar } => {
+            search_delegate_call(cell, core, bar, "searchBar:selectedScopeButtonIndexDidChange:", true);
+        }
+        E::TextFieldDidBegin { view } => {
+            text_delegate_call(cell, core, view, "textFieldDidBeginEditing:");
+        }
+        E::TextFieldDidEnd { view } => {
+            text_delegate_call(cell, core, view, "textFieldDidEndEditing:");
+        }
+        E::TextFieldDidChange { view } => {
+            text_delegate_call(cell, core, view, "textFieldDidChange:");
+        }
+        E::TextViewDidBegin { view } => {
+            text_delegate_call(cell, core, view, "textViewDidBeginEditing:");
+        }
+        E::TextViewDidEnd { view } => {
+            text_delegate_call(cell, core, view, "textViewDidEndEditing:");
+        }
+        E::TextViewDidChange { view } => {
+            text_delegate_call(cell, core, view, "textViewDidChange:");
+        }
+        E::TraitChanged { view } => {
+            let addr = view_addr(cell, core, view);
+            let traits_addr = {
+                let state = cell.borrow();
+                addr_for_handle(&state, core, state.uikit.wave2.current_traits)
+            };
+            let _ = guest_call_full(cell, core, addr, "traitCollectionDidChange:", &[traits_addr], &[]);
+        }
+        E::TintChanged { view } => {
+            let addr = view_addr(cell, core, view);
+            let _ = guest_call_full(cell, core, addr, "tintColorDidChange", &[], &[]);
+        }
+        E::LayoutSubviews { view } => {
+            let addr = view_addr(cell, core, view);
+            if object_implements(cell, core, addr, "layoutSubviews") {
+                let _ = guest_call_full(cell, core, addr, "layoutSubviews", &[], &[]);
+            }
+        }
+        E::DidAddSubview { view, subview } => {
+            let addr = view_addr(cell, core, view);
+            let sub_addr = view_addr(cell, core, subview);
+            let _ = guest_call_full(cell, core, addr, "didAddSubview:", &[sub_addr], &[]);
+        }
+        E::WillRemoveSubview { view, subview } => {
+            let addr = view_addr(cell, core, view);
+            let sub_addr = view_addr(cell, core, subview);
+            let _ = guest_call_full(cell, core, addr, "willRemoveSubview:", &[sub_addr], &[]);
+        }
+        E::WillMoveToSuperview { view, superview } => {
+            let addr = view_addr(cell, core, view);
+            let super_addr = superview.map(|s| view_addr(cell, core, s)).unwrap_or(0);
+            let _ = guest_call_full(cell, core, addr, "willMoveToSuperview:", &[super_addr], &[]);
+        }
+        E::DidMoveToSuperview { view } => {
+            let addr = view_addr(cell, core, view);
+            let _ = guest_call_full(cell, core, addr, "didMoveToSuperview", &[], &[]);
+        }
+        E::WillMoveToWindow { view, window } => {
+            let addr = view_addr(cell, core, view);
+            let window_addr = window.map(|w| view_addr(cell, core, w)).unwrap_or(0);
+            let _ = guest_call_full(cell, core, addr, "willMoveToWindow:", &[window_addr], &[]);
+        }
+        E::DidMoveToWindow { view } => {
+            let addr = view_addr(cell, core, view);
+            let _ = guest_call_full(cell, core, addr, "didMoveToWindow", &[], &[]);
+        }
+        E::OrientationChanged { orientation } => {
+            let (delegate, app_addr) = {
+                let state = cell.borrow();
+                (
+                    state.app_delegate_addr,
+                    core.object_addr_for("UIApplication", uikit::wave2::misc::APP_HANDLE),
+                )
+            };
+            let _ = guest_call_full(cell, core, delegate, "application:didChangeStatusBarOrientation:", &[app_addr, orientation as u64], &[]);
+        }
+        E::DynamicColor { color, block } => {
+            let traits_addr = {
+                let state = cell.borrow();
+                addr_for_handle(&state, core, state.uikit.wave2.current_traits)
+            };
+            if let Ok(result) = run_guest_block(core, block, Some(traits_addr)) {
+                if result != 0 {
+                    let resolved = {
+                        let state = cell.borrow();
+                        match core.lookup_object(result) {
+                            Some((class, handle)) if class == "UIColor" => {
+                                state.uikit.resolved_color(handle)
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some(resolved) = resolved {
+                        cell.borrow_mut().uikit.colors.insert(color, resolved);
+                    }
+                }
+            }
+        }
+        E::ReloadTable { view } => refresh_table_data_source(cell, core, view),
+        E::ReloadCollection { view } => refresh_collection_data_source(cell, core, view),
+        E::ReloadPicker { view } => refresh_picker_data_source(cell, core, view),
+        E::GestureFired { .. } | E::BarItemTapped { .. } => {}
+    }
+}
+
+fn scroll_delegate_call(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    view: uikit::ViewId,
+    selector: &str,
+    extra_ints: &[u64],
+    floats: &[f64],
+) {
+    let (delegate, view_addr) = {
+        let state = cell.borrow();
+        let delegate = state
+            .uikit
+            .wave2
+            .scroll_ext
+            .get(&view)
+            .map(|ext| ext.delegate)
+            .unwrap_or(0);
+        let delegate_addr = raw_ref_addr(&state, core, delegate);
+        (delegate_addr, addr_for_handle(&state, core, view.0 as u64))
+    };
+    let mut ints = vec![view_addr];
+    ints.extend_from_slice(extra_ints);
+    let _ = guest_call_full(cell, core, delegate, selector, &ints, floats);
+}
+
+fn table_delegate_call(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    view: uikit::ViewId,
+    selector: &str,
+    section: usize,
+    row: usize,
+    selection: bool,
+) {
+    let (delegate, table_addr, ip_addr, cell_addr) = {
+        let mut state = cell.borrow_mut();
+        let delegate = state
+            .uikit
+            .wave2
+            .table_ext
+            .get(&view)
+            .map(|ext| ext.delegate)
+            .unwrap_or(0);
+        let delegate_addr = raw_ref_addr(&state, core, delegate);
+        let ip_id = foundation_indexpath(&mut state, section as i64, row as i64);
+        let cell_addr = state
+            .uikit
+            .wave2
+            .table_ext
+            .get(&view)
+            .and_then(|t| t.cells.get(&(section, row)))
+            .map(|c| addr_for_handle(&state, core, c.view.0 as u64))
+            .unwrap_or(0);
+        (
+            delegate_addr,
+            addr_for_handle(&state, core, view.0 as u64),
+            state.addr_of(core, ip_id),
+            cell_addr,
+        )
+    };
+    let ints: Vec<u64> = if selection {
+        vec![table_addr, ip_addr]
+    } else {
+        vec![table_addr, cell_addr, ip_addr]
+    };
+    let _ = guest_call_full(cell, core, delegate, selector, &ints, &[]);
+}
+
+fn collection_delegate_call(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    view: uikit::ViewId,
+    selector: &str,
+    section: usize,
+    item: usize,
+    selection: bool,
+) {
+    let (delegate, collection_addr, ip_addr, cell_addr) = {
+        let mut state = cell.borrow_mut();
+        let delegate = state
+            .uikit
+            .wave2
+            .collection_ext
+            .get(&view)
+            .map(|ext| ext.delegate)
+            .unwrap_or(0);
+        let delegate_addr = raw_ref_addr(&state, core, delegate);
+        let ip_id = foundation_indexpath(&mut state, section as i64, item as i64);
+        let cell_addr = state
+            .uikit
+            .wave2
+            .collection_ext
+            .get(&view)
+            .and_then(|c| c.cells.get(&(section, item)))
+            .map(|c| addr_for_handle(&state, core, c.view.0 as u64))
+            .unwrap_or(0);
+        (
+            delegate_addr,
+            addr_for_handle(&state, core, view.0 as u64),
+            state.addr_of(core, ip_id),
+            cell_addr,
+        )
+    };
+    let ints: Vec<u64> = if selection {
+        vec![collection_addr, ip_addr]
+    } else {
+        vec![collection_addr, cell_addr, ip_addr]
+    };
+    let _ = guest_call_full(cell, core, delegate, selector, &ints, &[]);
+}
+
+fn search_delegate_call(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    bar: uikit::ViewId,
+    selector: &str,
+    with_value: bool,
+) {
+    let (delegate, bar_addr, value_addr) = {
+        let mut state = cell.borrow_mut();
+        let delegate = state
+            .uikit
+            .wave2
+            .search_bar_ext
+            .get(&bar)
+            .map(|ext| ext.delegate)
+            .unwrap_or(0);
+        let delegate_addr = raw_ref_addr(&state, core, delegate);
+        let value_addr = if selector == "searchBar:textDidChange:" {
+            let text = state
+                .uikit
+                .search_bars
+                .get(&bar)
+                .map(|b| b.text.clone())
+                .unwrap_or_default();
+            let id = state.foundation.nsstring(&text);
+            state.addr_of(core, id)
+        } else if selector == "searchBar:selectedScopeButtonIndexDidChange:" {
+            state
+                .uikit
+                .wave2
+                .search_bar_ext
+                .get(&bar)
+                .map(|ext| ext.selected_scope as u64)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        (
+            delegate_addr,
+            addr_for_handle(&state, core, bar.0 as u64),
+            value_addr,
+        )
+    };
+    let ints: Vec<u64> = if with_value {
+        vec![bar_addr, value_addr]
+    } else {
+        vec![bar_addr]
+    };
+    let _ = guest_call_full(cell, core, delegate, selector, &ints, &[]);
+}
+
+fn text_delegate_call(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    view: uikit::ViewId,
+    selector: &str,
+) {
+    let (delegate, view_addr) = {
+        let state = cell.borrow();
+        let delegate = state
+            .uikit
+            .wave2
+            .text_field_ext
+            .get(&view)
+            .map(|ext| ext.delegate)
+            .or_else(|| {
+                state
+                    .uikit
+                    .wave2
+                    .text_view_ext
+                    .get(&view)
+                    .map(|ext| ext.delegate)
+            })
+            .unwrap_or(0);
+        let delegate_addr = raw_ref_addr(&state, core, delegate);
+        (delegate_addr, addr_for_handle(&state, core, view.0 as u64))
+    };
+    let _ = guest_call_full(cell, core, delegate, selector, &[view_addr], &[]);
+}
+
+/// An index-path guest address for data-source calls.
+fn indexpath_addr(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    section: usize,
+    row: usize,
+) -> u64 {
+    let mut state = cell.borrow_mut();
+    let id = foundation_indexpath(&mut state, section as i64, row as i64);
+    state.addr_of(core, id)
+}
+
+/// An integer result from a guest call (0 when the method
+/// is absent or returns nothing).
+fn guest_int_result(result: &Result<MsgSendResult, BridgeError>) -> Option<i64> {
+    match result {
+        Ok(MsgSendResult::Value(value)) => Some(*value as i64),
+        Ok(MsgSendResult::Double(value)) => Some(*value as i64),
+        _ => None,
+    }
+}
+
+/// Re-query a table's data source in guest code: counts,
+/// titles, heights, then a cell per row (guest cells keep
+/// their guest identity).
+fn refresh_table_data_source(cell: &Rc<RefCell<HleState>>, core: &mut BridgeCore, view: uikit::ViewId) {
+    let (ds_addr, table_addr) = {
+        let state = cell.borrow();
+        let ds = state
+            .uikit
+            .wave2
+            .table_ext
+            .get(&view)
+            .map(|ext| ext.data_source)
+            .unwrap_or(0);
+        let ds_addr = raw_ref_addr(&state, core, ds);
+        (ds_addr, addr_for_handle(&state, core, view.0 as u64))
+    };
+    if ds_addr == 0 {
+        return;
+    }
+    let sections = guest_int_result(&guest_call_full(
+        cell,
+        core,
+        ds_addr,
+        "numberOfSectionsInTableView:",
+        &[table_addr],
+        &[],
+    ))
+    .unwrap_or(1)
+    .clamp(0, 1000) as usize;
+    let mut counts = Vec::new();
+    let mut header_titles: Vec<Option<String>> = Vec::new();
+    let mut footer_titles: Vec<Option<String>> = Vec::new();
+    let mut header_heights: Vec<(usize, f32)> = Vec::new();
+    let mut footer_heights: Vec<(usize, f32)> = Vec::new();
+    for section in 0..sections {
+        let rows = guest_int_result(&guest_call_full(
+            cell,
+            core,
+            ds_addr,
+            "tableView:numberOfRowsInSection:",
+            &[table_addr, section as u64],
+            &[],
+        ))
+        .unwrap_or(0)
+        .clamp(0, 100_000) as usize;
+        counts.push(rows);
+        let header = guest_call_full(
+            cell,
+            core,
+            ds_addr,
+            "tableView:titleForHeaderInSection:",
+            &[table_addr, section as u64],
+            &[],
+        )
+        .ok()
+        .map(|result| result_addr(core, &result))
+        .and_then(|addr| {
+            let mut state = cell.borrow_mut();
+            state.nsstring_value_of(core, addr)
+        });
+        header_titles.push(header);
+        let footer = guest_call_full(
+            cell,
+            core,
+            ds_addr,
+            "tableView:titleForFooterInSection:",
+            &[table_addr, section as u64],
+            &[],
+        )
+        .ok()
+        .map(|result| result_addr(core, &result))
+        .and_then(|addr| {
+            let mut state = cell.borrow_mut();
+            state.nsstring_value_of(core, addr)
+        });
+        footer_titles.push(footer);
+        if object_implements(cell, core, ds_addr, "tableView:heightForHeaderInSection:") {
+            if let Ok(MsgSendResult::Double(height)) = guest_call_full(
+                cell,
+                core,
+                ds_addr,
+                "tableView:heightForHeaderInSection:",
+                &[table_addr, section as u64],
+                &[],
+            ) {
+                header_heights.push((section, height as f32));
+            }
+        }
+        if object_implements(cell, core, ds_addr, "tableView:heightForFooterInSection:") {
+            if let Ok(MsgSendResult::Double(height)) = guest_call_full(
+                cell,
+                core,
+                ds_addr,
+                "tableView:heightForFooterInSection:",
+                &[table_addr, section as u64],
+                &[],
+            ) {
+                footer_heights.push((section, height as f32));
+            }
+        }
+    }
+    {
+        let mut state = cell.borrow_mut();
+        if let Some(te) = state.uikit.wave2.table_ext.get_mut(&view) {
+            te.counts = counts.clone();
+            for (section, height) in &header_heights {
+                te.header_heights.insert(*section, *height);
+            }
+            for (section, height) in &footer_heights {
+                te.footer_heights.insert(*section, *height);
+            }
+        }
+        if let Some(table) = state.uikit.tables.get_mut(&view) {
+            table.sections = counts
+                .iter()
+                .map(|rows| vec![String::new(); *rows])
+                .collect();
+            table.header_titles = header_titles.clone();
+            table.footer_titles = footer_titles.clone();
+        }
+    }
+    if object_implements(cell, core, ds_addr, "tableView:heightForRowAtIndexPath:") {
+        for (section, rows) in counts.iter().enumerate() {
+            for row in 0..*rows {
+                let ip = indexpath_addr(cell, core, section, row);
+                if let Ok(MsgSendResult::Double(height)) = guest_call_full(
+                    cell,
+                    core,
+                    ds_addr,
+                    "tableView:heightForRowAtIndexPath:",
+                    &[table_addr, ip],
+                    &[],
+                ) {
+                    let mut state = cell.borrow_mut();
+                    if let Some(te) = state.uikit.wave2.table_ext.get_mut(&view) {
+                        te.row_heights.insert((section, row), height as f32);
+                    }
+                }
+            }
+        }
+    }
+    for (section, rows) in counts.iter().enumerate() {
+        for row in 0..*rows {
+            let ip = indexpath_addr(cell, core, section, row);
+            let result = guest_call_full(
+                cell,
+                core,
+                ds_addr,
+                "tableView:cellForRowAtIndexPath:",
+                &[table_addr, ip],
+                &[],
+            );
+            let Ok(result) = result else { continue };
+            let cell_addr = result_addr(core, &result);
+            if cell_addr == 0 {
+                continue;
+            }
+            let mut state = cell.borrow_mut();
+            let cell_handle = if let Some((_, handle)) = core.lookup_object(cell_addr) {
+                handle
+            } else {
+                guest_view_handle(&mut state, core, cell_addr)
+            };
+            if cell_handle == 0 {
+                continue;
+            }
+            let cell_view = uikit::ViewId(cell_handle as u32);
+            if let Some(ext) = state.uikit.wave2.cell_ext.get_mut(&cell_view) {
+                ext.index_path = Some((section, row));
+                if core.lookup_object(cell_addr).is_none() {
+                    ext.guest_addr = cell_addr;
+                }
+            }
+            if let Some(te) = state.uikit.wave2.table_ext.get_mut(&view) {
+                te.cells.insert(
+                    (section, row),
+                    uikit::wave2::CellRef {
+                        view: cell_view,
+                        guest_addr: cell_addr,
+                    },
+                );
+            }
+            let _ = state.uikit.insert_subview(view, cell_view, i64::MAX);
+            state.uikit.wave2.queue(uikit::wave2::Wave2Event::TableWillDisplayCell {
+                view,
+                section,
+                row,
+            });
+        }
+    }
+    {
+        let mut state = cell.borrow_mut();
+        uikit::wave2::controls::materialize_table_cells(&mut state.uikit, view);
+    }
+}
+
+/// Re-query a collection's data source in guest code.
+fn refresh_collection_data_source(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    view: uikit::ViewId,
+) {
+    let (ds_addr, collection_addr, layout_addr) = {
+        let state = cell.borrow();
+        let ds = state
+            .uikit
+            .wave2
+            .collection_ext
+            .get(&view)
+            .map(|ext| ext.data_source)
+            .unwrap_or(0);
+        let ds_addr = raw_ref_addr(&state, core, ds);
+        let layout = state
+            .uikit
+            .wave2
+            .collection_ext
+            .get(&view)
+            .and_then(|ext| ext.layout)
+            .unwrap_or(0);
+        (
+            ds_addr,
+            addr_for_handle(&state, core, view.0 as u64),
+            addr_for_handle(&state, core, layout),
+        )
+    };
+    if ds_addr == 0 {
+        return;
+    }
+    let sections = guest_int_result(&guest_call_full(
+        cell,
+        core,
+        ds_addr,
+        "numberOfSectionsInCollectionView:",
+        &[collection_addr],
+        &[],
+    ))
+    .unwrap_or(1)
+    .clamp(0, 1000) as usize;
+    let mut counts = Vec::new();
+    for section in 0..sections {
+        let items = guest_int_result(&guest_call_full(
+            cell,
+            core,
+            ds_addr,
+            "collectionView:numberOfItemsInSection:",
+            &[collection_addr, section as u64],
+            &[],
+        ))
+        .unwrap_or(0)
+        .clamp(0, 100_000) as usize;
+        counts.push(items);
+    }
+    {
+        let mut state = cell.borrow_mut();
+        if let Some(ce) = state.uikit.wave2.collection_ext.get_mut(&view) {
+            ce.counts = counts.clone();
+        }
+        if let Some(collection) = state.uikit.collections.get_mut(&view) {
+            collection.sections = counts
+                .iter()
+                .map(|items| vec![String::new(); *items])
+                .collect();
+        }
+    }
+    if object_implements(cell, core, ds_addr, "collectionView:layout:sizeForItemAtIndexPath:") {
+        for (section, items) in counts.iter().enumerate() {
+            for item in 0..*items {
+                let ip = indexpath_addr(cell, core, section, item);
+                if let Ok(MsgSendResult::Size(w, h)) = guest_call_full(
+                    cell,
+                    core,
+                    ds_addr,
+                    "collectionView:layout:sizeForItemAtIndexPath:",
+                    &[collection_addr, layout_addr, ip],
+                    &[],
+                ) {
+                    let mut state = cell.borrow_mut();
+                    if let Some(ce) = state.uikit.wave2.collection_ext.get_mut(&view) {
+                        ce.item_sizes
+                            .insert((section, item), coregraphics::CGSize::new(w as f32, h as f32));
+                    }
+                }
+            }
+        }
+    }
+    for (section, items) in counts.iter().enumerate() {
+        for item in 0..*items {
+            let ip = indexpath_addr(cell, core, section, item);
+            let result = guest_call_full(
+                cell,
+                core,
+                ds_addr,
+                "collectionView:cellForItemAtIndexPath:",
+                &[collection_addr, ip],
+                &[],
+            );
+            let Ok(result) = result else { continue };
+            let cell_addr = result_addr(core, &result);
+            if cell_addr == 0 {
+                continue;
+            }
+            let mut state = cell.borrow_mut();
+            let cell_handle = if let Some((_, handle)) = core.lookup_object(cell_addr) {
+                handle
+            } else {
+                guest_view_handle(&mut state, core, cell_addr)
+            };
+            if cell_handle == 0 {
+                continue;
+            }
+            let cell_view = uikit::ViewId(cell_handle as u32);
+            if let Some(ext) = state.uikit.wave2.cell_ext.get_mut(&cell_view) {
+                ext.index_path = Some((section, item));
+                if core.lookup_object(cell_addr).is_none() {
+                    ext.guest_addr = cell_addr;
+                }
+            }
+            if let Some(ce) = state.uikit.wave2.collection_ext.get_mut(&view) {
+                ce.cells.insert(
+                    (section, item),
+                    uikit::wave2::CellRef {
+                        view: cell_view,
+                        guest_addr: cell_addr,
+                    },
+                );
+            }
+            let _ = state.uikit.insert_subview(view, cell_view, i64::MAX);
+            state
+                .uikit
+                .wave2
+                .queue(uikit::wave2::Wave2Event::CollectionWillDisplayCell {
+                    view,
+                    section,
+                    item,
+                });
+        }
+        // Supplementary views (section headers and footers).
+        if object_implements(
+            cell,
+            core,
+            ds_addr,
+            "collectionView:viewForSupplementaryElementOfKind:atIndexPath:",
+        ) {
+            for kind in [
+                "UICollectionElementKindSectionHeader",
+                "UICollectionElementKindSectionFooter",
+            ] {
+                let ip = indexpath_addr(cell, core, section, 0);
+                let kind_addr = {
+                    let mut state = cell.borrow_mut();
+                    let id = state.foundation.nsstring(kind);
+                    state.addr_of(core, id)
+                };
+                let result = guest_call_full(
+                    cell,
+                    core,
+                    ds_addr,
+                    "collectionView:viewForSupplementaryElementOfKind:atIndexPath:",
+                    &[collection_addr, kind_addr, ip],
+                    &[],
+                );
+                let Ok(result) = result else { continue };
+                let supp_addr = result_addr(core, &result);
+                if supp_addr == 0 {
+                    continue;
+                }
+                let mut state = cell.borrow_mut();
+                let supp_handle = if let Some((_, handle)) = core.lookup_object(supp_addr) {
+                    handle
+                } else {
+                    guest_view_handle(&mut state, core, supp_addr)
+                };
+                if supp_handle == 0 {
+                    continue;
+                }
+                let supp_view = uikit::ViewId(supp_handle as u32);
+                if let Some(ce) = state.uikit.wave2.collection_ext.get_mut(&view) {
+                    ce.supplementary.insert(
+                        (kind.to_string(), section, 0),
+                        uikit::wave2::CellRef {
+                            view: supp_view,
+                            guest_addr: supp_addr,
+                        },
+                    );
+                }
+                let _ = state.uikit.insert_subview(view, supp_view, i64::MAX);
+            }
+        }
+    }
+    {
+        let mut state = cell.borrow_mut();
+        uikit::wave2::controls::materialize_collection_cells(&mut state.uikit, view);
+    }
+}
+
+/// Re-query a picker's data source in guest code.
+fn refresh_picker_data_source(cell: &Rc<RefCell<HleState>>, core: &mut BridgeCore, view: uikit::ViewId) {
+    let (ds_addr, picker_addr) = {
+        let state = cell.borrow();
+        let ds = state
+            .uikit
+            .wave2
+            .picker_ext
+            .get(&view)
+            .map(|ext| ext.data_source)
+            .unwrap_or(0);
+        let ds_addr = raw_ref_addr(&state, core, ds);
+        (ds_addr, addr_for_handle(&state, core, view.0 as u64))
+    };
+    if ds_addr == 0 {
+        return;
+    }
+    let components = guest_int_result(&guest_call_full(
+        cell,
+        core,
+        ds_addr,
+        "numberOfComponentsInPickerView:",
+        &[picker_addr],
+        &[],
+    ))
+    .unwrap_or(1)
+    .clamp(0, 64) as usize;
+    let mut counts = Vec::new();
+    let mut titles: Vec<Vec<String>> = Vec::new();
+    for component in 0..components {
+        let rows = guest_int_result(&guest_call_full(
+            cell,
+            core,
+            ds_addr,
+            "pickerView:numberOfRowsInComponent:",
+            &[picker_addr, component as u64],
+            &[],
+        ))
+        .unwrap_or(0)
+        .clamp(0, 100_000) as usize;
+        counts.push(rows);
+        let mut component_titles = Vec::new();
+        for row in 0..rows {
+            let title = guest_call_full(
+                cell,
+                core,
+                ds_addr,
+                "pickerView:titleForRow:forComponent:",
+                &[picker_addr, row as u64, component as u64],
+                &[],
+            )
+            .ok()
+            .map(|result| result_addr(core, &result))
+            .and_then(|addr| {
+                let mut state = cell.borrow_mut();
+                state.nsstring_value_of(core, addr)
+            })
+            .unwrap_or_default();
+            component_titles.push(title);
+        }
+        titles.push(component_titles);
+    }
+    let mut state = cell.borrow_mut();
+    if let Some(ext) = state.uikit.wave2.picker_ext.get_mut(&view) {
+        ext.component_counts = counts.clone();
+        ext.titles = titles.clone();
+        ext.selected = counts
+            .iter()
+            .enumerate()
+            .map(|(index, count)| {
+                let current = ext.selected.get(index).copied().unwrap_or(0);
+                if *count == 0 {
+                    0
+                } else {
+                    current.clamp(0, *count as i64 - 1)
+                }
+            })
+            .collect();
+    }
+    if let Some(picker) = state.uikit.pickers.get_mut(&view) {
+        picker.components = titles;
+        picker.selected_rows = counts.iter().map(|_| 0).collect();
+    }
+}
+
 /// Deliver every TouchUpInside action in `fired`; returns
 /// whether at least one reached a handler.
+#[cfg(test)]
 fn deliver_fired_actions(
     state: &Rc<RefCell<HleState>>,
     core: &mut BridgeCore,
@@ -9248,73 +19029,13 @@ fn deliver_fired_actions(
 ) -> Result<bool, String> {
     let mut delivered = false;
     for action in fired {
-        if action.events & TOUCH_UP_INSIDE == 0 {
-            continue;
-        }
-        if deliver_fired_action(state, core, action)? {
+        if deliver_action(state, core, action.button, action.target, &action.action)
+            && action.events & TOUCH_UP_INSIDE != 0
+        {
             delivered = true;
         }
     }
     Ok(delivered)
-}
-
-/// Deliver one fired target/action: send the action selector
-/// to the target with the button as sender, through the same
-/// dispatch chain a guest send takes, so a guest target runs
-/// its guest IMP. Returns false when the target is nil
-/// (responder-chain search is not implemented),
-/// unresolvable, or does not implement the action; the miss
-/// is recorded in the bridge's unknown-dispatch census and
-/// never counts as a press.
-fn deliver_fired_action(
-    state: &Rc<RefCell<HleState>>,
-    core: &mut BridgeCore,
-    action: &uikit::FiredAction,
-) -> Result<bool, String> {
-    let target = action.target;
-    if target == 0 {
-        return Ok(false);
-    }
-    let (class, object, is_class_method) = match core.resolve_receiver(target) {
-        Ok(objc_runtime::direct::ResolvedReceiver::GuestObject { class, addr }) => {
-            (class, Some(addr), false)
-        }
-        Ok(objc_runtime::direct::ResolvedReceiver::Object { class, handle, .. }) => {
-            (class, Some(handle), false)
-        }
-        Ok(objc_runtime::direct::ResolvedReceiver::Class { name, .. }) => (name, None, true),
-        Ok(objc_runtime::direct::ResolvedReceiver::CFString { .. }) => {
-            ("NSString".to_string(), None, false)
-        }
-        Err(_) => return Ok(false),
-    };
-    let sender = core.object_addr_for("UIButton", action.button.0 as u64);
-    let call = MsgCall {
-        class,
-        is_class_method,
-        object,
-        object_addr: target,
-        selector: action.action.clone(),
-        args: MsgSendArgs {
-            ints: [sender, 0, 0, 0, 0, 0],
-            floats: [0; 8],
-            stack: [0; 8],
-        },
-        super_class: None,
-        stret_dest: 0,
-    };
-    match dispatch_call(state, core, &call) {
-        Ok(_) => Ok(true),
-        Err(BridgeError::UnknownSelector { class, selector }) => {
-            core.unknown_dispatches.push((class, selector));
-            Ok(false)
-        }
-        Err(BridgeError::UnknownClass(name)) => {
-            core.unknown_dispatches.push((name, call.selector.clone()));
-            Ok(false)
-        }
-        Err(e) => Err(e.to_string()),
-    }
 }
 
 /// View-tree facts for verification: how many buttons the
@@ -9340,7 +19061,6 @@ pub struct RealAppSession {
     _shipped_images: Vec<macho_loader::RealImage>,
     window_handle: u64,
     window_is_guest: bool,
-    touch: crate::touch::TouchInjector,
     /// Presses whose target/action reached a handler. Only
     /// real deliveries count; a hit-test press with no
     /// deliverable action does not.
@@ -9388,6 +19108,8 @@ impl RealAppSession {
         let render_w = ((win_w * scale).round() as u32).clamp(1, width);
         let render_h = ((win_h * scale).round() as u32).clamp(1, height);
         let _guard = self.bridge.activate();
+        prepare_guest_draw(&self.state, &mut self.bridge.core, self.window_handle);
+        drain_uikit_pending(&self.state, &mut self.bridge.core);
         let state = self.state.borrow();
         let frame = state
             .uikit
@@ -9415,6 +19137,8 @@ impl RealAppSession {
     /// Render the guest window to a PNG at its native aspect.
     pub fn render_png(&mut self, width: u32, height: u32, path: &str) -> Result<(), String> {
         let _guard = self.bridge.activate();
+        prepare_guest_draw(&self.state, &mut self.bridge.core, self.window_handle);
+        drain_uikit_pending(&self.state, &mut self.bridge.core);
         let state = self.state.borrow();
         state
             .uikit
@@ -9466,47 +19190,69 @@ impl RealAppSession {
             return Err("no guest window".to_string());
         }
         let _guard = self.bridge.activate();
-        let (pressed, fired) = {
+        let presses = bridge_touch(
+            &self.state,
+            &mut self.bridge.core,
+            self.window_handle,
+            phase,
+            x,
+            y,
+        )
+        .map_err(|e| e.to_string())?;
+        self.guest_presses += presses as u64;
+        Ok(presses > 0)
+    }
+
+    /// Advance the touch clock: gesture timers, stepper
+    /// auto-repeat, scroll deceleration.
+    pub fn tick(&mut self, ms: u64) -> Result<bool, String> {
+        let _guard = self.bridge.activate();
+        let presses =
+            bridge_tick(&self.state, &mut self.bridge.core, ms).map_err(|e| e.to_string())?;
+        self.guest_presses += presses as u64;
+        Ok(presses > 0)
+    }
+
+    /// Type text into the first responder.
+    pub fn keyboard_input(&mut self, text: &str) -> Result<(), String> {
+        let _guard = self.bridge.activate();
+        bridge_keyboard_insert(&self.state, &mut self.bridge.core, text)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Delete backward in the first responder.
+    pub fn keyboard_delete(&mut self) -> Result<(), String> {
+        let _guard = self.bridge.activate();
+        bridge_keyboard_delete(&self.state, &mut self.bridge.core).map_err(|e| e.to_string())
+    }
+
+    /// The return key in the first responder.
+    pub fn keyboard_return(&mut self) -> Result<(), String> {
+        let _guard = self.bridge.activate();
+        bridge_keyboard_return(&self.state, &mut self.bridge.core).map_err(|e| e.to_string())
+    }
+
+    /// A two-touch pinch/rotation update at a window point.
+    pub fn two_touch(&mut self, x: f32, y: f32, scale: f64, rotation: f64) -> Result<bool, String> {
+        if self.window_handle == 0 {
+            return Err("no guest window".to_string());
+        }
+        let _guard = self.bridge.activate();
+        {
             let mut state = self.state.borrow_mut();
-            let pressed = self
-                .touch
-                .inject(
-                    &mut state.uikit,
-                    uikit::WindowId(self.window_handle as u32),
-                    phase,
-                    x,
-                    y,
-                )
-                .map_err(|e| e.to_string())?;
-            let fired = if pressed {
-                state.uikit.take_fired_actions()
-            } else {
-                Vec::new()
-            };
-            (pressed, fired)
-        };
-        if !pressed {
-            return Ok(false);
-        }
-        // Deliver the press's actions; a handler that presses
-        // another control fires new actions, delivered in the
-        // same touch. The round bound keeps cyclic targets
-        // from spinning.
-        let mut delivered = false;
-        let mut queue = fired;
-        for _round in 0..16 {
-            if queue.is_empty() {
-                break;
+            let backing = uikit::ViewId(self.window_handle as u32);
+            let hit = state
+                .uikit
+                .hit_test(backing, coregraphics::CGPoint::new(x, y))
+                .unwrap_or(backing);
+            let chain = view_chain(&state, hit);
+            for view in chain {
+                uikit::wave2::misc::gesture_two_touch(&mut state.uikit, view, scale, rotation);
             }
-            if deliver_fired_actions(&self.state, &mut self.bridge.core, &queue)? {
-                delivered = true;
-            }
-            queue = self.state.borrow_mut().uikit.take_fired_actions();
         }
-        if delivered {
-            self.guest_presses += 1;
-        }
-        Ok(delivered)
+        let presses = drain_uikit_pending(&self.state, &mut self.bridge.core);
+        self.guest_presses += presses as u64;
+        Ok(presses > 0)
     }
 
     /// Presses delivered to a target/action handler so far.
@@ -9528,6 +19274,21 @@ impl RealAppSession {
     /// Selectors no class implemented, live.
     pub fn unknown_dispatches(&self) -> Vec<(String, String)> {
         self.bridge.core.unknown_dispatches.clone()
+    }
+
+    /// P3 census: dispatches served by guest IMPs so far,
+    /// (class, selector, count), most-used first. With the
+    /// survey-stub image loaded this is the trap census: the
+    /// selectors real apps call that no real implementation
+    /// covers yet.
+    pub fn guest_imp_dispatches(&self) -> Vec<(String, String, u64)> {
+        aggregate_dispatch_routes(&self.bridge.core).0
+    }
+
+    /// P3 census: dispatches served by host HLE routing so
+    /// far, (class, selector, count), most-used first.
+    pub fn host_dispatches(&self) -> Vec<(String, String, u64)> {
+        aggregate_dispatch_routes(&self.bridge.core).1
     }
 
     /// Walk the guest window's view tree for verification.
@@ -9571,33 +19332,86 @@ impl RealAppSession {
         if self.window_handle == 0 {
             return rects;
         }
-        let Ok(root) = state.uikit.root_view(uikit::WindowId(self.window_handle as u32)) else {
-            return rects;
-        };
-        let mut stack = vec![(root, 0.0f32, 0.0f32)];
-        while let Some((id, ox, oy)) = stack.pop() {
+        let backing = uikit::ViewId(self.window_handle as u32);
+        let frames = state.uikit.layout_frames(backing);
+        let mut stack = vec![backing];
+        while let Some(id) = stack.pop() {
             let Ok(view) = state.uikit.view(id) else {
                 continue;
             };
-            let (x, y) = if id == root {
-                (0.0, 0.0)
-            } else {
-                (ox + view.frame.x(), oy + view.frame.y())
-            };
             if let Some(button) = state.uikit.buttons.get(&id) {
+                let frame = state.uikit.frame_in_window(id, &frames);
                 rects.push((
-                    x,
-                    y,
-                    view.frame.width(),
-                    view.frame.height(),
+                    frame.origin.x,
+                    frame.origin.y,
+                    frame.size.width,
+                    frame.size.height,
                     button.title.clone(),
                 ));
             }
-            for sub in &view.subviews {
-                stack.push((*sub, x, y));
-            }
+            stack.extend(view.subviews.iter().copied());
         }
         rects
+    }
+
+    /// Label texts with laid-out window rects, for probes
+    /// that tap by content.
+    pub fn label_rects(&self) -> Vec<(String, f32, f32, f32, f32)> {
+        let state = self.state.borrow();
+        let mut out = Vec::new();
+        if self.window_handle == 0 {
+            return out;
+        }
+        let backing = uikit::ViewId(self.window_handle as u32);
+        let frames = state.uikit.layout_frames(backing);
+        let mut stack = vec![backing];
+        while let Some(id) = stack.pop() {
+            let Ok(view) = state.uikit.view(id) else {
+                continue;
+            };
+            stack.extend(view.subviews.iter().copied());
+            if let Some(label) = state.uikit.labels.get(&id) {
+                if !label.text.is_empty() {
+                    let frame = state.uikit.frame_in_window(id, &frames);
+                    out.push((
+                        label.text.clone(),
+                        frame.origin.x,
+                        frame.origin.y,
+                        frame.size.width,
+                        frame.size.height,
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// Laid-out window rects of views of one UIKit class.
+    pub fn rects_of_class(&self, class: &str) -> Vec<(f32, f32, f32, f32)> {
+        let state = self.state.borrow();
+        let mut out = Vec::new();
+        if self.window_handle == 0 {
+            return out;
+        }
+        let backing = uikit::ViewId(self.window_handle as u32);
+        let frames = state.uikit.layout_frames(backing);
+        let mut stack = vec![backing];
+        while let Some(id) = stack.pop() {
+            let Ok(view) = state.uikit.view(id) else {
+                continue;
+            };
+            stack.extend(view.subviews.iter().copied());
+            if state.uikit.handle_class(id.0 as u64).as_deref() == Some(class) {
+                let frame = state.uikit.frame_in_window(id, &frames);
+                out.push((
+                    frame.origin.x,
+                    frame.origin.y,
+                    frame.size.width,
+                    frame.size.height,
+                ));
+            }
+        }
+        out
     }
 }
 
@@ -10164,25 +19978,35 @@ mod tests {
         .unwrap();
         assert!(delivered, "press delivered to the target button");
         assert_eq!(cell.borrow().uikit.buttons[&target_button].tap_count, 1);
-        // Other control events do not deliver on a touch press.
+        // Other control events deliver to their handlers too
+        // (UIControl fires every registered event); only the
+        // press count is TouchUpInside-only.
         let delivered = deliver_fired_actions(
             &cell,
             &mut bridge.core,
             &[fired(target_addr, "press", 1 << 0)],
         )
         .unwrap();
-        assert!(!delivered, "touch-down event filtered out");
-        assert_eq!(cell.borrow().uikit.buttons[&target_button].tap_count, 1);
-        // Nil and unresolvable targets deliver nothing.
-        for target in [0, 0xdead_beef] {
-            let delivered = deliver_fired_actions(
-                &cell,
-                &mut bridge.core,
-                &[fired(target, "press", TOUCH_UP_INSIDE)],
-            )
-            .unwrap();
-            assert!(!delivered, "target {target:#x} delivers nothing");
-        }
+        assert!(!delivered, "touch-down is not a press");
+        assert_eq!(cell.borrow().uikit.buttons[&target_button].tap_count, 2);
+        // A nil target searches the responder chain: the
+        // sender implements press, so it receives its own
+        // action. An unresolvable target delivers nothing.
+        let delivered = deliver_fired_actions(
+            &cell,
+            &mut bridge.core,
+            &[fired(0, "press", TOUCH_UP_INSIDE)],
+        )
+        .unwrap();
+        assert!(delivered, "nil target reaches the sender");
+        assert_eq!(cell.borrow().uikit.buttons[&sender_button].tap_count, 1);
+        let delivered = deliver_fired_actions(
+            &cell,
+            &mut bridge.core,
+            &[fired(0xdead_beef, "press", TOUCH_UP_INSIDE)],
+        )
+        .unwrap();
+        assert!(!delivered, "unresolvable target delivers nothing");
         // An action the target does not implement is a miss,
         // recorded in the census, never a delivery.
         let census_before = bridge.core.unknown_dispatches.len();
@@ -10794,5 +20618,74 @@ mod tests {
             .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
             .collect();
         assert_eq!(indexes, vec![3, 5, 8]);
+    }
+
+    #[test]
+    fn system_image_discovery_finds_framework_dylibs() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/guest-dylib/guest-system");
+        let dylib = root.join(
+            "System/Library/Frameworks/GuestFoundation.framework/GuestFoundation",
+        );
+        if !dylib.is_file() {
+            // The guest system image is a build artifact of
+            // tools/guest-dylib/build-guest-dylib.sh; the
+            // probes assert its presence when run for proof.
+            return;
+        }
+        let images = discover_system_images(&root).expect("discover");
+        let guest = images
+            .iter()
+            .find(|image| {
+                image.install_name
+                    == "/System/Library/Frameworks/GuestFoundation.framework/GuestFoundation"
+            })
+            .expect("GuestFoundation discovered");
+        assert!(
+            guest.slide >= 0x5_0000_0000,
+            "system slides sit in the system range: {:#x}",
+            guest.slide
+        );
+        // A missing root discovers nothing instead of failing.
+        let empty = discover_system_images(std::path::Path::new("/nonexistent-guest-system"))
+            .expect("empty discovery");
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn dispatch_routes_split_guest_from_host() {
+        let mut bridge = DirectBridge::new(
+            Box::new(HleDispatcher {
+                state: Rc::new(RefCell::new(HleState::new())),
+            }),
+            Box::new(HleCFns {
+                state: Rc::new(RefCell::new(HleState::new())),
+            }),
+        )
+        .expect("bridge");
+        let core = &mut bridge.core;
+        // Two guest-served sends and one host-served send,
+        // plus a failed send that must not count as host work.
+        core.dispatch_log
+            .push(("NSString".into(), "length".into(), true));
+        core.dispatch_log
+            .push(("NSString".into(), "length".into(), true));
+        core.dispatch_log
+            .push(("NSString".into(), "alloc".into(), true));
+        core.dispatch_log
+            .push(("NSString".into(), "missing".into(), false));
+        core.guest_imp_dispatches
+            .push(("NSString".into(), "length".into()));
+        core.guest_imp_dispatches
+            .push(("NSString".into(), "length".into()));
+        let (guest, host) = aggregate_dispatch_routes(core);
+        assert_eq!(
+            guest,
+            vec![("NSString".to_string(), "length".to_string(), 2)]
+        );
+        assert_eq!(
+            host,
+            vec![("NSString".to_string(), "alloc".to_string(), 1)]
+        );
     }
 }

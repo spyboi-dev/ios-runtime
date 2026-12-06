@@ -227,6 +227,8 @@ pub enum MsgSendResult {
     Value(u64),
     /// A double, returned in v0.
     Double(f64),
+    /// A float, returned in the low 32 bits of v0.
+    Float(f32),
     /// An HLE object. The bridge assigns it a guest address.
     Object { class: String, handle: u64 },
     /// A pair (NSRange location/length): x0 and x1 on return.
@@ -826,6 +828,7 @@ impl MsgSendBridge {
             MsgSendResult::Value(v) => Ok((v, 0, [None; 4])),
             MsgSendResult::Void => Ok((0, 0, [None; 4])),
             MsgSendResult::Double(d) => Ok((d.to_bits(), 0, [Some(d.to_bits() as u128), None, None, None])),
+            MsgSendResult::Float(f) => Ok((f.to_bits() as u64, 0, [Some(f.to_bits() as u128), None, None, None])),
             MsgSendResult::Pair(a, b) => Ok((a, b, [None; 4])),
             MsgSendResult::Rect(x, y, w, h) => Ok((
                 0,

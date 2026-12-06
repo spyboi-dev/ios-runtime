@@ -356,7 +356,12 @@ impl ObjCRuntime {
         if let Some(id) = self.class_id(name) {
             return id;
         }
-        self.next_class += 1;
+        // Framework runtimes seed `classes` directly with
+        // sequential ids, bypassing this counter. Never reuse
+        // an id already present: id collisions make class()
+        // and add_category resolve to different classes.
+        let max_existing = self.classes.iter().map(|c| c.id.0).max().unwrap_or(0);
+        self.next_class = self.next_class.max(max_existing) + 1;
         let id = ClassId(self.next_class);
         self.classes.push(ObjCClass {
             id,

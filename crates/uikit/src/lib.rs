@@ -14,6 +14,7 @@ pub mod activity;
 pub mod round2;
 pub mod round3;
 pub mod round4;
+pub mod wave2;
 
 pub use activity::{
     ActionSheetButton, ActionSheetButtonStyle, DragSessionState, DropSessionState, UIActionSheet,
@@ -174,6 +175,12 @@ impl std::error::Error for UIKitError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ViewId(pub u32);
+
+impl Default for ViewId {
+    fn default() -> Self {
+        ViewId(0)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ControllerId(pub u32);
@@ -3090,6 +3097,29 @@ pub fn main_screen_bounds() -> CGRect {
     CGRect::new(0.0, 0.0, 390.0, 844.0)
 }
 
+/// One run of attributed text: the text plus the font and
+/// color that apply to it, when set.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttrRun {
+    pub text: String,
+    pub font: Option<CGFont>,
+    pub color: Option<CGColor>,
+}
+
+/// One value in an attribute dictionary (title text
+/// attributes, typing attributes, font descriptor attributes).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AttrValue {
+    Font(CGFont),
+    Color(CGColor),
+    Text(String),
+    Number(f64),
+    /// A host object handle.
+    Object(u64),
+    /// A raw guest address.
+    Guest(u64),
+}
+
 /// One dispatch argument for `dispatch`.
 #[derive(Debug, Clone)]
 pub enum DispatchArg {
@@ -3100,6 +3130,30 @@ pub enum DispatchArg {
     Text(String),
     Rect(CGRect),
     Point(CGPoint),
+    Size(CGSize),
+    /// UIEdgeInsets: top, left, bottom, right.
+    Insets(f32, f32, f32, f32),
+    /// NSRange: location, length.
+    Range(u64, u64),
+    /// CGAffineTransform: a, b, c, d, tx, ty.
+    Transform([f64; 6]),
+    /// NSData bytes.
+    Data(Vec<u8>),
+    /// An NSArray of host object handles.
+    Objects(Vec<u64>),
+    /// An NSArray of strings.
+    Texts(Vec<String>),
+    /// An NSIndexPath: section, row (or item).
+    IndexPath(i64, i64),
+    /// A raw guest address: a target, delegate, block, or
+    /// class the host side cannot model as a handle.
+    Guest(u64),
+    /// An NSAttributedString as runs.
+    Attributed(Vec<AttrRun>),
+    /// An NSDictionary of attributes.
+    Attrs(Vec<(String, AttrValue)>),
+    /// An NSDate as seconds since 1970.
+    Date(f64),
     /// A host object handle: view, controller, color, font, screen.
     Object(u64),
 }
@@ -3114,6 +3168,29 @@ pub enum DispatchValue {
     Object(u64),
     Rect(CGRect),
     Point(CGPoint),
+    Size(CGSize),
+    /// UIEdgeInsets: top, left, bottom, right.
+    Insets(f32, f32, f32, f32),
+    /// NSRange: location, length.
+    Range(u64, u64),
+    /// CGAffineTransform: a, b, c, d, tx, ty.
+    Transform([f64; 6]),
+    /// NSData bytes.
+    Data(Vec<u8>),
+    /// An NSArray of host object handles.
+    Objects(Vec<u64>),
+    /// An NSArray of strings.
+    Texts(Vec<String>),
+    /// An NSIndexPath: section, row (or item).
+    IndexPath(i64, i64),
+    /// A raw guest address.
+    Guest(u64),
+    /// An NSAttributedString as runs.
+    Attributed(Vec<AttrRun>),
+    /// An NSDictionary of attributes.
+    Attrs(Vec<(String, AttrValue)>),
+    /// An NSDate as seconds since 1970.
+    Date(f64),
     Text(String),
 }
 
@@ -3181,11 +3258,28 @@ pub struct UIKitRuntime {
     pub fired_actions: Vec<FiredAction>,
     pub first_responder: Option<ViewId>,
     pub touch_log: Vec<String>,
+    /// Wave 2 state: extended per-object properties, images,
+    /// constraints, appearances, and the pending event queue
+    /// the bridge drains into guest callbacks.
+    pub wave2: wave2::Wave2State,
     next_id: u32,
     next_aux: u64,
 }
 
+/// Every method declared for a class: the base set plus the
+/// Wave 2 declarations. A declared selector must dispatch to
+/// real behavior; the honesty audit test enforces that.
 fn hle_methods(class: &str) -> Vec<(&'static str, &'static str)> {
+    let mut methods = base_hle_methods(class);
+    for method in wave2::declared_methods(class) {
+        if !methods.iter().any(|(name, _)| *name == method.0) {
+            methods.push(method);
+        }
+    }
+    methods
+}
+
+fn base_hle_methods(class: &str) -> Vec<(&'static str, &'static str)> {
     match class {
         "NSObject" => vec![("alloc", "@@:"), ("init", "@@:")],
         "UIView" => vec![
@@ -3196,8 +3290,8 @@ fn hle_methods(class: &str) -> Vec<(&'static str, &'static str)> {
             ("setBackgroundColor:", "v@:@"),
             ("backgroundColor", "@@:"),
             ("setHidden:", "v@:B"),
-            ("setAlpha:", "v@:f"),
-            ("alpha", "f@:"),
+            ("setAlpha:", "v@:d"),
+            ("alpha", "d@:"),
             ("tag", "q@:"),
             ("setTag:", "v@:q"),
             ("initWithFrame:", "@@:{CGRect}"),
@@ -3211,23 +3305,23 @@ fn hle_methods(class: &str) -> Vec<(&'static str, &'static str)> {
             ("textAlignment", "q@:"),
         ],
         "UIButton" => vec![
-            ("setTitle:forState:", "v@:@@"),
+            ("setTitle:forState:", "v@:@Q"),
             ("titleForState:", "@@:Q"),
             ("press", "v@:"),
             ("buttonWithType:", "@@:q"),
-            ("addTarget:action:forControlEvents:", "v@:@@Q"),
+            ("addTarget:action:forControlEvents:", "v@:@:Q"),
         ],
         "UITableView" => vec![
             ("reloadData", "v@:"),
             ("numberOfSections", "q@:"),
             ("numberOfRowsInSection:", "q@:q"),
-            ("cellForRowAtIndexPath:", "v@:@"),
+            ("cellForRowAtIndexPath:", "@@:@"),
         ],
         "UICollectionView" => vec![
             ("reloadData", "v@:"),
             ("numberOfSections", "q@:"),
             ("numberOfItemsInSection:", "q@:q"),
-            ("cellForItemAtIndexPath:", "@@:@@"),
+            ("cellForItemAtIndexPath:", "@@:@"),
         ],
         "UITabBarController" => vec![
             ("setSelectedIndex:", "v@:q"),
@@ -3240,7 +3334,7 @@ fn hle_methods(class: &str) -> Vec<(&'static str, &'static str)> {
         ],
         "UIPageViewController" => vec![
             ("currentPage", "q@:"),
-            ("setViewControllers:direction:animated:completion:", "v@:@@B@"),
+            ("setViewControllers:direction:animated:completion:", "v@:@qB@"),
             ("goToNextPage", "B@:"),
             ("goToPreviousPage", "B@:"),
         ],
@@ -3260,7 +3354,7 @@ fn hle_methods(class: &str) -> Vec<(&'static str, &'static str)> {
             ("printJobName", "@@:"),
         ],
         "UIToolbar" => vec![
-            ("setItems:animated:", "v@:@@"),
+            ("setItems:animated:", "v@:@B"),
             ("items", "@@:"),
             ("setTranslucent:", "v@:B"),
             ("isTranslucent", "B@:"),
@@ -3282,8 +3376,8 @@ fn hle_methods(class: &str) -> Vec<(&'static str, &'static str)> {
             ("prefersLargeTitles", "B@:"),
         ],
         "UITabBar" => vec![
-            ("selectedItem", "q@:"),
-            ("setSelectedItem:", "v@:q"),
+            ("selectedItem", "@@:"),
+            ("setSelectedItem:", "v@:@"),
             ("items", "@@:"),
         ],
         "UITabBarItem" => vec![
@@ -3292,7 +3386,7 @@ fn hle_methods(class: &str) -> Vec<(&'static str, &'static str)> {
             ("setBadgeValue:", "v@:@"),
         ],
         "UICloudSharingController" => vec![
-            ("presentViewController:animated:completion:", "v@:@@"),
+            ("presentViewController:animated:completion:", "v@:@B@"),
             ("shareTitle", "@@:"),
         ],
         "UIReferenceLibraryViewController" => vec![
@@ -3309,17 +3403,13 @@ fn hle_methods(class: &str) -> Vec<(&'static str, &'static str)> {
             ("becomeFirstResponder", "B@:"),
             ("resignFirstResponder", "B@:"),
         ],
-        "UISearchController" => vec![
-            ("updateSearchResultsForSearchController:", "v@:@"),
-            ("isActive", "B@:"),
-        ],
+        "UISearchController" => vec![("isActive", "B@:")],
         "UIActivityViewController" => vec![
             ("activityItems", "@@:"),
-            ("presentViewController:animated:completion:", "v@:@@"),
+            ("presentViewController:animated:completion:", "v@:@B@"),
         ],
         "UIDocumentPickerViewController" => vec![
-            ("presentViewController:animated:completion:", "v@:@@"),
-            ("documentPicker:didPickDocumentsAtURLs:", "v@:@@"),
+            ("presentViewController:animated:completion:", "v@:@B@"),
         ],
         "UISegmentedControl" => vec![
             ("selectedSegmentIndex", "q@:"),
@@ -3404,8 +3494,8 @@ fn hle_methods(class: &str) -> Vec<(&'static str, &'static str)> {
             ("rootViewController", "@@:"),
         ],
         "UINavigationController" => vec![
-            ("pushViewController:animated:", "v@:@@"),
-            ("popViewControllerAnimated:", "v@:B"),
+            ("pushViewController:animated:", "v@:@B"),
+            ("popViewControllerAnimated:", "@@:B"),
         ],
         "UIScrollView" => vec![
             ("setContentOffset:", "v@:{CGPoint}"),
@@ -3413,14 +3503,14 @@ fn hle_methods(class: &str) -> Vec<(&'static str, &'static str)> {
         ],
         "UIGestureRecognizer" => vec![("state", "q@:")],
         "UIStackView" => vec![("addArrangedSubview:", "v@:@")],
-        "UIAlertController" => vec![("presentViewController:animated:completion:", "v@:@@")],
+        "UIAlertController" => vec![("presentViewController:animated:completion:", "v@:@B@")],
         "UIColor" => vec![
             ("lightGrayColor", "@@:"),
             ("blackColor", "@@:"),
             ("whiteColor", "@@:"),
             ("clearColor", "@@:"),
         ],
-        "UIFont" => vec![("systemFontOfSize:", "@@:f")],
+        "UIFont" => vec![("systemFontOfSize:", "@@:d")],
         "UIScreen" => vec![("mainScreen", "@@:"), ("bounds", "{CGRect}@:")],
         _ => vec![],
     }
@@ -3431,74 +3521,159 @@ impl UIKitRuntime {
         let mut objc = ObjCRuntime::new();
         let classes = [
             ("NSObject", None),
-            ("UIView", Some("NSObject")),
+            ("UIResponder", Some("NSObject")),
+            ("UIView", Some("UIResponder")),
+            ("UIControl", Some("UIView")),
             ("UILabel", Some("UIView")),
-            ("UIButton", Some("UIView")),
+            ("UIButton", Some("UIControl")),
             ("UIImageView", Some("UIView")),
-            ("UITableView", Some("UIView")),
-            ("UICollectionView", Some("UIView")),
+            ("UIScrollView", Some("UIView")),
+            ("UITableView", Some("UIScrollView")),
+            ("UICollectionView", Some("UIScrollView")),
+            ("UITextView", Some("UIScrollView")),
+            ("UITextField", Some("UIControl")),
+            ("UISegmentedControl", Some("UIControl")),
+            ("UISlider", Some("UIControl")),
+            ("UISwitch", Some("UIControl")),
+            ("UIStepper", Some("UIControl")),
+            ("UIPageControl", Some("UIControl")),
+            ("UIDatePicker", Some("UIControl")),
+            ("UIRefreshControl", Some("UIControl")),
+            ("UIPickerView", Some("UIView")),
+            ("UIActivityIndicatorView", Some("UIView")),
+            ("UIProgressView", Some("UIView")),
+            ("UISearchBar", Some("UIView")),
+            ("UIStackView", Some("UIView")),
+            ("UIVisualEffectView", Some("UIView")),
+            ("UIToolbar", Some("UIView")),
+            ("UINavigationBar", Some("UIView")),
+            ("UITabBar", Some("UIView")),
+            ("UIWindow", Some("UIView")),
+            ("UITableViewCell", Some("UIView")),
+            ("UICollectionReusableView", Some("UIView")),
+            ("UICollectionViewCell", Some("UICollectionReusableView")),
+            ("UIViewController", Some("UIResponder")),
+            ("UINavigationController", Some("UIViewController")),
             ("UITabBarController", Some("UIViewController")),
             ("UISplitViewController", Some("UIViewController")),
             ("UIPageViewController", Some("UIViewController")),
-            ("UIPopoverPresentationController", Some("NSObject")),
+            ("UIAlertController", Some("UIViewController")),
+            ("UISearchController", Some("UIViewController")),
+            ("UIActivityViewController", Some("UIViewController")),
+            ("UIDocumentPickerViewController", Some("UIViewController")),
+            ("UIImagePickerController", Some("UINavigationController")),
+            ("UICloudSharingController", Some("UIViewController")),
+            ("UIReferenceLibraryViewController", Some("UIViewController")),
+            ("UIDocumentBrowserViewController", Some("UIViewController")),
+            ("UIPresentationController", Some("NSObject")),
+            ("UIPopoverPresentationController", Some("UIPresentationController")),
             ("UIDocumentInteractionController", Some("NSObject")),
             ("UIPrintInteractionController", Some("NSObject")),
-            ("UIToolbar", Some("UIView")),
-            ("UIVisualEffectView", Some("UIView")),
-            ("UIBarButtonItem", Some("NSObject")),
-            ("UINavigationBar", Some("UIView")),
-            ("UITabBar", Some("UIView")),
-            ("UITabBarItem", Some("NSObject")),
-            ("UICloudSharingController", Some("UIViewController")),
-            (
-                "UIReferenceLibraryViewController",
-                Some("UIViewController"),
-            ),
-            (
-                "UIDocumentBrowserViewController",
-                Some("UIViewController"),
-            ),
-            ("UITextField", Some("UIView")),
-            ("UISearchController", Some("UIViewController")),
-            (
-                "UIActivityViewController",
-                Some("UIViewController"),
-            ),
-            (
-                "UIDocumentPickerViewController",
-                Some("UIViewController"),
-            ),
-            ("UISegmentedControl", Some("UIView")),
-            ("UISlider", Some("UIView")),
-            ("UISwitch", Some("UIView")),
-            ("UIStepper", Some("UIView")),
-            ("UIPickerView", Some("UIView")),
-            ("UIDatePicker", Some("UIView")),
-            ("UIRefreshControl", Some("NSObject")),
-            (
-                "UIContextMenuConfiguration",
-                Some("NSObject"),
-            ),
+            ("UIPrintInfo", Some("NSObject")),
+            ("UIBarItem", Some("NSObject")),
+            ("UIBarButtonItem", Some("UIBarItem")),
+            ("UITabBarItem", Some("UIBarItem")),
+            ("UINavigationItem", Some("NSObject")),
+            ("UIAlertAction", Some("NSObject")),
+            ("UIGestureRecognizer", Some("NSObject")),
+            ("UITapGestureRecognizer", Some("UIGestureRecognizer")),
+            ("UIPanGestureRecognizer", Some("UIGestureRecognizer")),
+            ("UISwipeGestureRecognizer", Some("UIGestureRecognizer")),
+            ("UILongPressGestureRecognizer", Some("UIGestureRecognizer")),
+            ("UIPinchGestureRecognizer", Some("UIGestureRecognizer")),
+            ("UIRotationGestureRecognizer", Some("UIGestureRecognizer")),
+            ("UIScreenEdgePanGestureRecognizer", Some("UIPanGestureRecognizer")),
+            ("UIHoverGestureRecognizer", Some("UIGestureRecognizer")),
+            ("UIColor", Some("NSObject")),
+            ("UIFont", Some("NSObject")),
+            ("UIFontDescriptor", Some("NSObject")),
+            ("UIImage", Some("NSObject")),
+            ("UIImageConfiguration", Some("NSObject")),
+            ("UIImageSymbolConfiguration", Some("UIImageConfiguration")),
+            ("UIScreen", Some("NSObject")),
+            ("UIDevice", Some("NSObject")),
+            ("UIApplication", Some("UIResponder")),
+            ("UITraitCollection", Some("NSObject")),
+            ("UIPasteboard", Some("NSObject")),
+            ("NSLayoutConstraint", Some("NSObject")),
+            ("NSLayoutAnchor", Some("NSObject")),
+            ("NSLayoutDimension", Some("NSLayoutAnchor")),
+            ("NSLayoutXAxisAnchor", Some("NSLayoutAnchor")),
+            ("NSLayoutYAxisAnchor", Some("NSLayoutAnchor")),
+            ("UILayoutGuide", Some("NSObject")),
+            ("UIFocusGuide", Some("UILayoutGuide")),
+            ("UIBarAppearance", Some("NSObject")),
+            ("UINavigationBarAppearance", Some("UIBarAppearance")),
+            ("UITabBarAppearance", Some("UIBarAppearance")),
+            ("UIToolbarAppearance", Some("UIBarAppearance")),
+            ("UIButtonConfiguration", Some("NSObject")),
+            ("UIListContentConfiguration", Some("NSObject")),
+            ("UIBackgroundConfiguration", Some("NSObject")),
+            ("UICollectionViewLayout", Some("NSObject")),
+            ("UICollectionViewFlowLayout", Some("UICollectionViewLayout")),
+            ("UICollectionViewCompositionalLayout", Some("UICollectionViewLayout")),
+            ("UICollectionViewLayoutAttributes", Some("NSObject")),
+            ("NSCollectionLayoutDimension", Some("NSObject")),
+            ("NSCollectionLayoutSize", Some("NSObject")),
+            ("NSCollectionLayoutItem", Some("NSObject")),
+            ("NSCollectionLayoutGroup", Some("NSCollectionLayoutItem")),
+            ("NSCollectionLayoutSection", Some("NSObject")),
+            ("NSCollectionLayoutSupplementaryItem", Some("NSCollectionLayoutItem")),
+            ("NSCollectionLayoutBoundarySupplementaryItem", Some("NSCollectionLayoutSupplementaryItem")),
+            ("NSCollectionLayoutDecorationItem", Some("NSCollectionLayoutItem")),
+            ("NSCollectionLayoutAnchor", Some("NSObject")),
+            ("NSCollectionLayoutSpacing", Some("NSObject")),
+            ("NSCollectionLayoutEdgeSpacing", Some("NSObject")),
+            ("NSCollectionLayoutContainer", Some("NSObject")),
+            ("NSCollectionLayoutEnvironment", Some("NSObject")),
+            ("UIMenuElement", Some("NSObject")),
+            ("UIMenu", Some("UIMenuElement")),
+            ("UIAction", Some("UIMenuElement")),
+            ("UIDeferredMenuElement", Some("UIMenuElement")),
+            ("UICommand", Some("UIMenuElement")),
+            ("UIKeyCommand", Some("UICommand")),
+            ("UIContextMenuConfiguration", Some("NSObject")),
             ("UIDragInteraction", Some("NSObject")),
             ("UIDropInteraction", Some("NSObject")),
-            ("UITextView", Some("UIView")),
-            ("UIActivityIndicatorView", Some("UIView")),
-            ("UIProgressView", Some("UIView")),
-            ("UIPageControl", Some("UIView")),
-            ("UISearchBar", Some("UIView")),
+            ("UIBezierPath", Some("NSObject")),
+            ("NSShadow", Some("NSObject")),
+            ("NSTextAttachment", Some("NSObject")),
+            ("UIEvent", Some("NSObject")),
+            ("UITouch", Some("NSObject")),
+            ("UIPress", Some("NSObject")),
+            ("UIScene", Some("UIResponder")),
+            ("UIWindowScene", Some("UIScene")),
+            ("UISceneSession", Some("NSObject")),
+            ("UISceneConfiguration", Some("NSObject")),
+            ("UIAppearanceProxy", Some("NSObject")),
+            ("UIMotionEffect", Some("NSObject")),
+            ("UIInterpolatingMotionEffect", Some("UIMotionEffect")),
+            ("UIMotionEffectGroup", Some("UIMotionEffect")),
+            ("UIAccessibilityElement", Some("UIResponder")),
+            ("UIAccessibilityCustomAction", Some("NSObject")),
+            ("NSTextStorage", Some("NSMutableAttributedString")),
+            ("NSLayoutManager", Some("NSObject")),
+            ("NSTextContainer", Some("NSObject")),
+            ("NSTextLayoutManager", Some("NSObject")),
+            ("NSTextContentStorage", Some("NSObject")),
+            ("NSTextContentManager", Some("NSObject")),
+            ("NSTextElement", Some("NSObject")),
+            ("NSTextParagraph", Some("NSTextElement")),
+            ("NSTextListElement", Some("NSTextParagraph")),
+            ("NSTextLayoutFragment", Some("NSObject")),
+            ("NSTextLineFragment", Some("NSObject")),
+            ("NSTextRange", Some("NSObject")),
+            ("NSTextLocation", Some("NSObject")),
+            ("NSTextSelection", Some("NSObject")),
+            ("NSTextTab", Some("NSObject")),
+            ("NSTextList", Some("NSObject")),
+            ("NSTextBlock", Some("NSObject")),
+            ("NSTextTable", Some("NSTextBlock")),
+            ("NSTextTableBlock", Some("NSTextBlock")),
+            ("NSTextViewportLayoutController", Some("NSObject")),
             ("ChartView", Some("UIView")),
             ("MKMapView", Some("UIView")),
             ("ContentUnavailableView", Some("UIView")),
-            ("UIViewController", Some("NSObject")),
-            ("UIWindow", Some("UIView")),
-            ("UINavigationController", Some("UIViewController")),
-            ("UIScrollView", Some("UIView")),
-            ("UIGestureRecognizer", Some("NSObject")),
-            ("UIStackView", Some("UIView")),
-            ("UIAlertController", Some("UIViewController")),
-            ("UIColor", Some("NSObject")),
-            ("UIFont", Some("NSObject")),
-            ("UIScreen", Some("NSObject")),
         ];
         for (index, (name, superclass)) in classes.iter().enumerate() {
             let id = ClassId((index + 1) as u32);
@@ -3584,6 +3759,7 @@ impl UIKitRuntime {
             fired_actions: Vec::new(),
             first_responder: None,
             touch_log: Vec::new(),
+            wave2: wave2::Wave2State::new(),
             next_id: 1,
             next_aux: 0xc010_0000,
         }
@@ -4077,11 +4253,22 @@ impl UIKitRuntime {
         id: ViewId,
         title: impl Into<String>,
     ) -> Result<(), UIKitError> {
+        let title = title.into();
         let bar = self
             .nav_bars
             .get_mut(&id)
             .ok_or(UIKitError::UnknownNavigationBar(id.0))?;
-        bar.push_item(title);
+        bar.push_item(title.clone());
+        // Mirror into the Wave 2 item stack.
+        self.setup_view_state(id, "UINavigationBar");
+        let item = self.alloc_aux("UINavigationItem");
+        self.setup_aux_state(item, "UINavigationItem");
+        if let Some(state) = self.wave2.nav_items.get_mut(&item) {
+            state.title = title;
+        }
+        if let Some(ext) = self.wave2.nav_bar_ext.get_mut(&id) {
+            ext.items_stack.push(item);
+        }
         Ok(())
     }
 
@@ -5628,9 +5815,7 @@ impl UIKitRuntime {
                 Ok(id.0 as u64)
             }
             "UIWindow" => Ok(self.create_window().0 as u64),
-            _ => Err(UIKitError::UnsupportedDispatch {
-                selector: format!("alloc on {class_name}"),
-            }),
+            _ => self.wave2_alloc(class_name),
         }
     }
 
@@ -5669,8 +5854,7 @@ impl UIKitRuntime {
 
     /// Register a UIColor, returning its host handle.
     pub fn register_color(&mut self, color: CGColor) -> u64 {
-        let handle = self.next_aux;
-        self.next_aux += 1;
+        let handle = self.alloc_aux("UIColor");
         self.colors.insert(handle, color);
         handle
     }
@@ -5681,8 +5865,7 @@ impl UIKitRuntime {
 
     /// Register a UIFont, returning its host handle.
     pub fn register_font(&mut self, font: CGFont) -> u64 {
-        let handle = self.next_aux;
-        self.next_aux += 1;
+        let handle = self.alloc_aux("UIFont");
         self.fonts.insert(handle, font);
         handle
     }
@@ -5753,6 +5936,68 @@ impl UIKitRuntime {
         Ok(layer)
     }
 
+    /// Attach a controller's view as the window backing
+    /// view's first subview, sized to the window, so
+    /// presentations overlay it and layout covers it.
+    pub fn attach_root_view(
+        &mut self,
+        window: WindowId,
+        controller: ControllerId,
+    ) -> Result<(), UIKitError> {
+        if !self.controllers.contains_key(&controller) {
+            return Err(UIKitError::UnknownController(controller.0));
+        }
+        wave2::containers::load_controller_view(self, controller)?;
+        let backing = ViewId(window.0);
+        let view = self
+            .controllers
+            .get(&controller)
+            .and_then(|c| c.view)
+            .ok_or(UIKitError::UnknownController(controller.0))?;
+        // A zero-frame window adopts its root view's size.
+        let frame = self
+            .windows
+            .get(&window)
+            .map(|w| w.frame)
+            .filter(|f| f.width() > 0.0 && f.height() > 0.0)
+            .or_else(|| {
+                self.views
+                    .get(&view)
+                    .map(|v| v.frame)
+                    .filter(|f| f.width() > 0.0 && f.height() > 0.0)
+            })
+            .unwrap_or_else(main_screen_bounds);
+        if let Some(window) = self.windows.get_mut(&window) {
+            window.frame = frame;
+        }
+        if let Some(backing_view) = self.views.get_mut(&backing) {
+            backing_view.set_frame(frame);
+        }
+        // Detach the previous root view.
+        if let Some(previous) = self
+            .windows
+            .get(&window)
+            .and_then(|w| w.root_view_controller)
+        {
+            if previous != controller {
+                if let Some(previous_view) =
+                    self.controllers.get(&previous).and_then(|c| c.view)
+                {
+                    let _ = self.remove_view_from_superview(previous_view);
+                }
+            }
+        }
+        if self.views.contains_key(&backing) {
+            let _ = self.insert_subview(backing, view, 0);
+        }
+        self.set_frame(view, CGRect::new(0.0, 0.0, frame.width(), frame.height()))?;
+        if let Some(window) = self.windows.get_mut(&window) {
+            window.root_view_controller = Some(controller);
+        }
+        self.wave2.key_window = window.0 as u64;
+        Ok(())
+    }
+
     /// Make a window key and visible: run the root controller
     /// lifecycle in order, viewDidLoad, viewWillAppear, viewDidAppear.
     pub fn make_key_and_visible(
@@ -5760,26 +6005,14 @@ impl UIKitRuntime {
         window: WindowId,
         controller: ControllerId,
     ) -> Result<Vec<String>, UIKitError> {
-        let view = self
-            .controllers
-            .get(&controller)
-            .and_then(|c| c.view)
-            .ok_or(UIKitError::UnknownController(controller.0))?;
-        {
-            let ctrl = self
-                .controllers
-                .get_mut(&controller)
-                .ok_or(UIKitError::UnknownController(controller.0))?;
-            ctrl.load_view(view);
-            ctrl.view_will_appear();
-            ctrl.view_did_appear();
-        }
+        self.attach_root_view(window, controller)?;
+        wave2::containers::begin_appearance(self, controller, true);
+        wave2::containers::end_appearance(self, controller);
         let lifecycle = self.controllers[&controller].lifecycle.clone();
         let window = self
             .windows
             .get_mut(&window)
             .ok_or(UIKitError::UnknownWindow(window.0))?;
-        window.root_view_controller = Some(controller);
         window.visible = true;
         Ok(lifecycle)
     }
@@ -5833,10 +6066,13 @@ impl UIKitRuntime {
             .ok_or_else(|| UIKitError::UnknownSelector(selector.to_string()))?;
         let mut current = Some(class_name.to_string());
         while let Some(name) = current {
-            let class_id = self
-                .objc
-                .class_id(&name)
-                .ok_or_else(|| UIKitError::UnknownClass(name.clone()))?;
+            // A superclass outside this registry (NSTextStorage
+            // inherits from Foundation's NSMutableAttributedString)
+            // ends the walk: the bridge continues its own chain
+            // into the other registry.
+            let Some(class_id) = self.objc.class_id(&name) else {
+                break;
+            };
             if self.objc.lookup_method(class_id, sel_id).is_some() {
                 return Ok(());
             }
@@ -5920,6 +6156,12 @@ impl UIKitRuntime {
             return Err(UIKitError::UnknownClass(class_name.to_string()));
         }
         self.lookup_in_chain(class_name, selector)?;
+        if selector == "alloc" {
+            return Ok(DispatchValue::Object(self.alloc_object(class_name)?));
+        }
+        if let Some(result) = self.wave2_try_dispatch_class(class_name, selector, args) {
+            return result;
+        }
         match (class_name, selector) {
             (_, "alloc") => Ok(DispatchValue::Object(self.alloc_object(class_name)?)),
             ("UIButton", "buttonWithType:") => {
@@ -5968,6 +6210,12 @@ impl UIKitRuntime {
             return Err(UIKitError::UnknownClass(class_name.to_string()));
         }
         self.lookup_in_chain(class_name, selector)?;
+        // Wave 2 handles the real UIKit surface; the arms
+        // below remain for host-only selectors (press,
+        // goToNextPage) and lib-model helpers.
+        if let Some(result) = self.wave2_try_dispatch_value(class_name, selector, object, args) {
+            return result;
+        }
         let view = ViewId(object as u32);
         match selector {
             "init" => Ok(DispatchValue::Object(object)),
@@ -6802,14 +7050,11 @@ impl UIKitRuntime {
             }
             "setRootViewController:" => {
                 let controller = ControllerId(Self::object_arg(args, selector)? as u32);
-                if !self.controllers.contains_key(&controller) {
-                    return Err(UIKitError::UnknownController(controller.0));
+                let window = WindowId(object as u32);
+                if !self.windows.contains_key(&window) {
+                    return Err(UIKitError::UnknownWindow(object as u32));
                 }
-                let window = self
-                    .windows
-                    .get_mut(&WindowId(object as u32))
-                    .ok_or(UIKitError::UnknownWindow(object as u32))?;
-                window.root_view_controller = Some(controller);
+                self.attach_root_view(window, controller)?;
                 Ok(DispatchValue::Void)
             }
             "rootViewController" => {
@@ -6898,7 +7143,21 @@ impl UIKitRuntime {
             DispatchValue::Int(n) => Ok(n),
             DispatchValue::Double(d) => Ok(d as u64),
             DispatchValue::Object(h) => Ok(h),
-            DispatchValue::Rect(_) | DispatchValue::Point(_) | DispatchValue::Text(_) => Ok(0),
+            DispatchValue::Guest(addr) => Ok(addr),
+            DispatchValue::Range(location, _) => Ok(location),
+            DispatchValue::IndexPath(section, _) => Ok(section as u64),
+            DispatchValue::Rect(_)
+            | DispatchValue::Point(_)
+            | DispatchValue::Text(_)
+            | DispatchValue::Size(_)
+            | DispatchValue::Insets(..)
+            | DispatchValue::Transform(_)
+            | DispatchValue::Data(_)
+            | DispatchValue::Objects(_)
+            | DispatchValue::Texts(_)
+            | DispatchValue::Attributed(_)
+            | DispatchValue::Attrs(_)
+            | DispatchValue::Date(_) => Ok(0),
         }
     }
 
@@ -7130,43 +7389,16 @@ impl UIKitRuntime {
         self.add_subview(stack, child)
     }
 
-    /// Lay the arranged subviews out along the stack axis, in
-    /// order, with the stack spacing. Each child keeps its size.
+    /// Lay the arranged subviews out with the Wave 2 stack
+    /// layout (axis, distribution, alignment, spacing) and
+    /// write the frames back.
     pub fn layout_stack(&mut self, stack: ViewId) -> Result<(), UIKitError> {
-        let (axis, spacing, children) = {
-            let stack_view = self
-                .stacks
-                .get(&stack)
-                .ok_or(UIKitError::UnknownView(stack.0))?;
-            (
-                stack_view.axis,
-                stack_view.spacing,
-                stack_view.arranged_subviews.clone(),
-            )
-        };
-        let origin = self.view(stack)?.frame;
-        let mut cursor = 0.0f32;
-        for child in children {
-            let frame = self.view(child)?.frame;
-            let new_frame = match axis {
-                StackAxis::Vertical => CGRect::new(
-                    origin.x(),
-                    origin.y() + cursor,
-                    frame.width(),
-                    frame.height(),
-                ),
-                StackAxis::Horizontal => CGRect::new(
-                    origin.x() + cursor,
-                    origin.y(),
-                    frame.width(),
-                    frame.height(),
-                ),
-            };
-            cursor += match axis {
-                StackAxis::Vertical => frame.height(),
-                StackAxis::Horizontal => frame.width(),
-            } + spacing;
-            self.set_frame(child, new_frame)?;
+        if !self.stacks.contains_key(&stack) {
+            return Err(UIKitError::UnknownView(stack.0));
+        }
+        let frame = self.view(stack)?.frame;
+        for (child, child_frame) in self.stack_layout_frames(stack, frame) {
+            self.set_frame(child, child_frame)?;
         }
         Ok(())
     }
@@ -7235,55 +7467,9 @@ impl UIKitRuntime {
     /// children in order. Hidden or fully transparent views and
     /// their subtrees are skipped.
     pub fn draw_hierarchy(&self, id: ViewId, ctx: &mut CGContext) -> Result<(), UIKitError> {
-        let view = self.view(id)?;
-        if view.hidden || view.alpha <= 0.0 {
-            return Ok(());
-        }
-        let frame = view.frame;
-        let radius = view.layer.corner_radius;
-        if let Some(color) = view.background_color {
-            let c = color.with_alpha(color.a * view.alpha);
-            ctx.set_fill_color(c);
-            if radius > 0.0 {
-                ctx.fill_rounded_rect(frame, radius);
-            } else {
-                ctx.fill_rect(frame);
-            }
-        }
-        if let Some(contents) = &view.layer.contents {
-            ctx.draw_image(contents, frame);
-        }
-        if view.border_width > 0.0 {
-            if let Some(border) = view.border_color {
-                ctx.set_stroke_color(border);
-                ctx.set_line_width(view.border_width);
-                if radius > 0.0 {
-                    ctx.stroke_rounded_rect(frame, radius);
-                } else {
-                    ctx.stroke_rect(frame);
-                }
-            }
-        }
-        if let Some(label) = self.labels.get(&id) {
-            let origin = coregraphics::CGPoint::new(
-                frame.x(),
-                frame.y() + (frame.height() - label.font.line_height()) / 2.0,
-            );
-            ctx.draw_text(&label.text, origin, &label.font, label.text_color);
-        }
-        if let Some(button) = self.buttons.get(&id) {
-            let font = CGFont::test_font(17.0);
-            let text_width = font.measure_text(&button.title);
-            let origin = coregraphics::CGPoint::new(
-                frame.x() + (frame.width() - text_width) / 2.0,
-                frame.y() + (frame.height() - font.line_height()) / 2.0,
-            );
-            ctx.draw_text(&button.title, origin, &font, button.title_color);
-        }
-        for child in view.subviews.clone() {
-            self.draw_hierarchy(child, ctx)?;
-        }
-        Ok(())
+        self.view(id)?;
+        let frames = self.layout_frames(id);
+        wave2::draw::draw_hierarchy_frames(self, id, ctx, &frames, &mut |_, _, _| false)
     }
 
     /// Render a view tree into a PNG file. Returns the pixel
@@ -7380,43 +7566,38 @@ impl UIKitRuntime {
     /// alpha below 0.01, and views with user interaction off are
     /// skipped, as in UIKit.
     pub fn hit_test(&self, root: ViewId, point: CGPoint) -> Option<ViewId> {
-        let view = self.views.get(&root)?;
-        if view.hidden || view.alpha < 0.01 || !view.user_interaction_enabled {
-            return None;
-        }
-        if !view.frame.contains(point) {
-            return None;
-        }
-        let local = CGPoint::new(point.x - view.frame.x(), point.y - view.frame.y());
-        self.hit_test_local(root, local)
+        let frames = self.layout_frames(root);
+        let root_abs = self.frame_in_window(root, &frames);
+        self.hit_test_frames(root, root_abs, &frames, point)
     }
 
-    /// Hit-test with the point in the view's own coordinates
-    /// (origin at the view's top-left, bounds-checked).
-    fn hit_test_local(&self, id: ViewId, point: CGPoint) -> Option<ViewId> {
+    fn hit_test_frames(
+        &self,
+        id: ViewId,
+        abs: CGRect,
+        frames: &std::collections::HashMap<ViewId, CGRect>,
+        point: CGPoint,
+    ) -> Option<ViewId> {
         let view = self.views.get(&id)?;
         if view.hidden || view.alpha < 0.01 || !view.user_interaction_enabled {
             return None;
         }
-        if !view.bounds().contains(point) {
+        if !abs.contains(point) {
             return None;
         }
         for child in view.subviews.iter().rev() {
-            let child_view = self.views.get(child)?;
-            if child_view.hidden
-                || child_view.alpha < 0.01
-                || !child_view.user_interaction_enabled
-            {
-                continue;
+            let rel = frames
+                .get(child)
+                .copied()
+                .unwrap_or_else(|| self.views.get(child).map(|v| v.frame).unwrap_or(CGRect::new(0.0, 0.0, 0.0, 0.0)));
+            let mut ox = abs.x();
+            let mut oy = abs.y();
+            if let Some(scroll) = self.scroll_views.get(&id) {
+                ox -= scroll.content_offset.x;
+                oy -= scroll.content_offset.y;
             }
-            if !child_view.frame.contains(point) {
-                continue;
-            }
-            let local = CGPoint::new(
-                point.x - child_view.frame.x(),
-                point.y - child_view.frame.y(),
-            );
-            if let Some(hit) = self.hit_test_local(*child, local) {
+            let child_abs = CGRect::new(ox + rel.x(), oy + rel.y(), rel.width(), rel.height());
+            if let Some(hit) = self.hit_test_frames(*child, child_abs, frames, point) {
                 return Some(hit);
             }
         }
@@ -7428,30 +7609,49 @@ impl UIKitRuntime {
     /// one fired action per registered target, for the caller
     /// to deliver to the target's action method.
     pub fn press_button(&mut self, id: ViewId) -> Result<u32, UIKitError> {
-        let (counted, tap_count, targets) = {
-            let button = self
+        if !self.buttons.contains_key(&id) {
+            return Err(UIKitError::UnknownView(id.0));
+        }
+        let enabled = self.buttons.get(&id).map(|b| b.enabled).unwrap_or(false)
+            && self
+                .wave2
+                .control_ext
+                .get(&id)
+                .map(|c| c.enabled)
+                .unwrap_or(true);
+        if enabled {
+            if let Some(button) = self.buttons.get_mut(&id) {
+                button.tap_count += 1;
+            }
+            // TouchUpInside delivery through the Wave 2
+            // control machinery; lib-model targets (added
+            // before Wave 2 state existed) fire too.
+            self.fire_control_events(id, 1 << 6);
+            let lib_targets = self
                 .buttons
-                .get_mut(&id)
-                .ok_or(UIKitError::UnknownView(id.0))?;
-            let before = button.tap_count;
-            button.press();
-            (
-                button.tap_count != before,
-                button.tap_count,
-                button.targets.clone(),
-            )
-        };
-        if counted {
-            for t in targets {
-                self.fired_actions.push(FiredAction {
-                    button: id,
-                    target: t.target,
-                    action: t.action,
-                    events: t.events,
-                });
+                .get(&id)
+                .map(|b| b.targets.clone())
+                .unwrap_or_default();
+            let wave2_targets = self
+                .wave2
+                .control_ext
+                .get(&id)
+                .map(|c| c.targets.len())
+                .unwrap_or(0);
+            if wave2_targets == 0 {
+                for t in lib_targets {
+                    if t.events & (1 << 6) != 0 {
+                        self.fired_actions.push(FiredAction {
+                            button: id,
+                            target: t.target,
+                            action: t.action,
+                            events: 1 << 6,
+                        });
+                    }
+                }
             }
         }
-        Ok(tap_count)
+        Ok(self.buttons.get(&id).map(|b| b.tap_count).unwrap_or(0))
     }
 
     /// Animate a view's layer opacity from `from` to `to`.
@@ -7635,7 +7835,7 @@ mod tests {
         assert_eq!(
             rt.dispatch_value("UICollectionView", "reloadData", collection.0 as u64, &[])
                 .unwrap(),
-            DispatchValue::Int(1)
+            DispatchValue::Void
         );
         assert_eq!(rt.collections[&collection].reload_count, 1);
     }
@@ -8469,12 +8669,23 @@ mod tests {
                 .unwrap(),
             DispatchValue::Int(1)
         );
+        // The one counted row materializes a real cell; a row
+        // outside the counts stays nil.
+        let cell = rt
+            .dispatch_value(
+                "UITableView",
+                "cellForRowAtIndexPath:",
+                table.0 as u64,
+                &[DispatchArg::IndexPath(0, 0)],
+            )
+            .unwrap();
+        assert!(matches!(cell, DispatchValue::Object(handle) if handle != 0));
         assert_eq!(
             rt.dispatch_value(
                 "UITableView",
                 "cellForRowAtIndexPath:",
                 table.0 as u64,
-                &[DispatchArg::Object(0)]
+                &[DispatchArg::IndexPath(0, 5)],
             )
             .unwrap(),
             DispatchValue::Object(0)
@@ -8831,7 +9042,10 @@ mod tests {
         rt.add_arranged_subview(stack, b).unwrap();
         rt.layout_stack(stack).unwrap();
         assert_eq!(rt.view(a).unwrap().frame.y(), 0.0);
-        assert_eq!(rt.view(b).unwrap().frame.y(), 38.0);
+        // Fill distribution stretches the first child to fill
+        // the stack: 200 - 8 spacing - 40 = 152, so b sits at 160.
+        assert_eq!(rt.view(a).unwrap().frame.height(), 152.0);
+        assert_eq!(rt.view(b).unwrap().frame.y(), 160.0);
         let hstack = rt
             .create_stack_view(frame(), StackAxis::Horizontal, 10.0)
             .unwrap();
@@ -8841,7 +9055,8 @@ mod tests {
         rt.add_arranged_subview(hstack, d).unwrap();
         rt.layout_stack(hstack).unwrap();
         assert_eq!(rt.view(c).unwrap().frame.x(), 0.0);
-        assert_eq!(rt.view(d).unwrap().frame.x(), 60.0);
+        assert_eq!(rt.view(c).unwrap().frame.width(), 130.0);
+        assert_eq!(rt.view(d).unwrap().frame.x(), 140.0);
     }
 
     #[test]
@@ -9826,8 +10041,17 @@ mod tests {
         .unwrap();
         assert_eq!(rt.nav_bars[&nav].title, "Root");
         rt.push_navigation_item(nav, "Root").unwrap();
+        // topItem is the navigation item object; its title
+        // carries the pushed title.
+        let top = rt
+            .dispatch_value("UINavigationBar", "topItem", nav.0 as u64, &[])
+            .unwrap();
+        let DispatchValue::Object(top_item) = top else {
+            panic!("topItem should be an object, got {top:?}");
+        };
+        assert_ne!(top_item, 0);
         assert_eq!(
-            rt.dispatch_value("UINavigationBar", "topItem", nav.0 as u64, &[])
+            rt.dispatch_value("UINavigationItem", "title", top_item, &[])
                 .unwrap(),
             DispatchValue::Text("Root".to_string())
         );
@@ -9838,22 +10062,24 @@ mod tests {
                 vec![UITabBarItem::new("A"), UITabBarItem::new("B")],
             )
             .unwrap();
-        assert_eq!(
-            rt.dispatch_value("UITabBar", "items", tab_bar.0 as u64, &[])
-                .unwrap(),
-            DispatchValue::Int(2)
-        );
+        let items = rt
+            .dispatch_value("UITabBar", "items", tab_bar.0 as u64, &[])
+            .unwrap();
+        let DispatchValue::Objects(items) = items else {
+            panic!("items should be objects, got {items:?}");
+        };
+        assert_eq!(items.len(), 2);
         rt.dispatch_value(
             "UITabBar",
             "setSelectedItem:",
             tab_bar.0 as u64,
-            &[DispatchArg::Int(1)],
+            &[DispatchArg::Object(items[1])],
         )
         .unwrap();
         assert_eq!(
             rt.dispatch_value("UITabBar", "selectedItem", tab_bar.0 as u64, &[])
                 .unwrap(),
-            DispatchValue::Int(1)
+            DispatchValue::Object(items[1])
         );
 
         let library = rt.create_reference_library("swift").unwrap();
@@ -9992,6 +10218,204 @@ mod tests {
             vec!["hover: cell-3", "hover: cell-4", "leave: cell-4"]
         );
     }
+
+    /// Selectors whose behavior only exists through guest
+    /// code the bridge runs (blocks, data-source IMPs). The
+    /// host handlers queue the work; the audit cannot run
+    /// guest code, so these are exempt by name.
+    const BRIDGE_ONLY_SELECTORS: &[&str] = &[
+        // Rendering into a guest-provided context happens in
+        // the bridge's drawRect: delivery.
+        "drawRect:forViewPrintFormatter:",
+    ];
+
+    fn parse_dummy_type(chars: &[char], pos: &mut usize) -> String {
+        while *pos < chars.len() && chars[*pos] == ' ' {
+            *pos += 1;
+        }
+        if *pos >= chars.len() {
+            return String::new();
+        }
+        let start = *pos;
+        match chars[*pos] {
+            '{' | '(' | '[' => {
+                let open = chars[*pos];
+                let close = match open {
+                    '{' => '}',
+                    '(' => ')',
+                    _ => ']',
+                };
+                let mut depth = 0usize;
+                while *pos < chars.len() {
+                    if chars[*pos] == open {
+                        depth += 1;
+                    } else if chars[*pos] == close {
+                        depth -= 1;
+                        if depth == 0 {
+                            *pos += 1;
+                            break;
+                        }
+                    }
+                    *pos += 1;
+                }
+            }
+            '^' => {
+                *pos += 1;
+                let _ = parse_dummy_type(chars, pos);
+            }
+            'r' | 'n' | 'N' | 'o' | 'O' | 'R' | 'V' => {
+                *pos += 1;
+                return parse_dummy_type(chars, pos);
+            }
+            '@' => {
+                *pos += 1;
+                if *pos < chars.len() && chars[*pos] == '?' {
+                    *pos += 1;
+                } else if *pos < chars.len() && chars[*pos] == '"' {
+                    *pos += 1;
+                    while *pos < chars.len() && chars[*pos] != '"' {
+                        *pos += 1;
+                    }
+                    *pos += 1;
+                }
+            }
+            'b' => {
+                *pos += 1;
+                while *pos < chars.len() && chars[*pos].is_ascii_digit() {
+                    *pos += 1;
+                }
+            }
+            _ => {
+                *pos += 1;
+            }
+        }
+        chars[start..*pos].iter().collect()
+    }
+
+    fn dummy_args(types: &str) -> Vec<DispatchArg> {
+        let chars: Vec<char> = types.chars().collect();
+        let mut pos = 0usize;
+        let _ = parse_dummy_type(&chars, &mut pos); // return
+        let _ = parse_dummy_type(&chars, &mut pos); // self
+        let _ = parse_dummy_type(&chars, &mut pos); // _cmd
+        let mut args = Vec::new();
+        while pos < chars.len() {
+            let enc = parse_dummy_type(&chars, &mut pos);
+            if enc.is_empty() {
+                break;
+            }
+            args.push(match enc.chars().next() {
+                Some('@') => DispatchArg::Object(0),
+                Some('#') => DispatchArg::Text("UIView".to_string()),
+                Some(':') => DispatchArg::Text("description".to_string()),
+                Some('c' | 'B') => DispatchArg::Bool(false),
+                Some('f' | 'd') => DispatchArg::Number(1.0),
+                Some('*') => DispatchArg::Text(String::new()),
+                Some('^') => DispatchArg::Object(0),
+                Some('{') => {
+                    if enc.contains("NSRange") {
+                        DispatchArg::Range(0, 0)
+                    } else if enc.contains("CGPoint") || enc.contains("UIOffset") || enc.contains("CGVector") {
+                        DispatchArg::Point(coregraphics::CGPoint::new(0.0, 0.0))
+                    } else if enc.contains("CGSize") {
+                        DispatchArg::Size(CGSize::new(100.0, 100.0))
+                    } else if enc.contains("CGRect") {
+                        DispatchArg::Rect(CGRect::new(0.0, 0.0, 100.0, 100.0))
+                    } else if enc.contains("CGAffineTransform") {
+                        DispatchArg::Transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+                    } else if enc.contains("EdgeInsets") {
+                        DispatchArg::Insets(0.0, 0.0, 0.0, 0.0)
+                    } else {
+                        DispatchArg::Rect(CGRect::new(0.0, 0.0, 0.0, 0.0))
+                    }
+                }
+                _ => DispatchArg::Int(0),
+            });
+        }
+        args
+    }
+
+    fn audit_receiver(rt: &mut UIKitRuntime, class: &str) -> Option<u64> {
+        match class {
+            "UIApplication" => Some(wave2::misc::APP_HANDLE),
+            "UIDevice" => Some(wave2::misc::DEVICE_HANDLE),
+            "UIScreen" => Some(MAIN_SCREEN_HANDLE),
+            "UIPasteboard" => Some(wave2::misc::GENERAL_PASTEBOARD_HANDLE),
+            "UIColor" => Some(rt.register_color(CGColor::black())),
+            "UIFont" => Some(rt.register_font(CGFont::styled(".SFUI-Regular", 17.0, 0.0, false, false, false))),
+            "UIImage" => {
+                let image = coregraphics::CGImage::new(1, 1, vec![0, 0, 0, 255]).ok()?;
+                Some(rt.register_image(wave2::ImageState {
+                    image,
+                    scale: 1.0,
+                    orientation: 0,
+                    rendering_mode: 0,
+                    cap_insets: (0.0, 0.0, 0.0, 0.0),
+                    resizing_mode: 0,
+                    alignment_insets: (0.0, 0.0, 0.0, 0.0),
+                    symbol: None,
+                    tint: None,
+                    name: String::new(),
+                }))
+            }
+            _ => rt.alloc_object(class).ok(),
+        }
+    }
+
+    #[test]
+    fn wave2_declaration_honesty_audit() {
+        let mut rt = UIKitRuntime::new();
+        let classes: Vec<(String, Vec<(String, String)>)> = rt
+            .objc
+            .classes
+            .iter()
+            .map(|c| {
+                (
+                    c.name.clone(),
+                    c.methods
+                        .iter()
+                        .map(|m| (m.name.clone(), m.types.clone()))
+                        .collect(),
+                )
+            })
+            .collect();
+        let mut unimplemented: Vec<String> = Vec::new();
+        for (class, methods) in &classes {
+            for (selector, types) in methods {
+                if BRIDGE_ONLY_SELECTORS.contains(&selector.as_str()) {
+                    continue;
+                }
+                let args = dummy_args(types);
+                let unimplemented_err = |e: &UIKitError| {
+                    matches!(
+                        e,
+                        UIKitError::UnsupportedDispatch { .. }
+                            | UIKitError::UnknownSelector(_)
+                    )
+                };
+                let instance_ok = match audit_receiver(&mut rt, class) {
+                    Some(receiver) => match rt.dispatch_value(class, selector, receiver, &args) {
+                        Ok(_) => true,
+                        Err(e) => !unimplemented_err(&e),
+                    },
+                    None => false,
+                };
+                let class_ok = match rt.dispatch_class(class, selector, &args) {
+                    Ok(_) => true,
+                    Err(e) => !unimplemented_err(&e),
+                };
+                if !instance_ok && !class_ok {
+                    unimplemented.push(format!("{class} {selector}"));
+                }
+            }
+        }
+        assert!(
+            unimplemented.is_empty(),
+            "declared but unimplemented selectors:\n{}",
+            unimplemented.join("\n")
+        );
+    }
+
 }
 
 /// Integration proof. AArch64 only: the trampoline is compiled out
@@ -10195,5 +10619,6 @@ mod integration {
         let ret = enter_guest(&mut state).expect("guest code runs");
         assert_eq!(ret, 42);
     }
+
 
 }

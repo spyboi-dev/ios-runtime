@@ -31,7 +31,9 @@ static inline NSRange NSMakeRange(NSUInteger location, NSUInteger length) {
 - (BOOL)respondsToSelector:(SEL)aSelector;
 @end
 
-@interface NSObject <NSObject>
+@interface NSObject <NSObject> {
+    Class isa;
+}
 + (id)alloc;
 + (Class)class;
 - (id)init;
@@ -68,6 +70,7 @@ NSString *NSStringFromClass(Class aClass);
 @end
 
 @interface NSArray : NSObject
++ (instancetype)arrayWithObjects:(const id *)objects count:(NSUInteger)cnt;
 - (NSUInteger)count;
 - (id)objectAtIndex:(NSUInteger)index;
 - (BOOL)containsObject:(id)object;
@@ -79,10 +82,24 @@ NSString *NSStringFromClass(Class aClass);
 @end
 
 @interface NSDictionary : NSObject
++ (instancetype)dictionaryWithObjects:(const id *)objects forKeys:(const id *)keys count:(NSUInteger)count;
 - (NSUInteger)count;
 - (id)objectForKey:(id)key;
 - (void)setObject:(id)value forKey:(id)key;
 @end
+
+@interface NSIndexPath : NSObject
+@property (nonatomic, readonly) NSInteger section;
+@property (nonatomic, readonly) NSInteger row;
+@property (nonatomic, readonly) NSInteger item;
++ (instancetype)indexPathForRow:(NSInteger)row inSection:(NSInteger)section;
++ (instancetype)indexPathForItem:(NSInteger)item inSection:(NSInteger)section;
+@end
+
+extern NSString *const NSFontAttributeName;
+extern NSString *const NSForegroundColorAttributeName;
+extern NSString *const NSBackgroundColorAttributeName;
+extern NSString *const NSParagraphStyleAttributeName;
 
 @interface NSDate : NSObject
 - (double)timeIntervalSince1970;

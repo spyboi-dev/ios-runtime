@@ -286,11 +286,19 @@ fn real_ipa_launch_probe() {
             );
         }
         fn label_text(session: &RealAppSession) -> String {
-            session
-                .ui_stats()
-                .label_texts
+            // The result label sits at the top of the window;
+            // button title labels share the label list, so pick
+            // by laid-out position, not walk order.
+            let mut rects = session.label_rects();
+            rects.retain(|(_, _, _, w, h)| *w > 0.0 && *h > 0.0);
+            rects.sort_by(|a, b| {
+                a.2.partial_cmp(&b.2)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            });
+            rects
                 .first()
-                .cloned()
+                .map(|(text, ..)| text.clone())
                 .unwrap_or_default()
         }
         fn label_ink(session: &mut RealAppSession) -> usize {

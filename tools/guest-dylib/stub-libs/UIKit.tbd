@@ -1,0 +1,8 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/UIKit.framework/UIKit'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _UIApplicationMain, _OBJC_CLASS_$_UIResponder, _OBJC_CLASS_$_UIView, _OBJC_CLASS_$_UILabel, _OBJC_CLASS_$_UIControl, _OBJC_CLASS_$_UIButton, _OBJC_CLASS_$_UIImageView, _OBJC_CLASS_$_UIColor, _OBJC_CLASS_$_UIFont, _OBJC_CLASS_$_UIFontDescriptor, _OBJC_CLASS_$_UIImage, _OBJC_CLASS_$_UIImageConfiguration, _OBJC_CLASS_$_UIImageSymbolConfiguration, _OBJC_CLASS_$_UIScreen, _OBJC_CLASS_$_UIDevice, _OBJC_CLASS_$_UIWindow, _OBJC_CLASS_$_UIViewController, _OBJC_CLASS_$_UIBarItem, _OBJC_CLASS_$_UIBarButtonItem, _OBJC_CLASS_$_UINavigationItem, _OBJC_CLASS_$_UITabBarItem, _OBJC_METACLASS_$_UIResponder, _OBJC_METACLASS_$_UIView, _OBJC_METACLASS_$_UILabel, _OBJC_METACLASS_$_UIControl, _OBJC_METACLASS_$_UIButton, _OBJC_METACLASS_$_UIImageView, _OBJC_METACLASS_$_UIColor, _OBJC_METACLASS_$_UIFont, _OBJC_METACLASS_$_UIFontDescriptor, _OBJC_METACLASS_$_UIImage, _OBJC_METACLASS_$_UIImageConfiguration, _OBJC_METACLASS_$_UIImageSymbolConfiguration, _OBJC_METACLASS_$_UIScreen, _OBJC_METACLASS_$_UIDevice, _OBJC_METACLASS_$_UIWindow, _OBJC_METACLASS_$_UIViewController, _OBJC_METACLASS_$_UIBarItem, _OBJC_METACLASS_$_UIBarButtonItem, _OBJC_METACLASS_$_UINavigationItem, _OBJC_METACLASS_$_UITabBarItem ]
+...

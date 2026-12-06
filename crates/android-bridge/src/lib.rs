@@ -31,6 +31,8 @@ use std::ffi::{CStr, CString};
 pub mod aaudio;
 pub mod audit;
 pub mod frame;
+pub mod guest_image;
+pub mod guest_uikit;
 pub mod hle_dispatch;
 pub mod round2;
 pub mod touch;
@@ -10507,4 +10509,5 @@ mod tests {
 
         assert_eq!((groups + emitters + buffers + sessions) / 2, 42);
     }
+
 }

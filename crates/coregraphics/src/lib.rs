@@ -127,6 +127,7 @@ fn blend_with_mode(dst: [u8; 4], src: [u8; 4], mode: CGBlendMode) -> [u8; 4] {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+
 pub struct CGPoint {
     pub x: f32,
     pub y: f32,
@@ -154,6 +155,25 @@ impl CGSize {
 pub struct CGRect {
     pub origin: CGPoint,
     pub size: CGSize,
+}
+
+
+impl Default for CGPoint {
+    fn default() -> Self {
+        Self::new(0.0, 0.0)
+    }
+}
+
+impl Default for CGSize {
+    fn default() -> Self {
+        Self::new(0.0, 0.0)
+    }
+}
+
+impl Default for CGRect {
+    fn default() -> Self {
+        Self::new(0.0, 0.0, 0.0, 0.0)
+    }
 }
 
 impl CGRect {
@@ -572,6 +592,14 @@ impl CGContext {
         });
     }
 
+    /// Intersect the current clip with `rect` given in user
+    /// space (the rect is mapped through the current
+    /// transform first).
+    pub fn clip_to_user_rect(&mut self, rect: CGRect) {
+        let device = self.transform_rect(rect);
+        self.clip_to_rect(device);
+    }
+
     /// The current clip rect, if one is set.
     pub fn clip_rect(&self) -> Option<CGRect> {
         self.clip
@@ -646,7 +674,6 @@ impl CGContext {
             self.pixels[off + 3],
         ])
     }
-
 
     pub fn set_pixel(&mut self, x: usize, y: usize, color: CGColor) {
         if x >= self.width || y >= self.height {
@@ -797,18 +824,22 @@ impl CGContext {
     pub fn stroke_line(&mut self, from: CGPoint, to: CGPoint) {
         let from = self.ctm.apply(from);
         let to = self.ctm.apply(to);
+        if !from.x.is_finite() || !from.y.is_finite() || !to.x.is_finite() || !to.y.is_finite() {
+            return;
+        }
         let color = self.stroke_color;
         let radius = (self.line_width / 2.0).ceil() as i32;
-        let dx = (to.x - from.x).abs();
-        let dy = -(to.y - from.y).abs();
-        let sx = if from.x < to.x { 1 } else { -1 };
-        let sy = if from.y < to.y { 1 } else { -1 };
-        let mut err = dx + dy;
-        let mut x = from.x.round() as i32;
-        let mut y = from.y.round() as i32;
-        let tx = to.x.round() as i32;
-        let ty = to.y.round() as i32;
-        loop {
+        // DDA over device pixels: Bresenham's integer error
+        // terms break when a delta is below one pixel (the
+        // minor axis never steps and the loop runs away).
+        let dx = to.x - from.x;
+        let dy = to.y - from.y;
+        let steps = dx.abs().max(dy.abs()).ceil() as i32;
+        let steps = steps.max(1);
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let x = (from.x + dx * t).round() as i32;
+            let y = (from.y + dy * t).round() as i32;
             for oy in -radius..=radius {
                 for ox in -radius..=radius {
                     let px = x + ox;
@@ -817,18 +848,6 @@ impl CGContext {
                         self.set_pixel(px as usize, py as usize, color);
                     }
                 }
-            }
-            if x == tx && y == ty {
-                break;
-            }
-            let e2 = 2.0 * err;
-            if e2 >= dy {
-                err += dy;
-                x += sx;
-            }
-            if e2 <= dx {
-                err += dx;
-                y += sy;
             }
         }
     }
@@ -980,9 +999,13 @@ impl CGContext {
         let baseline = origin.y + font.ascent();
         let sx = (self.ctm.a * self.ctm.a + self.ctm.b * self.ctm.b).sqrt();
         let sy = (self.ctm.c * self.ctm.c + self.ctm.d * self.ctm.d).sqrt();
-        let sx = if sx > 0.0 { sx } else { 1.0 };
-        let sy = if sy > 0.0 { sy } else { 1.0 };
+        let sx = if sx > 0.0 && sx.is_finite() { sx } else { 1.0 };
+        let sy = if sy > 0.0 && sy.is_finite() { sy } else { 1.0 };
         let px = font.size * sx;
+        if !px.is_finite() || px <= 0.0 {
+            return;
+        }
+        let px = px.min(2048.0);
         let mut pen_x = origin.x;
         for ch in text.chars() {
             let (metrics, coverage) = font.rasterize(ch, px);
@@ -992,16 +1015,20 @@ impl CGContext {
                 let gx = pen_x + metrics.xmin as f32 / sx;
                 let gy = baseline - (metrics.ymin + metrics.height as i32) as f32 / sy;
                 let dev = self.ctm.apply(CGPoint::new(gx, gy));
-                let x0 = dev.x.round() as i32;
-                let y0 = dev.y.round() as i32;
+                if !dev.x.is_finite() || !dev.y.is_finite() {
+                    pen_x += metrics.advance_width / sx;
+                    continue;
+                }
+                let x0 = dev.x.round().clamp(-100_000.0, 100_000.0) as i32;
+                let y0 = dev.y.round().clamp(-100_000.0, 100_000.0) as i32;
                 for row in 0..metrics.height {
                     for col in 0..metrics.width {
                         let cov = coverage[row * metrics.width + col];
                         if cov == 0 {
                             continue;
                         }
-                        let dx = x0 + col as i32;
-                        let dy = y0 + row as i32;
+                        let dx = x0.saturating_add(col as i32);
+                        let dy = y0.saturating_add(row as i32);
                         if dx < 0 || dy < 0 {
                             continue;
                         }
@@ -1203,6 +1230,41 @@ impl CGImage {
         &self.pixels
     }
 
+    /// Decode PNG, JPEG, or GIF bytes (first frame) into an
+    /// image. The format is sniffed from the bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CGError> {
+        let decoded = image::load_from_memory(bytes).map_err(|_| CGError::InvalidImageData {
+            expected: 0,
+            got: bytes.len(),
+        })?;
+        let rgba = decoded.to_rgba8();
+        let (width, height) = (rgba.width() as usize, rgba.height() as usize);
+        Self::new(width, height, rgba.into_raw())
+    }
+
+    /// Encode the image as JPEG bytes at `quality` (0.0..=1.0).
+    /// JPEG has no alpha channel: pixels composite over white.
+    pub fn to_jpeg_bytes(&self, quality: f32) -> Vec<u8> {
+        let quality = (quality.clamp(0.0, 1.0) * 100.0).round() as u8;
+        let mut rgb = Vec::with_capacity(self.width * self.height * 3);
+        for px in self.pixels.chunks_exact(4) {
+            let a = px[3] as f32 / 255.0;
+            for channel in &px[0..3] {
+                rgb.push((*channel as f32 * a + 255.0 * (1.0 - a)).round() as u8);
+            }
+        }
+        let mut out = Vec::new();
+        let mut encoder =
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.max(1));
+        let _ = encoder.encode(
+            &rgb,
+            self.width as u32,
+            self.height as u32,
+            image::ExtendedColorType::Rgb8,
+        );
+        out
+    }
+
     /// Encode the image as PNG bytes.
     pub fn to_png_bytes(&self) -> Vec<u8> {
         let img = image::RgbaImage::from_raw(self.width as u32, self.height as u32, self.pixels.clone())
@@ -1270,13 +1332,107 @@ fn embedded_font() -> &'static fontdue::Font {
     })
 }
 
+/// Grow a coverage bitmap by `radius` pixels on every side:
+/// each output pixel takes the max of its neighborhood. Used
+/// to synthesize bold weights.
+fn dilate_coverage(coverage: &[u8], width: usize, height: usize, radius: usize) -> Vec<u8> {
+    let (nw, nh) = (width + radius * 2, height + radius * 2);
+    let mut out = vec![0u8; nw * nh];
+    for y in 0..nh {
+        for x in 0..nw {
+            let mut best = 0u8;
+            for dy in 0..=(radius * 2) {
+                for dx in 0..=(radius * 2) {
+                    let sx = x as i32 + dx as i32 - radius as i32 - radius as i32;
+                    let sy = y as i32 + dy as i32 - radius as i32 - radius as i32;
+                    if sx >= 0 && sy >= 0 && (sx as usize) < width && (sy as usize) < height {
+                        best = best.max(coverage[sy as usize * width + sx as usize]);
+                    }
+                }
+            }
+            out[y * nw + x] = best;
+        }
+    }
+    out
+}
+
+/// Shrink a coverage bitmap in place: each pixel takes the
+/// min of its neighborhood. Used to synthesize light weights.
+fn erode_coverage(coverage: &[u8], width: usize, height: usize, radius: usize) -> Vec<u8> {
+    let r = radius as i32;
+    let mut out = vec![0u8; width * height];
+    for y in 0..height as i32 {
+        for x in 0..width as i32 {
+            let mut best = 255u8;
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    let (sx, sy) = (x + dx, y + dy);
+                    let value = if sx >= 0 && sy >= 0 && (sx as usize) < width && (sy as usize) < height
+                    {
+                        coverage[sy as usize * width + sx as usize]
+                    } else {
+                        0
+                    };
+                    best = best.min(value);
+                }
+            }
+            out[y as usize * width + x as usize] = best;
+        }
+    }
+    out
+}
+
+/// Shear a coverage bitmap so the top leans right, like an
+/// italic face. Returns the sheared bitmap and the extra
+/// width it gained.
+fn shear_coverage(coverage: &[u8], width: usize, height: usize) -> (Vec<u8>, usize) {
+    let max_shift = ((height.saturating_sub(1)) as f32 * 0.25).ceil() as usize;
+    let nw = width + max_shift;
+    let mut out = vec![0u8; nw * height];
+    for y in 0..height {
+        let shift = (((height - 1 - y) as f32) * 0.25).round() as usize;
+        for x in 0..width {
+            out[y * nw + x + shift] = coverage[y * width + x];
+        }
+    }
+    (out, max_shift)
+}
+
 #[derive(Debug, Clone)]
+
 pub struct CGFont {
     pub name: String,
     pub size: f32,
     pub units_per_em: u16,
     pub glyph_count: u16,
+    /// Weight on the UIFontWeight scale: -0.8 ultra light,
+    /// 0 regular, 0.4 bold, 0.62 black. Rasterization dilates
+    /// or erodes glyph coverage to match; metrics stay the
+    /// face's real metrics.
+    pub weight: f32,
+    /// Italic: rasterization shears glyph coverage.
+    pub italic: bool,
+    /// Monospaced: every glyph advances 0.6 em.
+    pub mono: bool,
+    /// Tabular digits: digit glyphs share the `0` advance.
+    pub mono_digits: bool,
+    /// A real face parsed from font bytes, when loaded. The
+    /// embedded DejaVu Sans is the fallback face.
+    pub face: Option<std::sync::Arc<fontdue::Font>>,
 }
+
+impl PartialEq for CGFont {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.size == other.size
+            && self.weight == other.weight
+            && self.italic == other.italic
+            && self.mono == other.mono
+            && self.mono_digits == other.mono_digits
+    }
+}
+
+
 
 impl CGFont {
     pub fn new(name: &str, size: f32) -> Self {
@@ -1285,16 +1441,62 @@ impl CGFont {
             size: size.max(1.0),
             units_per_em: 1000,
             glyph_count: 256,
+            weight: 0.0,
+            italic: false,
+            mono: false,
+            mono_digits: false,
+            face: None,
         }
+    }
+
+    /// A font with weight, italic, and mono traits.
+    pub fn styled(name: &str, size: f32, weight: f32, italic: bool, mono: bool, mono_digits: bool) -> Self {
+        let mut font = Self::new(name, size);
+        font.weight = weight;
+        font.italic = italic;
+        font.mono = mono;
+        font.mono_digits = mono_digits;
+        font
     }
 
     pub fn test_font(size: f32) -> Self {
         Self::new("TestFont", size)
     }
 
-    /// Load a mock font from bytes: `TFNT` magic, u16
-    /// units-per-em, u16 glyph count, both big-endian.
+    /// The same font at another size.
+    pub fn with_size(&self, size: f32) -> Self {
+        let mut font = self.clone();
+        font.size = size.max(1.0);
+        font
+    }
+
+    /// The same font with weight, italic, and mono traits set.
+    pub fn with_traits(&self, weight: f32, italic: bool, mono: bool) -> Self {
+        let mut font = self.clone();
+        font.weight = weight;
+        font.italic = italic;
+        font.mono = mono;
+        font
+    }
+
+    /// The face glyphs rasterize from.
+    fn face(&self) -> &fontdue::Font {
+        match &self.face {
+            Some(face) => face,
+            None => embedded_font(),
+        }
+    }
+
+    /// Load a font from bytes: a real TrueType/OpenType face
+    /// when the bytes parse as one, else the mock `TFNT`
+    /// header (magic, u16 units-per-em, u16 glyph count, both
+    /// big-endian).
     pub fn from_bytes(name: &str, size: f32, bytes: &[u8]) -> Result<Self, CGError> {
+        if let Ok(face) = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()) {
+            let mut font = Self::new(name, size);
+            font.face = Some(std::sync::Arc::new(face));
+            return Ok(font);
+        }
         if bytes.len() < 8 || &bytes[0..4] != b"TFNT" {
             return Err(CGError::InvalidFont {
                 reason: "missing TFNT magic".to_string(),
@@ -1312,6 +1514,11 @@ impl CGFont {
             size: size.max(1.0),
             units_per_em,
             glyph_count,
+            weight: 0.0,
+            italic: false,
+            mono: false,
+            mono_digits: false,
+            face: None,
         })
     }
 
@@ -1330,21 +1537,21 @@ impl CGFont {
     }
 
     pub fn ascent(&self) -> f32 {
-        embedded_font()
+        self.face()
             .horizontal_line_metrics(self.size)
             .map(|m| m.ascent)
             .unwrap_or(0.8 * self.size)
     }
 
     pub fn descent(&self) -> f32 {
-        embedded_font()
+        self.face()
             .horizontal_line_metrics(self.size)
             .map(|m| -m.descent)
             .unwrap_or(0.2 * self.size)
     }
 
     pub fn cap_height(&self) -> f32 {
-        let height = embedded_font().metrics('H', self.size).height as f32;
+        let height = self.face().metrics('H', self.size).height as f32;
         if height > 0.0 {
             height
         } else {
@@ -1352,15 +1559,30 @@ impl CGFont {
         }
     }
 
+    pub fn x_height(&self) -> f32 {
+        let height = self.face().metrics('x', self.size).height as f32;
+        if height > 0.0 {
+            height
+        } else {
+            0.5 * self.size
+        }
+    }
+
     pub fn line_height(&self) -> f32 {
-        embedded_font()
+        self.face()
             .horizontal_line_metrics(self.size)
             .map(|m| m.new_line_size)
             .unwrap_or(self.size)
     }
 
     pub fn advance(&self, ch: char) -> f32 {
-        embedded_font().metrics(ch, self.size).advance_width
+        if self.mono {
+            return 0.6 * self.size;
+        }
+        if self.mono_digits && ch.is_ascii_digit() {
+            return self.face().metrics('0', self.size).advance_width;
+        }
+        self.face().metrics(ch, self.size).advance_width
     }
 
     pub fn measure_text(&self, text: &str) -> f32 {
@@ -1369,9 +1591,40 @@ impl CGFont {
 
     /// Rasterize one glyph at `px` pixels per em. Returns the
     /// glyph metrics and a coverage bitmap, row-major, top row
-    /// first, one byte per pixel.
+    /// first, one byte per pixel. Weight dilates or erodes
+    /// the coverage, italic shears it, and mono centers the
+    /// glyph in a 0.6 em advance.
     pub fn rasterize(&self, ch: char, px: f32) -> (fontdue::Metrics, Vec<u8>) {
-        embedded_font().rasterize(ch, px.max(1.0))
+        let px = px.max(1.0);
+        let (mut metrics, mut coverage) = self.face().rasterize(ch, px);
+        if metrics.width > 0 && metrics.height > 0 {
+            if self.weight > 0.05 {
+                let radius = ((px * self.weight * 0.06).round() as i32).clamp(1, 2) as usize;
+                coverage = dilate_coverage(&coverage, metrics.width, metrics.height, radius);
+                metrics.xmin -= radius as i32;
+                metrics.ymin -= radius as i32;
+                metrics.width += radius * 2;
+                metrics.height += radius * 2;
+            } else if self.weight < -0.05 {
+                let radius = ((px * -self.weight * 0.04).round() as i32).clamp(1, 2) as usize;
+                coverage = erode_coverage(&coverage, metrics.width, metrics.height, radius);
+            }
+            if self.italic {
+                let (sheared, extra) =
+                    shear_coverage(&coverage, metrics.width, metrics.height);
+                coverage = sheared;
+                metrics.width += extra;
+            }
+        }
+        if self.mono {
+            let target = 0.6 * px;
+            let shift = ((target - metrics.advance_width) / 2.0).round() as i32;
+            metrics.xmin += shift;
+            metrics.advance_width = target;
+        } else if self.mono_digits && ch.is_ascii_digit() {
+            metrics.advance_width = self.face().metrics('0', px).advance_width;
+        }
+        (metrics, coverage)
     }
 }
 
@@ -1770,5 +2023,68 @@ mod tests {
         assert_eq!(font.glyph_advance(300), 0.0);
         assert!(CGFont::from_bytes("Mock", 16.0, b"NOPE").is_err());
         assert!(CGFont::from_bytes("Mock", 16.0, b"TFNT\0\0\0\0").is_err());
+    }
+
+    #[test]
+    fn bold_weight_dilates_glyph_ink() {
+        let regular = CGFont::new("System", 20.0);
+        let bold = regular.with_traits(0.4, false, false);
+        let ink = |font: &CGFont| -> u64 {
+            let (_, coverage) = font.rasterize('H', 40.0);
+            coverage.iter().map(|c| *c as u64).sum()
+        };
+        assert!(ink(&bold) > ink(&regular));
+        let light = regular.with_traits(-0.4, false, false);
+        assert!(ink(&light) < ink(&regular));
+        // Metrics stay the face's: weight does not change the
+        // advance, only the ink.
+        assert!((bold.advance('H') - regular.advance('H')).abs() < 0.01);
+    }
+
+    #[test]
+    fn italic_shears_and_mono_centers() {
+        let regular = CGFont::new("System", 20.0);
+        let italic = regular.with_traits(0.0, true, false);
+        let (plain, _) = regular.rasterize('H', 40.0);
+        let (slanted, _) = italic.rasterize('H', 40.0);
+        assert!(slanted.width > plain.width);
+        let mono = regular.with_traits(0.0, false, true);
+        assert!((mono.advance('i') - mono.advance('W')).abs() < 0.01);
+        assert!((mono.advance('i') - 12.0).abs() < 0.01);
+        let digits = CGFont {
+            mono_digits: true,
+            ..regular.clone()
+        };
+        assert!((digits.advance('1') - digits.advance('8')).abs() < 0.01);
+    }
+
+    #[test]
+    fn x_height_is_below_cap_height() {
+        let font = CGFont::new("System", 20.0);
+        assert!(font.x_height() > 0.0);
+        assert!(font.x_height() < font.cap_height());
+        assert!(font.cap_height() < font.ascent());
+    }
+
+    #[test]
+    fn image_decodes_jpeg_and_png_round_trip() {
+        let image = CGImage::new(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]).unwrap();
+        let png = image.to_png_bytes();
+        let decoded = CGImage::from_bytes(&png).unwrap();
+        assert_eq!(decoded.pixel(0, 0), Some([255, 0, 0, 255]));
+        assert_eq!(decoded.pixel(1, 0), Some([0, 0, 255, 255]));
+        let jpeg = image.to_jpeg_bytes(0.9);
+        assert_eq!(&jpeg[0..2], &[0xFF, 0xD8]);
+        let from_jpeg = CGImage::from_bytes(&jpeg).unwrap();
+        assert_eq!((from_jpeg.width, from_jpeg.height), (2, 1));
+        assert!(CGImage::from_bytes(b"not an image").is_err());
+        assert_eq!(image.pixels().len(), 8);
+    }
+
+    #[test]
+    fn real_ttf_bytes_load_as_a_face() {
+        let font = CGFont::from_bytes("DejaVu", 16.0, DEJAVU_SANS).unwrap();
+        assert!(font.face.is_some());
+        assert!(font.measure_text("Hello") > 30.0);
     }
 }

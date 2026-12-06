@@ -244,7 +244,7 @@ impl ResultPlan {
                     needs_stret: false,
                 }
             }
-            MsgSendResult::Double(_) | MsgSendResult::Point(..) | MsgSendResult::Size(..) => {
+            MsgSendResult::Double(_) | MsgSendResult::Float(_) | MsgSendResult::Point(..) | MsgSendResult::Size(..) => {
                 Self {
                     registers: vec!["v0", "v1"],
                     needs_stret: false,

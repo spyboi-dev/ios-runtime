@@ -119,7 +119,7 @@ public class AppLibrary {
             meta.store(out, null);
         }
 
-        Bitmap icon = extractIcon(ipaBytes);
+        Bitmap icon = extractIconBitmap(ipaBytes);
         File iconFile = new File(dir, "icon.png");
         if (icon != null) {
             try (FileOutputStream out = new FileOutputStream(iconFile)) {
@@ -167,9 +167,10 @@ public class AppLibrary {
     /**
      * Finds the largest PNG whose name looks like an app icon
      * inside Payload/*.app/. Returns null when the IPA has no
-     * icon (the UI draws a letter tile instead).
+     * icon (the UI draws a letter tile instead). Public so the
+     * install tile can show the icon before the install ends.
      */
-    private Bitmap extractIcon(byte[] ipaBytes) {
+    public static Bitmap extractIconBitmap(byte[] ipaBytes) {
         byte[] best = null;
         try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(ipaBytes))) {
             ZipEntry entry;

@@ -1,12 +1,10 @@
 package dev.spyboy.iosruntime;
 
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.graphics.Bitmap;
-import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.Paint;
-import android.graphics.RectF;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
@@ -17,6 +15,7 @@ import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.TextView;
 
 import androidx.activity.OnBackPressedCallback;
@@ -25,14 +24,6 @@ import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
-import androidx.recyclerview.widget.LinearLayoutManager;
-import androidx.recyclerview.widget.RecyclerView;
-
-import com.google.android.material.button.MaterialButton;
-import com.google.android.material.card.MaterialCardView;
-import com.google.android.material.color.MaterialColors;
-import com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton;
-import com.google.android.material.snackbar.Snackbar;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -42,21 +33,30 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Launcher UI. Two screens in one activity:
+ * Launcher UI in the silike home-screen shape, rebuilt in our
+ * own code. Three screens in one activity:
  *
- * Library: the imported apps as cards (icon, name, version).
- * Import IPA picks a file, loads it through the runtime, and
- * stores it in the library. Tapping an app launches it.
+ * Preparation: staged startup ("Checking guest system",
+ * "Preparing runtime", "Installing apps") with a progress bar
+ * and a Retry button on failure. The stages map to the real
+ * startup steps; no download is faked.
  *
- * Runner: the loaded app's window fills the screen. Touches
- * are hit-tested against the runtime window's view tree; only
- * a real button press updates the tap chip. Back returns to
- * the library.
+ * Home: wallpaper, status row, paged icon grid, page dots and
+ * a glass dock with the Install icon (see HomeView). Tapping
+ * an icon launches the app; long press edits (remove, drag,
+ * dock). Installing an IPA shows a blank tile with a progress
+ * pie, then an "App installed." notice.
+ *
+ * Runner: the loaded app's window centered on black with a
+ * "Leave app" pill. Touches are hit-tested against the
+ * runtime window's view tree; only a real button press
+ * updates the tap chip. Back also leaves the app.
  *
  * All bridge calls run on one worker thread. With no app
  * loaded the runner is never shown and no window exists.
@@ -66,25 +66,32 @@ public class MainActivity extends AppCompatActivity {
     /** The runtime window is 200x200 points; render at 3x. */
     private static final int FRAME_SIZE = 600;
     private static final float WINDOW_POINTS = 200f;
+    private static final String PREFS = "home-order";
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final RuntimeBridge bridge = new RuntimeBridge();
 
     private AppLibrary library;
-    private AppAdapter adapter;
-    private TextView statusText;
-    private TextView emptyText;
-    private RecyclerView appList;
-    private View libraryScreen;
+    private FrameLayout rootView;
+    private HomeView homeView;
+    private android.graphics.Rect lastIconBounds;
+    private Bitmap lastIconBitmap;
+    private View preparationScreen;
     private View runnerScreen;
+    private View preparationBottom;
+    private TextView stageText;
+    private TextView stageDetail;
+    private ProgressBar stageBar;
+    private TextView retryButton;
     private ImageView frameView;
     private TextView runnerTitle;
     private TextView tapChip;
     private TextView placeholderCaption;
+    private View homeIndicator;
 
-    /** True only after an IPA loaded successfully. */
     private volatile boolean ipaLoaded;
     private volatile boolean runnerVisible;
+    private volatile String runtimeStatus = "Runtime starting";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -92,14 +99,17 @@ public class MainActivity extends AppCompatActivity {
         library = new AppLibrary(this);
 
         FrameLayout root = new FrameLayout(this);
-        libraryScreen = buildLibraryScreen();
+        rootView = root;
+        root.setBackgroundColor(Color.BLACK);
+        preparationScreen = buildPreparationScreen();
+        homeView = new HomeView(this, homeListener);
+        homeView.setVisibility(View.GONE);
         runnerScreen = buildRunnerScreen();
         runnerScreen.setVisibility(View.GONE);
-        root.addView(libraryScreen);
+        root.addView(homeView);
         root.addView(runnerScreen);
+        root.addView(preparationScreen);
 
-        // Android 15 and later draw edge to edge. Keep content
-        // clear of the status bar and display cutout.
         ViewCompat.setOnApplyWindowInsetsListener(root, (view, insets) -> {
             Insets bars = insets.getInsets(
                     WindowInsetsCompat.Type.systemBars()
@@ -113,7 +123,9 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void handleOnBackPressed() {
                 if (runnerVisible) {
-                    showLibrary();
+                    leaveApp();
+                } else if (homeView.isEditing()) {
+                    homeView.setEditing(false);
                 } else {
                     setEnabled(false);
                     getOnBackPressedDispatcher().onBackPressed();
@@ -121,352 +133,260 @@ public class MainActivity extends AppCompatActivity {
             }
         });
 
-        setStatus("Starting runtime...");
-        worker.execute(this::startRuntime);
+        worker.execute(this::prepare);
+        handleIntent(getIntent());
     }
 
-    // ------------------------------------------------------------ Library UI
-
-    private View buildLibraryScreen() {
-        LinearLayout screen = new LinearLayout(this);
-        screen.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(20);
-        screen.setPadding(pad, dp(16), pad, pad);
-
-        TextView title = new TextView(this);
-        title.setText("iOS Runtime");
-        title.setTextSize(28);
-        title.setTextColor(MaterialColors.getColor(
-                title, com.google.android.material.R.attr.colorOnBackground));
-        screen.addView(title);
-
-        TextView subtitle = new TextView(this);
-        subtitle.setText("Run iOS apps on this Android phone  ·  " + appVersion());
-        subtitle.setTextSize(14);
-        subtitle.setTextColor(MaterialColors.getColor(
-                subtitle, com.google.android.material.R.attr.colorOnSurfaceVariant));
-        LinearLayout.LayoutParams subtitleParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        subtitleParams.bottomMargin = dp(16);
-        screen.addView(subtitle, subtitleParams);
-
-        MaterialCardView statusCard = new MaterialCardView(this);
-        statusCard.setRadius(dp(16));
-        statusCard.setCardElevation(0);
-        statusText = new TextView(this);
-        statusText.setTextSize(15);
-        int cardPad = dp(16);
-        statusText.setPadding(cardPad, cardPad, cardPad, cardPad);
-        statusCard.addView(statusText);
-        LinearLayout.LayoutParams statusParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        statusParams.bottomMargin = dp(16);
-        screen.addView(statusCard, statusParams);
-
-        TextView libraryTitle = new TextView(this);
-        libraryTitle.setText("Your apps");
-        libraryTitle.setTextSize(18);
-        LinearLayout.LayoutParams libraryTitleParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        libraryTitleParams.bottomMargin = dp(8);
-        screen.addView(libraryTitle, libraryTitleParams);
-
-        emptyText = new TextView(this);
-        emptyText.setText("No apps yet. Tap Import IPA and pick an .ipa file.");
-        emptyText.setTextSize(15);
-        emptyText.setTextColor(MaterialColors.getColor(
-                emptyText, com.google.android.material.R.attr.colorOnSurfaceVariant));
-        screen.addView(emptyText);
-
-        appList = new RecyclerView(this);
-        appList.setLayoutManager(new LinearLayoutManager(this));
-        adapter = new AppAdapter();
-        appList.setAdapter(adapter);
-        screen.addView(appList, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        ExtendedFloatingActionButton importButton = new ExtendedFloatingActionButton(this);
-        importButton.setText("Import IPA");
-        importButton.setIconResource(android.R.drawable.ic_menu_add);
-        importButton.setOnClickListener(v -> {
-            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-            intent.addCategory(Intent.CATEGORY_OPENABLE);
-            intent.setType("*/*");
-            startActivityForResult(intent, PICK_IPA);
-        });
-        LinearLayout.LayoutParams importParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        importParams.gravity = Gravity.CENTER_HORIZONTAL;
-        importParams.topMargin = dp(12);
-        screen.addView(importButton, importParams);
-        return screen;
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        handleIntent(intent);
     }
 
-    private class AppAdapter extends RecyclerView.Adapter<AppAdapter.Holder> {
-        private final List<AppLibrary.Entry> entries = new ArrayList<>();
-
-        void setEntries(List<AppLibrary.Entry> next) {
-            entries.clear();
-            entries.addAll(next);
-            notifyDataSetChanged();
+    /** An IPA opened from another app (Files, a share sheet) installs here. */
+    private void handleIntent(Intent intent) {
+        if (intent == null) {
+            return;
         }
-
-        @Override
-        public Holder onCreateViewHolder(ViewGroup parent, int viewType) {
-            MaterialCardView card = new MaterialCardView(parent.getContext());
-            card.setRadius(dp(16));
-            card.setCardElevation(0);
-            card.setClickable(true);
-            card.setFocusable(true);
-            LinearLayout row = new LinearLayout(parent.getContext());
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            int cardPad = dp(12);
-            row.setPadding(cardPad, cardPad, cardPad, cardPad);
-
-            ImageView icon = new ImageView(parent.getContext());
-            icon.setLayoutParams(new LinearLayout.LayoutParams(dp(56), dp(56)));
-            row.addView(icon);
-
-            LinearLayout texts = new LinearLayout(parent.getContext());
-            texts.setOrientation(LinearLayout.VERTICAL);
-            LinearLayout.LayoutParams textsParams = new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            textsParams.leftMargin = dp(12);
-            textsParams.rightMargin = dp(8);
-            TextView name = new TextView(parent.getContext());
-            name.setTextSize(17);
-            TextView detail = new TextView(parent.getContext());
-            detail.setTextSize(13);
-            detail.setTextColor(MaterialColors.getColor(
-                    detail, com.google.android.material.R.attr.colorOnSurfaceVariant));
-            texts.addView(name);
-            texts.addView(detail);
-            row.addView(texts, textsParams);
-
-            MaterialButton launch = new MaterialButton(
-                    parent.getContext(), null,
-                    com.google.android.material.R.attr.materialButtonStyle);
-            launch.setText("Launch");
-            row.addView(launch);
-            card.addView(row);
-
-            RecyclerView.LayoutParams cardParams = new RecyclerView.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            cardParams.bottomMargin = dp(10);
-            card.setLayoutParams(cardParams);
-            return new Holder(card, icon, name, detail, launch);
+        Uri uri = null;
+        if (Intent.ACTION_VIEW.equals(intent.getAction())) {
+            uri = intent.getData();
+        } else if (Intent.ACTION_SEND.equals(intent.getAction())) {
+            uri = intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri.class);
         }
-
-        @Override
-        public void onBindViewHolder(Holder holder, int position) {
-            AppLibrary.Entry entry = entries.get(position);
-            holder.name.setText(entry.name);
-            holder.detail.setText(entry.subtitle());
-            holder.icon.setImageBitmap(iconFor(entry));
-            View.OnClickListener open = v -> launchEntry(entry);
-            holder.itemView.setOnClickListener(open);
-            holder.launch.setOnClickListener(open);
-            holder.itemView.setOnLongClickListener(v -> {
-                confirmRemove(entry);
-                return true;
-            });
-        }
-
-        @Override
-        public int getItemCount() {
-            return entries.size();
-        }
-
-        class Holder extends RecyclerView.ViewHolder {
-            final ImageView icon;
-            final TextView name;
-            final TextView detail;
-            final MaterialButton launch;
-
-            Holder(View itemView, ImageView icon, TextView name, TextView detail,
-                   MaterialButton launch) {
-                super(itemView);
-                this.icon = icon;
-                this.name = name;
-                this.detail = detail;
-                this.launch = launch;
-            }
+        if (uri != null) {
+            Uri picked = uri;
+            worker.execute(() -> importIpa(picked));
         }
     }
 
-    private Bitmap iconFor(AppLibrary.Entry entry) {
-        File iconFile = entry.iconFile();
-        if (iconFile.isFile()) {
-            Bitmap bitmap = android.graphics.BitmapFactory.decodeFile(iconFile.getPath());
-            if (bitmap != null) {
-                return bitmap;
-            }
-        }
-        // Letter tile: first letter of the app name on the
-        // theme's primary container color.
-        int size = 168;
-        Bitmap bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
-        Canvas canvas = new Canvas(bitmap);
-        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        paint.setColor(MaterialColors.getColor(
-                statusText, com.google.android.material.R.attr.colorPrimaryContainer));
-        canvas.drawRoundRect(new RectF(0, 0, size, size), size / 5f, size / 5f, paint);
-        paint.setColor(MaterialColors.getColor(
-                statusText, com.google.android.material.R.attr.colorOnPrimaryContainer));
-        paint.setTextSize(size * 0.5f);
-        paint.setTextAlign(Paint.Align.CENTER);
-        String letter = entry.name.isEmpty() ? "?" : entry.name.substring(0, 1).toUpperCase();
-        Paint.FontMetrics metrics = paint.getFontMetrics();
-        canvas.drawText(letter, size / 2f,
-                size / 2f - (metrics.ascent + metrics.descent) / 2f, paint);
-        return bitmap;
-    }
+    // ------------------------------------------------------------ Preparation
 
-    private void confirmRemove(AppLibrary.Entry entry) {
-        new AlertDialog.Builder(this)
-                .setTitle("Remove " + entry.name + "?")
-                .setMessage("The app and its imported IPA are deleted from this device.")
-                .setPositiveButton("Remove", (dialog, which) -> worker.execute(() -> {
-                    library.remove(entry);
-                    refreshLibrary();
-                    runOnUiThread(() -> Snackbar.make(libraryScreen,
-                            entry.name + " removed", Snackbar.LENGTH_SHORT).show());
-                }))
-                .setNegativeButton("Cancel", null)
-                .show();
-    }
-
-    // ------------------------------------------------------------ Runner UI
-
-    private View buildRunnerScreen() {
+    private View buildPreparationScreen() {
+        // silike preparation: black screen, a pulsing bars mark
+        // in the center, stage text and meter near the bottom.
         FrameLayout screen = new FrameLayout(this);
         screen.setBackgroundColor(Color.BLACK);
 
-        // Square frame view, centered: the runtime window is
-        // square, and a square view keeps the touch mapping
-        // exact on both axes.
-        frameView = new ImageView(this) {
-            @Override
-            protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-                int size = Math.min(
-                        MeasureSpec.getSize(widthMeasureSpec),
-                        MeasureSpec.getSize(heightMeasureSpec));
-                setMeasuredDimension(size, size);
+        LinearLayout center = new LinearLayout(this);
+        center.setOrientation(LinearLayout.VERTICAL);
+        center.setGravity(Gravity.CENTER);
+        LinearLayout bars = new LinearLayout(this);
+        bars.setOrientation(LinearLayout.HORIZONTAL);
+        bars.setGravity(Gravity.CENTER_VERTICAL);
+        int[] heights = {dp(22), dp(32), dp(22)};
+        for (int i = 0; i < heights.length; i++) {
+            View bar = new View(this);
+            android.graphics.drawable.GradientDrawable barBg =
+                    new android.graphics.drawable.GradientDrawable();
+            barBg.setColor(0xFF4FD8C4);
+            barBg.setCornerRadius(dp(4));
+            bar.setBackground(barBg);
+            LinearLayout.LayoutParams barParams = new LinearLayout.LayoutParams(dp(7), heights[i]);
+            if (i > 0) {
+                barParams.leftMargin = dp(7);
             }
-        };
-        frameView.setScaleType(ImageView.ScaleType.FIT_XY);
-        frameView.setOnTouchListener(this::onFrameTouch);
-        FrameLayout.LayoutParams frameParams = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        frameParams.gravity = Gravity.CENTER;
-        screen.addView(frameView, frameParams);
-
-        LinearLayout topBar = new LinearLayout(this);
-        topBar.setOrientation(LinearLayout.HORIZONTAL);
-        topBar.setGravity(Gravity.CENTER_VERTICAL);
-        int barPad = dp(12);
-        topBar.setPadding(barPad, barPad, barPad, barPad);
-        MaterialButton back = new MaterialButton(
-                this, null, com.google.android.material.R.attr.materialButtonStyle);
-        back.setText("Library");
-        back.setIconResource(android.R.drawable.ic_menu_revert);
-        back.setOnClickListener(v -> showLibrary());
-        topBar.addView(back);
-        runnerTitle = new TextView(this);
-        runnerTitle.setTextSize(17);
-        runnerTitle.setTextColor(Color.WHITE);
+            bars.addView(bar, barParams);
+            android.animation.ObjectAnimator pulse =
+                    android.animation.ObjectAnimator.ofFloat(bar, "scaleY", 1f, 0.45f, 1f);
+            pulse.setDuration(1300);
+            pulse.setStartDelay(i * 180L);
+            pulse.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+            pulse.start();
+        }
+        center.addView(bars);
+        TextView title = new TextView(this);
+        title.setText("iOS Runtime");
+        title.setTextSize(20);
+        title.setTextColor(0xFFF2F2F7);
+        title.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        titleParams.leftMargin = dp(12);
-        topBar.addView(runnerTitle, titleParams);
-        FrameLayout.LayoutParams topParams = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        topParams.gravity = Gravity.TOP;
-        screen.addView(topBar, topParams);
-
-        // Honest caption, shown only while the frame holds the
-        // runtime placeholder window. It hides when the guest
-        // app's own window is live.
-        placeholderCaption = new TextView(this);
-        placeholderCaption.setText("Runtime placeholder window. This app's own UI is not running yet.");
-        placeholderCaption.setTextSize(13);
-        placeholderCaption.setTextColor(0xFF9AA5A1);
-        placeholderCaption.setGravity(Gravity.CENTER);
-        FrameLayout.LayoutParams captionParams = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        captionParams.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-        captionParams.bottomMargin = dp(72);
-        captionParams.leftMargin = dp(24);
-        captionParams.rightMargin = dp(24);
-        screen.addView(placeholderCaption, captionParams);
-
-        tapChip = new TextView(this);
-        tapChip.setTextSize(14);
-        tapChip.setTextColor(Color.WHITE);
-        tapChip.setBackgroundColor(0xCC222222);
-        int chipPad = dp(10);
-        tapChip.setPadding(chipPad * 2, chipPad, chipPad * 2, chipPad);
-        tapChip.setVisibility(View.GONE);
-        FrameLayout.LayoutParams chipParams = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        chipParams.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-        chipParams.bottomMargin = dp(24);
-        screen.addView(tapChip, chipParams);
+        titleParams.topMargin = dp(18);
+        center.addView(title, titleParams);
+        TextView subtitle = new TextView(this);
+        subtitle.setText("by Spyboy · " + appVersion());
+        subtitle.setTextSize(13);
+        subtitle.setTextColor(0xFF8E8E93);
+        subtitle.setGravity(Gravity.CENTER);
+        center.addView(subtitle);
+        FrameLayout.LayoutParams centerParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        centerParams.gravity = Gravity.CENTER;
+        screen.addView(center, centerParams);
+
+        LinearLayout bottom = new LinearLayout(this);
+        bottom.setOrientation(LinearLayout.VERTICAL);
+        bottom.setGravity(Gravity.CENTER_HORIZONTAL);
+        stageText = new TextView(this);
+        stageText.setTextSize(15);
+        stageText.setTextColor(0xFFF2F2F7);
+        stageText.setGravity(Gravity.CENTER);
+        bottom.addView(stageText);
+
+        stageBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        stageBar.setIndeterminate(true);
+        android.graphics.drawable.GradientDrawable track =
+                new android.graphics.drawable.GradientDrawable();
+        track.setColor(0x33FFFFFF);
+        track.setCornerRadius(dp(3));
+        android.graphics.drawable.GradientDrawable fill =
+                new android.graphics.drawable.GradientDrawable();
+        fill.setColor(0xFFF2F2F7);
+        fill.setCornerRadius(dp(3));
+        android.graphics.drawable.LayerDrawable layers = new android.graphics.drawable.LayerDrawable(
+                new android.graphics.drawable.Drawable[]{
+                        track,
+                        new android.graphics.drawable.ClipDrawable(
+                                fill, Gravity.LEFT,
+                                android.graphics.drawable.ClipDrawable.HORIZONTAL)});
+        layers.setId(0, android.R.id.background);
+        layers.setId(1, android.R.id.progress);
+        stageBar.setProgressDrawable(layers);
+        LinearLayout.LayoutParams barParams = new LinearLayout.LayoutParams(dp(176), dp(5));
+        barParams.topMargin = dp(12);
+        bottom.addView(stageBar, barParams);
+
+        stageDetail = new TextView(this);
+        stageDetail.setTextSize(12);
+        stageDetail.setTextColor(0xFF8E8E93);
+        stageDetail.setGravity(Gravity.CENTER);
+        stageDetail.setFontFeatureSettings("tnum");
+        LinearLayout.LayoutParams detailParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        detailParams.topMargin = dp(8);
+        bottom.addView(stageDetail, detailParams);
+
+        retryButton = new TextView(this);
+        retryButton.setText("Retry");
+        retryButton.setTextSize(16);
+        retryButton.setTextColor(Color.WHITE);
+        retryButton.setGravity(Gravity.CENTER);
+        retryButton.setPadding(dp(28), dp(12), dp(28), dp(12));
+        android.graphics.drawable.GradientDrawable retryBg =
+                new android.graphics.drawable.GradientDrawable();
+        retryBg.setColor(0xFF1A6CF0);
+        retryBg.setCornerRadius(dp(22));
+        retryButton.setBackground(retryBg);
+        retryButton.setVisibility(View.GONE);
+        retryButton.setOnClickListener(v -> worker.execute(this::prepare));
+        LinearLayout.LayoutParams retryParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        retryParams.topMargin = dp(16);
+        bottom.addView(retryButton, retryParams);
+
+        FrameLayout.LayoutParams bottomParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bottomParams.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        bottomParams.bottomMargin = dp(56);
+        screen.addView(bottom, bottomParams);
+        preparationBottom = bottom;
+        // Cached case: bars only, no text. The stage block
+        // appears only when preparation actually takes time.
+        bottom.setVisibility(View.INVISIBLE);
         return screen;
     }
 
-    private void showLibrary() {
-        runnerVisible = false;
-        runnerScreen.setVisibility(View.GONE);
-        libraryScreen.setVisibility(View.VISIBLE);
+    private void setStage(String stage, String detail) {
+        runOnUiThread(() -> {
+            stageText.setText(stage);
+            stageDetail.setText(detail == null ? "" : detail);
+            retryButton.setVisibility(View.GONE);
+        });
     }
 
-    private void showRunner(String appName) {
-        runnerVisible = true;
-        runnerTitle.setText(appName);
-        tapChip.setVisibility(View.GONE);
-        libraryScreen.setVisibility(View.GONE);
-        runnerScreen.setVisibility(View.VISIBLE);
-    }
+    private void prepare() {
+        runOnUiThread(() -> {
+            preparationScreen.setVisibility(View.VISIBLE);
+            homeView.setVisibility(View.GONE);
+            stageBar.setIndeterminate(true);
+            preparationBottom.setVisibility(View.INVISIBLE);
+            preparationBottom.postDelayed(() -> {
+                if (preparationScreen.getVisibility() == View.VISIBLE) {
+                    preparationBottom.setVisibility(View.VISIBLE);
+                }
+            }, 700);
+        });
 
-    // ------------------------------------------------------------ Runtime flow
+        // Stage 1: the guest system image, when one is present.
+        setStage("Checking guest system", "");
+        File guestSystem = new File(getFilesDir(), "guest-system");
+        if (guestSystem.isDirectory()) {
+            long bytes = directoryBytes(guestSystem);
+            setStage("Checking guest system",
+                    String.format("%,d bytes on device", bytes));
+        }
 
-    private void startRuntime() {
+        // Stage 2: the runtime itself.
+        setStage("Preparing runtime", "");
         int init = bridge.nativeInit();
         if (init != 0) {
-            setStatus("Runtime failed to start, code: " + init);
+            runtimeStatus = "Runtime failed to start, code: " + init;
+            runOnUiThread(() -> {
+                stageText.setText("Runtime failed to start");
+                stageDetail.setText("The runtime returned code " + init + ".");
+                stageBar.setIndeterminate(false);
+                stageBar.setProgress(0);
+                retryButton.setVisibility(View.VISIBLE);
+            });
             return;
         }
-        migrateLegacyIpa();
-        int result = bridge.nativeLaunch();
-        if (result == 42) {
-            setStatus("Runtime ready. Guest proof program returned 42.");
-        } else {
-            setStatus("Runtime started. Guest proof returned: " + result);
-        }
-        refreshLibrary();
+        int proof = bridge.nativeLaunch();
+        runtimeStatus = proof == 42
+                ? "Runtime ready. Guest proof program returned 42."
+                : "Runtime started. Guest proof returned: " + proof;
+
+        // Stage 3: the app library, including the legacy migration.
+        setStage("Installing apps", "");
+        boolean migrated = migrateLegacyIpa();
+        List<AppLibrary.Entry> entries = library.list();
+        runOnUiThread(() -> {
+            stageBar.setIndeterminate(false);
+            stageBar.setMax(Math.max(1, entries.size()));
+            stageBar.setProgress(entries.size());
+        });
+        refreshHome();
+        runOnUiThread(() -> {
+            preparationScreen.setVisibility(View.GONE);
+            homeView.setVisibility(View.VISIBLE);
+            if (migrated) {
+                homeView.showNotice("App installed.");
+            }
+        });
     }
 
-    /** Older builds kept one test-app.ipa in the files dir. */
-    private void migrateLegacyIpa() {
+    private long directoryBytes(File dir) {
+        long total = 0;
+        File[] files = dir.listFiles();
+        if (files == null) {
+            return 0;
+        }
+        for (File file : files) {
+            total += file.isDirectory() ? directoryBytes(file) : file.length();
+        }
+        return total;
+    }
+
+    /** Older builds kept one test-app.ipa in the files dir. Returns true when it migrated. */
+    private boolean migrateLegacyIpa() {
         if (!library.list().isEmpty()) {
-            return;
+            return false;
         }
         File legacy = findLegacyIpa();
         if (legacy == null) {
-            return;
+            return false;
         }
         try {
             byte[] bytes = Files.readAllBytes(legacy.toPath());
             if (bridge.nativeLoadIpa(bytes) == 0) {
                 String[] info = parseAppInfo(bridge.nativeLastAppInfo());
                 library.add(bytes, info[0], info[1], info[2]);
+                return true;
             }
         } catch (IOException ignored) {
-            // The legacy file stays where it is; the library
-            // simply starts empty.
+            // The legacy file stays where it is; the library starts empty.
         }
+        return false;
     }
 
     private File findLegacyIpa() {
@@ -484,8 +404,515 @@ public class MainActivity extends AppCompatActivity {
         return null;
     }
 
+    // ------------------------------------------------------------ Home
+
+    private final HomeView.Listener homeListener = new HomeView.Listener() {
+        @Override
+        public void onLaunch(HomeView.Item item, android.graphics.Rect iconBounds) {
+            if (item.entry != null) {
+                lastIconBounds = iconBounds;
+                lastIconBitmap = item.iconSource;
+                launchEntry(item.entry);
+            }
+        }
+
+        @Override
+        public void onInstall() {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            startActivityForResult(intent, PICK_IPA);
+        }
+
+        @Override
+        public void onSettings() {
+            showAbout();
+        }
+
+        @Override
+        public void onRemove(HomeView.Item item) {
+            if (item.entry != null) {
+                confirmRemove(item.entry);
+            }
+        }
+
+        @Override
+        public void onOrderChanged(List<String> gridIds, List<String> dockIds) {
+            SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+            prefs.edit()
+                    .putString("grid", String.join(",", gridIds))
+                    .putString("dock", String.join(",", dockIds))
+                    .apply();
+        }
+    };
+
+    private void refreshHome() {
+        List<HomeView.Item> apps = new ArrayList<>();
+        for (AppLibrary.Entry entry : library.list()) {
+            HomeView.Item item = new HomeView.Item(
+                    entry.bundleId, entry.name, HomeView.Kind.APP, entry);
+            File iconFile = entry.iconFile();
+            if (iconFile.isFile()) {
+                item.iconSource = android.graphics.BitmapFactory.decodeFile(iconFile.getPath());
+            }
+            apps.add(item);
+        }
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        List<String> gridOrder = splitOrder(prefs.getString("grid", ""));
+        List<String> dockOrder = splitOrder(prefs.getString("dock", ""));
+        runOnUiThread(() -> homeView.setItems(apps, gridOrder, dockOrder));
+    }
+
+    private List<String> splitOrder(String joined) {
+        if (joined == null || joined.isEmpty()) {
+            return new ArrayList<>();
+        }
+        return new ArrayList<>(Arrays.asList(joined.split(",")));
+    }
+
+    private void confirmRemove(AppLibrary.Entry entry) {
+        showGlassAlert("Remove " + entry.name + "?",
+                "The app and its imported IPA are deleted from this device.",
+                new String[]{"Cancel", "Remove"},
+                new boolean[]{false, true},
+                new Runnable[]{null, () -> worker.execute(() -> {
+                    library.remove(entry);
+                    refreshHome();
+                    runOnUiThread(() -> homeView.showNotice("App removed."));
+                })});
+    }
+
+    /**
+     * iOS 26-style glass alert: a light pane, radius 36, title
+     * 17 semibold, body 15, pill buttons 48 high; destructive
+     * buttons in red.
+     */
+    private void showGlassAlert(String title, String body, String[] buttons,
+                                boolean[] destructive, Runnable[] actions) {
+        runOnUiThread(() -> {
+            LinearLayout pane = new LinearLayout(this);
+            pane.setOrientation(LinearLayout.VERTICAL);
+            android.graphics.drawable.GradientDrawable bg =
+                    new android.graphics.drawable.GradientDrawable();
+            bg.setColor(0xBDF6F6FA);
+            bg.setCornerRadius(dp(36));
+            pane.setBackground(bg);
+            pane.setPadding(dp(24), dp(24), dp(24), dp(16));
+
+            TextView titleText = new TextView(this);
+            titleText.setText(title);
+            titleText.setTextSize(17);
+            titleText.setTextColor(0xFF1C1C1E);
+            titleText.getPaint().setFakeBoldText(true);
+            titleText.setGravity(Gravity.CENTER);
+            pane.addView(titleText);
+
+            TextView bodyText = new TextView(this);
+            bodyText.setText(body);
+            bodyText.setTextSize(15);
+            bodyText.setTextColor(0xD93C3C43);
+            bodyText.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams bodyParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            bodyParams.topMargin = dp(8);
+            bodyParams.bottomMargin = dp(16);
+            pane.addView(bodyText, bodyParams);
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            AlertDialog[] holder = new AlertDialog[1];
+            for (int i = 0; i < buttons.length; i++) {
+                TextView button = new TextView(this);
+                button.setText(buttons[i]);
+                button.setTextSize(17);
+                button.setTextColor(destructive[i] ? 0xFFFF3B30 : 0xFF0A84FF);
+                button.setGravity(Gravity.CENTER);
+                android.graphics.drawable.GradientDrawable buttonBg =
+                        new android.graphics.drawable.GradientDrawable();
+                buttonBg.setColor(0x29787880);
+                buttonBg.setCornerRadius(dp(24));
+                button.setBackground(buttonBg);
+                int index = i;
+                button.setOnClickListener(v -> {
+                    holder[0].dismiss();
+                    if (actions[index] != null) {
+                        actions[index].run();
+                    }
+                });
+                LinearLayout.LayoutParams buttonParams = new LinearLayout.LayoutParams(
+                        0, dp(48), 1f);
+                if (i > 0) {
+                    buttonParams.leftMargin = dp(10);
+                }
+                row.addView(button, buttonParams);
+            }
+            pane.addView(row);
+
+            AlertDialog dialog = new AlertDialog.Builder(this)
+                    .setView(pane)
+                    .create();
+            holder[0] = dialog;
+            if (dialog.getWindow() != null) {
+                dialog.getWindow().setBackgroundDrawable(
+                        new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+            }
+            dialog.show();
+            if (dialog.getWindow() != null) {
+                int width = Math.min(dp(300),
+                        (int) (getResources().getDisplayMetrics().widthPixels * 0.82f));
+                dialog.getWindow().setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
+            }
+        });
+    }
+
+    private void showAbout() {
+        File guestSystem = new File(getFilesDir(), "guest-system");
+        String guestLine = guestSystem.isDirectory()
+                ? String.format("Guest system: %,d bytes", directoryBytes(guestSystem))
+                : "Guest system: built into the runtime";
+        showGlassAlert("iOS Runtime",
+                "Run iOS apps on this Android phone.\n\n"
+                        + "Version: " + appVersion() + "\n"
+                        + "By Spyboy\n\n"
+                        + runtimeStatus + "\n"
+                        + guestLine + "\n"
+                        + "Apps installed: " + library.list().size() + "\n\n"
+                        + "Tap Install to add an .ipa file. Long-press an icon to "
+                        + "remove it or drag it into the dock.",
+                new String[]{"Done"},
+                new boolean[]{false},
+                new Runnable[]{null});
+    }
+
+    // ------------------------------------------------------------ Runner
+
+    private View buildRunnerScreen() {
+        FrameLayout screen = new FrameLayout(this);
+        // Page background behind the phone frame: deep radial.
+        screen.setBackground(new android.graphics.drawable.Drawable() {
+            @Override
+            public void draw(android.graphics.Canvas canvas) {
+                android.graphics.Paint paint = new android.graphics.Paint();
+                int w = getBounds().width();
+                int h = getBounds().height();
+                paint.setShader(new android.graphics.RadialGradient(
+                        w / 2f, h * 0.35f, Math.max(w, h) * 0.9f,
+                        0xFF1B2030, 0xFF08090C,
+                        android.graphics.Shader.TileMode.CLAMP));
+                canvas.drawRect(getBounds(), paint);
+            }
+
+            @Override
+            public void setAlpha(int alpha) {
+            }
+
+            @Override
+            public void setColorFilter(android.graphics.ColorFilter colorFilter) {
+            }
+
+            @Override
+            public int getOpacity() {
+                return android.graphics.PixelFormat.OPAQUE;
+            }
+        });
+
+        frameView = new ImageView(this) {
+            @Override
+            protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+                int size = Math.min(
+                        MeasureSpec.getSize(widthMeasureSpec),
+                        MeasureSpec.getSize(heightMeasureSpec));
+                setMeasuredDimension(size, size);
+            }
+        };
+        frameView.setScaleType(ImageView.ScaleType.FIT_XY);
+        frameView.setOnTouchListener(this::onFrameTouch);
+        frameView.setClipToOutline(true);
+        frameView.setOutlineProvider(new android.view.ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, android.graphics.Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(24));
+            }
+        });
+        FrameLayout.LayoutParams frameParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        frameParams.gravity = Gravity.CENTER;
+        screen.addView(frameView, frameParams);
+
+        runnerTitle = new TextView(this);
+        runnerTitle.setTextSize(16);
+        runnerTitle.setTextColor(Color.WHITE);
+        runnerTitle.setGravity(Gravity.CENTER);
+        FrameLayout.LayoutParams titleParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        titleParams.gravity = Gravity.TOP;
+        titleParams.topMargin = dp(12);
+        screen.addView(runnerTitle, titleParams);
+
+        placeholderCaption = new TextView(this);
+        placeholderCaption.setText("Runtime placeholder window. This app's own UI is not running yet.");
+        placeholderCaption.setTextSize(13);
+        placeholderCaption.setTextColor(0xFF9AA5A1);
+        placeholderCaption.setGravity(Gravity.CENTER);
+        FrameLayout.LayoutParams captionParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        captionParams.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        captionParams.bottomMargin = dp(96);
+        captionParams.leftMargin = dp(24);
+        captionParams.rightMargin = dp(24);
+        screen.addView(placeholderCaption, captionParams);
+
+        tapChip = new TextView(this);
+        tapChip.setTextSize(14);
+        tapChip.setTextColor(Color.WHITE);
+        tapChip.setBackgroundColor(0xCC222222);
+        int chipPad = dp(10);
+        tapChip.setPadding(chipPad * 2, chipPad, chipPad * 2, chipPad);
+        tapChip.setVisibility(View.GONE);
+        FrameLayout.LayoutParams chipParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        chipParams.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        chipParams.bottomMargin = dp(64);
+        screen.addView(tapChip, chipParams);
+
+        // Home indicator: 134x5 pill, 8 from the bottom. Tap it,
+        // swipe up from the bottom edge, or press Back to leave.
+        View indicator = new View(this);
+        homeIndicator = indicator;
+        android.graphics.drawable.GradientDrawable indicatorBg =
+                new android.graphics.drawable.GradientDrawable();
+        indicatorBg.setColor(0xFFFFFFFF);
+        indicatorBg.setCornerRadius(dp(3));
+        indicator.setBackground(indicatorBg);
+        indicator.setOnClickListener(v -> leaveApp());
+        FrameLayout.LayoutParams indicatorParams = new FrameLayout.LayoutParams(dp(134), dp(5));
+        indicatorParams.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        indicatorParams.bottomMargin = dp(8);
+        screen.addView(indicator, indicatorParams);
+
+        // Swipe-up zone over the bottom edge.
+        View swipeZone = new View(this);
+        swipeZone.setOnTouchListener(new View.OnTouchListener() {
+            private float downY;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        downY = event.getY();
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        if (downY - event.getY() > dp(40)
+                                || Math.abs(downY - event.getY()) < dp(10)) {
+                            leaveApp();
+                        }
+                        return true;
+                    default:
+                        return true;
+                }
+            }
+        });
+        FrameLayout.LayoutParams swipeParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(36));
+        swipeParams.gravity = Gravity.BOTTOM;
+        screen.addView(swipeZone, swipeParams);
+        return screen;
+    }
+
+    private void leaveApp() {
+        animateClose(() -> {
+            runnerVisible = false;
+            runnerScreen.setVisibility(View.GONE);
+            homeView.setVisibility(View.VISIBLE);
+            setStatusBarHidden(false);
+        });
+    }
+
+    private void showHome() {
+        runnerVisible = false;
+        runnerScreen.setVisibility(View.GONE);
+        homeView.setVisibility(View.VISIBLE);
+        setStatusBarHidden(false);
+    }
+
+    /** App view is full-bleed: the Android status bar hides while an app runs. */
+    private void setStatusBarHidden(boolean hidden) {
+        androidx.core.view.WindowInsetsControllerCompat controller =
+                new androidx.core.view.WindowInsetsControllerCompat(getWindow(), rootView);
+        if (hidden) {
+            controller.hide(WindowInsetsCompat.Type.statusBars());
+        } else {
+            controller.show(WindowInsetsCompat.Type.statusBars());
+        }
+    }
+
+    /** Home indicator: dark on light apps, white on dark, from the frame's foot. */
+    private void adaptIndicator(Bitmap frame) {
+        if (frame == null || homeIndicator == null) {
+            return;
+        }
+        int w = frame.getWidth();
+        int h = frame.getHeight();
+        long sum = 0;
+        int count = 0;
+        for (int x = w / 3; x < 2 * w / 3; x += 8) {
+            for (int y = Math.max(0, h - 24); y < h; y += 6) {
+                int pixel = frame.getPixel(x, y);
+                sum += (Color.red(pixel) * 299 + Color.green(pixel) * 587
+                        + Color.blue(pixel) * 114) / 1000;
+                count++;
+            }
+        }
+        boolean lightFoot = count > 0 && sum / count > 140;
+        android.graphics.drawable.GradientDrawable bg =
+                new android.graphics.drawable.GradientDrawable();
+        bg.setColor(lightFoot ? 0xCC000000 : 0xFFFFFFFF);
+        bg.setCornerRadius(dp(3));
+        homeIndicator.setBackground(bg);
+    }
+
+    private void showRunner(String appName) {
+        runnerVisible = true;
+        runnerTitle.setText(appName);
+        tapChip.setVisibility(View.GONE);
+        animateOpen(() -> {
+            homeView.setVisibility(View.GONE);
+            runnerScreen.setVisibility(View.VISIBLE);
+            setStatusBarHidden(true);
+        });
+    }
+
+    // ------------------------------------------------------------ Open/close springs
+
+    /** Critically damped spring: x'' = -w^2 (x - target) - 2w x'. */
+    private static class Spring {
+        private final double w;
+        double value;
+        private double velocity;
+        double target;
+
+        Spring(double w, double start, double target) {
+            this.w = w;
+            this.value = start;
+            this.target = target;
+        }
+
+        void step(double dt) {
+            double accel = -w * w * (value - target) - 2 * w * velocity;
+            velocity += accel * dt;
+            value += velocity * dt;
+        }
+
+        boolean settled() {
+            return Math.abs(value - target) < 0.5 && Math.abs(velocity) < 2;
+        }
+    }
+
+    /**
+     * The tapped icon grows into the full app card with silike's
+     * springs (w=24 width, 21.5 height), then the runner shows.
+     */
+    private void animateOpen(Runnable onDone) {
+        if (lastIconBounds == null || rootView.getWidth() == 0) {
+            onDone.run();
+            return;
+        }
+        final ImageView card = new ImageView(this);
+        Bitmap icon = lastIconBitmap != null
+                ? IconFactory.squircle(lastIconBitmap, 360)
+                : IconFactory.generatedIcon("app", runnerTitle.getText().toString(), 360);
+        card.setImageBitmap(icon);
+        card.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        card.setBackgroundColor(0xFF1C1C1E);
+        rootView.addView(card);
+        int[] rootLocation = new int[2];
+        rootView.getLocationInWindow(rootLocation);
+        final float startCx = lastIconBounds.centerX() - rootLocation[0];
+        final float startCy = lastIconBounds.centerY() - rootLocation[1];
+        final float startW = lastIconBounds.width();
+        final float startH = lastIconBounds.height();
+        final float endW = rootView.getWidth();
+        final float endH = rootView.getHeight();
+        final Spring springW = new Spring(24, startW, endW);
+        final Spring springH = new Spring(21.5, startH, endH);
+        final Spring springCx = new Spring(24, startCx, endW / 2f);
+        final Spring springCy = new Spring(21.5, startCy, endH / 2f);
+        final long[] lastFrame = {0};
+        android.view.Choreographer.getInstance().postFrameCallback(new android.view.Choreographer.FrameCallback() {
+            @Override
+            public void doFrame(long frameTimeNanos) {
+                double dt = lastFrame[0] == 0 ? 1.0 / 60 : Math.min(0.05, (frameTimeNanos - lastFrame[0]) / 1e9);
+                lastFrame[0] = frameTimeNanos;
+                springW.step(dt);
+                springH.step(dt);
+                springCx.step(dt);
+                springCy.step(dt);
+                FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                        Math.round((float) springW.value), Math.round((float) springH.value));
+                params.leftMargin = Math.round((float) (springCx.value - springW.value / 2));
+                params.topMargin = Math.round((float) (springCy.value - springH.value / 2));
+                card.setLayoutParams(params);
+                if (springW.settled() && springH.settled()) {
+                    rootView.removeView(card);
+                    onDone.run();
+                } else {
+                    android.view.Choreographer.getInstance().postFrameCallback(this);
+                }
+            }
+        });
+    }
+
+    /** The app card shrinks back into its icon (w=21.8 width, 26.2 height). */
+    private void animateClose(Runnable onDone) {
+        if (lastIconBounds == null || rootView.getWidth() == 0) {
+            onDone.run();
+            return;
+        }
+        final ImageView card = new ImageView(this);
+        Bitmap icon = lastIconBitmap != null
+                ? IconFactory.squircle(lastIconBitmap, 360)
+                : IconFactory.generatedIcon("app", runnerTitle.getText().toString(), 360);
+        card.setImageBitmap(icon);
+        card.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        card.setBackgroundColor(0xFF1C1C1E);
+        rootView.addView(card);
+        int[] rootLocation = new int[2];
+        rootView.getLocationInWindow(rootLocation);
+        final float endCx = lastIconBounds.centerX() - rootLocation[0];
+        final float endCy = lastIconBounds.centerY() - rootLocation[1];
+        final Spring springW = new Spring(21.8, rootView.getWidth(), lastIconBounds.width());
+        final Spring springH = new Spring(26.2, rootView.getHeight(), lastIconBounds.height());
+        final Spring springCx = new Spring(21.8, rootView.getWidth() / 2f, endCx);
+        final Spring springCy = new Spring(26.2, rootView.getHeight() / 2f, endCy);
+        final long[] lastFrame = {0};
+        android.view.Choreographer.getInstance().postFrameCallback(new android.view.Choreographer.FrameCallback() {
+            @Override
+            public void doFrame(long frameTimeNanos) {
+                double dt = lastFrame[0] == 0 ? 1.0 / 60 : Math.min(0.05, (frameTimeNanos - lastFrame[0]) / 1e9);
+                lastFrame[0] = frameTimeNanos;
+                springW.step(dt);
+                springH.step(dt);
+                springCx.step(dt);
+                springCy.step(dt);
+                FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                        Math.max(1, Math.round((float) springW.value)),
+                        Math.max(1, Math.round((float) springH.value)));
+                params.leftMargin = Math.round((float) (springCx.value - springW.value / 2));
+                params.topMargin = Math.round((float) (springCy.value - springH.value / 2));
+                card.setLayoutParams(params);
+                if (springW.settled() && springH.settled()) {
+                    rootView.removeView(card);
+                    onDone.run();
+                } else {
+                    android.view.Choreographer.getInstance().postFrameCallback(this);
+                }
+            }
+        });
+    }
+
+    // ------------------------------------------------------------ Runtime flow
+
     private void launchEntry(AppLibrary.Entry entry) {
-        setStatus("Loading " + entry.name + "...");
         worker.execute(() -> {
             byte[] bytes;
             try {
@@ -514,12 +941,10 @@ public class MainActivity extends AppCompatActivity {
             placeholderCaption.setVisibility(guestWindow ? View.GONE : View.VISIBLE);
         });
         renderAndShow();
-        if (guestWindow) {
-            setStatus(name + " is running. Its own UI is live.");
-        } else {
-            setStatus(name + " is loaded. The frame shows a runtime placeholder window. "
-                    + (failure == null || failure.isEmpty() ? "" : failure));
-        }
+        runtimeStatus = guestWindow
+                ? name + " is running. Its own UI is live."
+                : name + " is loaded. The frame shows a runtime placeholder window. "
+                        + (failure == null ? "" : failure);
     }
 
     private String[] parseAppInfo(String raw) {
@@ -528,15 +953,6 @@ public class MainActivity extends AppCompatActivity {
         String version = parts.length > 1 ? parts[1] : "";
         String bundleId = parts.length > 2 ? parts[2] : "";
         return new String[]{name, version, bundleId};
-    }
-
-    private void refreshLibrary() {
-        List<AppLibrary.Entry> entries = library.list();
-        runOnUiThread(() -> {
-            adapter.setEntries(entries);
-            emptyText.setVisibility(entries.isEmpty() ? View.VISIBLE : View.GONE);
-            appList.setVisibility(entries.isEmpty() ? View.GONE : View.VISIBLE);
-        });
     }
 
     private void renderAndShow() {
@@ -552,11 +968,13 @@ public class MainActivity extends AppCompatActivity {
         Bitmap bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
         buffer.rewind();
         bitmap.copyPixelsFromBuffer(buffer);
-        runOnUiThread(() -> frameView.setImageBitmap(bitmap));
+        runOnUiThread(() -> {
+            frameView.setImageBitmap(bitmap);
+            adaptIndicator(bitmap);
+        });
     }
 
     private boolean onFrameTouch(View view, MotionEvent event) {
-        // No app loaded or runner hidden: the frame is inert.
         if (!ipaLoaded || !runnerVisible) {
             return false;
         }
@@ -620,40 +1038,61 @@ public class MainActivity extends AppCompatActivity {
             // Some pickers do not offer a persistable grant; the
             // read below still works with the transient one.
         }
-        setStatus("Importing...");
         worker.execute(() -> importIpa(uri));
     }
 
     private void importIpa(Uri uri) {
+        runOnUiThread(() -> {
+            showHome();
+            homeView.setInstalling(true);
+            homeView.setInstallProgress("waiting", 0f);
+            homeView.showNotice("Installing…");
+        });
         byte[] bytes;
         try {
-            bytes = readAll(uri);
+            bytes = readAll(uri, fraction -> runOnUiThread(
+                    () -> homeView.setInstallProgress("loading", fraction)));
         } catch (IOException e) {
+            runOnUiThread(() -> homeView.setInstalling(false));
             showError("Import failed", "Could not read the picked file: " + e.getMessage());
             return;
         }
+        Bitmap icon = AppLibrary.extractIconBitmap(bytes);
+        if (icon != null) {
+            runOnUiThread(() -> homeView.setInstallIcon(icon));
+        }
+        runOnUiThread(() -> homeView.setInstallProgress("installing", 0.2f));
         int loaded = bridge.nativeLoadIpa(bytes);
         if (loaded != 0) {
+            runOnUiThread(() -> homeView.setInstalling(false));
             showError("IPA load failed",
                     "The runtime returned code " + loaded + " for " + uri);
             return;
         }
         ipaLoaded = true;
+        runOnUiThread(() -> homeView.setInstallProgress("installing", 0.7f));
         String[] info = parseAppInfo(bridge.nativeLastAppInfo());
-        AppLibrary.Entry entry;
         try {
-            entry = library.add(bytes, info[0], info[1], info[2]);
+            library.add(bytes, info[0], info[1], info[2]);
         } catch (IOException e) {
+            runOnUiThread(() -> homeView.setInstalling(false));
             showError("Import failed", "Could not store the IPA: " + e.getMessage());
             return;
         }
-        refreshLibrary();
-        runOnUiThread(() -> showRunner(entry.name));
-        renderAndShow();
-        setStatus(entry.name + " imported and loaded.");
+        runOnUiThread(() -> homeView.setInstallProgress("installing", 1f));
+        refreshHome();
+        runOnUiThread(() -> {
+            homeView.setInstalling(false);
+            homeView.showNotice("App installed.");
+        });
+        runtimeStatus = "Runtime ready. Guest proof program returned 42.";
     }
 
-    private byte[] readAll(Uri uri) throws IOException {
+    private interface ReadProgress {
+        void onFraction(float fraction);
+    }
+
+    private byte[] readAll(Uri uri, ReadProgress progress) throws IOException {
         InputStream in = null;
         try {
             in = getContentResolver().openInputStream(uri);
@@ -668,12 +1107,26 @@ public class MainActivity extends AppCompatActivity {
                         : new IOException(first.getMessage());
             }
         }
+        long total = -1;
+        try (android.database.Cursor cursor = getContentResolver().query(
+                uri, new String[]{android.provider.OpenableColumns.SIZE}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                total = cursor.getLong(0);
+            }
+        } catch (Exception ignored) {
+            // Size unknown: progress stays at the waiting stage.
+        }
         try (InputStream stream = in) {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             byte[] chunk = new byte[64 * 1024];
             int read;
+            long done = 0;
             while ((read = stream.read(chunk)) != -1) {
                 out.write(chunk, 0, read);
+                done += read;
+                if (total > 0 && progress != null) {
+                    progress.onFraction(Math.min(1f, done / (float) total));
+                }
             }
             return out.toByteArray();
         }
@@ -681,29 +1134,22 @@ public class MainActivity extends AppCompatActivity {
 
     // ------------------------------------------------------------ Helpers
 
-    private void setStatus(String text) {
-        runOnUiThread(() -> statusText.setText(text));
-    }
-
     private void showError(String title, String message) {
-        runOnUiThread(() -> new AlertDialog.Builder(this)
-                .setTitle(title)
-                .setMessage(message)
-                .setPositiveButton("OK", null)
-                .show());
+        showGlassAlert(title, message == null ? "" : message,
+                new String[]{"OK"}, new boolean[]{false}, new Runnable[]{null});
     }
 
     private String appVersion() {
         try {
             PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
-            return "Version " + info.versionName;
+            return info.versionName == null ? "" : info.versionName;
         } catch (Exception e) {
             return "";
         }
     }
 
     private int dp(int value) {
-        return (int) (value * getResources().getDisplayMetrics().density);
+        return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
     @Override

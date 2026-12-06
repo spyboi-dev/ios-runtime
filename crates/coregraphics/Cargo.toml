@@ -6,5 +6,5 @@ license.workspace = true
 description = "CoreGraphics-compatible drawing into an in-memory RGBA context"
 
 [dependencies]
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
 fontdue = "0.9"
