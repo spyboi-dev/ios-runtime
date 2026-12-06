@@ -1,16 +1,50 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path
-        android:fillColor="#1E3D6E"
-        android:pathData="M0,0h108v108h-108z" />
-    <path
-        android:fillColor="#5E3C9E"
-        android:pathData="M0,44h108v64h-108z" />
-    <path
-        android:fillColor="#C67B6D"
-        android:pathData="M0,80h108v28h-108z" />
+    <!-- Aurora: the same five stops as the home wallpaper. -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="0"
+                android:startY="0"
+                android:endX="76"
+                android:endY="108">
+                <item android:offset="0" android:color="#1A2E55" />
+                <item android:offset="0.3" android:color="#2A5C84" />
+                <item android:offset="0.55" android:color="#4B3A8F" />
+                <item android:offset="0.78" android:color="#8E4A93" />
+                <item android:offset="1" android:color="#C67B6D" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Soft glows echoing the wallpaper. -->
+    <path android:pathData="M92,22m-46,0a46,46 0,1 1,92 0a46,46 0,1 1,-92 0">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="92"
+                android:centerY="22"
+                android:gradientRadius="46">
+                <item android:offset="0" android:color="#59FF6FA8" />
+                <item android:offset="1" android:color="#00FF6FA8" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path android:pathData="M11,97m-42,0a42,42 0,1 1,84 0a42,42 0,1 1,-84 0">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="11"
+                android:centerY="97"
+                android:gradientRadius="42">
+                <item android:offset="0" android:color="#4DFFC857" />
+                <item android:offset="1" android:color="#00FFC857" />
+            </gradient>
+        </aapt:attr>
+    </path>
 </vector>

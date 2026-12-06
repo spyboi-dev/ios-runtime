@@ -170,53 +170,75 @@ public class MainActivity extends AppCompatActivity {
     // ------------------------------------------------------------ Preparation
 
     private View buildPreparationScreen() {
-        // silike preparation: black screen, a pulsing bars mark
-        // in the center, stage text and meter near the bottom.
+        // Preparation: near-black with a soft center light, the
+        // app mark breathing gently, stage text and meter near
+        // the bottom. Calm, and honest about what is running.
         FrameLayout screen = new FrameLayout(this);
-        screen.setBackgroundColor(Color.BLACK);
+        screen.setBackground(new android.graphics.drawable.Drawable() {
+            @Override
+            public void draw(android.graphics.Canvas canvas) {
+                android.graphics.Paint paint = new android.graphics.Paint();
+                int w = getBounds().width();
+                int h = getBounds().height();
+                paint.setShader(new android.graphics.RadialGradient(
+                        w / 2f, h * 0.42f, Math.max(w, h) * 0.85f,
+                        0xFF10141F, 0xFF050607,
+                        android.graphics.Shader.TileMode.CLAMP));
+                canvas.drawRect(getBounds(), paint);
+            }
+
+            @Override
+            public void setAlpha(int alpha) {
+            }
+
+            @Override
+            public void setColorFilter(android.graphics.ColorFilter colorFilter) {
+            }
+
+            @Override
+            public int getOpacity() {
+                return android.graphics.PixelFormat.OPAQUE;
+            }
+        });
 
         LinearLayout center = new LinearLayout(this);
         center.setOrientation(LinearLayout.VERTICAL);
         center.setGravity(Gravity.CENTER);
-        LinearLayout bars = new LinearLayout(this);
-        bars.setOrientation(LinearLayout.HORIZONTAL);
-        bars.setGravity(Gravity.CENTER_VERTICAL);
-        int[] heights = {dp(22), dp(32), dp(22)};
-        for (int i = 0; i < heights.length; i++) {
-            View bar = new View(this);
-            android.graphics.drawable.GradientDrawable barBg =
-                    new android.graphics.drawable.GradientDrawable();
-            barBg.setColor(0xFF4FD8C4);
-            barBg.setCornerRadius(dp(4));
-            bar.setBackground(barBg);
-            LinearLayout.LayoutParams barParams = new LinearLayout.LayoutParams(dp(7), heights[i]);
-            if (i > 0) {
-                barParams.leftMargin = dp(7);
-            }
-            bars.addView(bar, barParams);
-            android.animation.ObjectAnimator pulse =
-                    android.animation.ObjectAnimator.ofFloat(bar, "scaleY", 1f, 0.45f, 1f);
-            pulse.setDuration(1300);
-            pulse.setStartDelay(i * 180L);
-            pulse.setRepeatCount(android.animation.ValueAnimator.INFINITE);
-            pulse.start();
+        ImageView mark = new ImageView(this);
+        mark.setImageBitmap(IconFactory.appIcon(dp(84) * 2));
+        center.addView(mark, new LinearLayout.LayoutParams(dp(84), dp(84)));
+        if (!Design.reducedMotion(this)) {
+            android.animation.ObjectAnimator breathe =
+                    android.animation.ObjectAnimator.ofFloat(mark, "scaleX", 1f, 1.035f);
+            breathe.setDuration(2400);
+            breathe.setRepeatMode(android.animation.ValueAnimator.REVERSE);
+            breathe.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+            breathe.setInterpolator(new android.view.animation.AccelerateDecelerateInterpolator());
+            breathe.start();
+            android.animation.ObjectAnimator breatheY =
+                    android.animation.ObjectAnimator.ofFloat(mark, "scaleY", 1f, 1.035f);
+            breatheY.setDuration(2400);
+            breatheY.setRepeatMode(android.animation.ValueAnimator.REVERSE);
+            breatheY.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+            breatheY.setInterpolator(new android.view.animation.AccelerateDecelerateInterpolator());
+            breatheY.start();
         }
-        center.addView(bars);
         TextView title = new TextView(this);
         title.setText("iOS Runtime");
-        title.setTextSize(20);
-        title.setTextColor(0xFFF2F2F7);
+        Design.text(title, 22, Design.TEXT_ON_DARK, true);
         title.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        titleParams.topMargin = dp(18);
+        titleParams.topMargin = dp(20);
         center.addView(title, titleParams);
         TextView subtitle = new TextView(this);
         subtitle.setText("by Spyboy · " + appVersion());
-        subtitle.setTextSize(13);
-        subtitle.setTextColor(0xFF8E8E93);
+        Design.text(subtitle, 13, Design.TEXT_ON_DARK_SECONDARY, false);
         subtitle.setGravity(Gravity.CENTER);
-        center.addView(subtitle);
+        LinearLayout.LayoutParams subtitleParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        subtitleParams.topMargin = dp(4);
+        center.addView(subtitle, subtitleParams);
         FrameLayout.LayoutParams centerParams = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         centerParams.gravity = Gravity.CENTER;
@@ -226,8 +248,7 @@ public class MainActivity extends AppCompatActivity {
         bottom.setOrientation(LinearLayout.VERTICAL);
         bottom.setGravity(Gravity.CENTER_HORIZONTAL);
         stageText = new TextView(this);
-        stageText.setTextSize(15);
-        stageText.setTextColor(0xFFF2F2F7);
+        Design.text(stageText, 15, Design.TEXT_ON_DARK, true);
         stageText.setGravity(Gravity.CENTER);
         bottom.addView(stageText);
 
@@ -235,12 +256,12 @@ public class MainActivity extends AppCompatActivity {
         stageBar.setIndeterminate(true);
         android.graphics.drawable.GradientDrawable track =
                 new android.graphics.drawable.GradientDrawable();
-        track.setColor(0x33FFFFFF);
-        track.setCornerRadius(dp(3));
+        track.setColor(0x29FFFFFF);
+        track.setCornerRadius(dp(2));
         android.graphics.drawable.GradientDrawable fill =
                 new android.graphics.drawable.GradientDrawable();
-        fill.setColor(0xFFF2F2F7);
-        fill.setCornerRadius(dp(3));
+        fill.setColor(0xEBF2F2F7);
+        fill.setCornerRadius(dp(2));
         android.graphics.drawable.LayerDrawable layers = new android.graphics.drawable.LayerDrawable(
                 new android.graphics.drawable.Drawable[]{
                         track,
@@ -250,15 +271,14 @@ public class MainActivity extends AppCompatActivity {
         layers.setId(0, android.R.id.background);
         layers.setId(1, android.R.id.progress);
         stageBar.setProgressDrawable(layers);
-        LinearLayout.LayoutParams barParams = new LinearLayout.LayoutParams(dp(176), dp(5));
+        LinearLayout.LayoutParams barParams = new LinearLayout.LayoutParams(dp(176), dp(4));
         barParams.topMargin = dp(12);
         bottom.addView(stageBar, barParams);
 
         stageDetail = new TextView(this);
-        stageDetail.setTextSize(12);
-        stageDetail.setTextColor(0xFF8E8E93);
+        Design.text(stageDetail, 12, Design.TEXT_ON_DARK_SECONDARY, false);
         stageDetail.setGravity(Gravity.CENTER);
-        stageDetail.setFontFeatureSettings("tnum");
+        Design.tabular(stageDetail);
         LinearLayout.LayoutParams detailParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         detailParams.topMargin = dp(8);
@@ -266,15 +286,18 @@ public class MainActivity extends AppCompatActivity {
 
         retryButton = new TextView(this);
         retryButton.setText("Retry");
-        retryButton.setTextSize(16);
-        retryButton.setTextColor(Color.WHITE);
+        Design.text(retryButton, 16, Color.WHITE, true);
         retryButton.setGravity(Gravity.CENTER);
-        retryButton.setPadding(dp(28), dp(12), dp(28), dp(12));
+        retryButton.setPadding(dp(32), dp(12), dp(32), dp(12));
+        retryButton.setMinHeight(dp(48));
         android.graphics.drawable.GradientDrawable retryBg =
                 new android.graphics.drawable.GradientDrawable();
-        retryBg.setColor(0xFF1A6CF0);
-        retryBg.setCornerRadius(dp(22));
+        retryBg.setColor(Design.ACCENT);
+        retryBg.setCornerRadius(dp(Design.RADIUS_PILL));
         retryButton.setBackground(retryBg);
+        if (!Design.reducedMotion(this)) {
+            Design.addPressFeedback(retryButton, Design.PRESS_SCALE_SOFT);
+        }
         retryButton.setVisibility(View.GONE);
         retryButton.setOnClickListener(v -> worker.execute(this::prepare));
         LinearLayout.LayoutParams retryParams = new LinearLayout.LayoutParams(
@@ -310,7 +333,10 @@ public class MainActivity extends AppCompatActivity {
             preparationBottom.setVisibility(View.INVISIBLE);
             preparationBottom.postDelayed(() -> {
                 if (preparationScreen.getVisibility() == View.VISIBLE) {
+                    preparationBottom.setAlpha(0f);
                     preparationBottom.setVisibility(View.VISIBLE);
+                    preparationBottom.animate().alpha(1f)
+                            .setDuration(250).setInterpolator(Design.EASE_OUT).start();
                 }
             }, 700);
         });
@@ -491,104 +517,221 @@ public class MainActivity extends AppCompatActivity {
 
     /**
      * iOS 26-style glass alert: a light pane, radius 36, title
-     * 17 semibold, body 15, pill buttons 48 high; destructive
-     * buttons in red.
+     * 17 semibold, body 15, pill buttons 48 high. The default
+     * action (last button) and destructive actions are
+     * semibold; Cancel stays regular. Destructive is red.
      */
     private void showGlassAlert(String title, String body, String[] buttons,
                                 boolean[] destructive, Runnable[] actions) {
         runOnUiThread(() -> {
             LinearLayout pane = new LinearLayout(this);
             pane.setOrientation(LinearLayout.VERTICAL);
-            android.graphics.drawable.GradientDrawable bg =
-                    new android.graphics.drawable.GradientDrawable();
-            bg.setColor(0xBDF6F6FA);
-            bg.setCornerRadius(dp(36));
-            pane.setBackground(bg);
+            pane.setBackground(Design.alertBackground(dp(Design.RADIUS_ALERT)));
             pane.setPadding(dp(24), dp(24), dp(24), dp(16));
+            pane.setElevation(dp(12));
 
             TextView titleText = new TextView(this);
             titleText.setText(title);
-            titleText.setTextSize(17);
-            titleText.setTextColor(0xFF1C1C1E);
-            titleText.getPaint().setFakeBoldText(true);
+            Design.text(titleText, 17, Design.TEXT_ON_LIGHT, true);
             titleText.setGravity(Gravity.CENTER);
             pane.addView(titleText);
 
             TextView bodyText = new TextView(this);
             bodyText.setText(body);
-            bodyText.setTextSize(15);
-            bodyText.setTextColor(0xD93C3C43);
+            Design.text(bodyText, 15, Design.TEXT_ON_LIGHT_SECONDARY, false);
             bodyText.setGravity(Gravity.CENTER);
+            bodyText.setLineSpacing(0, 1.25f);
             LinearLayout.LayoutParams bodyParams = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             bodyParams.topMargin = dp(8);
             bodyParams.bottomMargin = dp(16);
             pane.addView(bodyText, bodyParams);
 
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            AlertDialog[] holder = new AlertDialog[1];
-            for (int i = 0; i < buttons.length; i++) {
-                TextView button = new TextView(this);
-                button.setText(buttons[i]);
-                button.setTextSize(17);
-                button.setTextColor(destructive[i] ? 0xFFFF3B30 : 0xFF0A84FF);
-                button.setGravity(Gravity.CENTER);
-                android.graphics.drawable.GradientDrawable buttonBg =
-                        new android.graphics.drawable.GradientDrawable();
-                buttonBg.setColor(0x29787880);
-                buttonBg.setCornerRadius(dp(24));
-                button.setBackground(buttonBg);
-                int index = i;
-                button.setOnClickListener(v -> {
-                    holder[0].dismiss();
-                    if (actions[index] != null) {
-                        actions[index].run();
-                    }
-                });
-                LinearLayout.LayoutParams buttonParams = new LinearLayout.LayoutParams(
-                        0, dp(48), 1f);
-                if (i > 0) {
-                    buttonParams.leftMargin = dp(10);
-                }
-                row.addView(button, buttonParams);
-            }
-            pane.addView(row);
-
-            AlertDialog dialog = new AlertDialog.Builder(this)
-                    .setView(pane)
-                    .create();
-            holder[0] = dialog;
-            if (dialog.getWindow() != null) {
-                dialog.getWindow().setBackgroundDrawable(
-                        new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
-            }
-            dialog.show();
-            if (dialog.getWindow() != null) {
-                int width = Math.min(dp(300),
-                        (int) (getResources().getDisplayMetrics().widthPixels * 0.82f));
-                dialog.getWindow().setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
-            }
+            pane.addView(alertButtonRow(buttons, destructive, actions));
+            presentAlertPane(pane);
         });
     }
 
+    /** Builds the alert's button row; presentAlertPane wires the dialog. */
+    private View alertButtonRow(String[] buttons, boolean[] destructive,
+                                Runnable[] actions) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        AlertDialog[] holder = new AlertDialog[1];
+        for (int i = 0; i < buttons.length; i++) {
+            TextView button = new TextView(this);
+            button.setText(buttons[i]);
+            boolean emphasized = destructive[i] || i == buttons.length - 1;
+            Design.text(button, 17,
+                    destructive[i] ? Design.DESTRUCTIVE : 0xFF0A84FF, emphasized);
+            button.setGravity(Gravity.CENTER);
+            android.graphics.drawable.GradientDrawable normal =
+                    new android.graphics.drawable.GradientDrawable();
+            normal.setColor(0x29787880);
+            normal.setCornerRadius(dp(Design.RADIUS_PILL));
+            android.graphics.drawable.GradientDrawable pressed =
+                    new android.graphics.drawable.GradientDrawable();
+            pressed.setColor(0x52787880);
+            pressed.setCornerRadius(dp(Design.RADIUS_PILL));
+            android.graphics.drawable.StateListDrawable states =
+                    new android.graphics.drawable.StateListDrawable();
+            states.addState(new int[]{android.R.attr.state_pressed}, pressed);
+            states.addState(new int[]{}, normal);
+            button.setBackground(states);
+            int index = i;
+            button.setOnClickListener(v -> {
+                if (holder[0] != null) {
+                    holder[0].dismiss();
+                }
+                if (actions[index] != null) {
+                    actions[index].run();
+                }
+            });
+            LinearLayout.LayoutParams buttonParams = new LinearLayout.LayoutParams(
+                    0, dp(48), 1f);
+            if (i > 0) {
+                buttonParams.leftMargin = dp(10);
+            }
+            row.addView(button, buttonParams);
+        }
+        // The dialog is created by the caller after the pane is
+        // complete; stash the holder on the row for wiring.
+        row.setTag(holder);
+        return row;
+    }
+
+    /** Shows a finished alert pane in a transparent-window dialog. */
+    private void presentAlertPane(LinearLayout pane) {
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setView(pane)
+                .create();
+        for (int i = 0; i < pane.getChildCount(); i++) {
+            Object tag = pane.getChildAt(i).getTag();
+            if (tag instanceof AlertDialog[]) {
+                ((AlertDialog[]) tag)[0] = dialog;
+            }
+        }
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(
+                    new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+        }
+        dialog.show();
+        if (dialog.getWindow() != null) {
+            int width = Math.min(dp(300),
+                    (int) (getResources().getDisplayMetrics().widthPixels * 0.82f));
+            dialog.getWindow().setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+    }
+
+    /** About: the app mark, grouped facts, and one hint. */
     private void showAbout() {
         File guestSystem = new File(getFilesDir(), "guest-system");
-        String guestLine = guestSystem.isDirectory()
-                ? String.format("Guest system: %,d bytes", directoryBytes(guestSystem))
-                : "Guest system: built into the runtime";
-        showGlassAlert("iOS Runtime",
-                "Run iOS apps on this Android phone.\n\n"
-                        + "Version: " + appVersion() + "\n"
-                        + "By Spyboy\n\n"
-                        + runtimeStatus + "\n"
-                        + guestLine + "\n"
-                        + "Apps installed: " + library.list().size() + "\n\n"
-                        + "Tap Install to add an .ipa file. Long-press an icon to "
-                        + "remove it or drag it into the dock.",
-                new String[]{"Done"},
-                new boolean[]{false},
-                new Runnable[]{null});
+        String guestValue = guestSystem.isDirectory()
+                ? String.format("%,d bytes", directoryBytes(guestSystem))
+                : "Built into the runtime";
+        runOnUiThread(() -> {
+            LinearLayout pane = new LinearLayout(this);
+            pane.setOrientation(LinearLayout.VERTICAL);
+            pane.setBackground(Design.alertBackground(dp(Design.RADIUS_ALERT)));
+            pane.setPadding(dp(24), dp(24), dp(24), dp(16));
+            pane.setElevation(dp(12));
+
+            ImageView mark = new ImageView(this);
+            mark.setImageBitmap(IconFactory.appIcon(dp(64) * 2));
+            LinearLayout.LayoutParams markParams = new LinearLayout.LayoutParams(dp(64), dp(64));
+            markParams.gravity = Gravity.CENTER_HORIZONTAL;
+            pane.addView(mark, markParams);
+
+            TextView title = new TextView(this);
+            title.setText("iOS Runtime");
+            Design.text(title, 20, Design.TEXT_ON_LIGHT, true);
+            title.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            titleParams.topMargin = dp(12);
+            pane.addView(title, titleParams);
+
+            TextView subtitle = new TextView(this);
+            subtitle.setText("Run iOS apps on this Android phone.\nby Spyboy");
+            Design.text(subtitle, 13, Design.TEXT_ON_LIGHT_SECONDARY, false);
+            subtitle.setGravity(Gravity.CENTER);
+            subtitle.setLineSpacing(0, 1.25f);
+            LinearLayout.LayoutParams subtitleParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            subtitleParams.topMargin = dp(4);
+            subtitleParams.bottomMargin = dp(16);
+            pane.addView(subtitle, subtitleParams);
+
+            pane.addView(aboutRow("Version", appVersion(), true));
+            pane.addView(aboutRow("Status", runtimeStatus, false));
+            pane.addView(aboutRow("Guest system", guestValue, false));
+            pane.addView(aboutRow("Apps installed",
+                    String.valueOf(library.list().size()), false));
+
+            TextView hint = new TextView(this);
+            hint.setText("Tap Install to add an .ipa file. Long-press an icon to "
+                    + "remove it or drag it into the dock.");
+            Design.text(hint, 13, Design.TEXT_ON_LIGHT_SECONDARY, false);
+            hint.setGravity(Gravity.CENTER);
+            hint.setLineSpacing(0, 1.25f);
+            LinearLayout.LayoutParams hintParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            hintParams.topMargin = dp(16);
+            hintParams.bottomMargin = dp(16);
+            pane.addView(hint, hintParams);
+
+            pane.addView(alertButtonRow(new String[]{"Done"},
+                    new boolean[]{false}, new Runnable[]{null}));
+            presentAlertPane(pane);
+        });
+    }
+
+    /** One label-value row in About, hairline-separated. */
+    private View aboutRow(String label, String value, boolean first) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(9), 0, dp(9));
+        if (!first) {
+            row.setBackground(new android.graphics.drawable.Drawable() {
+                @Override
+                public void draw(android.graphics.Canvas canvas) {
+                    android.graphics.Paint paint = new android.graphics.Paint();
+                    paint.setColor(0x1F3C3C43);
+                    canvas.drawRect(0, 0, getBounds().width(),
+                            Math.max(1f, getResources().getDisplayMetrics().density * 0.5f),
+                            paint);
+                }
+
+                @Override
+                public void setAlpha(int alpha) {
+                }
+
+                @Override
+                public void setColorFilter(android.graphics.ColorFilter colorFilter) {
+                }
+
+                @Override
+                public int getOpacity() {
+                    return android.graphics.PixelFormat.TRANSLUCENT;
+                }
+            });
+        }
+        TextView labelText = new TextView(this);
+        labelText.setText(label);
+        Design.text(labelText, 14, Design.TEXT_ON_LIGHT_SECONDARY, false);
+        row.addView(labelText, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView valueText = new TextView(this);
+        valueText.setText(value);
+        Design.text(valueText, 14, Design.TEXT_ON_LIGHT, true);
+        Design.tabular(valueText);
+        valueText.setGravity(Gravity.RIGHT);
+        LinearLayout.LayoutParams valueParams = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        valueParams.leftMargin = dp(16);
+        row.addView(valueText, valueParams);
+        return row;
     }
 
     // ------------------------------------------------------------ Runner
@@ -654,23 +797,28 @@ public class MainActivity extends AppCompatActivity {
         frameParams.gravity = Gravity.CENTER;
         screen.addView(frameView, frameParams);
 
+        // App name in a glass chip: the app's own UI is the
+        // content layer, so the name floats briefly, then fades.
         runnerTitle = new TextView(this);
-        runnerTitle.setTextSize(16);
-        runnerTitle.setTextColor(Color.WHITE);
+        Design.text(runnerTitle, 14, Color.WHITE, true);
         runnerTitle.setGravity(Gravity.CENTER);
+        runnerTitle.setBackground(new Design.GlassDrawable(dp(Design.RADIUS_CHIP), true));
+        runnerTitle.setPadding(dp(16), dp(7), dp(16), dp(7));
         FrameLayout.LayoutParams titleParams = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        titleParams.gravity = Gravity.TOP;
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        titleParams.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
         titleParams.topMargin = dp(12);
         screen.addView(runnerTitle, titleParams);
 
         placeholderCaption = new TextView(this);
-        placeholderCaption.setText("Runtime placeholder window. This app's own UI is not running yet.");
-        placeholderCaption.setTextSize(13);
-        placeholderCaption.setTextColor(0xFF9AA5A1);
+        placeholderCaption.setText("Placeholder window. This app's own UI is not running yet.");
+        Design.text(placeholderCaption, 13, 0xE6FFFFFF, false);
         placeholderCaption.setGravity(Gravity.CENTER);
+        placeholderCaption.setLineSpacing(0, 1.25f);
+        placeholderCaption.setBackground(new Design.GlassDrawable(dp(Design.RADIUS_CHIP), true));
+        placeholderCaption.setPadding(dp(16), dp(10), dp(16), dp(10));
         FrameLayout.LayoutParams captionParams = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         captionParams.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
         captionParams.bottomMargin = dp(96);
         captionParams.leftMargin = dp(24);
@@ -678,11 +826,10 @@ public class MainActivity extends AppCompatActivity {
         screen.addView(placeholderCaption, captionParams);
 
         tapChip = new TextView(this);
-        tapChip.setTextSize(14);
-        tapChip.setTextColor(Color.WHITE);
-        tapChip.setBackgroundColor(0xCC222222);
-        int chipPad = dp(10);
-        tapChip.setPadding(chipPad * 2, chipPad, chipPad * 2, chipPad);
+        Design.text(tapChip, 14, Color.WHITE, true);
+        Design.tabular(tapChip);
+        tapChip.setBackground(new Design.GlassDrawable(dp(Design.RADIUS_CHIP), true));
+        tapChip.setPadding(dp(18), dp(9), dp(18), dp(9));
         tapChip.setVisibility(View.GONE);
         FrameLayout.LayoutParams chipParams = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -692,13 +839,10 @@ public class MainActivity extends AppCompatActivity {
 
         // Home indicator: 134x5 pill, 8 from the bottom. Tap it,
         // swipe up from the bottom edge, or press Back to leave.
+        // Grabbing it stretches it slightly, the iOS affordance.
         View indicator = new View(this);
         homeIndicator = indicator;
-        android.graphics.drawable.GradientDrawable indicatorBg =
-                new android.graphics.drawable.GradientDrawable();
-        indicatorBg.setColor(0xFFFFFFFF);
-        indicatorBg.setCornerRadius(dp(3));
-        indicator.setBackground(indicatorBg);
+        setIndicatorColor(0xFFFFFFFF);
         indicator.setOnClickListener(v -> leaveApp());
         FrameLayout.LayoutParams indicatorParams = new FrameLayout.LayoutParams(dp(134), dp(5));
         indicatorParams.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
@@ -715,12 +859,22 @@ public class MainActivity extends AppCompatActivity {
                 switch (event.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
                         downY = event.getY();
+                        if (!Design.reducedMotion(MainActivity.this)) {
+                            homeIndicator.animate().scaleX(1.12f).scaleY(1.4f)
+                                    .setDuration(120).setInterpolator(Design.EASE_OUT).start();
+                        }
                         return true;
                     case MotionEvent.ACTION_UP:
+                        homeIndicator.animate().scaleX(1f).scaleY(1f)
+                                .setDuration(150).setInterpolator(Design.EASE_OUT).start();
                         if (downY - event.getY() > dp(40)
                                 || Math.abs(downY - event.getY()) < dp(10)) {
                             leaveApp();
                         }
+                        return true;
+                    case MotionEvent.ACTION_CANCEL:
+                        homeIndicator.animate().scaleX(1f).scaleY(1f)
+                                .setDuration(150).setInterpolator(Design.EASE_OUT).start();
                         return true;
                     default:
                         return true;
@@ -779,21 +933,71 @@ public class MainActivity extends AppCompatActivity {
             }
         }
         boolean lightFoot = count > 0 && sum / count > 140;
+        int target = lightFoot ? 0xCC000000 : 0xFFFFFFFF;
+        if (target == indicatorColor) {
+            indicatorAdapted = true;
+            return;
+        }
+        if (Design.reducedMotion(this) || !indicatorAdapted) {
+            // First frame of a session: land on the right color
+            // at once; later changes ease.
+            indicatorAdapted = true;
+            setIndicatorColor(target);
+            return;
+        }
+        // Ease between the two states instead of snapping.
+        final int from = indicatorColor;
+        android.animation.ValueAnimator fade = android.animation.ValueAnimator.ofFloat(0f, 1f);
+        fade.setDuration(200);
+        fade.setInterpolator(Design.EASE_OUT);
+        fade.addUpdateListener(anim -> {
+            float t = (float) anim.getAnimatedValue();
+            int blended = blendColors(from, target, t);
+            setIndicatorColor(blended);
+        });
+        fade.start();
+    }
+
+    private static int blendColors(int from, int to, float t) {
+        int a = Math.round(Color.alpha(from) + t * (Color.alpha(to) - Color.alpha(from)));
+        int r = Math.round(Color.red(from) + t * (Color.red(to) - Color.red(from)));
+        int g = Math.round(Color.green(from) + t * (Color.green(to) - Color.green(from)));
+        int b = Math.round(Color.blue(from) + t * (Color.blue(to) - Color.blue(from)));
+        return Color.argb(a, r, g, b);
+    }
+
+    private int indicatorColor = 0xFFFFFFFF;
+    private boolean indicatorAdapted;
+
+    private void setIndicatorColor(int color) {
+        indicatorColor = color;
         android.graphics.drawable.GradientDrawable bg =
                 new android.graphics.drawable.GradientDrawable();
-        bg.setColor(lightFoot ? 0xCC000000 : 0xFFFFFFFF);
+        bg.setColor(color);
         bg.setCornerRadius(dp(3));
         homeIndicator.setBackground(bg);
     }
 
     private void showRunner(String appName) {
         runnerVisible = true;
+        indicatorAdapted = false;
         runnerTitle.setText(appName);
+        runnerTitle.animate().cancel();
+        runnerTitle.setAlpha(1f);
+        runnerTitle.setVisibility(View.VISIBLE);
         tapChip.setVisibility(View.GONE);
         animateOpen(() -> {
             homeView.setVisibility(View.GONE);
             runnerScreen.setVisibility(View.VISIBLE);
             setStatusBarHidden(true);
+            if (guestFrameMode && !Design.reducedMotion(this)) {
+                // The guest app owns the screen; the name chip
+                // steps aside once it has been read.
+                runnerTitle.animate().alpha(0f).setStartDelay(1400)
+                        .setDuration(300).setInterpolator(Design.EASE_OUT)
+                        .withEndAction(() -> runnerTitle.setVisibility(View.GONE))
+                        .start();
+            }
         });
     }
 
@@ -826,9 +1030,12 @@ public class MainActivity extends AppCompatActivity {
     /**
      * The tapped icon grows into the full app card with silike's
      * springs (w=24 width, 21.5 height), then the runner shows.
+     * The card's corners morph from the icon's squircle radius
+     * to square, and a scrim dims the home behind it.
      */
     private void animateOpen(Runnable onDone) {
-        if (lastIconBounds == null || rootView.getWidth() == 0) {
+        if (lastIconBounds == null || rootView.getWidth() == 0
+                || Design.reducedMotion(this)) {
             onDone.run();
             return;
         }
@@ -839,6 +1046,12 @@ public class MainActivity extends AppCompatActivity {
         card.setImageBitmap(icon);
         card.setScaleType(ImageView.ScaleType.CENTER_CROP);
         card.setBackgroundColor(0xFF1C1C1E);
+        card.setClipToOutline(true);
+        final View scrim = new View(this);
+        scrim.setBackgroundColor(0xFF000000);
+        scrim.setAlpha(0f);
+        rootView.addView(scrim, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         rootView.addView(card);
         int[] rootLocation = new int[2];
         rootView.getLocationInWindow(rootLocation);
@@ -862,6 +1075,9 @@ public class MainActivity extends AppCompatActivity {
                 springH.step(dt);
                 springCx.step(dt);
                 springCy.step(dt);
+                float progress = (float) ((springW.value - startW) / Math.max(1f, endW - startW));
+                setCardCorner(card, progress);
+                scrim.setAlpha(0.25f * Math.max(0f, Math.min(1f, progress)));
                 FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
                         Math.round((float) springW.value), Math.round((float) springH.value));
                 params.leftMargin = Math.round((float) (springCx.value - springW.value / 2));
@@ -869,6 +1085,7 @@ public class MainActivity extends AppCompatActivity {
                 card.setLayoutParams(params);
                 if (springW.settled() && springH.settled()) {
                     rootView.removeView(card);
+                    rootView.removeView(scrim);
                     onDone.run();
                 } else {
                     android.view.Choreographer.getInstance().postFrameCallback(this);
@@ -879,7 +1096,8 @@ public class MainActivity extends AppCompatActivity {
 
     /** The app card shrinks back into its icon (w=21.8 width, 26.2 height). */
     private void animateClose(Runnable onDone) {
-        if (lastIconBounds == null || rootView.getWidth() == 0) {
+        if (lastIconBounds == null || rootView.getWidth() == 0
+                || Design.reducedMotion(this)) {
             onDone.run();
             return;
         }
@@ -890,12 +1108,20 @@ public class MainActivity extends AppCompatActivity {
         card.setImageBitmap(icon);
         card.setScaleType(ImageView.ScaleType.CENTER_CROP);
         card.setBackgroundColor(0xFF1C1C1E);
+        card.setClipToOutline(true);
+        final View scrim = new View(this);
+        scrim.setBackgroundColor(0xFF000000);
+        scrim.setAlpha(0.25f);
+        rootView.addView(scrim, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         rootView.addView(card);
         int[] rootLocation = new int[2];
         rootView.getLocationInWindow(rootLocation);
         final float endCx = lastIconBounds.centerX() - rootLocation[0];
         final float endCy = lastIconBounds.centerY() - rootLocation[1];
-        final Spring springW = new Spring(21.8, rootView.getWidth(), lastIconBounds.width());
+        final float startW = rootView.getWidth();
+        final float endW = lastIconBounds.width();
+        final Spring springW = new Spring(21.8, startW, endW);
         final Spring springH = new Spring(26.2, rootView.getHeight(), lastIconBounds.height());
         final Spring springCx = new Spring(21.8, rootView.getWidth() / 2f, endCx);
         final Spring springCy = new Spring(26.2, rootView.getHeight() / 2f, endCy);
@@ -909,6 +1135,9 @@ public class MainActivity extends AppCompatActivity {
                 springH.step(dt);
                 springCx.step(dt);
                 springCy.step(dt);
+                float progress = (float) ((springW.value - endW) / Math.max(1f, startW - endW));
+                setCardCorner(card, progress);
+                scrim.setAlpha(0.25f * Math.max(0f, Math.min(1f, progress)));
                 FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
                         Math.max(1, Math.round((float) springW.value)),
                         Math.max(1, Math.round((float) springH.value)));
@@ -917,12 +1146,26 @@ public class MainActivity extends AppCompatActivity {
                 card.setLayoutParams(params);
                 if (springW.settled() && springH.settled()) {
                     rootView.removeView(card);
+                    rootView.removeView(scrim);
                     onDone.run();
                 } else {
                     android.view.Choreographer.getInstance().postFrameCallback(this);
                 }
             }
         });
+    }
+
+    /** Card corners: the icon's squircle radius at rest, square at full size. */
+    private void setCardCorner(ImageView card, float progress) {
+        final float radius = Math.max(0f, 1f - Math.max(0f, Math.min(1f, progress)))
+                * card.getWidth() * 0.2237f;
+        card.setOutlineProvider(new android.view.ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, android.graphics.Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), radius);
+            }
+        });
+        card.invalidateOutline();
     }
 
     // ------------------------------------------------------------ Runtime flow

@@ -23,9 +23,10 @@ import android.view.DragEvent;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.animation.LinearInterpolator;
+import android.view.animation.AccelerateDecelerateInterpolator;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import androidx.recyclerview.widget.LinearLayoutManager;
@@ -108,8 +109,9 @@ public class HomeView extends FrameLayout {
     private DotsView dotsView;
     private TextView clockText;
     private TextView batteryText;
+    private StatusGlyphs statusGlyphs;
     private TextView noticeText;
-    private TextView emptyText;
+    private LinearLayout emptyState;
     private TextView donePill;
     private TextView plusPill;
 
@@ -131,25 +133,34 @@ public class HomeView extends FrameLayout {
         addView(new WallpaperView(getContext()), new LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
-        // Status row: real clock on the left, real battery on the right.
+        // Status row: real clock on the left; signal, Wi-Fi and
+        // battery glyphs with the real level on the right.
         FrameLayout status = new FrameLayout(getContext());
         clockText = new TextView(getContext());
-        clockText.setTextColor(Color.WHITE);
-        clockText.setTextSize(15);
-        clockText.getPaint().setFakeBoldText(true);
+        Design.text(clockText, 15, Color.WHITE, true);
+        Design.tabular(clockText);
         LayoutParams clockParams = new LayoutParams(
                 LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
         clockParams.gravity = Gravity.LEFT | Gravity.CENTER_VERTICAL;
         clockParams.leftMargin = dp(28);
         status.addView(clockText, clockParams);
+        LinearLayout rightCluster = new LinearLayout(getContext());
+        rightCluster.setOrientation(LinearLayout.HORIZONTAL);
+        rightCluster.setGravity(Gravity.CENTER_VERTICAL);
+        statusGlyphs = new StatusGlyphs(getContext());
+        rightCluster.addView(statusGlyphs);
         batteryText = new TextView(getContext());
-        batteryText.setTextColor(Color.WHITE);
-        batteryText.setTextSize(13);
-        LayoutParams batteryParams = new LayoutParams(
+        Design.text(batteryText, 13, Color.WHITE, false);
+        Design.tabular(batteryText);
+        LinearLayout.LayoutParams batteryParams = new LinearLayout.LayoutParams(
                 LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
-        batteryParams.gravity = Gravity.RIGHT | Gravity.CENTER_VERTICAL;
-        batteryParams.rightMargin = dp(28);
-        status.addView(batteryText, batteryParams);
+        batteryParams.leftMargin = dp(5);
+        rightCluster.addView(batteryText, batteryParams);
+        LayoutParams clusterParams = new LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+        clusterParams.gravity = Gravity.RIGHT | Gravity.CENTER_VERTICAL;
+        clusterParams.rightMargin = dp(26);
+        status.addView(rightCluster, clusterParams);
         LayoutParams statusParams = new LayoutParams(
                 LayoutParams.MATCH_PARENT, dp(47));
         addView(status, statusParams);
@@ -210,13 +221,9 @@ public class HomeView extends FrameLayout {
         dotsParams.bottomMargin = dp(108 + 12);
         addView(dotsView, dotsParams);
 
-        // Glass dock.
+        // Glass dock: layered translucency with a bright rim.
         dockView = new FrameLayout(getContext());
-        GradientDrawable glass = new GradientDrawable();
-        glass.setColor(0x47FFFFFF);
-        glass.setCornerRadius(dp(30));
-        glass.setStroke(dp(1), 0x33FFFFFF);
-        dockView.setBackground(glass);
+        dockView.setBackground(new Design.GlassDrawable(dp(Design.RADIUS_DOCK), false));
         dockView.setOnDragListener((view, event) -> onDockDrag(event));
         LayoutParams dockParams = new LayoutParams(
                 LayoutParams.MATCH_PARENT, dp(96));
@@ -226,17 +233,11 @@ public class HomeView extends FrameLayout {
         dockParams.bottomMargin = dp(11);
         addView(dockView, dockParams);
 
-        // Status toast: a glass capsule near the top, as in silike.
+        // Status toast: a dark glass capsule near the top.
         noticeText = new TextView(getContext());
-        noticeText.setTextColor(Color.WHITE);
-        noticeText.setTextSize(14);
-        noticeText.setTypeface(android.graphics.Typeface.create("sans-serif-medium",
-                android.graphics.Typeface.NORMAL));
+        Design.text(noticeText, 14, Color.WHITE, true);
         noticeText.setGravity(Gravity.CENTER);
-        GradientDrawable noticeBg = new GradientDrawable();
-        noticeBg.setColor(0x9C2A2A2E);
-        noticeBg.setCornerRadius(dp(20));
-        noticeText.setBackground(noticeBg);
+        noticeText.setBackground(new Design.GlassDrawable(dp(Design.RADIUS_CHIP), true));
         noticeText.setPadding(dp(18), dp(10), dp(18), dp(10));
         noticeText.setVisibility(GONE);
         LayoutParams noticeParams = new LayoutParams(
@@ -245,17 +246,36 @@ public class HomeView extends FrameLayout {
         noticeParams.topMargin = dp(54);
         addView(noticeText, noticeParams);
 
-        // Empty-home text, centered at 40% height, shown until an app installs.
-        emptyText = new TextView(getContext());
-        emptyText.setText("No apps yet.\nTap Install to add an .ipa file.");
-        emptyText.setTextColor(0xD9FFFFFF);
-        emptyText.setTextSize(15);
-        emptyText.setGravity(Gravity.CENTER);
-        emptyText.setVisibility(GONE);
+        // Empty home: the Install mark, a headline and one
+        // instruction, centered at 40% height until an app lands.
+        emptyState = new LinearLayout(getContext());
+        emptyState.setOrientation(LinearLayout.VERTICAL);
+        emptyState.setGravity(Gravity.CENTER_HORIZONTAL);
+        ImageView emptyIcon = new ImageView(getContext());
+        emptyIcon.setImageBitmap(IconFactory.installIcon(dp(72) * 2));
+        emptyState.addView(emptyIcon, new LinearLayout.LayoutParams(dp(72), dp(72)));
+        TextView emptyTitle = new TextView(getContext());
+        emptyTitle.setText("No apps yet");
+        Design.text(emptyTitle, 17, Color.WHITE, true);
+        emptyTitle.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams emptyTitleParams = new LinearLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+        emptyTitleParams.topMargin = dp(16);
+        emptyState.addView(emptyTitle, emptyTitleParams);
+        TextView emptyBody = new TextView(getContext());
+        emptyBody.setText("Tap Install in the dock to add an .ipa file.");
+        Design.text(emptyBody, 15, 0xD9FFFFFF, false);
+        emptyBody.setGravity(Gravity.CENTER);
+        emptyBody.setLineSpacing(0, 1.2f);
+        LinearLayout.LayoutParams emptyBodyParams = new LinearLayout.LayoutParams(
+                dp(260), LayoutParams.WRAP_CONTENT);
+        emptyBodyParams.topMargin = dp(6);
+        emptyState.addView(emptyBody, emptyBodyParams);
+        emptyState.setVisibility(GONE);
         LayoutParams emptyParams = new LayoutParams(
                 LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
         emptyParams.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-        addView(emptyText, emptyParams);
+        addView(emptyState, emptyParams);
 
         // Home indicator: 134x5 pill, 8 from the bottom.
         View indicator = new View(getContext());
@@ -278,15 +298,14 @@ public class HomeView extends FrameLayout {
     private TextView pill(String text) {
         TextView pill = new TextView(getContext());
         pill.setText(text);
-        pill.setTextColor(Color.WHITE);
-        pill.setTextSize(15);
-        pill.getPaint().setFakeBoldText(true);
+        Design.text(pill, 15, Color.WHITE, true);
         pill.setGravity(Gravity.CENTER);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0x59FFFFFF);
-        bg.setCornerRadius(dp(18));
-        pill.setBackground(bg);
+        pill.setBackground(new Design.GlassDrawable(dp(18), false));
         pill.setPadding(dp(16), dp(7), dp(16), dp(7));
+        pill.setMinHeight(dp(36));
+        if (!Design.reducedMotion(getContext())) {
+            Design.addPressFeedback(pill, Design.PRESS_SCALE_SOFT);
+        }
         return pill;
     }
 
@@ -298,7 +317,9 @@ public class HomeView extends FrameLayout {
             int level = battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
             int scale = battery.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
             if (level >= 0 && scale > 0) {
-                batteryText.setText(Math.round(level * 100f / scale) + "%");
+                int pct = Math.round(level * 100f / scale);
+                batteryText.setText(pct + "%");
+                statusGlyphs.setBattery(pct);
             }
         }
     }
@@ -407,11 +428,11 @@ public class HomeView extends FrameLayout {
                 break;
             }
         }
-        emptyText.setVisibility(hasApps ? GONE : VISIBLE);
+        emptyState.setVisibility(hasApps ? GONE : VISIBLE);
         if (getHeight() > 0) {
-            LayoutParams params = (LayoutParams) emptyText.getLayoutParams();
-            params.topMargin = (int) (getHeight() * 0.40f);
-            emptyText.setLayoutParams(params);
+            LayoutParams params = (LayoutParams) emptyState.getLayoutParams();
+            params.topMargin = (int) (getHeight() * 0.40f) - dp(70);
+            emptyState.setLayoutParams(params);
         }
     }
 
@@ -460,9 +481,28 @@ public class HomeView extends FrameLayout {
 
     public void showNotice(String text) {
         noticeText.setText(text);
-        noticeText.setVisibility(VISIBLE);
         handler.removeCallbacksAndMessages(noticeText);
-        handler.postDelayed(() -> noticeText.setVisibility(GONE), 2600);
+        if (Design.reducedMotion(getContext())) {
+            noticeText.setAlpha(1f);
+            noticeText.setTranslationY(0f);
+            noticeText.setVisibility(VISIBLE);
+        } else {
+            // Rise in from just below its rest position; exits faster.
+            noticeText.setAlpha(0f);
+            noticeText.setTranslationY(dp(8));
+            noticeText.setVisibility(VISIBLE);
+            noticeText.animate().alpha(1f).translationY(0f)
+                    .setDuration(220).setInterpolator(Design.EASE_OUT).start();
+        }
+        handler.postDelayed(() -> {
+            if (Design.reducedMotion(getContext())) {
+                noticeText.setVisibility(GONE);
+            } else {
+                noticeText.animate().alpha(0f).translationY(dp(4))
+                        .setDuration(160).setInterpolator(Design.EASE_OUT)
+                        .withEndAction(() -> noticeText.setVisibility(GONE)).start();
+            }
+        }, 2600);
     }
 
     // ------------------------------------------------------------ Edit mode
@@ -514,6 +554,7 @@ public class HomeView extends FrameLayout {
         @Override
         public Holder onCreateViewHolder(ViewGroup parent, int viewType) {
             FrameLayout page = new FrameLayout(parent.getContext());
+            page.setClipChildren(false);
             page.setLayoutParams(new RecyclerView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             page.setOnDragListener((view, event) -> onPageDrag(view, event));
@@ -579,6 +620,8 @@ public class HomeView extends FrameLayout {
 
     private View buildCell(Item item, boolean inDock) {
         FrameLayout cell = new FrameLayout(getContext());
+        // The remove badge overhangs the icon's top-left corner.
+        cell.setClipChildren(false);
         int cellWidth = Math.round(78 * unit);
         ImageView icon = new ImageView(getContext());
         icon.setImageBitmap(iconBitmap(item));
@@ -589,15 +632,14 @@ public class HomeView extends FrameLayout {
         if (!inDock) {
             TextView label = new TextView(getContext());
             label.setText(item.name);
-            label.setTextColor(Color.WHITE);
-            label.setTextSize(12);
+            Design.text(label, 12, Color.WHITE, true);
             label.setGravity(Gravity.CENTER);
             label.setSingleLine(true);
             label.setEllipsize(TextUtils.TruncateAt.END);
-            label.setShadowLayer(dp(2), 0, dp(1), 0x66000000);
+            label.setShadowLayer(dp(3), 0, dp(1), 0x59000000);
             LayoutParams labelParams = new LayoutParams(cellWidth, LayoutParams.WRAP_CONTENT);
             labelParams.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-            labelParams.topMargin = iconPx + dp(4);
+            labelParams.topMargin = iconPx + dp(5);
             cell.addView(label, labelParams);
         }
 
@@ -651,16 +693,43 @@ public class HomeView extends FrameLayout {
                 return true;
             }
             ClipData data = ClipData.newPlainText("home-item", item.id);
+            icon.animate().cancel();
+            icon.setScaleX(1f);
+            icon.setScaleY(1f);
             v.startDragAndDrop(data, new DragShadowBuilder(icon), item, 0);
             return true;
         });
-        if (editing && item.kind != Kind.PLACEHOLDER) {
-            ObjectAnimator jiggle = ObjectAnimator.ofFloat(cell, "rotation", -1.2f, 1.2f);
-            jiggle.setDuration(110);
+        if (!editing && !Design.reducedMotion(getContext())) {
+            // Press feedback on the icon; the listener never
+            // consumes, so tap, long-press and drag still work.
+            cell.setOnTouchListener((v, event) -> {
+                switch (event.getActionMasked()) {
+                    case android.view.MotionEvent.ACTION_DOWN:
+                        icon.animate().scaleX(Design.PRESS_SCALE).scaleY(Design.PRESS_SCALE)
+                                .setDuration(Design.PRESS_DOWN_MS)
+                                .setInterpolator(Design.EASE_OUT).start();
+                        break;
+                    case android.view.MotionEvent.ACTION_UP:
+                    case android.view.MotionEvent.ACTION_CANCEL:
+                        icon.animate().scaleX(1f).scaleY(1f)
+                                .setDuration(Design.PRESS_UP_MS)
+                                .setInterpolator(Design.EASE_OUT).start();
+                        break;
+                    default:
+                        break;
+                }
+                return false;
+            });
+        }
+        if (editing && item.kind != Kind.PLACEHOLDER
+                && !Design.reducedMotion(getContext())) {
+            // Sine-eased wobble, each icon on its own phase.
+            ObjectAnimator jiggle = ObjectAnimator.ofFloat(cell, "rotation", -1.1f, 1.1f);
+            jiggle.setDuration(140);
             jiggle.setRepeatMode(ValueAnimator.REVERSE);
             jiggle.setRepeatCount(ValueAnimator.INFINITE);
-            jiggle.setInterpolator(new LinearInterpolator());
-            jiggle.setStartDelay(random.nextInt(90));
+            jiggle.setInterpolator(new AccelerateDecelerateInterpolator());
+            jiggle.setStartDelay(random.nextInt(140));
             jiggle.start();
             cell.addOnAttachStateChangeListener(new OnAttachStateChangeListener() {
                 @Override
@@ -747,7 +816,12 @@ public class HomeView extends FrameLayout {
 
     // ------------------------------------------------------------ Wallpaper + dots
 
-    /** Soft vertical gradient with three color glows, drawn small and scaled up. */
+    /**
+     * Aurora wallpaper: a diagonal five-stop gradient with
+     * soft radial glows, drawn small and scaled up, then a
+     * vignette for depth, a top scrim behind the status row,
+     * and a whisper of grain so the gradient never bands.
+     */
     private static class WallpaperView extends View {
         private Bitmap wallpaper;
 
@@ -765,19 +839,17 @@ public class HomeView extends FrameLayout {
             int sh = Math.max(8, h / 8);
             Bitmap small = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888);
             Canvas g = new Canvas(small);
-            Paint fill = new Paint();
-            // Aurora wallpaper, pixel-sampled from the live webapp.
-            fill.setShader(new LinearGradient(0, 0, 0, sh,
-                    new int[]{0xFF1E3D6E, 0xFF377C9F, 0xFF5E3C9E, 0xFFAA54A2, 0xFFC67B6D},
-                    new float[]{0f, 0.28f, 0.55f, 0.78f, 1f}, Shader.TileMode.CLAMP));
+            Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+            fill.setShader(new LinearGradient(0, 0, sw * 0.7f, sh,
+                    Design.AURORA, Design.AURORA_POS, Shader.TileMode.CLAMP));
             g.drawRect(0, 0, sw, sh, fill);
             float[][] glows = {
-                    {0.15f, 0.22f, 0.75f, 0x9938C6C0},
-                    {0.95f, 0.55f, 0.65f, 0x99FF6FA8},
-                    {0.25f, 0.98f, 0.70f, 0x80FFC857},
+                    {0.12f, 0.18f, 0.70f, 0x5938C6C0},
+                    {0.98f, 0.50f, 0.62f, 0x73FF6FA8},
+                    {0.20f, 1.00f, 0.66f, 0x59FFC857},
             };
             for (float[] glow : glows) {
-                Paint light = new Paint();
+                Paint light = new Paint(Paint.ANTI_ALIAS_FLAG);
                 int color = (int) glow[3];
                 light.setShader(new RadialGradient(
                         glow[0] * sw, glow[1] * sh, glow[2] * sw,
@@ -785,6 +857,23 @@ public class HomeView extends FrameLayout {
                 g.drawRect(0, 0, sw, sh, light);
             }
             wallpaper = Bitmap.createScaledBitmap(small, w, h, true);
+            Canvas full = new Canvas(wallpaper);
+            Paint vignette = new Paint(Paint.ANTI_ALIAS_FLAG);
+            vignette.setShader(new RadialGradient(w / 2f, h * 0.45f,
+                    Math.max(w, h) * 0.75f, 0x00000000, 0x2E000000,
+                    Shader.TileMode.CLAMP));
+            full.drawRect(0, 0, w, h, vignette);
+            Paint scrim = new Paint(Paint.ANTI_ALIAS_FLAG);
+            scrim.setShader(new LinearGradient(0, 0, 0, h * 0.14f,
+                    0x38000000, 0x00000000, Shader.TileMode.CLAMP));
+            full.drawRect(0, 0, w, h * 0.14f, scrim);
+            Paint grain = new Paint();
+            grain.setColor(0x07FFFFFF);
+            Random grainRandom = new Random(42);
+            int dots = w * h / 64;
+            for (int i = 0; i < dots; i++) {
+                full.drawPoint(grainRandom.nextInt(w), grainRandom.nextInt(h), grain);
+            }
         }
 
         @Override
@@ -794,6 +883,77 @@ public class HomeView extends FrameLayout {
                 Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
                 canvas.drawBitmap(wallpaper, 0, 0, paint);
             }
+        }
+    }
+
+    /**
+     * Status glyphs drawn the iOS way: four signal bars, a
+     * Wi-Fi fan, and a battery outline filled to the level.
+     */
+    private static class StatusGlyphs extends View {
+        private int batteryPct = 100;
+
+        StatusGlyphs(Context context) {
+            super(context);
+        }
+
+        void setBattery(int pct) {
+            batteryPct = Math.max(0, Math.min(100, pct));
+            invalidate();
+        }
+
+        @Override
+        protected void onMeasure(int widthSpec, int heightSpec) {
+            float d = getResources().getDisplayMetrics().density;
+            setMeasuredDimension(Math.round(60 * d), Math.round(14 * d));
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float d = getResources().getDisplayMetrics().density;
+            Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            float midY = getHeight() / 2f;
+            paint.setColor(0xFFFFFFFF);
+            for (int i = 0; i < 4; i++) {
+                float barH = (3.5f + i * 2.2f) * d;
+                float x = i * 4.4f * d;
+                canvas.drawRoundRect(new RectF(
+                        x, midY + 5.5f * d - barH, x + 3 * d, midY + 5.5f * d),
+                        1 * d, 1 * d, paint);
+            }
+            float wifiX = 24 * d;
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(1.7f * d);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            for (int i = 0; i < 3; i++) {
+                float r = (3.2f + i * 3.1f) * d;
+                canvas.drawArc(new RectF(
+                        wifiX - r, midY + 4.5f * d - r, wifiX + r, midY + 4.5f * d + r),
+                        -135f, 90f, false, paint);
+            }
+            paint.setStyle(Paint.Style.FILL);
+            canvas.drawCircle(wifiX, midY + 4.5f * d, 1.4f * d, paint);
+            float bx = 36 * d;
+            float bw = 22 * d;
+            float bh = 10.5f * d;
+            float by = midY - bh / 2f;
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(1.1f * d);
+            paint.setColor(0x8CFFFFFF);
+            canvas.drawRoundRect(new RectF(bx, by, bx + bw, by + bh),
+                    3.2f * d, 3.2f * d, paint);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(0xFFFFFFFF);
+            float fillW = (bw - 3 * d) * batteryPct / 100f;
+            if (fillW > 0) {
+                canvas.drawRoundRect(new RectF(
+                        bx + 1.5f * d, by + 1.5f * d,
+                        bx + 1.5f * d + fillW, by + bh - 1.5f * d),
+                        2 * d, 2 * d, paint);
+            }
+            canvas.drawRoundRect(new RectF(
+                    bx + bw + 1.2f * d, midY - 2.2f * d,
+                    bx + bw + 2.6f * d, midY + 2.2f * d), 1 * d, 1 * d, paint);
         }
     }
 
@@ -819,11 +979,15 @@ public class HomeView extends FrameLayout {
             }
             float unit = getWidth() / 390f;
             Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            paint.setShadowLayer(2 * unit, 0, unit, 0x40000000);
             for (int n = 0; n < count; n++) {
-                float alpha = 0.4f + 0.6f * Math.max(0f, 1f - Math.abs(page - n));
+                float closeness = Math.max(0f, 1f - Math.abs(page - n));
+                float alpha = 0.4f + 0.6f * closeness;
                 paint.setColor(Color.argb((int) (alpha * 255), 255, 255, 255));
                 float x = getWidth() / 2f + (n - (count - 1) / 2f) * 16 * unit;
-                canvas.drawCircle(x, getHeight() / 2f, 3.5f * unit, paint);
+                // The active dot swells slightly, as on iOS.
+                float radius = (3.2f + 0.9f * closeness) * unit;
+                canvas.drawCircle(x, getHeight() / 2f, radius, paint);
             }
         }
     }

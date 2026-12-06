@@ -4,16 +4,19 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- A phone outline with a play triangle: iOS apps, running here. -->
+    <!-- A phone with a play triangle: iOS apps, running here.
+         Two shapes only, thick enough to read at 48dp. The
+         phone body carries a translucent glass fill so the
+         glyph separates from the gradient behind it. -->
+    <path
+        android:fillColor="#1FFFFFFF"
+        android:pathData="M46,20h16a8,8 0,0 1,8 8v52a8,8 0,0 1,-8 8h-16a8,8 0,0 1,-8 -8v-52a8,8 0,0 1,8 -8z" />
     <path
         android:strokeColor="#FFFFFF"
-        android:strokeWidth="4"
+        android:strokeWidth="5.5"
         android:fillColor="#00000000"
-        android:pathData="M38,22h32a6,6 0,0 1,6 6v52a6,6 0,0 1,-6 6h-32a6,6 0,0 1,-6 -6v-52a6,6 0,0 1,6 -6z" />
+        android:pathData="M46,20h16a8,8 0,0 1,8 8v52a8,8 0,0 1,-8 8h-16a8,8 0,0 1,-8 -8v-52a8,8 0,0 1,8 -8z" />
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M48,42l18,12 -18,12z" />
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M48,76h12v4h-12z" />
+        android:pathData="M49.5,44l15.5,11 -15.5,11z" />
 </vector>
