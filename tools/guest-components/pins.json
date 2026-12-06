@@ -45,10 +45,10 @@
    "repo": "https://github.com/swiftlang/swift-syntax"
   },
   {
-   "build": "collected from the pinned Xcode toolchain iphoneos runtime dir; these are the Swift project's own builds of the upstream swiftlang/swift source and are redistributable as Swift runtime libraries. A from-source stdlib build is tracked as follow-up (see README).",
+   "build": "collected from the swift.org Swift 6.2.3 toolchain pkg iphoneos runtime dir (Xcode 26's toolchain ships only back-deployment 5.0/5.5 dylibs, whose libswiftCore lacks swift_getTypeByMangledNameInContext2; verified by nm gate in collect script), Xcode dirs as fallback; fat libs thinned to arm64 at image assembly. These are the Swift project's own builds of the upstream swiftlang/swift source and are redistributable as Swift runtime libraries. A from-source stdlib build is tracked as follow-up (see README).",
    "license": "Apache-2.0",
    "name": "swift runtime libraries",
-   "pin": "Swift 6.2.x toolchain runtime (Xcode 26)",
+   "pin": "Swift 6.2.3 toolchain pkg (download.swift.org/swift-6.2.3-release/xcode/swift-6.2.3-RELEASE/swift-6.2.3-RELEASE-osx.pkg)",
    "products": [
     "libswiftCore.dylib",
     "libswift_Concurrency.dylib",

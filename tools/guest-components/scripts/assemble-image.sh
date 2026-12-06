@@ -30,7 +30,7 @@ fi
 
 # Licenses
 mkdir -p "$IMG/usr/share/licenses"
-[ -f "$SRC/swift-foundation/LICENSE.txt" ] && cp "$SRC/swift-foundation/LICENSE.txt" "$IMG/usr/share/licenses/swift-foundation.txt" || true
+[ -f "$SRC/swift-foundation/LICENSE.md" ] && cp "$SRC/swift-foundation/LICENSE.md" "$IMG/usr/share/licenses/swift-foundation.txt" || true
 for co in swift-foundation-icu swift-collections swift-syntax; do
   d="$PWD/foundation-shim/.build/checkouts/$co"
   [ -d "$d" ] || continue

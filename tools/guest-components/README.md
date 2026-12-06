@@ -20,7 +20,7 @@ artifacts, never committed. Sources, scripts, pins and manifests live here.
 |---|---|---|---|
 | swift-corelibs-foundation | swift-6.2-RELEASE `edfa17d` | Apache-2.0 | not built (non-Darwin only; see below) |
 | swift-foundation | swift-6.2-RELEASE `a1c611f` | Apache-2.0 | `libswiftFoundation.dylib` (module `Foundation`) |
-| Swift runtime libraries | Xcode 26 toolchain (Swift 6.2.x) | Apache-2.0 | `libswiftCore`, `libswift_Concurrency`, overlays, … |
+| Swift runtime libraries | swift.org Swift 6.2.3 toolchain pkg | Apache-2.0 | `libswiftCore`, `libswift_Concurrency`, overlays, … |
 | ICU | 76.1 | ICU License | `libicucore.A.dylib`, `icudt76l.dat` |
 | libxml2 | 2.13.5 | MIT | `libxml2.2.dylib` |
 | libiconv | 1.17 | LGPL-2.1+ | `libiconv.2.dylib` |
@@ -30,12 +30,21 @@ artifacts, never committed. Sources, scripts, pins and manifests live here.
 
 Full pins: `pins.json`.
 
-Swift runtime libraries are collected from the pinned Xcode toolchain. Those
-are the Swift project's own builds of the upstream `swiftlang/swift` source
-and are redistributable as Swift runtime libraries (the same mechanism apps
-use to embed the runtime). Building the stdlib from source with
-`swift/utils/build-script` for `iphoneos-arm64` is follow-up work; the
-provenance file in the image records the exact toolchain used.
+Swift runtime libraries are collected from the swift.org Swift 6.2.3
+toolchain package's iphoneos runtime dir. Xcode 26's own toolchain ships
+only back-deployment (5.0/5.5) runtime dylibs, whose libswiftCore lacks
+current symbols such as `swift_getTypeByMangledNameInContext2`; the
+collect script gates on that symbol so a wrong-vintage runtime fails
+the build. These are the Swift project's own builds of the upstream
+`swiftlang/swift` source and are redistributable as Swift runtime
+libraries (the same mechanism apps use to embed the runtime). Building
+the stdlib from source with `swift/utils/build-script` for
+`iphoneos-arm64` is follow-up work; the provenance file in the image
+records the exact toolchain used. Fat runtime dylibs are thinned to
+arm64 at image assembly. 39 of 68 listed runtime libraries are present;
+the missing 29 are thin overlays (WebKit, StoreKit, UniformTypeIdentifiers,
+errno/math/stdio shims, …) that neither toolchain ships as iphoneos
+dylibs; they are P1/P3 surface alongside libSystem and libobjc.
 
 Foundation is built from source: swift-foundation's FoundationEssentials
 and FoundationInternationalization sources compiled together as one
