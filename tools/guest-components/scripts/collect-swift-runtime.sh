@@ -49,7 +49,7 @@ libswiftSpatial.dylib"
 missing=0
 # Xcode 26 splits runtime libs across dirs; search the whole developer
 # dir for each library by name (iphoneos paths only).
-CANDIDATES="$(find "$(xcode-select -p)" -name 'libswift*.dylib' -path '*iphoneos*' 2>/dev/null)"
+CANDIDATES="$(find "$(xcode-select -p)" -name 'libswift*.dylib' \( -path '*iphoneos*' -o -path '*iPhoneOS*' \) 2>/dev/null)"
 echo "candidate runtime libs found: $(echo "$CANDIDATES" | grep -c . || true)"
 echo "$CANDIDATES" | sed 's|/[^/]*$||' | sort -u
 for lib in $LIBS; do

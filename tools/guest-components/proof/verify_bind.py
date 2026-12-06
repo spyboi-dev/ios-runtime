@@ -70,10 +70,15 @@ def parse_macho(path):
             end = data.index(b'\x00', stroff + n_strx)
             name = data[stroff + n_strx:end].decode(errors='replace')
             if (n_type & N_TYPE) == N_UNDF and n_value == 0:
-                undefined.append(name)
+                # Two-level namespace: library ordinal in n_desc bits 8-15
+                ordinal = (n_desc >> 8) & 0xFF
+                undefined.append((name, ordinal))
             elif n_type & N_EXT:
                 defined.append(name)
-    exports = parse_exports_trie(data, exports_trie) if exports_trie else set(defined)
+    exports = parse_exports_trie(data, exports_trie) if exports_trie else set()
+    # Force-load and some runtime symbols live in the symtab defined set
+    # without a trie entry; dyld resolves both, so union them.
+    exports |= set(defined)
     return {"dylibs": dylibs, "install_name": install_name,
             "undefined": undefined, "exports": exports,
             "init_funcs": init_funcs}
@@ -118,6 +123,17 @@ KNOWN_EXTERNAL_PREFIXES = ('_OBJC_CLASS_$_NS', '_OBJC_CLASS_$_UI', '_OBJC_METACL
                            '_OBJC_METACLASS_$_UI', '_CF', '_CG', '_CA', '_dispatch_',
                            '_objc_', '_NS', '_UI', '_CT', '_CM', '_CV', '_MTL')
 
+# Dylibs owned by P1/P3 (host Darwin bridge + guest ObjC stack). Symbols
+# the guest binary attributes to these via two-level namespace ordinals
+# are known-external; everything else must resolve inside the image.
+EXTERNAL_DYLIBS = ('/usr/lib/libSystem.B.dylib',
+                   '/usr/lib/libobjc.A.dylib',
+                   '/System/Library/Frameworks/Foundation.framework/Foundation',
+                   '/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation',
+                   '/System/Library/Frameworks/UIKit.framework/UIKit',
+                   '/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics',
+                   '/System/Library/Frameworks/QuartzCore.framework/QuartzCore')
+
 
 def main():
     binary, image = sys.argv[1], sys.argv[2]
@@ -142,15 +158,14 @@ def main():
 
     unresolved = []
     external = []
-    for sym in guest['undefined']:
+    for sym, ordinal in guest['undefined']:
         if sym in all_exports or sym.lstrip('_') in all_exports:
             continue
-        if sym.startswith(KNOWN_EXTERNAL_PREFIXES) or sym.startswith('__Z') or sym.startswith('_swift_'):
-            # _swift_* must resolve in image; treat separately below
-            if sym.startswith('_swift_'):
-                unresolved.append(sym)
-            else:
-                external.append(sym)
+        provider = guest['dylibs'][ordinal - 1] if 1 <= ordinal <= len(guest['dylibs']) else ''
+        if provider in EXTERNAL_DYLIBS:
+            external.append(f"{sym} (via {provider})")
+        elif sym.startswith(KNOWN_EXTERNAL_PREFIXES) or sym.startswith('__Z'):
+            external.append(sym)
         else:
             unresolved.append(sym)
     print(f"undefined symbols: {len(guest['undefined'])}")
@@ -162,7 +177,7 @@ def main():
     for s in sorted(unresolved)[:60]:
         print(f"  UNRESOLVED {s}")
     # Swift Foundation symbols must resolve: count $s10Foundation references
-    fnd = [s for s in guest['undefined'] if 's10Foundation' in s]
+    fnd = [s for s, _ in guest['undefined'] if 's10Foundation' in s]
     fnd_ok = [s for s in fnd if s in all_exports or s.lstrip('_') in all_exports]
     print(f"Foundation-module symbols referenced: {len(fnd)}, resolved in image: {len(fnd_ok)}")
     ok = len(unresolved) == 0 and len(fnd) > 0 and len(fnd_ok) == len(fnd)
