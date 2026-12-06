@@ -143,6 +143,131 @@ enum {
     UIViewContentModeBottomRight = 12,
 };
 
+enum {
+    UISegmentedControlNoSegment = -1,
+};
+enum {
+    UIProgressViewStyleDefault = 0,
+    UIProgressViewStyleBar = 1,
+};
+enum {
+    UIActivityIndicatorViewStyleLarge = 101,
+    UIActivityIndicatorViewStyleWhiteLarge = 0,
+    UIActivityIndicatorViewStyleWhite = 1,
+    UIActivityIndicatorViewStyleGray = 2,
+    UIActivityIndicatorViewStyleMedium = 100,
+};
+enum {
+    UITextBorderStyleNone = 0,
+    UITextBorderStyleLine = 1,
+    UITextBorderStyleBezel = 2,
+    UITextBorderStyleRoundedRect = 3,
+};
+enum {
+    UITextFieldViewModeNever = 0,
+    UITextFieldViewModeWhileEditing = 1,
+    UITextFieldViewModeUnlessEditing = 2,
+    UITextFieldViewModeAlways = 3,
+};
+enum {
+    UIKeyboardTypeDefault = 0,
+    UIKeyboardTypeASCIICapable = 1,
+    UIKeyboardTypeNumbersAndPunctuation = 2,
+    UIKeyboardTypeURL = 3,
+    UIKeyboardTypeNumberPad = 4,
+    UIKeyboardTypePhonePad = 5,
+    UIKeyboardTypeNamePhonePad = 6,
+    UIKeyboardTypeEmailAddress = 7,
+    UIKeyboardTypeDecimalPad = 8,
+    UIKeyboardTypeTwitter = 9,
+    UIKeyboardTypeWebSearch = 10,
+};
+enum {
+    UIReturnKeyDefault = 0,
+    UIReturnKeyGo = 1,
+    UIReturnKeyGoogle = 2,
+    UIReturnKeyJoin = 3,
+    UIReturnKeyNext = 4,
+    UIReturnKeyRoute = 5,
+    UIReturnKeySearch = 6,
+    UIReturnKeySend = 7,
+    UIReturnKeyYahoo = 8,
+    UIReturnKeyDone = 9,
+    UIReturnKeyEmergencyCall = 10,
+    UIReturnKeyContinue = 11,
+};
+enum {
+    UITextAutocapitalizationTypeNone = 0,
+    UITextAutocapitalizationTypeWords = 1,
+    UITextAutocapitalizationTypeSentences = 2,
+    UITextAutocapitalizationTypeAllCharacters = 3,
+};
+enum {
+    UITextAutocorrectionTypeDefault = 0,
+    UITextAutocorrectionTypeNo = 1,
+    UITextAutocorrectionTypeYes = 2,
+};
+enum {
+    UITextSpellCheckingTypeDefault = 0,
+    UITextSpellCheckingTypeNo = 1,
+    UITextSpellCheckingTypeYes = 2,
+};
+enum {
+    UIKeyboardAppearanceDefault = 0,
+    UIKeyboardAppearanceDark = 1,
+    UIKeyboardAppearanceLight = 2,
+};
+enum {
+    UIDataDetectorTypeNone = 0,
+    UIDataDetectorTypePhoneNumber = 1 << 0,
+    UIDataDetectorTypeLink = 1 << 1,
+    UIDataDetectorTypeAddress = 1 << 2,
+    UIDataDetectorTypeCalendarEvent = 1 << 3,
+    UIDataDetectorTypeAll = 0xFFFFFFFF,
+};
+enum {
+    UISwitchStyleAutomatic = 0,
+    UISwitchStyleCheckbox = 1,
+    UISwitchStyleSliding = 2,
+};
+enum {
+    UIStackViewDistributionFill = 0,
+    UIStackViewDistributionFillEqually = 1,
+    UIStackViewDistributionFillProportionally = 2,
+    UIStackViewDistributionEqualSpacing = 3,
+    UIStackViewDistributionEqualCentering = 4,
+};
+enum {
+    UIStackViewAlignmentFill = 0,
+    UIStackViewAlignmentLeading = 1,
+    UIStackViewAlignmentTop = 1,
+    UIStackViewAlignmentCenter = 2,
+    UIStackViewAlignmentTrailing = 3,
+    UIStackViewAlignmentBottom = 3,
+    UIStackViewAlignmentFirstBaseline = 4,
+    UIStackViewAlignmentLastBaseline = 5,
+};
+enum {
+    UILayoutConstraintAxisHorizontal = 0,
+    UILayoutConstraintAxisVertical = 1,
+};
+enum {
+    UIScrollViewIndicatorStyleDefault = 0,
+    UIScrollViewIndicatorStyleBlack = 1,
+    UIScrollViewIndicatorStyleWhite = 2,
+};
+enum {
+    UIScrollViewKeyboardDismissModeNone = 0,
+    UIScrollViewKeyboardDismissModeOnDrag = 1,
+    UIScrollViewKeyboardDismissModeInteractive = 2,
+};
+enum {
+    UIScrollViewContentInsetAdjustmentAutomatic = 0,
+    UIScrollViewContentInsetAdjustmentScrollableAxes = 1,
+    UIScrollViewContentInsetAdjustmentNever = 2,
+    UIScrollViewContentInsetAdjustmentAlways = 3,
+};
+
 typedef NSUInteger UIViewAutoresizing;
 enum {
     UIViewAutoresizingNone = 0,
@@ -382,6 +507,132 @@ void IOSGuestStringDraw(const char *utf8, double x, double y, double width,
                         unsigned int rgba, NSInteger alignment);
 CGSize IOSGuestStringSize(const char *utf8, double size, double weight,
                           NSInteger italic, NSInteger mono);
+// Slice 3: controls, text input, stack, scroll depth, picker.
+// Image arguments pack like the button image bridge: name,
+// point size, weight, symbol scale, image kind, state, token.
+void IOSGuestControlSetState(id view, NSInteger selected, NSInteger highlighted);
+void IOSGuestSwitchSetOn(id view, NSInteger on);
+void IOSGuestSwitchSetTint(id view, NSInteger which, double r, double g,
+                           double b, double a, NSInteger has);
+void IOSGuestSwitchSetImage(id view, NSInteger which, const char *name,
+                            double pointSize, double weight, NSInteger scale,
+                            NSInteger kind, unsigned long token);
+void IOSGuestSwitchSetStyle(id view, NSInteger style);
+void IOSGuestSliderSetValue(id view, double value);
+void IOSGuestSliderSetRange(id view, double minimum, double maximum);
+void IOSGuestSliderSetContinuous(id view, NSInteger continuous);
+void IOSGuestSliderSetTint(id view, NSInteger which, double r, double g,
+                           double b, double a, NSInteger has);
+void IOSGuestSliderSetImage(id view, NSInteger which, const char *name,
+                            double pointSize, double weight, NSInteger scale,
+                            NSInteger kind, NSInteger state,
+                            unsigned long token);
+void IOSGuestStepperSetValue(id view, double value);
+void IOSGuestStepperSetProps(id view, double minimum, double maximum,
+                             double step, NSInteger wraps,
+                             NSInteger autorepeat, NSInteger continuous);
+void IOSGuestStepperSetImage(id view, NSInteger which, const char *name,
+                             double pointSize, double weight, NSInteger scale,
+                             NSInteger kind, NSInteger state,
+                             unsigned long token);
+void IOSGuestSegmentedSetCount(id view, NSInteger count);
+void IOSGuestSegmentedSetTitle(id view, NSInteger index, const char *utf8,
+                               NSInteger has);
+void IOSGuestSegmentedSetImage(id view, NSInteger index, const char *name,
+                               double pointSize, double weight,
+                               NSInteger scale, NSInteger kind,
+                               unsigned long token);
+void IOSGuestSegmentedSetWidth(id view, NSInteger index, double width);
+void IOSGuestSegmentedSetEnabled(id view, NSInteger index, NSInteger enabled);
+void IOSGuestSegmentedSetSelected(id view, NSInteger index);
+void IOSGuestSegmentedSetProps(id view, NSInteger momentary,
+                               NSInteger apportions);
+void IOSGuestSegmentedSetTint(id view, NSInteger which, double r, double g,
+                              double b, double a, NSInteger has);
+void IOSGuestProgressSet(id view, double progress);
+void IOSGuestProgressSetStyle(id view, NSInteger style);
+void IOSGuestProgressSetTint(id view, NSInteger which, double r, double g,
+                             double b, double a, NSInteger has);
+void IOSGuestProgressSetImage(id view, NSInteger which, const char *name,
+                              double pointSize, double weight,
+                              NSInteger scale, NSInteger kind,
+                              unsigned long token);
+void IOSGuestIndicatorSet(id view, NSInteger style, NSInteger animating,
+                          NSInteger hidesWhenStopped);
+void IOSGuestIndicatorSetColor(id view, double r, double g, double b,
+                               double a, NSInteger has);
+void IOSGuestTextFieldSetText(id view, const char *utf8);
+void IOSGuestTextFieldSetPlaceholder(id view, const char *utf8,
+                                     NSInteger has);
+void IOSGuestTextFieldSetFont(id view, double size, double weight,
+                              NSInteger italic, NSInteger mono);
+void IOSGuestTextFieldSetTextColor(id view, double r, double g, double b,
+                                   double a, NSInteger has);
+void IOSGuestTextFieldSetPropsA(id view, NSInteger alignment,
+                                NSInteger borderStyle, NSInteger secure,
+                                NSInteger keyboardType, NSInteger returnKey,
+                                NSInteger clearButtonMode,
+                                NSInteger clearsOnBegin);
+void IOSGuestTextFieldSetPropsB(id view, NSInteger autocapitalization,
+                                NSInteger autocorrection, NSInteger spellChecking,
+                                NSInteger adjustsFont, NSInteger enablesReturnKey,
+                                NSInteger keyboardAppearance,
+                                double minimumFontSize);
+void IOSGuestTextFieldSetSideView(id view, NSInteger side, id child,
+                                  NSInteger mode);
+void IOSGuestTextViewSetText(id view, const char *utf8);
+void IOSGuestTextViewSetFont(id view, double size, double weight,
+                             NSInteger italic, NSInteger mono);
+void IOSGuestTextViewSetTextColor(id view, double r, double g, double b,
+                                  double a, NSInteger has);
+void IOSGuestTextViewSetProps(id view, NSInteger alignment, NSInteger editable,
+                              NSInteger selectable, NSInteger dataDetector,
+                              NSInteger clearsOnInsertion,
+                              NSInteger allowsEditingAttrs, double insetTop,
+                              double insetLeft, double insetBottom,
+                              double insetRight);
+void IOSGuestTextViewSetKeyboardProps(id view, NSInteger keyboardType,
+                                      NSInteger returnKey,
+                                      NSInteger autocapitalization,
+                                      NSInteger autocorrection,
+                                      NSInteger spellChecking, NSInteger secure,
+                                      NSInteger enablesReturnKey);
+void IOSGuestTextSetDelegate(id view, id delegate, NSInteger isTextView);
+void IOSGuestTextSetSelectedRange(id view, NSInteger location,
+                                  NSInteger length, NSInteger isTextView);
+NSInteger IOSGuestTextBecomeFirstResponder(id view);
+NSInteger IOSGuestTextResignFirstResponder(id view);
+void IOSGuestStackSetProps(id view, NSInteger axis, double spacing,
+                           NSInteger distribution, NSInteger alignment,
+                           NSInteger baselineRelative,
+                           NSInteger marginsRelative);
+void IOSGuestStackAddArranged(id view, id child, NSInteger index);
+void IOSGuestStackRemoveArranged(id view, id child);
+void IOSGuestStackSetCustomSpacing(id view, id child, double spacing);
+void IOSGuestScrollSetDelegate(id view, id delegate);
+void IOSGuestScrollSetPropsA(id view, NSInteger paging, NSInteger bounces,
+                             NSInteger alwaysVertical, NSInteger alwaysHorizontal,
+                             NSInteger scrollEnabled, NSInteger showsVertical,
+                             NSInteger showsHorizontal);
+void IOSGuestScrollSetPropsB(id view, NSInteger indicatorStyle,
+                             double decelerationRate, NSInteger keyboardDismissMode,
+                             NSInteger adjustmentBehavior,
+                             NSInteger directionalLock, NSInteger delaysTouches,
+                             NSInteger canCancelTouches);
+void IOSGuestScrollSetInset(id view, double top, double left, double bottom,
+                            double right);
+void IOSGuestScrollSetZoom(id view, double scale, NSInteger animated);
+void IOSGuestScrollSetZoomRange(id view, double minimum, double maximum,
+                                NSInteger bouncesZoom);
+void IOSGuestScrollSetRefresh(id view, id refreshControl);
+void IOSGuestPickerSetRefs(id view, id dataSource, id delegate);
+// titles points at a guest array of `count` UTF-8 C strings
+// (empty entries mean no title for that row).
+void IOSGuestPickerSetComponent(id view, NSInteger component, NSInteger count,
+                                const char *const *titles, double width,
+                                double rowHeight);
+void IOSGuestPickerSetSelected(id view, NSInteger row, NSInteger component);
+void IOSGuestPickerSetShows(id view, NSInteger shows);
 NSInteger IOSGuestNamedImageSize(const char *name, double *width, double *height);
 unsigned long IOSGuestImageFromNSData(id data, double scale,
                                       double *width, double *height);
@@ -424,6 +675,10 @@ int UIApplicationMain(int argc, char **argv, NSString *principalClassName,
     BOOL _clipsToBounds;
     BOOL _userInteractionEnabled;
     NSInteger _contentMode;
+    CGFloat _huggingHorizontal;
+    CGFloat _huggingVertical;
+    CGFloat _compressionHorizontal;
+    CGFloat _compressionVertical;
     BOOL _opaque;
     NSUInteger _autoresizingMask;
     BOOL _autoresizesSubviews;
@@ -493,6 +748,10 @@ int UIApplicationMain(int argc, char **argv, NSString *principalClassName,
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event;
 - (CGSize)sizeThatFits:(CGSize)size;
 - (void)sizeToFit;
+- (CGFloat)contentHuggingPriorityForAxis:(NSInteger)axis;
+- (void)setContentHuggingPriority:(CGFloat)priority forAxis:(NSInteger)axis;
+- (CGFloat)contentCompressionResistancePriorityForAxis:(NSInteger)axis;
+- (void)setContentCompressionResistancePriority:(CGFloat)priority forAxis:(NSInteger)axis;
 - (CGSize)intrinsicContentSize;
 - (CGSize)systemLayoutSizeFittingSize:(CGSize)targetSize;
 - (void)invalidateIntrinsicContentSize;
@@ -628,6 +887,8 @@ int UIApplicationMain(int argc, char **argv, NSString *principalClassName,
     NSInteger _contentHorizontalAlignment;
     NSInteger _contentVerticalAlignment;
     NSMutableArray *_targetActions;
+    BOOL _tracking;
+    BOOL _touchInside;
 }
 - (BOOL)isEnabled;
 - (void)setEnabled:(BOOL)enabled;
@@ -718,6 +979,361 @@ int UIApplicationMain(int argc, char **argv, NSString *principalClassName,
 - (BOOL)reversesTitleShadowWhenHighlighted;
 - (void)setReversesTitleShadowWhenHighlighted:(BOOL)reverses;
 - (void)press;
+@end
+
+// --- UISwitch -------------------------------------------------
+
+@interface UISwitch : UIControl {
+@public
+    BOOL _on;
+    UIColor *_onTintColor;
+    UIColor *_thumbTintColor;
+    UIImage *_onImage;
+    UIImage *_offImage;
+    NSInteger _preferredStyle;
+}
+- (BOOL)isOn;
+- (void)setOn:(BOOL)on;
+- (void)setOn:(BOOL)on animated:(BOOL)animated;
+- (UIColor *)onTintColor;
+- (void)setOnTintColor:(UIColor *)color;
+- (UIColor *)thumbTintColor;
+- (void)setThumbTintColor:(UIColor *)color;
+- (UIImage *)onImage;
+- (void)setOnImage:(UIImage *)image;
+- (UIImage *)offImage;
+- (void)setOffImage:(UIImage *)image;
+- (NSInteger)preferredStyle;
+- (void)setPreferredStyle:(NSInteger)style;
+@end
+
+// --- UISlider -------------------------------------------------
+
+@interface UISlider : UIControl {
+@public
+    float _value;
+    float _minimumValue;
+    float _maximumValue;
+    BOOL _continuous;
+    UIColor *_minimumTrackTintColor;
+    UIColor *_maximumTrackTintColor;
+    UIColor *_thumbTintColor;
+    UIImage *_minimumValueImage;
+    UIImage *_maximumValueImage;
+    NSMutableDictionary *_thumbImages;
+    NSMutableDictionary *_minTrackImages;
+    NSMutableDictionary *_maxTrackImages;
+}
+- (float)value;
+- (void)setValue:(float)value;
+- (void)setValue:(float)value animated:(BOOL)animated;
+- (float)minimumValue;
+- (void)setMinimumValue:(float)value;
+- (float)maximumValue;
+- (void)setMaximumValue:(float)value;
+- (BOOL)isContinuous;
+- (void)setContinuous:(BOOL)continuous;
+- (UIColor *)minimumTrackTintColor;
+- (void)setMinimumTrackTintColor:(UIColor *)color;
+- (UIColor *)maximumTrackTintColor;
+- (void)setMaximumTrackTintColor:(UIColor *)color;
+- (UIColor *)thumbTintColor;
+- (void)setThumbTintColor:(UIColor *)color;
+- (UIImage *)minimumValueImage;
+- (void)setMinimumValueImage:(UIImage *)image;
+- (UIImage *)maximumValueImage;
+- (void)setMaximumValueImage:(UIImage *)image;
+- (UIImage *)currentThumbImage;
+- (UIImage *)currentMinimumTrackImage;
+- (UIImage *)currentMaximumTrackImage;
+- (void)setThumbImage:(UIImage *)image forState:(UIControlState)state;
+- (UIImage *)thumbImageForState:(UIControlState)state;
+- (void)setMinimumTrackImage:(UIImage *)image forState:(UIControlState)state;
+- (UIImage *)minimumTrackImageForState:(UIControlState)state;
+- (void)setMaximumTrackImage:(UIImage *)image forState:(UIControlState)state;
+- (UIImage *)maximumTrackImageForState:(UIControlState)state;
+- (CGRect)trackRectForBounds:(CGRect)bounds;
+- (CGRect)thumbRectForBounds:(CGRect)bounds trackRect:(CGRect)rect value:(float)value;
+- (CGRect)minimumValueImageRectForBounds:(CGRect)bounds;
+- (CGRect)maximumValueImageRectForBounds:(CGRect)bounds;
+@end
+
+// --- UIStepper ------------------------------------------------
+
+@interface UIStepper : UIControl {
+@public
+    CGFloat _value;
+    CGFloat _minimumValue;
+    CGFloat _maximumValue;
+    CGFloat _stepValue;
+    BOOL _wraps;
+    BOOL _autorepeat;
+    BOOL _continuous;
+    NSMutableDictionary *_incrementImages;
+    NSMutableDictionary *_decrementImages;
+    NSMutableDictionary *_backgroundImages;
+    NSMutableDictionary *_dividerImages;
+}
+- (CGFloat)value;
+- (void)setValue:(CGFloat)value;
+- (CGFloat)minimumValue;
+- (void)setMinimumValue:(CGFloat)value;
+- (CGFloat)maximumValue;
+- (void)setMaximumValue:(CGFloat)value;
+- (CGFloat)stepValue;
+- (void)setStepValue:(CGFloat)value;
+- (BOOL)wraps;
+- (void)setWraps:(BOOL)wraps;
+- (BOOL)autorepeat;
+- (void)setAutorepeat:(BOOL)autorepeat;
+- (BOOL)isContinuous;
+- (void)setContinuous:(BOOL)continuous;
+- (void)setIncrementImage:(UIImage *)image forState:(UIControlState)state;
+- (UIImage *)incrementImageForState:(UIControlState)state;
+- (void)setDecrementImage:(UIImage *)image forState:(UIControlState)state;
+- (UIImage *)decrementImageForState:(UIControlState)state;
+- (void)setBackgroundImage:(UIImage *)image forState:(UIControlState)state;
+- (UIImage *)backgroundImageForState:(UIControlState)state;
+- (void)setDividerImage:(UIImage *)image forLeftSegmentState:(UIControlState)leftState rightSegmentState:(UIControlState)rightState;
+- (UIImage *)dividerImageForLeftSegmentState:(UIControlState)leftState rightSegmentState:(UIControlState)rightState;
+@end
+
+// --- UISegmentedControl ---------------------------------------
+
+@interface UISegmentedControl : UIControl {
+@public
+    NSMutableArray *_segments;
+    NSInteger _selectedSegmentIndex;
+    BOOL _momentary;
+    BOOL _apportionsSegmentWidthsByContent;
+    UIColor *_selectedSegmentTintColor;
+    NSMutableDictionary *_backgroundImages;
+    NSMutableDictionary *_dividerImages;
+    NSMutableDictionary *_titleTextAttributes;
+}
+- (id)initWithItems:(NSArray *)items;
+- (void)insertSegmentWithTitle:(NSString *)title atIndex:(NSUInteger)segment animated:(BOOL)animated;
+- (void)insertSegmentWithImage:(UIImage *)image atIndex:(NSUInteger)segment animated:(BOOL)animated;
+- (void)removeSegmentAtIndex:(NSUInteger)segment animated:(BOOL)animated;
+- (void)removeAllSegments;
+- (void)setTitle:(NSString *)title forSegmentAtIndex:(NSUInteger)segment;
+- (NSString *)titleForSegmentAtIndex:(NSUInteger)segment;
+- (void)setImage:(UIImage *)image forSegmentAtIndex:(NSUInteger)segment;
+- (UIImage *)imageForSegmentAtIndex:(NSUInteger)segment;
+- (void)setWidth:(CGFloat)width forSegmentAtIndex:(NSUInteger)segment;
+- (CGFloat)widthForSegmentAtIndex:(NSUInteger)segment;
+- (void)setContentOffset:(CGSize)offset forSegmentAtIndex:(NSUInteger)segment;
+- (CGSize)contentOffsetForSegmentAtIndex:(NSUInteger)segment;
+- (void)setEnabled:(BOOL)enabled forSegmentAtIndex:(NSUInteger)segment;
+- (BOOL)isEnabledForSegmentAtIndex:(NSUInteger)segment;
+- (NSUInteger)numberOfSegments;
+- (NSInteger)selectedSegmentIndex;
+- (void)setSelectedSegmentIndex:(NSInteger)index;
+- (BOOL)isMomentary;
+- (void)setMomentary:(BOOL)momentary;
+- (BOOL)apportionsSegmentWidthsByContent;
+- (void)setApportionsSegmentWidthsByContent:(BOOL)apportions;
+- (UIColor *)selectedSegmentTintColor;
+- (void)setSelectedSegmentTintColor:(UIColor *)color;
+- (void)setBackgroundImage:(UIImage *)image forState:(UIControlState)state barMetrics:(NSInteger)metrics;
+- (UIImage *)backgroundImageForState:(UIControlState)state barMetrics:(NSInteger)metrics;
+- (void)setDividerImage:(UIImage *)image forLeftSegmentState:(UIControlState)leftState rightSegmentState:(UIControlState)rightState barMetrics:(NSInteger)metrics;
+- (UIImage *)dividerImageForLeftSegmentState:(UIControlState)leftState rightSegmentState:(UIControlState)rightState barMetrics:(NSInteger)metrics;
+- (void)setTitleTextAttributes:(NSDictionary *)attributes forState:(UIControlState)state;
+- (NSDictionary *)titleTextAttributesForState:(UIControlState)state;
+@end
+
+// --- UIProgressView -------------------------------------------
+
+@interface UIProgressView : UIView {
+@public
+    float _progress;
+    NSInteger _progressViewStyle;
+    UIColor *_progressTintColor;
+    UIColor *_trackTintColor;
+    UIImage *_progressImage;
+    UIImage *_trackImage;
+    id _observedProgress;
+}
+- (id)initWithProgressViewStyle:(NSInteger)style;
+- (float)progress;
+- (void)setProgress:(float)progress;
+- (void)setProgress:(float)progress animated:(BOOL)animated;
+- (NSInteger)progressViewStyle;
+- (void)setProgressViewStyle:(NSInteger)style;
+- (UIColor *)progressTintColor;
+- (void)setProgressTintColor:(UIColor *)color;
+- (UIColor *)trackTintColor;
+- (void)setTrackTintColor:(UIColor *)color;
+- (UIImage *)progressImage;
+- (void)setProgressImage:(UIImage *)image;
+- (UIImage *)trackImage;
+- (void)setTrackImage:(UIImage *)image;
+- (id)observedProgress;
+- (void)setObservedProgress:(id)progress;
+@end
+
+// --- UIActivityIndicatorView ----------------------------------
+
+@interface UIActivityIndicatorView : UIView {
+@public
+    NSInteger _activityIndicatorViewStyle;
+    BOOL _animating;
+    BOOL _hidesWhenStopped;
+    UIColor *_color;
+}
+- (id)initWithActivityIndicatorStyle:(NSInteger)style;
+- (void)startAnimating;
+- (void)stopAnimating;
+- (BOOL)isAnimating;
+- (void)setHidesWhenStopped:(BOOL)hides;
+- (BOOL)hidesWhenStopped;
+- (void)setActivityIndicatorViewStyle:(NSInteger)style;
+- (NSInteger)activityIndicatorViewStyle;
+- (void)setColor:(UIColor *)color;
+- (UIColor *)color;
+@end
+
+// --- UITextPosition / UITextRange -----------------------------
+
+@interface UITextPosition : NSObject {
+@public
+    NSInteger _offset;
+}
++ (id)positionWithOffset:(NSInteger)offset;
+- (NSInteger)offset;
+@end
+
+@interface UITextRange : NSObject {
+@public
+    UITextPosition *_start;
+    UITextPosition *_end;
+}
++ (id)rangeWithStart:(UITextPosition *)start end:(UITextPosition *)end;
+- (UITextPosition *)start;
+- (UITextPosition *)end;
+- (BOOL)isEmpty;
+@end
+
+// --- UITextField ----------------------------------------------
+
+@interface UITextField : UIControl {
+@public
+    NSMutableString *_text;
+    NSString *_placeholder;
+    UIFont *_font;
+    UIColor *_textColor;
+    NSInteger _textAlignment;
+    NSInteger _borderStyle;
+    id _delegate;
+    BOOL _editing;
+    BOOL _secureTextEntry;
+    NSInteger _keyboardType;
+    NSInteger _returnKeyType;
+    NSInteger _autocapitalizationType;
+    NSInteger _autocorrectionType;
+    NSInteger _spellCheckingType;
+    NSInteger _keyboardAppearance;
+    NSInteger _clearButtonMode;
+    BOOL _clearsOnBeginEditing;
+    BOOL _adjustsFontSizeToFitWidth;
+    CGFloat _minimumFontSize;
+    BOOL _enablesReturnKeyAutomatically;
+    NSRange _selectedRange;
+    UIView *_leftView;
+    NSInteger _leftViewMode;
+    UIView *_rightView;
+    NSInteger _rightViewMode;
+    UIView *_inputView;
+    UIView *_inputAccessoryView;
+    id _attributedText;
+    id _attributedPlaceholder;
+    NSDictionary *_typingAttributes;
+    NSString *_textContentType;
+}
+- (NSString *)text;
+- (void)setText:(NSString *)text;
+- (NSString *)placeholder;
+- (void)setPlaceholder:(NSString *)placeholder;
+- (UIFont *)font;
+- (void)setFont:(UIFont *)font;
+- (UIColor *)textColor;
+- (void)setTextColor:(UIColor *)color;
+- (NSInteger)textAlignment;
+- (void)setTextAlignment:(NSInteger)alignment;
+- (NSInteger)borderStyle;
+- (void)setBorderStyle:(NSInteger)style;
+- (id)delegate;
+- (void)setDelegate:(id)delegate;
+- (BOOL)isEditing;
+- (BOOL)isSecureTextEntry;
+- (void)setSecureTextEntry:(BOOL)secure;
+- (NSInteger)keyboardType;
+- (void)setKeyboardType:(NSInteger)type;
+- (NSInteger)returnKeyType;
+- (void)setReturnKeyType:(NSInteger)type;
+- (NSInteger)autocapitalizationType;
+- (void)setAutocapitalizationType:(NSInteger)type;
+- (NSInteger)autocorrectionType;
+- (void)setAutocorrectionType:(NSInteger)type;
+- (NSInteger)spellCheckingType;
+- (void)setSpellCheckingType:(NSInteger)type;
+- (NSInteger)keyboardAppearance;
+- (void)setKeyboardAppearance:(NSInteger)appearance;
+- (NSInteger)clearButtonMode;
+- (void)setClearButtonMode:(NSInteger)mode;
+- (BOOL)clearsOnBeginEditing;
+- (void)setClearsOnBeginEditing:(BOOL)clears;
+- (BOOL)adjustsFontSizeToFitWidth;
+- (void)setAdjustsFontSizeToFitWidth:(BOOL)adjusts;
+- (CGFloat)minimumFontSize;
+- (void)setMinimumFontSize:(CGFloat)size;
+- (BOOL)enablesReturnKeyAutomatically;
+- (void)setEnablesReturnKeyAutomatically:(BOOL)enables;
+- (NSRange)selectedRange;
+- (void)setSelectedRange:(NSRange)range;
+- (UITextRange *)selectedTextRange;
+- (void)setSelectedTextRange:(UITextRange *)range;
+- (UIView *)leftView;
+- (void)setLeftView:(UIView *)view;
+- (NSInteger)leftViewMode;
+- (void)setLeftViewMode:(NSInteger)mode;
+- (UIView *)rightView;
+- (void)setRightView:(UIView *)view;
+- (NSInteger)rightViewMode;
+- (void)setRightViewMode:(NSInteger)mode;
+- (UIView *)inputView;
+- (void)setInputView:(UIView *)view;
+- (UIView *)inputAccessoryView;
+- (void)setInputAccessoryView:(UIView *)view;
+- (id)attributedText;
+- (void)setAttributedText:(id)text;
+- (id)attributedPlaceholder;
+- (void)setAttributedPlaceholder:(id)text;
+- (NSDictionary *)typingAttributes;
+- (void)setTypingAttributes:(NSDictionary *)attributes;
+- (NSString *)textContentType;
+- (void)setTextContentType:(NSString *)type;
+- (void)insertText:(NSString *)text;
+- (void)deleteBackward;
+- (BOOL)hasText;
+- (CGRect)textRectForBounds:(CGRect)bounds;
+- (CGRect)editingRectForBounds:(CGRect)bounds;
+- (CGRect)placeholderRectForBounds:(CGRect)bounds;
+- (CGRect)leftViewRectForBounds:(CGRect)bounds;
+- (CGRect)rightViewRectForBounds:(CGRect)bounds;
+- (CGRect)clearButtonRectForBounds:(CGRect)bounds;
+@end
+
+@protocol UITextFieldDelegate
+- (BOOL)textFieldShouldBeginEditing:(UITextField *)textField;
+- (void)textFieldDidBeginEditing:(UITextField *)textField;
+- (BOOL)textFieldShouldEndEditing:(UITextField *)textField;
+- (void)textFieldDidEndEditing:(UITextField *)textField;
+- (BOOL)textField:(UITextField *)textField shouldChangeCharactersInRange:(NSRange)range replacementString:(NSString *)string;
+- (BOOL)textFieldShouldClear:(UITextField *)textField;
+- (BOOL)textFieldShouldReturn:(UITextField *)textField;
+- (void)textFieldDidChangeSelection:(UITextField *)textField;
 @end
 
 // --- UIImageView ----------------------------------------------
@@ -1372,6 +1988,10 @@ extern NSString *const UICollectionElementKindSectionFooter;
     BOOL _canCancelContentTouches;
     NSInteger _keyboardDismissMode;
     NSInteger _contentInsetAdjustmentBehavior;
+    BOOL _directionalLockEnabled;
+    BOOL _scrollsToTop;
+    BOOL _explicitContentSize;
+    UIView *_refreshControl;
 }
 - (CGPoint)contentOffset;
 - (void)setContentOffset:(CGPoint)offset;
@@ -1423,6 +2043,131 @@ extern NSString *const UICollectionElementKindSectionFooter;
 - (void)setContentInsetAdjustmentBehavior:(NSInteger)behavior;
 - (void)scrollRectToVisible:(CGRect)rect animated:(BOOL)animated;
 - (void)flashScrollIndicators;
+- (BOOL)isDirectionalLockEnabled;
+- (void)setDirectionalLockEnabled:(BOOL)enabled;
+- (BOOL)scrollsToTop;
+- (void)setScrollsToTop:(BOOL)scrolls;
+- (UIView *)refreshControl;
+- (void)setRefreshControl:(UIView *)control;
+- (id)panGestureRecognizer;
+- (id)pinchGestureRecognizer;
+@end
+
+@protocol UIScrollViewDelegate
+- (void)scrollViewDidScroll:(UIScrollView *)scrollView;
+- (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView;
+- (void)scrollViewDidEndDragging:(UIScrollView *)scrollView willDecelerate:(BOOL)decelerate;
+- (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView;
+- (void)scrollViewDidEndScrollingAnimation:(UIScrollView *)scrollView;
+- (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView;
+- (void)scrollViewWillBeginZooming:(UIScrollView *)scrollView withView:(UIView *)view;
+- (void)scrollViewDidEndZooming:(UIScrollView *)scrollView withView:(UIView *)view atScale:(CGFloat)scale;
+- (void)scrollViewDidZoom:(UIScrollView *)scrollView;
+- (BOOL)scrollViewShouldScrollToTop:(UIScrollView *)scrollView;
+- (void)scrollViewDidScrollToTop:(UIScrollView *)scrollView;
+@end
+
+// --- UITextView -----------------------------------------------
+
+@interface UITextView : UIScrollView {
+@public
+    NSMutableString *_text;
+    UIFont *_font;
+    UIColor *_textColor;
+    NSInteger _textAlignment;
+    BOOL _editable;
+    BOOL _selectable;
+    NSRange _selectedRange;
+    UIEdgeInsets _textContainerInset;
+    NSUInteger _dataDetectorTypes;
+    BOOL _clearsOnInsertion;
+    BOOL _allowsEditingTextAttributes;
+    NSDictionary *_typingAttributes;
+    NSDictionary *_linkTextAttributes;
+    id _attributedText;
+    NSInteger _keyboardType;
+    NSInteger _returnKeyType;
+    NSInteger _autocapitalizationType;
+    NSInteger _autocorrectionType;
+    NSInteger _spellCheckingType;
+    BOOL _secureTextEntry;
+    BOOL _enablesReturnKeyAutomatically;
+    UIView *_inputView;
+    UIView *_inputAccessoryView;
+    NSString *_textContentType;
+}
+- (id)initWithFrame:(CGRect)frame textContainer:(id)container;
+- (NSString *)text;
+- (void)setText:(NSString *)text;
+- (UIFont *)font;
+- (void)setFont:(UIFont *)font;
+- (UIColor *)textColor;
+- (void)setTextColor:(UIColor *)color;
+- (NSInteger)textAlignment;
+- (void)setTextAlignment:(NSInteger)alignment;
+- (id)delegate;
+- (void)setDelegate:(id)delegate;
+- (BOOL)isEditable;
+- (void)setEditable:(BOOL)editable;
+- (BOOL)isSelectable;
+- (void)setSelectable:(BOOL)selectable;
+- (NSRange)selectedRange;
+- (void)setSelectedRange:(NSRange)range;
+- (UITextRange *)selectedTextRange;
+- (void)setSelectedTextRange:(UITextRange *)range;
+- (UIEdgeInsets)textContainerInset;
+- (void)setTextContainerInset:(UIEdgeInsets)inset;
+- (NSUInteger)dataDetectorTypes;
+- (void)setDataDetectorTypes:(NSUInteger)types;
+- (BOOL)clearsOnInsertion;
+- (void)setClearsOnInsertion:(BOOL)clears;
+- (BOOL)allowsEditingTextAttributes;
+- (void)setAllowsEditingTextAttributes:(BOOL)allows;
+- (NSDictionary *)typingAttributes;
+- (void)setTypingAttributes:(NSDictionary *)attributes;
+- (NSDictionary *)linkTextAttributes;
+- (void)setLinkTextAttributes:(NSDictionary *)attributes;
+- (id)attributedText;
+- (void)setAttributedText:(id)text;
+- (NSInteger)keyboardType;
+- (void)setKeyboardType:(NSInteger)type;
+- (NSInteger)returnKeyType;
+- (void)setReturnKeyType:(NSInteger)type;
+- (NSInteger)autocapitalizationType;
+- (void)setAutocapitalizationType:(NSInteger)type;
+- (NSInteger)autocorrectionType;
+- (void)setAutocorrectionType:(NSInteger)type;
+- (NSInteger)spellCheckingType;
+- (void)setSpellCheckingType:(NSInteger)type;
+- (BOOL)isSecureTextEntry;
+- (void)setSecureTextEntry:(BOOL)secure;
+- (BOOL)enablesReturnKeyAutomatically;
+- (void)setEnablesReturnKeyAutomatically:(BOOL)enables;
+- (UIView *)inputView;
+- (void)setInputView:(UIView *)view;
+- (UIView *)inputAccessoryView;
+- (void)setInputAccessoryView:(UIView *)view;
+- (NSString *)textContentType;
+- (void)setTextContentType:(NSString *)type;
+- (id)textStorage;
+- (id)layoutManager;
+- (id)textContainer;
+- (id)textLayoutManager;
+- (id)textContentStorage;
+- (void)insertText:(NSString *)text;
+- (void)deleteBackward;
+- (BOOL)hasText;
+- (void)scrollRangeToVisible:(NSRange)range;
+@end
+
+@protocol UITextViewDelegate
+- (BOOL)textViewShouldBeginEditing:(UITextView *)textView;
+- (void)textViewDidBeginEditing:(UITextView *)textView;
+- (BOOL)textViewShouldEndEditing:(UITextView *)textView;
+- (void)textViewDidEndEditing:(UITextView *)textView;
+- (BOOL)textView:(UITextView *)textView shouldChangeTextInRange:(NSRange)range replacementText:(NSString *)text;
+- (void)textViewDidChange:(UITextView *)textView;
+- (void)textViewDidChangeSelection:(UITextView *)textView;
 @end
 
 @interface UINavigationBar : UIView {
@@ -2195,6 +2940,83 @@ extern NSString *const UICollectionElementKindSectionFooter;
 - (NSLayoutAnchor *)heightAnchor;
 - (NSLayoutAnchor *)centerXAnchor;
 - (NSLayoutAnchor *)centerYAnchor;
+@end
+
+// --- UIStackView ----------------------------------------------
+
+@interface UIStackView : UIView {
+@public
+    NSMutableArray *_arrangedSubviews;
+    NSInteger _axis;
+    CGFloat _spacing;
+    NSInteger _distribution;
+    NSInteger _alignment;
+    BOOL _baselineRelativeArrangement;
+    BOOL _layoutMarginsRelativeArrangement;
+    NSMutableDictionary *_customSpacing;
+}
+- (id)initWithArrangedSubviews:(NSArray *)views;
+- (NSArray *)arrangedSubviews;
+- (void)addArrangedSubview:(UIView *)view;
+- (void)removeArrangedSubview:(UIView *)view;
+- (void)insertArrangedSubview:(UIView *)view atIndex:(NSUInteger)index;
+- (NSInteger)axis;
+- (void)setAxis:(NSInteger)axis;
+- (CGFloat)spacing;
+- (void)setSpacing:(CGFloat)spacing;
+- (NSInteger)distribution;
+- (void)setDistribution:(NSInteger)distribution;
+- (NSInteger)alignment;
+- (void)setAlignment:(NSInteger)alignment;
+- (BOOL)isBaselineRelativeArrangement;
+- (void)setBaselineRelativeArrangement:(BOOL)baseline;
+- (BOOL)isLayoutMarginsRelativeArrangement;
+- (void)setLayoutMarginsRelativeArrangement:(BOOL)margins;
+- (void)setCustomSpacing:(CGFloat)spacing afterView:(UIView *)view;
+- (CGFloat)customSpacingAfterView:(UIView *)view;
+@end
+
+// --- UIPickerView ---------------------------------------------
+
+@interface UIPickerView : UIView {
+@public
+    id _dataSource;
+    id _delegate;
+    BOOL _showsSelectionIndicator;
+    NSMutableArray *_componentCounts;
+    NSMutableArray *_componentTitles;
+    NSMutableArray *_componentWidths;
+    NSMutableArray *_rowHeights;
+    NSMutableArray *_selectedRows;
+}
+- (id)dataSource;
+- (void)setDataSource:(id)dataSource;
+- (id)delegate;
+- (void)setDelegate:(id)delegate;
+- (BOOL)showsSelectionIndicator;
+- (void)setShowsSelectionIndicator:(BOOL)shows;
+- (NSInteger)numberOfComponents;
+- (NSInteger)numberOfRowsInComponent:(NSInteger)component;
+- (CGSize)rowSizeForComponent:(NSInteger)component;
+- (UIView *)viewForRow:(NSInteger)row forComponent:(NSInteger)component;
+- (void)reloadAllComponents;
+- (void)reloadComponent:(NSInteger)component;
+- (void)selectRow:(NSInteger)row inComponent:(NSInteger)component animated:(BOOL)animated;
+- (NSInteger)selectedRowInComponent:(NSInteger)component;
+@end
+
+@protocol UIPickerViewDataSource
+- (NSInteger)numberOfComponentsInPickerView:(UIPickerView *)pickerView;
+- (NSInteger)pickerView:(UIPickerView *)pickerView numberOfRowsInComponent:(NSInteger)component;
+@end
+
+@protocol UIPickerViewDelegate
+- (CGFloat)pickerView:(UIPickerView *)pickerView widthForComponent:(NSInteger)component;
+- (CGFloat)pickerView:(UIPickerView *)pickerView rowHeightForComponent:(NSInteger)component;
+- (NSString *)pickerView:(UIPickerView *)pickerView titleForRow:(NSInteger)row forComponent:(NSInteger)component;
+- (id)pickerView:(UIPickerView *)pickerView attributedTitleForRow:(NSInteger)row forComponent:(NSInteger)component;
+- (UIView *)pickerView:(UIPickerView *)pickerView viewForRow:(NSInteger)row forComponent:(NSInteger)component reusingView:(UIView *)view;
+- (void)pickerView:(UIPickerView *)pickerView didSelectRow:(NSInteger)row inComponent:(NSInteger)component;
 @end
 
 @interface NSValue (GuestGeometry)

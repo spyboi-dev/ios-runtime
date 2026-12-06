@@ -28,9 +28,14 @@ fn is_framework_binary(path: &str) -> bool {
 }
 
 fn is_lib_dylib(path: &str) -> bool {
-    path.strip_prefix("usr/lib/")
-        .map(|rest| !rest.contains('/') && rest.ends_with(".dylib"))
-        .unwrap_or(false)
+    // /usr/lib/*.dylib plus the Swift runtime subdirectory
+    // /usr/lib/swift/*.dylib (the P2 guest components live
+    // there, mirroring the real system layout).
+    let Some(rest) = path.strip_prefix("usr/lib/") else {
+        return false;
+    };
+    let name = rest.strip_prefix("swift/").unwrap_or(rest);
+    !name.contains('/') && name.ends_with(".dylib")
 }
 
 fn entries_from_dir(root: &Path) -> Result<Vec<(String, Vec<u8>)>, BridgeError> {
@@ -51,16 +56,19 @@ fn entries_from_dir(root: &Path) -> Result<Vec<(String, Vec<u8>)>, BridgeError> 
             }
         }
     }
-    let lib_dir = root.join("usr/lib");
-    if let Ok(entries) = std::fs::read_dir(&lib_dir) {
-        let mut names: Vec<String> = entries
-            .flatten()
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| name.ends_with(".dylib"))
-            .collect();
-        names.sort();
-        for name in names {
-            labels.push(format!("usr/lib/{name}"));
+    for lib_sub in ["usr/lib", "usr/lib/swift"] {
+        let lib_dir = root.join(lib_sub);
+        if let Ok(entries) = std::fs::read_dir(&lib_dir) {
+            let mut names: Vec<String> = entries
+                .flatten()
+                .filter(|entry| entry.path().is_file())
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| name.ends_with(".dylib"))
+                .collect();
+            names.sort();
+            for name in names {
+                labels.push(format!("{lib_sub}/{name}"));
+            }
         }
     }
     let mut out = Vec::new();
@@ -159,7 +167,9 @@ mod tests {
         ));
         assert!(!is_framework_binary("usr/lib/libobjc.dylib"));
         assert!(is_lib_dylib("usr/lib/libfoo.dylib"));
+        assert!(is_lib_dylib("usr/lib/swift/libswiftCore.dylib"));
         assert!(!is_lib_dylib("usr/lib/sub/libfoo.dylib"));
+        assert!(!is_lib_dylib("usr/lib/swift/sub/libfoo.dylib"));
     }
 
     #[test]
@@ -173,13 +183,17 @@ mod tests {
         std::fs::create_dir_all(&lib).unwrap();
         std::fs::write(lib.join("libdemo.dylib"), b"lib-binary").unwrap();
         std::fs::write(lib.join("notes.txt"), b"notes").unwrap();
+        let swift_lib = lib.join("swift");
+        std::fs::create_dir_all(&swift_lib).unwrap();
+        std::fs::write(swift_lib.join("libswiftDemo.dylib"), b"swift-binary").unwrap();
         let entries = system_image_entries(&root).unwrap();
         let labels: Vec<&str> = entries.iter().map(|(label, _)| label.as_str()).collect();
         assert_eq!(
             labels,
             vec![
                 "System/Library/Frameworks/Demo.framework/Demo",
-                "usr/lib/libdemo.dylib"
+                "usr/lib/libdemo.dylib",
+                "usr/lib/swift/libswiftDemo.dylib"
             ]
         );
         assert_eq!(entries[0].1, b"demo-binary");
