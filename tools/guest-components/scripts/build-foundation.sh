@@ -26,6 +26,19 @@ fi
 # availability internally, so the guest Foundation ships with minos 18.0.
 # The guest loader must accept minos-18 dylibs for apps with lower minimums
 # (real dyld loads them; our loader controls this check).
+# Deployment-runtime build: Essentials references iOS 26 availability
+# internally (e.g. BigString) the way OS builds do, so compile it with
+# availability checking disabled, matching toolchain deployment builds.
+python3 - "$SRC/swift-foundation/Package.swift" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+old = 'let featureSettings: [SwiftSetting] = [\n    .enableExperimentalFeature("StrictConcurrency"),'
+new = 'let featureSettings: [SwiftSetting] = [\n    .unsafeFlags(["-Xfrontend", "-disable-availability-checking"]),\n    .enableExperimentalFeature("StrictConcurrency"),'
+assert old in s
+open(p, 'w').write(s.replace(old, new))
+print("patched Package.swift: deployment availability checking off")
+PY
 
 cd "$GC_DIR/foundation-shim"
 for attempt in 1 2 3; do
