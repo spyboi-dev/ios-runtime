@@ -50,7 +50,15 @@ int UIApplicationMain(int argc, char *argv[], NSString *principalClassName, NSSt
 - (void)applicationWillTerminate:(UIApplication *)application;
 @end
 
+@class UITextView;
+@class UIPickerView;
+@class UIScrollView;
+
 @interface UIResponder : NSObject
+- (BOOL)becomeFirstResponder;
+- (BOOL)resignFirstResponder;
+- (BOOL)isFirstResponder;
+- (BOOL)canBecomeFirstResponder;
 @end
 
 @interface UIApplication : UIResponder
@@ -69,6 +77,12 @@ int UIApplicationMain(int argc, char *argv[], NSString *principalClassName, NSSt
 - (void)setBackgroundColor:(id)color;
 - (void)setHidden:(BOOL)hidden;
 - (void)setAlpha:(float)alpha;
+- (void)setContentHuggingPriority:(CGFloat)priority forAxis:(NSInteger)axis;
+- (CGFloat)contentHuggingPriorityForAxis:(NSInteger)axis;
+- (void)setContentCompressionResistancePriority:(CGFloat)priority forAxis:(NSInteger)axis;
+- (CGFloat)contentCompressionResistancePriorityForAxis:(NSInteger)axis;
+- (CGSize)intrinsicContentSize;
+- (void)invalidateIntrinsicContentSize;
 @end
 
 @interface UILabel : UIView
@@ -114,9 +128,41 @@ int UIApplicationMain(int argc, char *argv[], NSString *principalClassName, NSSt
 - (UIViewController *)popViewControllerAnimated:(BOOL)animated;
 @end
 
+typedef struct UIEdgeInsets {
+    CGFloat top, left, bottom, right;
+} UIEdgeInsets;
+
+static inline UIEdgeInsets UIEdgeInsetsMake(CGFloat top, CGFloat left,
+                                            CGFloat bottom, CGFloat right) {
+    UIEdgeInsets insets;
+    insets.top = top;
+    insets.left = left;
+    insets.bottom = bottom;
+    insets.right = right;
+    return insets;
+}
+
+@protocol UIScrollViewDelegate <NSObject>
+@optional
+- (void)scrollViewDidScroll:(UIScrollView *)scrollView;
+- (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView;
+- (void)scrollViewDidEndDragging:(UIScrollView *)scrollView willDecelerate:(BOOL)decelerate;
+- (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView;
+- (void)scrollViewDidEndScrollingAnimation:(UIScrollView *)scrollView;
+- (void)scrollViewDidZoom:(UIScrollView *)scrollView;
+@end
+
 @interface UIScrollView : UIView
 - (void)setContentOffset:(CGPoint)contentOffset;
+- (void)setContentOffset:(CGPoint)contentOffset animated:(BOOL)animated;
 - (CGPoint)contentOffset;
+@property (nonatomic) CGSize contentSize;
+@property (nonatomic, assign) id<UIScrollViewDelegate> delegate;
+@property (nonatomic, getter=isPagingEnabled) BOOL pagingEnabled;
+@property (nonatomic) BOOL bounces;
+@property (nonatomic, getter=isScrollEnabled) BOOL scrollEnabled;
+@property (nonatomic) UIEdgeInsets contentInset;
+- (void)scrollRectToVisible:(CGRect)rect animated:(BOOL)animated;
 @end
 
 @interface UIGestureRecognizer : NSObject
@@ -237,23 +283,172 @@ void CGContextStrokeRectWithWidth(CGContextRef c, CGRect rect, CGFloat width);
 @property (nonatomic) float maximumValue;
 @end
 
+typedef enum {
+    UIStackViewDistributionFill = 0,
+    UIStackViewDistributionFillEqually = 1,
+    UIStackViewDistributionFillProportionally = 2,
+    UIStackViewDistributionEqualSpacing = 3,
+    UIStackViewDistributionEqualCentering = 4
+} UIStackViewDistribution;
+typedef enum {
+    UIStackViewAlignmentFill = 0,
+    UIStackViewAlignmentLeading = 1,
+    UIStackViewAlignmentCenter = 2,
+    UIStackViewAlignmentTrailing = 3,
+    UIStackViewAlignmentFirstBaseline = 4,
+    UIStackViewAlignmentLastBaseline = 5
+} UIStackViewAlignment;
+
 @interface UIStackView (Wave2)
 - (instancetype)initWithArrangedSubviews:(NSArray *)views;
 @property (nonatomic) UILayoutConstraintAxis axis;
 @property (nonatomic) CGFloat spacing;
+@property (nonatomic) UIStackViewDistribution distribution;
+@property (nonatomic) UIStackViewAlignment alignment;
+@property (nonatomic, readonly) NSArray *arrangedSubviews;
+- (void)removeArrangedSubview:(UIView *)view;
+- (void)insertArrangedSubview:(UIView *)view atIndex:(NSUInteger)index;
+- (void)setCustomSpacing:(CGFloat)spacing afterView:(UIView *)view;
+- (CGFloat)customSpacingAfterView:(UIView *)view;
 @end
 
 @protocol UITextFieldDelegate <NSObject>
 @optional
 - (BOOL)textFieldShouldBeginEditing:(UITextField *)textField;
+- (void)textFieldDidBeginEditing:(UITextField *)textField;
+- (BOOL)textFieldShouldEndEditing:(UITextField *)textField;
+- (void)textFieldDidEndEditing:(UITextField *)textField;
 - (BOOL)textField:(UITextField *)textField shouldChangeCharactersInRange:(NSRange)range replacementString:(NSString *)string;
+- (BOOL)textFieldShouldClear:(UITextField *)textField;
 - (BOOL)textFieldShouldReturn:(UITextField *)textField;
 @end
+
+typedef enum {
+    UITextBorderStyleNone = 0,
+    UITextBorderStyleLine = 1,
+    UITextBorderStyleBezel = 2,
+    UITextBorderStyleRoundedRect = 3
+} UITextBorderStyle;
 
 @interface UITextField : UIControl
 @property (nonatomic, strong) NSString *text;
 @property (nonatomic, strong) NSString *placeholder;
 @property (nonatomic, assign) id<UITextFieldDelegate> delegate;
+@property (nonatomic, strong) id font;
+@property (nonatomic, strong) id textColor;
+@property (nonatomic) NSTextAlignment textAlignment;
+@property (nonatomic) UITextBorderStyle borderStyle;
+@property (nonatomic, getter=isSecureTextEntry) BOOL secureTextEntry;
+@property (nonatomic, getter=isEditing) BOOL editing;
+@property (nonatomic) NSRange selectedRange;
+- (void)insertText:(NSString *)text;
+- (void)deleteBackward;
+- (BOOL)hasText;
+@end
+
+@protocol UITextViewDelegate <NSObject>
+@optional
+- (BOOL)textViewShouldBeginEditing:(UITextView *)textView;
+- (void)textViewDidBeginEditing:(UITextView *)textView;
+- (BOOL)textViewShouldEndEditing:(UITextView *)textView;
+- (void)textViewDidEndEditing:(UITextView *)textView;
+- (BOOL)textView:(UITextView *)textView shouldChangeTextInRange:(NSRange)range replacementText:(NSString *)text;
+- (void)textViewDidChange:(UITextView *)textView;
+- (void)textViewDidChangeSelection:(UITextView *)textView;
+@end
+
+@interface UITextView : UIScrollView
+@property (nonatomic, strong) NSString *text;
+@property (nonatomic, strong) id font;
+@property (nonatomic, strong) id textColor;
+@property (nonatomic) NSTextAlignment textAlignment;
+@property (nonatomic, assign) id<UITextViewDelegate> delegate;
+@property (nonatomic, getter=isEditable) BOOL editable;
+@property (nonatomic, getter=isSelectable) BOOL selectable;
+@property (nonatomic) NSRange selectedRange;
+- (void)insertText:(NSString *)text;
+- (void)deleteBackward;
+- (BOOL)hasText;
+- (void)scrollRangeToVisible:(NSRange)range;
+@end
+
+@interface UIStepper : UIControl
+@property (nonatomic) double value;
+@property (nonatomic) double minimumValue;
+@property (nonatomic) double maximumValue;
+@property (nonatomic) double stepValue;
+@property (nonatomic) BOOL wraps;
+@property (nonatomic) BOOL autorepeat;
+@property (nonatomic, getter=isContinuous) BOOL continuous;
+@end
+
+@interface UISegmentedControl : UIControl
+- (instancetype)initWithItems:(NSArray *)items;
+@property (nonatomic) NSInteger selectedSegmentIndex;
+@property (nonatomic, readonly) NSUInteger numberOfSegments;
+@property (nonatomic, getter=isMomentary) BOOL momentary;
+- (void)setTitle:(NSString *)title forSegmentAtIndex:(NSUInteger)segment;
+- (NSString *)titleForSegmentAtIndex:(NSUInteger)segment;
+- (void)insertSegmentWithTitle:(NSString *)title atIndex:(NSUInteger)segment animated:(BOOL)animated;
+- (void)removeSegmentAtIndex:(NSUInteger)segment animated:(BOOL)animated;
+- (void)removeAllSegments;
+- (void)setEnabled:(BOOL)enabled forSegmentAtIndex:(NSUInteger)segment;
+- (BOOL)isEnabledForSegmentAtIndex:(NSUInteger)segment;
+- (void)setWidth:(CGFloat)width forSegmentAtIndex:(NSUInteger)segment;
+- (CGFloat)widthForSegmentAtIndex:(NSUInteger)segment;
+@end
+
+typedef enum {
+    UIProgressViewStyleDefault = 0,
+    UIProgressViewStyleBar = 1
+} UIProgressViewStyle;
+
+@interface UIProgressView : UIView
+- (instancetype)initWithProgressViewStyle:(UIProgressViewStyle)style;
+@property (nonatomic) float progress;
+@property (nonatomic) UIProgressViewStyle progressViewStyle;
+- (void)setProgress:(float)progress animated:(BOOL)animated;
+@end
+
+typedef enum {
+    UIActivityIndicatorViewStyleMedium = 100,
+    UIActivityIndicatorViewStyleLarge = 101
+} UIActivityIndicatorViewStyle;
+
+@interface UIActivityIndicatorView : UIView
+- (instancetype)initWithActivityIndicatorStyle:(UIActivityIndicatorViewStyle)style;
+- (void)startAnimating;
+- (void)stopAnimating;
+@property (nonatomic, readonly, getter=isAnimating) BOOL animating;
+@property (nonatomic) BOOL hidesWhenStopped;
+@property (nonatomic) UIActivityIndicatorViewStyle activityIndicatorViewStyle;
+@end
+
+@protocol UIPickerViewDataSource <NSObject>
+@required
+- (NSInteger)numberOfComponentsInPickerView:(UIPickerView *)pickerView;
+- (NSInteger)pickerView:(UIPickerView *)pickerView numberOfRowsInComponent:(NSInteger)component;
+@end
+
+@protocol UIPickerViewDelegate <NSObject>
+@optional
+- (CGFloat)pickerView:(UIPickerView *)pickerView widthForComponent:(NSInteger)component;
+- (CGFloat)pickerView:(UIPickerView *)pickerView rowHeightForComponent:(NSInteger)component;
+- (NSString *)pickerView:(UIPickerView *)pickerView titleForRow:(NSInteger)row forComponent:(NSInteger)component;
+- (void)pickerView:(UIPickerView *)pickerView didSelectRow:(NSInteger)row inComponent:(NSInteger)component;
+@end
+
+@interface UIPickerView : UIView
+@property (nonatomic, assign) id<UIPickerViewDataSource> dataSource;
+@property (nonatomic, assign) id<UIPickerViewDelegate> delegate;
+@property (nonatomic) BOOL showsSelectionIndicator;
+- (NSInteger)numberOfComponents;
+- (NSInteger)numberOfRowsInComponent:(NSInteger)component;
+- (CGSize)rowSizeForComponent:(NSInteger)component;
+- (void)reloadAllComponents;
+- (void)reloadComponent:(NSInteger)component;
+- (void)selectRow:(NSInteger)row inComponent:(NSInteger)component animated:(BOOL)animated;
+- (NSInteger)selectedRowInComponent:(NSInteger)component;
 @end
 
 @protocol UITableViewDataSource <NSObject>
@@ -338,19 +533,7 @@ void CGContextStrokeRectWithWidth(CGContextRef c, CGRect rect, CGFloat width);
 
 // --- Guest containers fixture surface ---
 
-typedef struct UIEdgeInsets {
-    CGFloat top, left, bottom, right;
-} UIEdgeInsets;
 
-static inline UIEdgeInsets UIEdgeInsetsMake(CGFloat top, CGFloat left,
-                                            CGFloat bottom, CGFloat right) {
-    UIEdgeInsets insets;
-    insets.top = top;
-    insets.left = left;
-    insets.bottom = bottom;
-    insets.right = right;
-    return insets;
-}
 
 extern NSString *const UICollectionElementKindSectionHeader;
 extern NSString *const UICollectionElementKindSectionFooter;

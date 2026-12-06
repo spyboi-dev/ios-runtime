@@ -313,6 +313,114 @@ static void gu_bridge_color(id view, UIColor *color, BOOL isBackground) {
     }
 }
 
+static CGFloat gu_clamp(CGFloat value, CGFloat low, CGFloat high) {
+    if (value < low) {
+        return low;
+    }
+    if (value > high) {
+        return high;
+    }
+    return value;
+}
+
+// Split a color into bridge components.
+static void gu_color_parts(UIColor *color, double *r, double *g, double *b,
+                           double *a, NSInteger *has) {
+    *r = 0;
+    *g = 0;
+    *b = 0;
+    *a = 0;
+    *has = 0;
+    if (color && [color getRed:r green:g blue:b alpha:a]) {
+        *has = 1;
+    }
+}
+
+// Font bridge parts (size, weight, italic, mono).
+static void gu_font_parts(UIFont *font, double *size, double *weight,
+                          NSInteger *italic, NSInteger *mono) {
+    *size = 17;
+    *weight = 0;
+    *italic = 0;
+    *mono = 0;
+    if (!font) {
+        return;
+    }
+    *size = [font pointSize];
+    *weight = font->_weight;
+    *italic = font->_italic ? 1 : 0;
+    *mono = font->_mono ? 1 : 0;
+}
+
+// Copy any string object (guest or host NSString) into a new
+// guest NSMutableString, walking UTF-16 units.
+static NSMutableString *gu_copy_string(NSString *source) {
+    NSMutableString *copy = [NSMutableString string];
+    if (!source) {
+        return copy;
+    }
+    NSUInteger length = [source length];
+    unichar buffer[128];
+    NSUInteger index = 0;
+    while (index < length) {
+        NSUInteger chunk = length - index;
+        if (chunk > 128) {
+            chunk = 128;
+        }
+        [source getCharacters:buffer range:NSMakeRange(index, chunk)];
+        [copy appendString:[NSString stringWithCharacters:buffer length:chunk]];
+        index += chunk;
+    }
+    return copy;
+}
+
+// Count of code points (the host's char index space) in the
+// first `utf16` UTF-16 units of a string.
+static NSUInteger gu_chars_for_utf16(NSString *text, NSUInteger utf16) {
+    NSUInteger length = [text length];
+    if (utf16 > length) {
+        utf16 = length;
+    }
+    NSUInteger chars = 0;
+    NSUInteger index = 0;
+    while (index < utf16) {
+        unichar unit = [text characterAtIndex:index];
+        index += 1;
+        if (unit >= 0xD800 && unit <= 0xDBFF && index < utf16) {
+            index += 1;
+        }
+        chars += 1;
+    }
+    return chars;
+}
+
+// UTF-16 units covering the first `chars` code points.
+static NSUInteger gu_utf16_for_chars(NSString *text, NSUInteger chars) {
+    NSUInteger length = [text length];
+    NSUInteger index = 0;
+    NSUInteger seen = 0;
+    while (index < length && seen < chars) {
+        unichar unit = [text characterAtIndex:index];
+        index += 1;
+        if (unit >= 0xD800 && unit <= 0xDBFF && index < length) {
+            index += 1;
+        }
+        seen += 1;
+    }
+    return index;
+}
+
+// Clamp a range to the string length.
+static NSRange gu_clamp_range(NSRange range, NSUInteger length) {
+    if (range.location > length) {
+        range.location = length;
+    }
+    if (range.length > length - range.location) {
+        range.length = length - range.location;
+    }
+    return range;
+}
+
 // The mirror kind for a view instance, by class.
 static NSInteger gu_view_kind(UIView *view) {
     if ([view isKindOfClass:[UIWindow class]]) {
@@ -326,6 +434,36 @@ static NSInteger gu_view_kind(UIView *view) {
     }
     if ([view isKindOfClass:[UIImageView class]]) {
         return 3;
+    }
+    if ([view isKindOfClass:[UISwitch class]]) {
+        return 15;
+    }
+    if ([view isKindOfClass:[UISlider class]]) {
+        return 16;
+    }
+    if ([view isKindOfClass:[UIStepper class]]) {
+        return 17;
+    }
+    if ([view isKindOfClass:[UISegmentedControl class]]) {
+        return 18;
+    }
+    if ([view isKindOfClass:[UIProgressView class]]) {
+        return 19;
+    }
+    if ([view isKindOfClass:[UIActivityIndicatorView class]]) {
+        return 20;
+    }
+    if ([view isKindOfClass:[UITextField class]]) {
+        return 21;
+    }
+    if ([view isKindOfClass:[UITextView class]]) {
+        return 22;
+    }
+    if ([view isKindOfClass:[UIStackView class]]) {
+        return 23;
+    }
+    if ([view isKindOfClass:[UIPickerView class]]) {
+        return 24;
     }
     if ([view isKindOfClass:[UIControl class]]) {
         return 5;
@@ -457,6 +595,10 @@ static void gu_uninstall_constraint(NSLayoutConstraint *constraint);
     _clipsToBounds = NO;
     _userInteractionEnabled = YES;
     _contentMode = UIViewContentModeScaleToFill;
+    _huggingHorizontal = 250;
+    _huggingVertical = 250;
+    _compressionHorizontal = 750;
+    _compressionVertical = 750;
     _opaque = YES;
     _autoresizingMask = UIViewAutoresizingNone;
     _autoresizesSubviews = YES;
@@ -556,6 +698,9 @@ static void gu_uninstall_constraint(NSLayoutConstraint *constraint);
 - (void)setHidden:(BOOL)hidden {
     _hidden = hidden;
     IOSGuestViewSetHidden(self, hidden ? 1 : 0);
+    if ([_superview isKindOfClass:[UIStackView class]]) {
+        [(UIStackView *)_superview layoutSubviews];
+    }
 }
 
 - (NSInteger)tag {
@@ -823,8 +968,37 @@ static void gu_uninstall_constraint(NSLayoutConstraint *constraint);
     return [self sizeThatFits:targetSize];
 }
 
+- (CGFloat)contentHuggingPriorityForAxis:(NSInteger)axis {
+    return axis == 1 ? _huggingVertical : _huggingHorizontal;
+}
+
+- (void)setContentHuggingPriority:(CGFloat)priority forAxis:(NSInteger)axis {
+    if (axis == 1) {
+        _huggingVertical = priority;
+    } else {
+        _huggingHorizontal = priority;
+    }
+    [self invalidateIntrinsicContentSize];
+}
+
+- (CGFloat)contentCompressionResistancePriorityForAxis:(NSInteger)axis {
+    return axis == 1 ? _compressionVertical : _compressionHorizontal;
+}
+
+- (void)setContentCompressionResistancePriority:(CGFloat)priority forAxis:(NSInteger)axis {
+    if (axis == 1) {
+        _compressionVertical = priority;
+    } else {
+        _compressionHorizontal = priority;
+    }
+    [self invalidateIntrinsicContentSize];
+}
+
 - (void)invalidateIntrinsicContentSize {
     [self setNeedsLayout];
+    if ([_superview isKindOfClass:[UIStackView class]]) {
+        [(UIStackView *)_superview layoutSubviews];
+    }
 }
 
 - (void)setNeedsLayout {
@@ -1450,6 +1624,8 @@ static void gu_uninstall_constraint(NSLayoutConstraint *constraint);
     _contentHorizontalAlignment = UIControlContentHorizontalAlignmentCenter;
     _contentVerticalAlignment = UIControlContentVerticalAlignmentCenter;
     _targetActions = [NSMutableArray array];
+    _tracking = NO;
+    _touchInside = NO;
     return self;
 }
 
@@ -1469,6 +1645,7 @@ static void gu_uninstall_constraint(NSLayoutConstraint *constraint);
 
 - (void)setSelected:(BOOL)selected {
     _selected = selected;
+    IOSGuestControlSetState(self, selected ? 1 : 0, _highlighted ? 1 : 0);
     [self setNeedsDisplay];
 }
 
@@ -1478,6 +1655,7 @@ static void gu_uninstall_constraint(NSLayoutConstraint *constraint);
 
 - (void)setHighlighted:(BOOL)highlighted {
     _highlighted = highlighted;
+    IOSGuestControlSetState(self, _selected ? 1 : 0, highlighted ? 1 : 0);
     [self setNeedsDisplay];
 }
 
@@ -1496,11 +1674,22 @@ static void gu_uninstall_constraint(NSLayoutConstraint *constraint);
 }
 
 - (BOOL)isTracking {
-    return NO;
+    return _tracking;
 }
 
 - (BOOL)isTouchInside {
-    return NO;
+    return _touchInside;
+}
+
+// Host touch state sync: the host touch pipeline owns
+// tracking; it pushes the live values here before firing
+// target-action so handlers read true state.
+- (void)gu_syncControlState:(NSInteger)selected highlighted:(NSInteger)highlighted
+                touchInside:(NSInteger)touchInside tracking:(NSInteger)tracking {
+    _selected = selected != 0;
+    _highlighted = highlighted != 0;
+    _touchInside = touchInside != 0;
+    _tracking = tracking != 0;
 }
 
 - (NSInteger)contentHorizontalAlignment {
@@ -5069,7 +5258,56 @@ static void gu_solve_constraints(void) {
     _canCancelContentTouches = YES;
     _keyboardDismissMode = 0;
     _contentInsetAdjustmentBehavior = 0;
+    _directionalLockEnabled = NO;
+    _scrollsToTop = YES;
+    _explicitContentSize = NO;
     return self;
+}
+
+- (void)gu_bridgePropsA {
+    IOSGuestScrollSetPropsA(self, _pagingEnabled ? 1 : 0, _bounces ? 1 : 0,
+                            _alwaysBounceVertical ? 1 : 0,
+                            _alwaysBounceHorizontal ? 1 : 0,
+                            _scrollEnabled ? 1 : 0,
+                            _showsVerticalScrollIndicator ? 1 : 0,
+                            _showsHorizontalScrollIndicator ? 1 : 0);
+}
+
+- (void)gu_bridgePropsB {
+    IOSGuestScrollSetPropsB(self, _indicatorStyle, _decelerationRate,
+                            _keyboardDismissMode,
+                            _contentInsetAdjustmentBehavior,
+                            _directionalLockEnabled ? 1 : 0,
+                            _delaysContentTouches ? 1 : 0,
+                            _canCancelContentTouches ? 1 : 0);
+}
+
+- (void)gu_recomputeAdjustedInset {
+    if (_contentInsetAdjustmentBehavior == UIScrollViewContentInsetAdjustmentNever) {
+        _adjustedContentInset = _contentInset;
+        return;
+    }
+    UIEdgeInsets safe = [self safeAreaInsets];
+    _adjustedContentInset = UIEdgeInsetsMake(_contentInset.top + safe.top,
+                                             _contentInset.left + safe.left,
+                                             _contentInset.bottom + safe.bottom,
+                                             _contentInset.right + safe.right);
+}
+
+- (CGPoint)gu_clampedOffset:(CGPoint)offset {
+    CGSize content = [self contentSize];
+    CGFloat minX = -_adjustedContentInset.left;
+    CGFloat minY = -_adjustedContentInset.top;
+    CGFloat maxX = content.width - _frame.size.width + _adjustedContentInset.right;
+    CGFloat maxY = content.height - _frame.size.height + _adjustedContentInset.bottom;
+    if (maxX < minX) {
+        maxX = minX;
+    }
+    if (maxY < minY) {
+        maxY = minY;
+    }
+    return CGPointMake(gu_clamp(offset.x, minX, maxX),
+                       gu_clamp(offset.y, minY, maxY));
 }
 
 - (CGPoint)contentOffset {
@@ -5081,17 +5319,34 @@ static void gu_solve_constraints(void) {
 }
 
 - (void)setContentOffset:(CGPoint)offset animated:(BOOL)animated {
-    _contentOffset = offset;
-    _boundsOrigin = offset;
-    IOSGuestScrollSetContentOffset(self, offset.x, offset.y);
+    CGPoint clamped = [self gu_clampedOffset:offset];
+    _contentOffset = clamped;
+    _boundsOrigin = clamped;
+    IOSGuestScrollSetContentOffset(self, clamped.x, clamped.y);
 }
 
 - (CGSize)contentSize {
-    return _contentSize;
+    if (_explicitContentSize) {
+        return _contentSize;
+    }
+    CGFloat width = 0;
+    CGFloat height = 0;
+    for (NSUInteger childIndex = 0; childIndex < [_subviews count]; childIndex++) {
+        UIView *child = [_subviews objectAtIndex:childIndex];
+        CGRect frame = [child frame];
+        if (frame.origin.x + frame.size.width > width) {
+            width = frame.origin.x + frame.size.width;
+        }
+        if (frame.origin.y + frame.size.height > height) {
+            height = frame.origin.y + frame.size.height;
+        }
+    }
+    return CGSizeMake(width, height);
 }
 
 - (void)setContentSize:(CGSize)size {
     _contentSize = size;
+    _explicitContentSize = YES;
     IOSGuestScrollSetContentSize(self, size.width, size.height);
 }
 
@@ -5101,10 +5356,12 @@ static void gu_solve_constraints(void) {
 
 - (void)setContentInset:(UIEdgeInsets)inset {
     _contentInset = inset;
-    _adjustedContentInset = inset;
+    [self gu_recomputeAdjustedInset];
+    IOSGuestScrollSetInset(self, inset.top, inset.left, inset.bottom, inset.right);
 }
 
 - (UIEdgeInsets)adjustedContentInset {
+    [self gu_recomputeAdjustedInset];
     return _adjustedContentInset;
 }
 
@@ -5114,6 +5371,7 @@ static void gu_solve_constraints(void) {
 
 - (void)setScrollEnabled:(BOOL)enabled {
     _scrollEnabled = enabled;
+    [self gu_bridgePropsA];
 }
 
 - (BOOL)isPagingEnabled {
@@ -5122,6 +5380,7 @@ static void gu_solve_constraints(void) {
 
 - (void)setPagingEnabled:(BOOL)enabled {
     _pagingEnabled = enabled;
+    [self gu_bridgePropsA];
 }
 
 - (BOOL)bounces {
@@ -5130,6 +5389,7 @@ static void gu_solve_constraints(void) {
 
 - (void)setBounces:(BOOL)bounces {
     _bounces = bounces;
+    [self gu_bridgePropsA];
 }
 
 - (BOOL)alwaysBounceVertical {
@@ -5138,6 +5398,7 @@ static void gu_solve_constraints(void) {
 
 - (void)setAlwaysBounceVertical:(BOOL)always {
     _alwaysBounceVertical = always;
+    [self gu_bridgePropsA];
 }
 
 - (BOOL)alwaysBounceHorizontal {
@@ -5146,6 +5407,7 @@ static void gu_solve_constraints(void) {
 
 - (void)setAlwaysBounceHorizontal:(BOOL)always {
     _alwaysBounceHorizontal = always;
+    [self gu_bridgePropsA];
 }
 
 - (BOOL)showsVerticalScrollIndicator {
@@ -5154,6 +5416,7 @@ static void gu_solve_constraints(void) {
 
 - (void)setShowsVerticalScrollIndicator:(BOOL)shows {
     _showsVerticalScrollIndicator = shows;
+    [self gu_bridgePropsA];
 }
 
 - (BOOL)showsHorizontalScrollIndicator {
@@ -5162,6 +5425,7 @@ static void gu_solve_constraints(void) {
 
 - (void)setShowsHorizontalScrollIndicator:(BOOL)shows {
     _showsHorizontalScrollIndicator = shows;
+    [self gu_bridgePropsA];
 }
 
 - (NSInteger)indicatorStyle {
@@ -5170,6 +5434,7 @@ static void gu_solve_constraints(void) {
 
 - (void)setIndicatorStyle:(NSInteger)style {
     _indicatorStyle = style;
+    [self gu_bridgePropsB];
 }
 
 - (CGFloat)decelerationRate {
@@ -5178,6 +5443,7 @@ static void gu_solve_constraints(void) {
 
 - (void)setDecelerationRate:(CGFloat)rate {
     _decelerationRate = rate;
+    [self gu_bridgePropsB];
 }
 
 - (id)delegate {
@@ -5186,6 +5452,7 @@ static void gu_solve_constraints(void) {
 
 - (void)setDelegate:(id)delegate {
     _delegate = delegate;
+    IOSGuestScrollSetDelegate(self, delegate);
 }
 
 - (BOOL)isDragging {
@@ -5206,6 +5473,8 @@ static void gu_solve_constraints(void) {
 
 - (void)setMinimumZoomScale:(CGFloat)scale {
     _minimumZoomScale = scale;
+    IOSGuestScrollSetZoomRange(self, _minimumZoomScale, _maximumZoomScale,
+                               _bouncesZoom ? 1 : 0);
 }
 
 - (CGFloat)maximumZoomScale {
@@ -5214,6 +5483,8 @@ static void gu_solve_constraints(void) {
 
 - (void)setMaximumZoomScale:(CGFloat)scale {
     _maximumZoomScale = scale;
+    IOSGuestScrollSetZoomRange(self, _minimumZoomScale, _maximumZoomScale,
+                               _bouncesZoom ? 1 : 0);
 }
 
 - (CGFloat)zoomScale {
@@ -5221,11 +5492,12 @@ static void gu_solve_constraints(void) {
 }
 
 - (void)setZoomScale:(CGFloat)scale {
-    _zoomScale = scale;
+    [self setZoomScale:scale animated:NO];
 }
 
 - (void)setZoomScale:(CGFloat)scale animated:(BOOL)animated {
-    _zoomScale = scale;
+    _zoomScale = gu_clamp(scale, _minimumZoomScale, _maximumZoomScale);
+    IOSGuestScrollSetZoom(self, _zoomScale, animated ? 1 : 0);
 }
 
 - (BOOL)bouncesZoom {
@@ -5234,6 +5506,8 @@ static void gu_solve_constraints(void) {
 
 - (void)setBouncesZoom:(BOOL)bounces {
     _bouncesZoom = bounces;
+    IOSGuestScrollSetZoomRange(self, _minimumZoomScale, _maximumZoomScale,
+                               bounces ? 1 : 0);
 }
 
 - (BOOL)delaysContentTouches {
@@ -5242,6 +5516,7 @@ static void gu_solve_constraints(void) {
 
 - (void)setDelaysContentTouches:(BOOL)delays {
     _delaysContentTouches = delays;
+    [self gu_bridgePropsB];
 }
 
 - (BOOL)canCancelContentTouches {
@@ -5250,6 +5525,7 @@ static void gu_solve_constraints(void) {
 
 - (void)setCanCancelContentTouches:(BOOL)can {
     _canCancelContentTouches = can;
+    [self gu_bridgePropsB];
 }
 
 - (NSInteger)keyboardDismissMode {
@@ -5258,6 +5534,7 @@ static void gu_solve_constraints(void) {
 
 - (void)setKeyboardDismissMode:(NSInteger)mode {
     _keyboardDismissMode = mode;
+    [self gu_bridgePropsB];
 }
 
 - (NSInteger)contentInsetAdjustmentBehavior {
@@ -5266,6 +5543,56 @@ static void gu_solve_constraints(void) {
 
 - (void)setContentInsetAdjustmentBehavior:(NSInteger)behavior {
     _contentInsetAdjustmentBehavior = behavior;
+    [self gu_recomputeAdjustedInset];
+    [self gu_bridgePropsB];
+}
+
+- (BOOL)isDirectionalLockEnabled {
+    return _directionalLockEnabled;
+}
+
+- (void)setDirectionalLockEnabled:(BOOL)enabled {
+    _directionalLockEnabled = enabled;
+    [self gu_bridgePropsB];
+}
+
+- (BOOL)scrollsToTop {
+    return _scrollsToTop;
+}
+
+- (void)setScrollsToTop:(BOOL)scrolls {
+    _scrollsToTop = scrolls;
+}
+
+- (UIView *)refreshControl {
+    return _refreshControl;
+}
+
+- (void)setRefreshControl:(UIView *)control {
+    _refreshControl = control;
+    IOSGuestScrollSetRefresh(self, control);
+}
+
+- (id)panGestureRecognizer {
+    return nil;
+}
+
+- (id)pinchGestureRecognizer {
+    return nil;
+}
+
+// Host touch-scroll sync: the host touch pipeline owns the
+// live offset; it pushes the result here before delegate
+// callbacks so scrollViewDidScroll: reads the true offset.
+- (void)gu_syncScrollOffsetX:(CGFloat)x y:(CGFloat)y dragging:(NSInteger)dragging
+                decelerating:(NSInteger)decelerating tracking:(NSInteger)tracking
+                   zoomScale:(CGFloat)zoomScale {
+    _contentOffset = CGPointMake(x, y);
+    _boundsOrigin = CGPointMake(x, y);
+    _dragging = dragging != 0;
+    _decelerating = decelerating != 0;
+    _tracking = tracking != 0;
+    _zoomScale = zoomScale;
 }
 
 - (void)scrollRectToVisible:(CGRect)rect animated:(BOOL)animated {
@@ -8544,6 +8871,2819 @@ NSString *const UICollectionElementKindSectionFooter =
 @end
 
 // --- NSValue geometry ------------------------------------------
+
+// --- UISwitch -------------------------------------------------
+
+@implementation UISwitch
+
+- (id)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) {
+        return nil;
+    }
+    _on = NO;
+    _preferredStyle = UISwitchStyleAutomatic;
+    return self;
+}
+
+- (BOOL)isOn {
+    return _on;
+}
+
+- (void)setOn:(BOOL)on {
+    [self setOn:on animated:NO];
+}
+
+- (void)setOn:(BOOL)on animated:(BOOL)animated {
+    _on = on;
+    IOSGuestSwitchSetOn(self, on ? 1 : 0);
+    [self setNeedsDisplay];
+}
+
+- (UIColor *)onTintColor {
+    return _onTintColor;
+}
+
+- (void)setOnTintColor:(UIColor *)color {
+    _onTintColor = color;
+    double r, g, b, a;
+    NSInteger has;
+    gu_color_parts(color, &r, &g, &b, &a, &has);
+    IOSGuestSwitchSetTint(self, 0, r, g, b, a, has);
+    [self setNeedsDisplay];
+}
+
+- (UIColor *)thumbTintColor {
+    return _thumbTintColor;
+}
+
+- (void)setThumbTintColor:(UIColor *)color {
+    _thumbTintColor = color;
+    double r, g, b, a;
+    NSInteger has;
+    gu_color_parts(color, &r, &g, &b, &a, &has);
+    IOSGuestSwitchSetTint(self, 1, r, g, b, a, has);
+    [self setNeedsDisplay];
+}
+
+- (void)setTintColor:(UIColor *)color {
+    [super setTintColor:color];
+    double r, g, b, a;
+    NSInteger has;
+    gu_color_parts(color, &r, &g, &b, &a, &has);
+    IOSGuestSwitchSetTint(self, 2, r, g, b, a, has);
+}
+
+- (UIImage *)onImage {
+    return _onImage;
+}
+
+- (void)setOnImage:(UIImage *)image {
+    _onImage = image;
+    if (!image) {
+        IOSGuestSwitchSetImage(self, 0, "", 17, 0, 2, 0, 0);
+        return;
+    }
+    IOSGuestSwitchSetImage(self, 0, [image->_name UTF8String],
+                           image->_pointSize, image->_weight,
+                           image->_symbolScale, image->_kind,
+                           image->_hostToken);
+}
+
+- (UIImage *)offImage {
+    return _offImage;
+}
+
+- (void)setOffImage:(UIImage *)image {
+    _offImage = image;
+    if (!image) {
+        IOSGuestSwitchSetImage(self, 1, "", 17, 0, 2, 0, 0);
+        return;
+    }
+    IOSGuestSwitchSetImage(self, 1, [image->_name UTF8String],
+                           image->_pointSize, image->_weight,
+                           image->_symbolScale, image->_kind,
+                           image->_hostToken);
+}
+
+- (NSInteger)preferredStyle {
+    return _preferredStyle;
+}
+
+- (void)setPreferredStyle:(NSInteger)style {
+    _preferredStyle = style;
+    IOSGuestSwitchSetStyle(self, style);
+}
+
+- (CGSize)intrinsicContentSize {
+    return CGSizeMake(51, 31);
+}
+
+- (CGSize)sizeThatFits:(CGSize)size {
+    return CGSizeMake(51, 31);
+}
+
+- (void)gu_syncOn:(NSInteger)on {
+    _on = on != 0;
+}
+
+@end
+
+// --- UISlider -------------------------------------------------
+
+@implementation UISlider
+
+- (id)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) {
+        return nil;
+    }
+    _value = 0;
+    _minimumValue = 0;
+    _maximumValue = 1;
+    _continuous = YES;
+    _thumbImages = [NSMutableDictionary dictionary];
+    _minTrackImages = [NSMutableDictionary dictionary];
+    _maxTrackImages = [NSMutableDictionary dictionary];
+    return self;
+}
+
+- (float)value {
+    return _value;
+}
+
+- (void)setValue:(float)value {
+    [self setValue:value animated:NO];
+}
+
+- (void)setValue:(float)value animated:(BOOL)animated {
+    _value = (float)gu_clamp(value, _minimumValue, _maximumValue);
+    IOSGuestSliderSetValue(self, _value);
+    [self setNeedsDisplay];
+}
+
+- (float)minimumValue {
+    return _minimumValue;
+}
+
+- (void)setMinimumValue:(float)value {
+    _minimumValue = value;
+    IOSGuestSliderSetRange(self, _minimumValue, _maximumValue);
+    [self setNeedsDisplay];
+}
+
+- (float)maximumValue {
+    return _maximumValue;
+}
+
+- (void)setMaximumValue:(float)value {
+    _maximumValue = value;
+    IOSGuestSliderSetRange(self, _minimumValue, _maximumValue);
+    [self setNeedsDisplay];
+}
+
+- (BOOL)isContinuous {
+    return _continuous;
+}
+
+- (void)setContinuous:(BOOL)continuous {
+    _continuous = continuous;
+    IOSGuestSliderSetContinuous(self, continuous ? 1 : 0);
+}
+
+- (UIColor *)minimumTrackTintColor {
+    return _minimumTrackTintColor;
+}
+
+- (void)setMinimumTrackTintColor:(UIColor *)color {
+    _minimumTrackTintColor = color;
+    double r, g, b, a;
+    NSInteger has;
+    gu_color_parts(color, &r, &g, &b, &a, &has);
+    IOSGuestSliderSetTint(self, 0, r, g, b, a, has);
+    [self setNeedsDisplay];
+}
+
+- (UIColor *)maximumTrackTintColor {
+    return _maximumTrackTintColor;
+}
+
+- (void)setMaximumTrackTintColor:(UIColor *)color {
+    _maximumTrackTintColor = color;
+    double r, g, b, a;
+    NSInteger has;
+    gu_color_parts(color, &r, &g, &b, &a, &has);
+    IOSGuestSliderSetTint(self, 1, r, g, b, a, has);
+    [self setNeedsDisplay];
+}
+
+- (UIColor *)thumbTintColor {
+    return _thumbTintColor;
+}
+
+- (void)setThumbTintColor:(UIColor *)color {
+    _thumbTintColor = color;
+    double r, g, b, a;
+    NSInteger has;
+    gu_color_parts(color, &r, &g, &b, &a, &has);
+    IOSGuestSliderSetTint(self, 2, r, g, b, a, has);
+    [self setNeedsDisplay];
+}
+
+- (void)gu_bridgeSliderImage:(UIImage *)image which:(NSInteger)which state:(UIControlState)state {
+    if (!image) {
+        IOSGuestSliderSetImage(self, which, "", 17, 0, 2, 0, (NSInteger)state, 0);
+        return;
+    }
+    IOSGuestSliderSetImage(self, which, [image->_name UTF8String],
+                           image->_pointSize, image->_weight,
+                           image->_symbolScale, image->_kind,
+                           (NSInteger)state, image->_hostToken);
+}
+
+- (UIImage *)minimumValueImage {
+    return _minimumValueImage;
+}
+
+- (void)setMinimumValueImage:(UIImage *)image {
+    _minimumValueImage = image;
+    [self gu_bridgeSliderImage:image which:0 state:UIControlStateNormal];
+    [self setNeedsDisplay];
+}
+
+- (UIImage *)maximumValueImage {
+    return _maximumValueImage;
+}
+
+- (void)setMaximumValueImage:(UIImage *)image {
+    _maximumValueImage = image;
+    [self gu_bridgeSliderImage:image which:1 state:UIControlStateNormal];
+    [self setNeedsDisplay];
+}
+
+- (void)setThumbImage:(UIImage *)image forState:(UIControlState)state {
+    NSNumber *key = [NSNumber numberWithUnsignedLong:(unsigned long)state];
+    if (image) {
+        [_thumbImages setObject:image forKey:key];
+    } else {
+        [_thumbImages removeObjectForKey:key];
+    }
+    [self gu_bridgeSliderImage:image which:4 state:state];
+    [self setNeedsDisplay];
+}
+
+- (UIImage *)thumbImageForState:(UIControlState)state {
+    UIImage *image = [_thumbImages objectForKey:[NSNumber numberWithUnsignedLong:(unsigned long)state]];
+    if (!image && state != UIControlStateNormal) {
+        image = [_thumbImages objectForKey:[NSNumber numberWithUnsignedLong:UIControlStateNormal]];
+    }
+    return image;
+}
+
+- (UIImage *)currentThumbImage {
+    return [self thumbImageForState:[self state]];
+}
+
+- (void)setMinimumTrackImage:(UIImage *)image forState:(UIControlState)state {
+    NSNumber *key = [NSNumber numberWithUnsignedLong:(unsigned long)state];
+    if (image) {
+        [_minTrackImages setObject:image forKey:key];
+    } else {
+        [_minTrackImages removeObjectForKey:key];
+    }
+    [self gu_bridgeSliderImage:image which:2 state:state];
+    [self setNeedsDisplay];
+}
+
+- (UIImage *)minimumTrackImageForState:(UIControlState)state {
+    UIImage *image = [_minTrackImages objectForKey:[NSNumber numberWithUnsignedLong:(unsigned long)state]];
+    if (!image && state != UIControlStateNormal) {
+        image = [_minTrackImages objectForKey:[NSNumber numberWithUnsignedLong:UIControlStateNormal]];
+    }
+    return image;
+}
+
+- (UIImage *)currentMinimumTrackImage {
+    return [self minimumTrackImageForState:[self state]];
+}
+
+- (void)setMaximumTrackImage:(UIImage *)image forState:(UIControlState)state {
+    NSNumber *key = [NSNumber numberWithUnsignedLong:(unsigned long)state];
+    if (image) {
+        [_maxTrackImages setObject:image forKey:key];
+    } else {
+        [_maxTrackImages removeObjectForKey:key];
+    }
+    [self gu_bridgeSliderImage:image which:3 state:state];
+    [self setNeedsDisplay];
+}
+
+- (UIImage *)maximumTrackImageForState:(UIControlState)state {
+    UIImage *image = [_maxTrackImages objectForKey:[NSNumber numberWithUnsignedLong:(unsigned long)state]];
+    if (!image && state != UIControlStateNormal) {
+        image = [_maxTrackImages objectForKey:[NSNumber numberWithUnsignedLong:UIControlStateNormal]];
+    }
+    return image;
+}
+
+- (UIImage *)currentMaximumTrackImage {
+    return [self maximumTrackImageForState:[self state]];
+}
+
+- (CGRect)trackRectForBounds:(CGRect)bounds {
+    return CGRectMake(bounds.origin.x + 12, bounds.origin.y + (bounds.size.height - 4) / 2,
+                      bounds.size.width - 24, 4);
+}
+
+- (CGRect)thumbRectForBounds:(CGRect)bounds trackRect:(CGRect)rect value:(float)value {
+    CGFloat fraction = 0;
+    if (_maximumValue > _minimumValue) {
+        fraction = (value - _minimumValue) / (_maximumValue - _minimumValue);
+    }
+    CGFloat x = rect.origin.x + fraction * rect.size.width - 14;
+    return CGRectMake(x, bounds.origin.y + (bounds.size.height - 28) / 2, 28, 28);
+}
+
+- (CGRect)minimumValueImageRectForBounds:(CGRect)bounds {
+    CGSize size = _minimumValueImage ? [_minimumValueImage size] : CGSizeMake(0, 0);
+    return CGRectMake(bounds.origin.x, bounds.origin.y + (bounds.size.height - size.height) / 2,
+                      size.width, size.height);
+}
+
+- (CGRect)maximumValueImageRectForBounds:(CGRect)bounds {
+    CGSize size = _maximumValueImage ? [_maximumValueImage size] : CGSizeMake(0, 0);
+    return CGRectMake(bounds.origin.x + bounds.size.width - size.width,
+                      bounds.origin.y + (bounds.size.height - size.height) / 2,
+                      size.width, size.height);
+}
+
+- (CGSize)intrinsicContentSize {
+    return CGSizeMake(-1, 31);
+}
+
+- (CGSize)sizeThatFits:(CGSize)size {
+    return CGSizeMake(size.width, 31);
+}
+
+- (void)gu_syncValue:(CGFloat)value {
+    _value = value;
+}
+
+@end
+
+// --- UIStepper ------------------------------------------------
+
+@implementation UIStepper
+
+- (id)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) {
+        return nil;
+    }
+    _value = 0;
+    _minimumValue = 0;
+    _maximumValue = 100;
+    _stepValue = 1;
+    _wraps = NO;
+    _autorepeat = YES;
+    _continuous = YES;
+    _incrementImages = [NSMutableDictionary dictionary];
+    _decrementImages = [NSMutableDictionary dictionary];
+    _backgroundImages = [NSMutableDictionary dictionary];
+    _dividerImages = [NSMutableDictionary dictionary];
+    return self;
+}
+
+- (void)gu_bridgeProps {
+    IOSGuestStepperSetProps(self, _minimumValue, _maximumValue, _stepValue,
+                            _wraps ? 1 : 0, _autorepeat ? 1 : 0,
+                            _continuous ? 1 : 0);
+}
+
+- (CGFloat)value {
+    return _value;
+}
+
+- (void)setValue:(CGFloat)value {
+    _value = gu_clamp(value, _minimumValue, _maximumValue);
+    IOSGuestStepperSetValue(self, _value);
+    [self setNeedsDisplay];
+}
+
+- (CGFloat)minimumValue {
+    return _minimumValue;
+}
+
+- (void)setMinimumValue:(CGFloat)value {
+    _minimumValue = value;
+    [self gu_bridgeProps];
+}
+
+- (CGFloat)maximumValue {
+    return _maximumValue;
+}
+
+- (void)setMaximumValue:(CGFloat)value {
+    _maximumValue = value;
+    [self gu_bridgeProps];
+}
+
+- (CGFloat)stepValue {
+    return _stepValue;
+}
+
+- (void)setStepValue:(CGFloat)value {
+    _stepValue = value;
+    [self gu_bridgeProps];
+}
+
+- (BOOL)wraps {
+    return _wraps;
+}
+
+- (void)setWraps:(BOOL)wraps {
+    _wraps = wraps;
+    [self gu_bridgeProps];
+}
+
+- (BOOL)autorepeat {
+    return _autorepeat;
+}
+
+- (void)setAutorepeat:(BOOL)autorepeat {
+    _autorepeat = autorepeat;
+    [self gu_bridgeProps];
+}
+
+- (BOOL)isContinuous {
+    return _continuous;
+}
+
+- (void)setContinuous:(BOOL)continuous {
+    _continuous = continuous;
+    [self gu_bridgeProps];
+}
+
+- (void)gu_bridgeStepperImage:(UIImage *)image which:(NSInteger)which state:(UIControlState)state {
+    if (!image) {
+        IOSGuestStepperSetImage(self, which, "", 17, 0, 2, 0, (NSInteger)state, 0);
+        return;
+    }
+    IOSGuestStepperSetImage(self, which, [image->_name UTF8String],
+                            image->_pointSize, image->_weight,
+                            image->_symbolScale, image->_kind,
+                            (NSInteger)state, image->_hostToken);
+}
+
+- (void)setIncrementImage:(UIImage *)image forState:(UIControlState)state {
+    NSNumber *key = [NSNumber numberWithUnsignedLong:(unsigned long)state];
+    if (image) {
+        [_incrementImages setObject:image forKey:key];
+    } else {
+        [_incrementImages removeObjectForKey:key];
+    }
+    [self gu_bridgeStepperImage:image which:0 state:state];
+    [self setNeedsDisplay];
+}
+
+- (UIImage *)incrementImageForState:(UIControlState)state {
+    UIImage *image = [_incrementImages objectForKey:[NSNumber numberWithUnsignedLong:(unsigned long)state]];
+    if (!image && state != UIControlStateNormal) {
+        image = [_incrementImages objectForKey:[NSNumber numberWithUnsignedLong:UIControlStateNormal]];
+    }
+    return image;
+}
+
+- (void)setDecrementImage:(UIImage *)image forState:(UIControlState)state {
+    NSNumber *key = [NSNumber numberWithUnsignedLong:(unsigned long)state];
+    if (image) {
+        [_decrementImages setObject:image forKey:key];
+    } else {
+        [_decrementImages removeObjectForKey:key];
+    }
+    [self gu_bridgeStepperImage:image which:1 state:state];
+    [self setNeedsDisplay];
+}
+
+- (UIImage *)decrementImageForState:(UIControlState)state {
+    UIImage *image = [_decrementImages objectForKey:[NSNumber numberWithUnsignedLong:(unsigned long)state]];
+    if (!image && state != UIControlStateNormal) {
+        image = [_decrementImages objectForKey:[NSNumber numberWithUnsignedLong:UIControlStateNormal]];
+    }
+    return image;
+}
+
+- (void)setBackgroundImage:(UIImage *)image forState:(UIControlState)state {
+    NSNumber *key = [NSNumber numberWithUnsignedLong:(unsigned long)state];
+    if (image) {
+        [_backgroundImages setObject:image forKey:key];
+    } else {
+        [_backgroundImages removeObjectForKey:key];
+    }
+    [self gu_bridgeStepperImage:image which:2 state:state];
+    [self setNeedsDisplay];
+}
+
+- (UIImage *)backgroundImageForState:(UIControlState)state {
+    UIImage *image = [_backgroundImages objectForKey:[NSNumber numberWithUnsignedLong:(unsigned long)state]];
+    if (!image && state != UIControlStateNormal) {
+        image = [_backgroundImages objectForKey:[NSNumber numberWithUnsignedLong:UIControlStateNormal]];
+    }
+    return image;
+}
+
+- (void)setDividerImage:(UIImage *)image forLeftSegmentState:(UIControlState)leftState rightSegmentState:(UIControlState)rightState {
+    NSNumber *key = [NSNumber numberWithUnsignedLong:(unsigned long)(leftState * 16 + rightState)];
+    if (image) {
+        [_dividerImages setObject:image forKey:key];
+    } else {
+        [_dividerImages removeObjectForKey:key];
+    }
+    [self gu_bridgeStepperImage:image which:3 state:leftState * 16 + rightState];
+    [self setNeedsDisplay];
+}
+
+- (UIImage *)dividerImageForLeftSegmentState:(UIControlState)leftState rightSegmentState:(UIControlState)rightState {
+    return [_dividerImages objectForKey:[NSNumber numberWithUnsignedLong:(unsigned long)(leftState * 16 + rightState)]];
+}
+
+- (CGSize)intrinsicContentSize {
+    return CGSizeMake(94, 29);
+}
+
+- (CGSize)sizeThatFits:(CGSize)size {
+    return CGSizeMake(94, 29);
+}
+
+- (void)gu_syncValue:(CGFloat)value {
+    _value = value;
+}
+
+@end
+
+// --- UISegmentedControl ---------------------------------------
+
+static NSMutableDictionary *gu_segment_new(NSString *title, UIImage *image) {
+    NSMutableDictionary *segment = [NSMutableDictionary dictionary];
+    if (title) {
+        [segment setObject:title forKey:@"title"];
+    }
+    if (image) {
+        [segment setObject:image forKey:@"image"];
+    }
+    [segment setObject:[NSNumber numberWithBool:YES] forKey:@"enabled"];
+    [segment setObject:[NSNumber numberWithDouble:0] forKey:@"width"];
+    [segment setObject:[NSNumber numberWithDouble:0] forKey:@"offsetX"];
+    [segment setObject:[NSNumber numberWithDouble:0] forKey:@"offsetY"];
+    return segment;
+}
+
+@implementation UISegmentedControl
+
+- (id)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) {
+        return nil;
+    }
+    _segments = [NSMutableArray array];
+    _selectedSegmentIndex = UISegmentedControlNoSegment;
+    _momentary = NO;
+    _apportionsSegmentWidthsByContent = NO;
+    _backgroundImages = [NSMutableDictionary dictionary];
+    _dividerImages = [NSMutableDictionary dictionary];
+    _titleTextAttributes = [NSMutableDictionary dictionary];
+    return self;
+}
+
+- (id)initWithItems:(NSArray *)items {
+    self = [self initWithFrame:CGRectMake(0, 0, 0, 32)];
+    if (!self) {
+        return nil;
+    }
+    for (NSUInteger itemIndex = 0; itemIndex < [items count]; itemIndex++) {
+        id item = [items objectAtIndex:itemIndex];
+        if ([item isKindOfClass:[NSString class]]) {
+            [_segments addObject:gu_segment_new((NSString *)item, nil)];
+        } else if ([item isKindOfClass:[UIImage class]]) {
+            [_segments addObject:gu_segment_new(nil, (UIImage *)item)];
+        } else {
+            [_segments addObject:gu_segment_new(nil, nil)];
+        }
+    }
+    [self gu_bridgeSegments];
+    CGSize fit = [self intrinsicContentSize];
+    [self setFrame:CGRectMake(0, 0, fit.width, fit.height)];
+    return self;
+}
+
+- (void)gu_bridgeSegments {
+    IOSGuestSegmentedSetCount(self, (NSInteger)[_segments count]);
+    for (NSUInteger index = 0; index < [_segments count]; index++) {
+        NSMutableDictionary *segment = [_segments objectAtIndex:index];
+        NSString *title = [segment objectForKey:@"title"];
+        UIImage *image = [segment objectForKey:@"image"];
+        IOSGuestSegmentedSetTitle(self, (NSInteger)index,
+                                  title ? [title UTF8String] : "", title ? 1 : 0);
+        if (image) {
+            IOSGuestSegmentedSetImage(self, (NSInteger)index,
+                                      [image->_name UTF8String],
+                                      image->_pointSize, image->_weight,
+                                      image->_symbolScale, image->_kind,
+                                      image->_hostToken);
+        }
+        IOSGuestSegmentedSetWidth(self, (NSInteger)index,
+                                  [[segment objectForKey:@"width"] doubleValue]);
+        IOSGuestSegmentedSetEnabled(self, (NSInteger)index,
+                                    [[segment objectForKey:@"enabled"] boolValue] ? 1 : 0);
+    }
+    IOSGuestSegmentedSetSelected(self, _selectedSegmentIndex);
+}
+
+- (NSMutableDictionary *)gu_segmentAt:(NSUInteger)index {
+    if (index >= [_segments count]) {
+        return nil;
+    }
+    return [_segments objectAtIndex:index];
+}
+
+- (void)insertSegmentWithTitle:(NSString *)title atIndex:(NSUInteger)segment animated:(BOOL)animated {
+    NSUInteger at = segment > [_segments count] ? [_segments count] : segment;
+    [_segments insertObject:gu_segment_new(title, nil) atIndex:at];
+    [self gu_bridgeSegments];
+    [self invalidateIntrinsicContentSize];
+    [self setNeedsDisplay];
+}
+
+- (void)insertSegmentWithImage:(UIImage *)image atIndex:(NSUInteger)segment animated:(BOOL)animated {
+    NSUInteger at = segment > [_segments count] ? [_segments count] : segment;
+    [_segments insertObject:gu_segment_new(nil, image) atIndex:at];
+    [self gu_bridgeSegments];
+    [self invalidateIntrinsicContentSize];
+    [self setNeedsDisplay];
+}
+
+- (void)removeSegmentAtIndex:(NSUInteger)segment animated:(BOOL)animated {
+    if (segment >= [_segments count]) {
+        return;
+    }
+    [_segments removeObjectAtIndex:segment];
+    if (_selectedSegmentIndex == (NSInteger)segment) {
+        _selectedSegmentIndex = UISegmentedControlNoSegment;
+    } else if (_selectedSegmentIndex > (NSInteger)segment) {
+        _selectedSegmentIndex -= 1;
+    }
+    [self gu_bridgeSegments];
+    [self invalidateIntrinsicContentSize];
+    [self setNeedsDisplay];
+}
+
+- (void)removeAllSegments {
+    [_segments removeAllObjects];
+    _selectedSegmentIndex = UISegmentedControlNoSegment;
+    [self gu_bridgeSegments];
+    [self invalidateIntrinsicContentSize];
+    [self setNeedsDisplay];
+}
+
+- (void)setTitle:(NSString *)title forSegmentAtIndex:(NSUInteger)segment {
+    NSMutableDictionary *entry = [self gu_segmentAt:segment];
+    if (!entry) {
+        return;
+    }
+    if (title) {
+        [entry setObject:title forKey:@"title"];
+    } else {
+        [entry removeObjectForKey:@"title"];
+    }
+    IOSGuestSegmentedSetTitle(self, (NSInteger)segment,
+                              title ? [title UTF8String] : "", title ? 1 : 0);
+    [self invalidateIntrinsicContentSize];
+    [self setNeedsDisplay];
+}
+
+- (NSString *)titleForSegmentAtIndex:(NSUInteger)segment {
+    return [[self gu_segmentAt:segment] objectForKey:@"title"];
+}
+
+- (void)setImage:(UIImage *)image forSegmentAtIndex:(NSUInteger)segment {
+    NSMutableDictionary *entry = [self gu_segmentAt:segment];
+    if (!entry) {
+        return;
+    }
+    if (image) {
+        [entry setObject:image forKey:@"image"];
+    } else {
+        [entry removeObjectForKey:@"image"];
+    }
+    if (image) {
+        IOSGuestSegmentedSetImage(self, (NSInteger)segment,
+                                  [image->_name UTF8String],
+                                  image->_pointSize, image->_weight,
+                                  image->_symbolScale, image->_kind,
+                                  image->_hostToken);
+    } else {
+        IOSGuestSegmentedSetImage(self, (NSInteger)segment, "", 17, 0, 2, 0, 0);
+    }
+    [self invalidateIntrinsicContentSize];
+    [self setNeedsDisplay];
+}
+
+- (UIImage *)imageForSegmentAtIndex:(NSUInteger)segment {
+    return [[self gu_segmentAt:segment] objectForKey:@"image"];
+}
+
+- (void)setWidth:(CGFloat)width forSegmentAtIndex:(NSUInteger)segment {
+    NSMutableDictionary *entry = [self gu_segmentAt:segment];
+    if (!entry) {
+        return;
+    }
+    [entry setObject:[NSNumber numberWithDouble:width] forKey:@"width"];
+    IOSGuestSegmentedSetWidth(self, (NSInteger)segment, width);
+    [self invalidateIntrinsicContentSize];
+    [self setNeedsDisplay];
+}
+
+- (CGFloat)widthForSegmentAtIndex:(NSUInteger)segment {
+    return [[[self gu_segmentAt:segment] objectForKey:@"width"] doubleValue];
+}
+
+- (void)setContentOffset:(CGSize)offset forSegmentAtIndex:(NSUInteger)segment {
+    NSMutableDictionary *entry = [self gu_segmentAt:segment];
+    if (!entry) {
+        return;
+    }
+    [entry setObject:[NSNumber numberWithDouble:offset.width] forKey:@"offsetX"];
+    [entry setObject:[NSNumber numberWithDouble:offset.height] forKey:@"offsetY"];
+    [self setNeedsDisplay];
+}
+
+- (CGSize)contentOffsetForSegmentAtIndex:(NSUInteger)segment {
+    NSMutableDictionary *entry = [self gu_segmentAt:segment];
+    return CGSizeMake([[entry objectForKey:@"offsetX"] doubleValue],
+                      [[entry objectForKey:@"offsetY"] doubleValue]);
+}
+
+- (void)setEnabled:(BOOL)enabled forSegmentAtIndex:(NSUInteger)segment {
+    NSMutableDictionary *entry = [self gu_segmentAt:segment];
+    if (!entry) {
+        return;
+    }
+    [entry setObject:[NSNumber numberWithBool:enabled] forKey:@"enabled"];
+    IOSGuestSegmentedSetEnabled(self, (NSInteger)segment, enabled ? 1 : 0);
+    [self setNeedsDisplay];
+}
+
+- (BOOL)isEnabledForSegmentAtIndex:(NSUInteger)segment {
+    NSNumber *enabled = [[self gu_segmentAt:segment] objectForKey:@"enabled"];
+    return enabled ? [enabled boolValue] : YES;
+}
+
+- (NSUInteger)numberOfSegments {
+    return [_segments count];
+}
+
+- (NSInteger)selectedSegmentIndex {
+    return _selectedSegmentIndex;
+}
+
+- (void)setSelectedSegmentIndex:(NSInteger)index {
+    NSInteger count = (NSInteger)[_segments count];
+    if (index < 0 || count == 0) {
+        _selectedSegmentIndex = UISegmentedControlNoSegment;
+    } else {
+        _selectedSegmentIndex = index >= count ? count - 1 : index;
+    }
+    IOSGuestSegmentedSetSelected(self, _selectedSegmentIndex);
+    [self setNeedsDisplay];
+}
+
+- (BOOL)isMomentary {
+    return _momentary;
+}
+
+- (void)setMomentary:(BOOL)momentary {
+    _momentary = momentary;
+    IOSGuestSegmentedSetProps(self, momentary ? 1 : 0,
+                              _apportionsSegmentWidthsByContent ? 1 : 0);
+}
+
+- (BOOL)apportionsSegmentWidthsByContent {
+    return _apportionsSegmentWidthsByContent;
+}
+
+- (void)setApportionsSegmentWidthsByContent:(BOOL)apportions {
+    _apportionsSegmentWidthsByContent = apportions;
+    IOSGuestSegmentedSetProps(self, _momentary ? 1 : 0, apportions ? 1 : 0);
+    [self setNeedsDisplay];
+}
+
+- (UIColor *)selectedSegmentTintColor {
+    return _selectedSegmentTintColor;
+}
+
+- (void)setSelectedSegmentTintColor:(UIColor *)color {
+    _selectedSegmentTintColor = color;
+    double r, g, b, a;
+    NSInteger has;
+    gu_color_parts(color, &r, &g, &b, &a, &has);
+    IOSGuestSegmentedSetTint(self, 0, r, g, b, a, has);
+    [self setNeedsDisplay];
+}
+
+- (void)setTintColor:(UIColor *)color {
+    [super setTintColor:color];
+    double r, g, b, a;
+    NSInteger has;
+    gu_color_parts(color, &r, &g, &b, &a, &has);
+    IOSGuestSegmentedSetTint(self, 1, r, g, b, a, has);
+}
+
+- (void)setBackgroundImage:(UIImage *)image forState:(UIControlState)state barMetrics:(NSInteger)metrics {
+    NSNumber *key = [NSNumber numberWithUnsignedLong:(unsigned long)(state * 4 + metrics)];
+    if (image) {
+        [_backgroundImages setObject:image forKey:key];
+    } else {
+        [_backgroundImages removeObjectForKey:key];
+    }
+    [self setNeedsDisplay];
+}
+
+- (UIImage *)backgroundImageForState:(UIControlState)state barMetrics:(NSInteger)metrics {
+    return [_backgroundImages objectForKey:[NSNumber numberWithUnsignedLong:(unsigned long)(state * 4 + metrics)]];
+}
+
+- (void)setDividerImage:(UIImage *)image forLeftSegmentState:(UIControlState)leftState rightSegmentState:(UIControlState)rightState barMetrics:(NSInteger)metrics {
+    NSNumber *key = [NSNumber numberWithUnsignedLong:(unsigned long)((leftState * 16 + rightState) * 4 + metrics)];
+    if (image) {
+        [_dividerImages setObject:image forKey:key];
+    } else {
+        [_dividerImages removeObjectForKey:key];
+    }
+    [self setNeedsDisplay];
+}
+
+- (UIImage *)dividerImageForLeftSegmentState:(UIControlState)leftState rightSegmentState:(UIControlState)rightState barMetrics:(NSInteger)metrics {
+    return [_dividerImages objectForKey:[NSNumber numberWithUnsignedLong:(unsigned long)((leftState * 16 + rightState) * 4 + metrics)]];
+}
+
+- (void)setTitleTextAttributes:(NSDictionary *)attributes forState:(UIControlState)state {
+    NSNumber *key = [NSNumber numberWithUnsignedLong:(unsigned long)state];
+    if (attributes) {
+        [_titleTextAttributes setObject:attributes forKey:key];
+    } else {
+        [_titleTextAttributes removeObjectForKey:key];
+    }
+    [self setNeedsDisplay];
+}
+
+- (NSDictionary *)titleTextAttributesForState:(UIControlState)state {
+    return [_titleTextAttributes objectForKey:[NSNumber numberWithUnsignedLong:(unsigned long)state]];
+}
+
+- (CGSize)intrinsicContentSize {
+    CGFloat width = 0;
+    UIFont *font = [UIFont systemFontOfSize:13];
+    for (NSUInteger segmentIndex = 0; segmentIndex < [_segments count]; segmentIndex++) {
+        NSMutableDictionary *segment = [_segments objectAtIndex:segmentIndex];
+        CGFloat explicit = [[segment objectForKey:@"width"] doubleValue];
+        if (explicit > 0) {
+            width += explicit;
+            continue;
+        }
+        NSString *title = [segment objectForKey:@"title"];
+        UIImage *image = [segment objectForKey:@"image"];
+        if (title) {
+            width += gu_measure_line(font, title) + 24;
+        } else if (image) {
+            width += [image size].width + 24;
+        } else {
+            width += 24;
+        }
+    }
+    return CGSizeMake(width, 32);
+}
+
+- (CGSize)sizeThatFits:(CGSize)size {
+    CGSize intrinsic = [self intrinsicContentSize];
+    if (size.width > 0 && intrinsic.width > size.width) {
+        intrinsic.width = size.width;
+    }
+    return intrinsic;
+}
+
+- (void)gu_syncSelected:(NSInteger)index {
+    _selectedSegmentIndex = index;
+}
+
+@end
+
+// --- UIProgressView -------------------------------------------
+
+@implementation UIProgressView
+
+- (id)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) {
+        return nil;
+    }
+    _progress = 0;
+    _progressViewStyle = UIProgressViewStyleDefault;
+    return self;
+}
+
+- (id)initWithProgressViewStyle:(NSInteger)style {
+    self = [self initWithFrame:CGRectMake(0, 0, 0, 2)];
+    if (!self) {
+        return nil;
+    }
+    _progressViewStyle = style;
+    IOSGuestProgressSetStyle(self, style);
+    return self;
+}
+
+- (float)progress {
+    return _progress;
+}
+
+- (void)setProgress:(float)progress {
+    [self setProgress:progress animated:NO];
+}
+
+- (void)setProgress:(float)progress animated:(BOOL)animated {
+    _progress = (float)gu_clamp(progress, 0, 1);
+    IOSGuestProgressSet(self, _progress);
+    [self setNeedsDisplay];
+}
+
+- (NSInteger)progressViewStyle {
+    return _progressViewStyle;
+}
+
+- (void)setProgressViewStyle:(NSInteger)style {
+    _progressViewStyle = style;
+    IOSGuestProgressSetStyle(self, style);
+    [self setNeedsDisplay];
+}
+
+- (UIColor *)progressTintColor {
+    return _progressTintColor;
+}
+
+- (void)setProgressTintColor:(UIColor *)color {
+    _progressTintColor = color;
+    double r, g, b, a;
+    NSInteger has;
+    gu_color_parts(color, &r, &g, &b, &a, &has);
+    IOSGuestProgressSetTint(self, 0, r, g, b, a, has);
+    [self setNeedsDisplay];
+}
+
+- (UIColor *)trackTintColor {
+    return _trackTintColor;
+}
+
+- (void)setTrackTintColor:(UIColor *)color {
+    _trackTintColor = color;
+    double r, g, b, a;
+    NSInteger has;
+    gu_color_parts(color, &r, &g, &b, &a, &has);
+    IOSGuestProgressSetTint(self, 1, r, g, b, a, has);
+    [self setNeedsDisplay];
+}
+
+- (UIImage *)progressImage {
+    return _progressImage;
+}
+
+- (void)setProgressImage:(UIImage *)image {
+    _progressImage = image;
+    if (!image) {
+        IOSGuestProgressSetImage(self, 0, "", 17, 0, 2, 0, 0);
+        return;
+    }
+    IOSGuestProgressSetImage(self, 0, [image->_name UTF8String],
+                             image->_pointSize, image->_weight,
+                             image->_symbolScale, image->_kind,
+                             image->_hostToken);
+}
+
+- (UIImage *)trackImage {
+    return _trackImage;
+}
+
+- (void)setTrackImage:(UIImage *)image {
+    _trackImage = image;
+    if (!image) {
+        IOSGuestProgressSetImage(self, 1, "", 17, 0, 2, 0, 0);
+        return;
+    }
+    IOSGuestProgressSetImage(self, 1, [image->_name UTF8String],
+                             image->_pointSize, image->_weight,
+                             image->_symbolScale, image->_kind,
+                             image->_hostToken);
+}
+
+- (id)observedProgress {
+    return _observedProgress;
+}
+
+- (void)setObservedProgress:(id)progress {
+    _observedProgress = progress;
+}
+
+- (CGSize)intrinsicContentSize {
+    return CGSizeMake(-1, 2);
+}
+
+- (CGSize)sizeThatFits:(CGSize)size {
+    return CGSizeMake(size.width, 2);
+}
+
+- (void)gu_syncProgress:(CGFloat)progress {
+    _progress = progress;
+}
+
+@end
+
+// --- UIActivityIndicatorView ----------------------------------
+
+@implementation UIActivityIndicatorView
+
+- (id)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) {
+        return nil;
+    }
+    _activityIndicatorViewStyle = UIActivityIndicatorViewStyleMedium;
+    _animating = NO;
+    _hidesWhenStopped = YES;
+    return self;
+}
+
+- (id)initWithActivityIndicatorStyle:(NSInteger)style {
+    CGFloat size = (style == UIActivityIndicatorViewStyleLarge ||
+                    style == UIActivityIndicatorViewStyleWhiteLarge) ? 37 : 20;
+    self = [self initWithFrame:CGRectMake(0, 0, size, size)];
+    if (!self) {
+        return nil;
+    }
+    _activityIndicatorViewStyle = style;
+    IOSGuestIndicatorSet(self, style, 0, 1);
+    return self;
+}
+
+- (void)gu_bridgeState {
+    IOSGuestIndicatorSet(self, _activityIndicatorViewStyle,
+                         _animating ? 1 : 0, _hidesWhenStopped ? 1 : 0);
+}
+
+- (void)startAnimating {
+    _animating = YES;
+    [self gu_bridgeState];
+    [self setNeedsDisplay];
+}
+
+- (void)stopAnimating {
+    _animating = NO;
+    [self gu_bridgeState];
+    [self setNeedsDisplay];
+}
+
+- (BOOL)isAnimating {
+    return _animating;
+}
+
+- (void)setHidesWhenStopped:(BOOL)hides {
+    _hidesWhenStopped = hides;
+    [self gu_bridgeState];
+}
+
+- (BOOL)hidesWhenStopped {
+    return _hidesWhenStopped;
+}
+
+- (void)setActivityIndicatorViewStyle:(NSInteger)style {
+    _activityIndicatorViewStyle = style;
+    [self gu_bridgeState];
+    [self invalidateIntrinsicContentSize];
+    [self setNeedsDisplay];
+}
+
+- (NSInteger)activityIndicatorViewStyle {
+    return _activityIndicatorViewStyle;
+}
+
+- (void)setColor:(UIColor *)color {
+    _color = color;
+    double r, g, b, a;
+    NSInteger has;
+    gu_color_parts(color, &r, &g, &b, &a, &has);
+    IOSGuestIndicatorSetColor(self, r, g, b, a, has);
+    [self setNeedsDisplay];
+}
+
+- (UIColor *)color {
+    return _color;
+}
+
+- (CGSize)intrinsicContentSize {
+    CGFloat size = (_activityIndicatorViewStyle == UIActivityIndicatorViewStyleLarge ||
+                    _activityIndicatorViewStyle == UIActivityIndicatorViewStyleWhiteLarge) ? 37 : 20;
+    return CGSizeMake(size, size);
+}
+
+- (CGSize)sizeThatFits:(CGSize)size {
+    return [self intrinsicContentSize];
+}
+
+- (void)gu_syncAnimating:(NSInteger)animating {
+    _animating = animating != 0;
+}
+
+@end
+
+// --- UITextPosition / UITextRange -----------------------------
+
+@implementation UITextPosition
+
++ (id)positionWithOffset:(NSInteger)offset {
+    UITextPosition *position = [[UITextPosition alloc] init];
+    position->_offset = offset;
+    return position;
+}
+
+- (NSInteger)offset {
+    return _offset;
+}
+
+@end
+
+@implementation UITextRange
+
++ (id)rangeWithStart:(UITextPosition *)start end:(UITextPosition *)end {
+    UITextRange *range = [[UITextRange alloc] init];
+    range->_start = start;
+    range->_end = end;
+    return range;
+}
+
+- (UITextPosition *)start {
+    return _start;
+}
+
+- (UITextPosition *)end {
+    return _end;
+}
+
+- (BOOL)isEmpty {
+    return !_start || !_end || _start->_offset == _end->_offset;
+}
+
+@end
+
+// --- UITextField ----------------------------------------------
+
+@implementation UITextField
+
+- (id)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) {
+        return nil;
+    }
+    _text = [NSMutableString string];
+    _font = [UIFont systemFontOfSize:17];
+    _textColor = [UIColor blackColor];
+    _textAlignment = NSTextAlignmentNatural;
+    _borderStyle = UITextBorderStyleNone;
+    _editing = NO;
+    _secureTextEntry = NO;
+    _keyboardType = UIKeyboardTypeDefault;
+    _returnKeyType = UIReturnKeyDefault;
+    _autocapitalizationType = UITextAutocapitalizationTypeSentences;
+    _autocorrectionType = UITextAutocorrectionTypeDefault;
+    _spellCheckingType = UITextSpellCheckingTypeDefault;
+    _keyboardAppearance = UIKeyboardAppearanceDefault;
+    _clearButtonMode = UITextFieldViewModeNever;
+    _clearsOnBeginEditing = NO;
+    _adjustsFontSizeToFitWidth = NO;
+    _minimumFontSize = 0;
+    _enablesReturnKeyAutomatically = NO;
+    _selectedRange = NSMakeRange(0, 0);
+    _leftViewMode = UITextFieldViewModeNever;
+    _rightViewMode = UITextFieldViewModeNever;
+    return self;
+}
+
+- (void)gu_bridgePropsA {
+    IOSGuestTextFieldSetPropsA(self, _textAlignment, _borderStyle,
+                               _secureTextEntry ? 1 : 0, _keyboardType,
+                               _returnKeyType, _clearButtonMode,
+                               _clearsOnBeginEditing ? 1 : 0);
+}
+
+- (void)gu_bridgePropsB {
+    IOSGuestTextFieldSetPropsB(self, _autocapitalizationType,
+                               _autocorrectionType, _spellCheckingType,
+                               _adjustsFontSizeToFitWidth ? 1 : 0,
+                               _enablesReturnKeyAutomatically ? 1 : 0,
+                               _keyboardAppearance, _minimumFontSize);
+}
+
+- (void)gu_bridgeText {
+    IOSGuestTextFieldSetText(self, [_text UTF8String]);
+}
+
+- (void)gu_bridgeRange {
+    NSUInteger location = gu_chars_for_utf16(_text, _selectedRange.location);
+    NSUInteger length = gu_chars_for_utf16(_text, _selectedRange.location + _selectedRange.length) - location;
+    IOSGuestTextSetSelectedRange(self, (NSInteger)location, (NSInteger)length, 0);
+}
+
+- (NSString *)text {
+    return _text;
+}
+
+- (void)setText:(NSString *)text {
+    _text = gu_copy_string(text);
+    _selectedRange = NSMakeRange([_text length], 0);
+    [self gu_bridgeText];
+    [self gu_bridgeRange];
+    [self setNeedsDisplay];
+}
+
+- (NSString *)placeholder {
+    return _placeholder;
+}
+
+- (void)setPlaceholder:(NSString *)placeholder {
+    _placeholder = placeholder;
+    IOSGuestTextFieldSetPlaceholder(self, placeholder ? [placeholder UTF8String] : "",
+                                    placeholder ? 1 : 0);
+    [self setNeedsDisplay];
+}
+
+- (UIFont *)font {
+    return _font;
+}
+
+- (void)setFont:(UIFont *)font {
+    _font = font ? font : [UIFont systemFontOfSize:17];
+    double size, weight;
+    NSInteger italic, mono;
+    gu_font_parts(_font, &size, &weight, &italic, &mono);
+    IOSGuestTextFieldSetFont(self, size, weight, italic, mono);
+    [self invalidateIntrinsicContentSize];
+    [self setNeedsDisplay];
+}
+
+- (UIColor *)textColor {
+    return _textColor;
+}
+
+- (void)setTextColor:(UIColor *)color {
+    _textColor = color;
+    double r, g, b, a;
+    NSInteger has;
+    gu_color_parts(color, &r, &g, &b, &a, &has);
+    IOSGuestTextFieldSetTextColor(self, r, g, b, a, has);
+    [self setNeedsDisplay];
+}
+
+- (NSInteger)textAlignment {
+    return _textAlignment;
+}
+
+- (void)setTextAlignment:(NSInteger)alignment {
+    _textAlignment = alignment;
+    [self gu_bridgePropsA];
+    [self setNeedsDisplay];
+}
+
+- (NSInteger)borderStyle {
+    return _borderStyle;
+}
+
+- (void)setBorderStyle:(NSInteger)style {
+    _borderStyle = style;
+    [self gu_bridgePropsA];
+    [self invalidateIntrinsicContentSize];
+    [self setNeedsDisplay];
+}
+
+- (id)delegate {
+    return _delegate;
+}
+
+- (void)setDelegate:(id)delegate {
+    _delegate = delegate;
+    IOSGuestTextSetDelegate(self, delegate, 0);
+}
+
+- (BOOL)isEditing {
+    return _editing;
+}
+
+- (BOOL)isSecureTextEntry {
+    return _secureTextEntry;
+}
+
+- (void)setSecureTextEntry:(BOOL)secure {
+    _secureTextEntry = secure;
+    [self gu_bridgePropsA];
+    [self setNeedsDisplay];
+}
+
+- (NSInteger)keyboardType {
+    return _keyboardType;
+}
+
+- (void)setKeyboardType:(NSInteger)type {
+    _keyboardType = type;
+    [self gu_bridgePropsA];
+}
+
+- (NSInteger)returnKeyType {
+    return _returnKeyType;
+}
+
+- (void)setReturnKeyType:(NSInteger)type {
+    _returnKeyType = type;
+    [self gu_bridgePropsA];
+}
+
+- (NSInteger)autocapitalizationType {
+    return _autocapitalizationType;
+}
+
+- (void)setAutocapitalizationType:(NSInteger)type {
+    _autocapitalizationType = type;
+    [self gu_bridgePropsB];
+}
+
+- (NSInteger)autocorrectionType {
+    return _autocorrectionType;
+}
+
+- (void)setAutocorrectionType:(NSInteger)type {
+    _autocorrectionType = type;
+    [self gu_bridgePropsB];
+}
+
+- (NSInteger)spellCheckingType {
+    return _spellCheckingType;
+}
+
+- (void)setSpellCheckingType:(NSInteger)type {
+    _spellCheckingType = type;
+    [self gu_bridgePropsB];
+}
+
+- (NSInteger)keyboardAppearance {
+    return _keyboardAppearance;
+}
+
+- (void)setKeyboardAppearance:(NSInteger)appearance {
+    _keyboardAppearance = appearance;
+    [self gu_bridgePropsB];
+}
+
+- (NSInteger)clearButtonMode {
+    return _clearButtonMode;
+}
+
+- (void)setClearButtonMode:(NSInteger)mode {
+    _clearButtonMode = mode;
+    [self gu_bridgePropsA];
+    [self setNeedsDisplay];
+}
+
+- (BOOL)clearsOnBeginEditing {
+    return _clearsOnBeginEditing;
+}
+
+- (void)setClearsOnBeginEditing:(BOOL)clears {
+    _clearsOnBeginEditing = clears;
+    [self gu_bridgePropsA];
+}
+
+- (BOOL)adjustsFontSizeToFitWidth {
+    return _adjustsFontSizeToFitWidth;
+}
+
+- (void)setAdjustsFontSizeToFitWidth:(BOOL)adjusts {
+    _adjustsFontSizeToFitWidth = adjusts;
+    [self gu_bridgePropsB];
+    [self setNeedsDisplay];
+}
+
+- (CGFloat)minimumFontSize {
+    return _minimumFontSize;
+}
+
+- (void)setMinimumFontSize:(CGFloat)size {
+    _minimumFontSize = size;
+    [self gu_bridgePropsB];
+}
+
+- (BOOL)enablesReturnKeyAutomatically {
+    return _enablesReturnKeyAutomatically;
+}
+
+- (void)setEnablesReturnKeyAutomatically:(BOOL)enables {
+    _enablesReturnKeyAutomatically = enables;
+    [self gu_bridgePropsB];
+}
+
+- (NSRange)selectedRange {
+    return _selectedRange;
+}
+
+- (void)setSelectedRange:(NSRange)range {
+    _selectedRange = gu_clamp_range(range, [_text length]);
+    [self gu_bridgeRange];
+    [self setNeedsDisplay];
+}
+
+- (UITextRange *)selectedTextRange {
+    return [UITextRange rangeWithStart:[UITextPosition positionWithOffset:(NSInteger)_selectedRange.location]
+                                   end:[UITextPosition positionWithOffset:(NSInteger)(_selectedRange.location + _selectedRange.length)]];
+}
+
+- (void)setSelectedTextRange:(UITextRange *)range {
+    if (!range) {
+        return;
+    }
+    NSInteger start = [[range start] offset];
+    NSInteger end = [[range end] offset];
+    if (end < start) {
+        NSInteger swap = start;
+        start = end;
+        end = swap;
+    }
+    [self setSelectedRange:NSMakeRange((NSUInteger)start, (NSUInteger)(end - start))];
+}
+
+- (UIView *)leftView {
+    return _leftView;
+}
+
+- (void)setLeftView:(UIView *)view {
+    _leftView = view;
+    IOSGuestTextFieldSetSideView(self, 0, view, _leftViewMode);
+    [self setNeedsDisplay];
+}
+
+- (NSInteger)leftViewMode {
+    return _leftViewMode;
+}
+
+- (void)setLeftViewMode:(NSInteger)mode {
+    _leftViewMode = mode;
+    IOSGuestTextFieldSetSideView(self, 0, _leftView, mode);
+    [self setNeedsDisplay];
+}
+
+- (UIView *)rightView {
+    return _rightView;
+}
+
+- (void)setRightView:(UIView *)view {
+    _rightView = view;
+    IOSGuestTextFieldSetSideView(self, 1, view, _rightViewMode);
+    [self setNeedsDisplay];
+}
+
+- (NSInteger)rightViewMode {
+    return _rightViewMode;
+}
+
+- (void)setRightViewMode:(NSInteger)mode {
+    _rightViewMode = mode;
+    IOSGuestTextFieldSetSideView(self, 1, _rightView, mode);
+    [self setNeedsDisplay];
+}
+
+- (UIView *)inputView {
+    return _inputView;
+}
+
+- (void)setInputView:(UIView *)view {
+    _inputView = view;
+}
+
+- (UIView *)inputAccessoryView {
+    return _inputAccessoryView;
+}
+
+- (void)setInputAccessoryView:(UIView *)view {
+    _inputAccessoryView = view;
+}
+
+- (id)attributedText {
+    return _attributedText;
+}
+
+- (void)setAttributedText:(id)text {
+    _attributedText = text;
+    if ([text respondsToSelector:@selector(string)]) {
+        [self setText:[text string]];
+    }
+}
+
+- (id)attributedPlaceholder {
+    return _attributedPlaceholder;
+}
+
+- (void)setAttributedPlaceholder:(id)text {
+    _attributedPlaceholder = text;
+    if ([text respondsToSelector:@selector(string)]) {
+        [self setPlaceholder:[text string]];
+    }
+}
+
+- (NSDictionary *)typingAttributes {
+    return _typingAttributes;
+}
+
+- (void)setTypingAttributes:(NSDictionary *)attributes {
+    _typingAttributes = attributes;
+}
+
+- (NSString *)textContentType {
+    return _textContentType;
+}
+
+- (void)setTextContentType:(NSString *)type {
+    _textContentType = type;
+}
+
+- (BOOL)canBecomeFirstResponder {
+    return YES;
+}
+
+- (BOOL)becomeFirstResponder {
+    return IOSGuestTextBecomeFirstResponder(self) != 0;
+}
+
+- (BOOL)resignFirstResponder {
+    return IOSGuestTextResignFirstResponder(self) != 0;
+}
+
+- (BOOL)gu_shouldChangeRange:(NSRange)range replacement:(NSString *)replacement {
+    if (_delegate &&
+        [_delegate respondsToSelector:@selector(textField:shouldChangeCharactersInRange:replacementString:)]) {
+        return [_delegate textField:self shouldChangeCharactersInRange:range replacementString:replacement];
+    }
+    return YES;
+}
+
+- (void)gu_applyChange:(NSString *)replacement {
+    NSRange range = gu_clamp_range(_selectedRange, [_text length]);
+    [_text replaceCharactersInRange:range withString:replacement];
+    _selectedRange = NSMakeRange(range.location + [replacement length], 0);
+    [self gu_bridgeText];
+    [self gu_bridgeRange];
+    [self setNeedsDisplay];
+    [self sendActionsForControlEvents:UIControlEventEditingChanged];
+    if (_delegate && [_delegate respondsToSelector:@selector(textFieldDidChangeSelection:)]) {
+        [_delegate textFieldDidChangeSelection:self];
+    }
+}
+
+- (void)insertText:(NSString *)text {
+    if (!text) {
+        return;
+    }
+    if ([text isEqualToString:@"\n"]) {
+        if (_delegate && [_delegate respondsToSelector:@selector(textFieldShouldReturn:)]) {
+            [_delegate textFieldShouldReturn:self];
+        }
+        return;
+    }
+    if (![self gu_shouldChangeRange:_selectedRange replacement:text]) {
+        return;
+    }
+    [self gu_applyChange:text];
+}
+
+- (void)deleteBackward {
+    NSRange range = _selectedRange;
+    if (range.length == 0) {
+        if (range.location == 0) {
+            return;
+        }
+        range = NSMakeRange(range.location - 1, 1);
+    }
+    if (![self gu_shouldChangeRange:range replacement:@""]) {
+        return;
+    }
+    _selectedRange = range;
+    [self gu_applyChange:@""];
+}
+
+- (BOOL)hasText {
+    return [_text length] > 0;
+}
+
+- (CGRect)textRectForBounds:(CGRect)bounds {
+    CGFloat inset = _borderStyle == UITextBorderStyleRoundedRect ? 8 : 0;
+    return CGRectMake(bounds.origin.x + inset, bounds.origin.y,
+                      bounds.size.width - inset * 2, bounds.size.height);
+}
+
+- (CGRect)editingRectForBounds:(CGRect)bounds {
+    return [self textRectForBounds:bounds];
+}
+
+- (CGRect)placeholderRectForBounds:(CGRect)bounds {
+    return [self textRectForBounds:bounds];
+}
+
+- (CGRect)leftViewRectForBounds:(CGRect)bounds {
+    CGSize size = _leftView ? [_leftView frame].size : CGSizeMake(0, 0);
+    return CGRectMake(bounds.origin.x, bounds.origin.y + (bounds.size.height - size.height) / 2,
+                      size.width, size.height);
+}
+
+- (CGRect)rightViewRectForBounds:(CGRect)bounds {
+    CGSize size = _rightView ? [_rightView frame].size : CGSizeMake(0, 0);
+    return CGRectMake(bounds.origin.x + bounds.size.width - size.width,
+                      bounds.origin.y + (bounds.size.height - size.height) / 2,
+                      size.width, size.height);
+}
+
+- (CGRect)clearButtonRectForBounds:(CGRect)bounds {
+    return CGRectMake(bounds.origin.x + bounds.size.width - 24,
+                      bounds.origin.y + (bounds.size.height - 16) / 2, 16, 16);
+}
+
+- (CGSize)intrinsicContentSize {
+    CGFloat height = _borderStyle == UITextBorderStyleRoundedRect
+        ? 34 : [_font lineHeight] + 12;
+    return CGSizeMake(-1, height);
+}
+
+- (CGSize)sizeThatFits:(CGSize)size {
+    CGSize intrinsic = [self intrinsicContentSize];
+    return CGSizeMake(size.width, intrinsic.height);
+}
+
+- (void)gu_syncText:(NSString *)text rangeLocation:(NSInteger)location
+        rangeLength:(NSInteger)length editing:(NSInteger)editing {
+    _text = gu_copy_string(text);
+    NSUInteger start = gu_utf16_for_chars(_text, (NSUInteger)location);
+    NSUInteger end = gu_utf16_for_chars(_text, (NSUInteger)(location + length));
+    _selectedRange = NSMakeRange(start, end - start);
+    _editing = editing != 0;
+}
+
+- (void)gu_syncEditing:(NSInteger)editing {
+    _editing = editing != 0;
+}
+
+@end
+
+// --- UITextView -----------------------------------------------
+
+@implementation UITextView
+
+- (id)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) {
+        return nil;
+    }
+    _text = [NSMutableString string];
+    _font = [UIFont systemFontOfSize:12];
+    _textColor = [UIColor blackColor];
+    _textAlignment = NSTextAlignmentNatural;
+    _editable = YES;
+    _selectable = YES;
+    _selectedRange = NSMakeRange(0, 0);
+    _textContainerInset = UIEdgeInsetsMake(8, 0, 8, 0);
+    _dataDetectorTypes = UIDataDetectorTypeNone;
+    _clearsOnInsertion = NO;
+    _allowsEditingTextAttributes = NO;
+    _keyboardType = UIKeyboardTypeDefault;
+    _returnKeyType = UIReturnKeyDefault;
+    _autocapitalizationType = UITextAutocapitalizationTypeSentences;
+    _autocorrectionType = UITextAutocorrectionTypeDefault;
+    _spellCheckingType = UITextSpellCheckingTypeDefault;
+    _secureTextEntry = NO;
+    _enablesReturnKeyAutomatically = NO;
+    return self;
+}
+
+- (id)initWithFrame:(CGRect)frame textContainer:(id)container {
+    return [self initWithFrame:frame];
+}
+
+- (void)gu_bridgeProps {
+    IOSGuestTextViewSetProps(self, _textAlignment, _editable ? 1 : 0,
+                             _selectable ? 1 : 0, (NSInteger)_dataDetectorTypes,
+                             _clearsOnInsertion ? 1 : 0,
+                             _allowsEditingTextAttributes ? 1 : 0,
+                             _textContainerInset.top, _textContainerInset.left,
+                             _textContainerInset.bottom, _textContainerInset.right);
+}
+
+- (void)gu_bridgeKeyboardProps {
+    IOSGuestTextViewSetKeyboardProps(self, _keyboardType, _returnKeyType,
+                                     _autocapitalizationType,
+                                     _autocorrectionType, _spellCheckingType,
+                                     _secureTextEntry ? 1 : 0,
+                                     _enablesReturnKeyAutomatically ? 1 : 0);
+}
+
+- (void)gu_bridgeText {
+    IOSGuestTextViewSetText(self, [_text UTF8String]);
+}
+
+- (void)gu_bridgeRange {
+    NSUInteger location = gu_chars_for_utf16(_text, _selectedRange.location);
+    NSUInteger length = gu_chars_for_utf16(_text, _selectedRange.location + _selectedRange.length) - location;
+    IOSGuestTextSetSelectedRange(self, (NSInteger)location, (NSInteger)length, 1);
+}
+
+- (CGFloat)gu_textHeight {
+    CGFloat width = [self frame].size.width;
+    if (width <= 0) {
+        width = 200;
+    }
+    width -= _textContainerInset.left + _textContainerInset.right;
+    if (width < 1) {
+        width = 1;
+    }
+    CGSize measured = gu_measure_wrapped(_font, _text, width, 0);
+    return measured.height;
+}
+
+- (void)gu_updateContentSize {
+    CGFloat height = [self gu_textHeight] + _textContainerInset.top + _textContainerInset.bottom;
+    CGFloat width = [self frame].size.width;
+    _contentSize = CGSizeMake(width, height);
+    _explicitContentSize = YES;
+    IOSGuestScrollSetContentSize(self, width, height);
+}
+
+- (NSString *)text {
+    return _text;
+}
+
+- (void)setText:(NSString *)text {
+    _text = gu_copy_string(text);
+    _selectedRange = NSMakeRange([_text length], 0);
+    [self gu_bridgeText];
+    [self gu_bridgeRange];
+    [self gu_updateContentSize];
+    [self setNeedsDisplay];
+}
+
+- (UIFont *)font {
+    return _font;
+}
+
+- (void)setFont:(UIFont *)font {
+    _font = font ? font : [UIFont systemFontOfSize:12];
+    double size, weight;
+    NSInteger italic, mono;
+    gu_font_parts(_font, &size, &weight, &italic, &mono);
+    IOSGuestTextViewSetFont(self, size, weight, italic, mono);
+    [self gu_updateContentSize];
+    [self invalidateIntrinsicContentSize];
+    [self setNeedsDisplay];
+}
+
+- (UIColor *)textColor {
+    return _textColor;
+}
+
+- (void)setTextColor:(UIColor *)color {
+    _textColor = color;
+    double r, g, b, a;
+    NSInteger has;
+    gu_color_parts(color, &r, &g, &b, &a, &has);
+    IOSGuestTextViewSetTextColor(self, r, g, b, a, has);
+    [self setNeedsDisplay];
+}
+
+- (NSInteger)textAlignment {
+    return _textAlignment;
+}
+
+- (void)setTextAlignment:(NSInteger)alignment {
+    _textAlignment = alignment;
+    [self gu_bridgeProps];
+    [self setNeedsDisplay];
+}
+
+- (id)delegate {
+    return _delegate;
+}
+
+- (void)setDelegate:(id)delegate {
+    [super setDelegate:delegate];
+    IOSGuestTextSetDelegate(self, delegate, 1);
+}
+
+- (BOOL)isEditable {
+    return _editable;
+}
+
+- (void)setEditable:(BOOL)editable {
+    _editable = editable;
+    [self gu_bridgeProps];
+}
+
+- (BOOL)isSelectable {
+    return _selectable;
+}
+
+- (void)setSelectable:(BOOL)selectable {
+    _selectable = selectable;
+    [self gu_bridgeProps];
+}
+
+- (NSRange)selectedRange {
+    return _selectedRange;
+}
+
+- (void)setSelectedRange:(NSRange)range {
+    _selectedRange = gu_clamp_range(range, [_text length]);
+    [self gu_bridgeRange];
+    [self setNeedsDisplay];
+}
+
+- (UITextRange *)selectedTextRange {
+    return [UITextRange rangeWithStart:[UITextPosition positionWithOffset:(NSInteger)_selectedRange.location]
+                                   end:[UITextPosition positionWithOffset:(NSInteger)(_selectedRange.location + _selectedRange.length)]];
+}
+
+- (void)setSelectedTextRange:(UITextRange *)range {
+    if (!range) {
+        return;
+    }
+    NSInteger start = [[range start] offset];
+    NSInteger end = [[range end] offset];
+    if (end < start) {
+        NSInteger swap = start;
+        start = end;
+        end = swap;
+    }
+    [self setSelectedRange:NSMakeRange((NSUInteger)start, (NSUInteger)(end - start))];
+}
+
+- (UIEdgeInsets)textContainerInset {
+    return _textContainerInset;
+}
+
+- (void)setTextContainerInset:(UIEdgeInsets)inset {
+    _textContainerInset = inset;
+    [self gu_bridgeProps];
+    [self gu_updateContentSize];
+    [self setNeedsDisplay];
+}
+
+- (NSUInteger)dataDetectorTypes {
+    return _dataDetectorTypes;
+}
+
+- (void)setDataDetectorTypes:(NSUInteger)types {
+    _dataDetectorTypes = types;
+    [self gu_bridgeProps];
+}
+
+- (BOOL)clearsOnInsertion {
+    return _clearsOnInsertion;
+}
+
+- (void)setClearsOnInsertion:(BOOL)clears {
+    _clearsOnInsertion = clears;
+    [self gu_bridgeProps];
+}
+
+- (BOOL)allowsEditingTextAttributes {
+    return _allowsEditingTextAttributes;
+}
+
+- (void)setAllowsEditingTextAttributes:(BOOL)allows {
+    _allowsEditingTextAttributes = allows;
+    [self gu_bridgeProps];
+}
+
+- (NSDictionary *)typingAttributes {
+    return _typingAttributes;
+}
+
+- (void)setTypingAttributes:(NSDictionary *)attributes {
+    _typingAttributes = attributes;
+}
+
+- (NSDictionary *)linkTextAttributes {
+    return _linkTextAttributes;
+}
+
+- (void)setLinkTextAttributes:(NSDictionary *)attributes {
+    _linkTextAttributes = attributes;
+}
+
+- (id)attributedText {
+    return _attributedText;
+}
+
+- (void)setAttributedText:(id)text {
+    _attributedText = text;
+    if ([text respondsToSelector:@selector(string)]) {
+        [self setText:[text string]];
+    }
+}
+
+- (NSInteger)keyboardType {
+    return _keyboardType;
+}
+
+- (void)setKeyboardType:(NSInteger)type {
+    _keyboardType = type;
+    [self gu_bridgeKeyboardProps];
+}
+
+- (NSInteger)returnKeyType {
+    return _returnKeyType;
+}
+
+- (void)setReturnKeyType:(NSInteger)type {
+    _returnKeyType = type;
+    [self gu_bridgeKeyboardProps];
+}
+
+- (NSInteger)autocapitalizationType {
+    return _autocapitalizationType;
+}
+
+- (void)setAutocapitalizationType:(NSInteger)type {
+    _autocapitalizationType = type;
+    [self gu_bridgeKeyboardProps];
+}
+
+- (NSInteger)autocorrectionType {
+    return _autocorrectionType;
+}
+
+- (void)setAutocorrectionType:(NSInteger)type {
+    _autocorrectionType = type;
+    [self gu_bridgeKeyboardProps];
+}
+
+- (NSInteger)spellCheckingType {
+    return _spellCheckingType;
+}
+
+- (void)setSpellCheckingType:(NSInteger)type {
+    _spellCheckingType = type;
+    [self gu_bridgeKeyboardProps];
+}
+
+- (BOOL)isSecureTextEntry {
+    return _secureTextEntry;
+}
+
+- (void)setSecureTextEntry:(BOOL)secure {
+    _secureTextEntry = secure;
+    [self gu_bridgeKeyboardProps];
+}
+
+- (BOOL)enablesReturnKeyAutomatically {
+    return _enablesReturnKeyAutomatically;
+}
+
+- (void)setEnablesReturnKeyAutomatically:(BOOL)enables {
+    _enablesReturnKeyAutomatically = enables;
+    [self gu_bridgeKeyboardProps];
+}
+
+- (UIView *)inputView {
+    return _inputView;
+}
+
+- (void)setInputView:(UIView *)view {
+    _inputView = view;
+}
+
+- (UIView *)inputAccessoryView {
+    return _inputAccessoryView;
+}
+
+- (void)setInputAccessoryView:(UIView *)view {
+    _inputAccessoryView = view;
+}
+
+- (NSString *)textContentType {
+    return _textContentType;
+}
+
+- (void)setTextContentType:(NSString *)type {
+    _textContentType = type;
+}
+
+- (id)textStorage {
+    return nil;
+}
+
+- (id)layoutManager {
+    return nil;
+}
+
+- (id)textContainer {
+    return nil;
+}
+
+- (id)textLayoutManager {
+    return nil;
+}
+
+- (id)textContentStorage {
+    return nil;
+}
+
+- (BOOL)canBecomeFirstResponder {
+    return _editable;
+}
+
+- (BOOL)becomeFirstResponder {
+    return IOSGuestTextBecomeFirstResponder(self) != 0;
+}
+
+- (BOOL)resignFirstResponder {
+    return IOSGuestTextResignFirstResponder(self) != 0;
+}
+
+- (BOOL)gu_shouldChangeRange:(NSRange)range replacement:(NSString *)replacement {
+    if (_delegate &&
+        [_delegate respondsToSelector:@selector(textView:shouldChangeTextInRange:replacementText:)]) {
+        return [_delegate textView:self shouldChangeTextInRange:range replacementText:replacement];
+    }
+    return YES;
+}
+
+- (void)gu_applyChange:(NSString *)replacement {
+    NSRange range = gu_clamp_range(_selectedRange, [_text length]);
+    [_text replaceCharactersInRange:range withString:replacement];
+    _selectedRange = NSMakeRange(range.location + [replacement length], 0);
+    [self gu_bridgeText];
+    [self gu_bridgeRange];
+    [self gu_updateContentSize];
+    [self setNeedsDisplay];
+    if (_delegate && [_delegate respondsToSelector:@selector(textViewDidChange:)]) {
+        [_delegate textViewDidChange:self];
+    }
+}
+
+- (void)insertText:(NSString *)text {
+    if (!text || !_editable) {
+        return;
+    }
+    if (![self gu_shouldChangeRange:_selectedRange replacement:text]) {
+        return;
+    }
+    [self gu_applyChange:text];
+}
+
+- (void)deleteBackward {
+    if (!_editable) {
+        return;
+    }
+    NSRange range = _selectedRange;
+    if (range.length == 0) {
+        if (range.location == 0) {
+            return;
+        }
+        range = NSMakeRange(range.location - 1, 1);
+    }
+    if (![self gu_shouldChangeRange:range replacement:@""]) {
+        return;
+    }
+    _selectedRange = range;
+    [self gu_applyChange:@""];
+}
+
+- (BOOL)hasText {
+    return [_text length] > 0;
+}
+
+- (void)scrollRangeToVisible:(NSRange)range {
+    NSRange clamped = gu_clamp_range(range, [_text length]);
+    NSString *prefix = [_text substringWithRange:NSMakeRange(0, clamped.location)];
+    CGFloat width = [self frame].size.width - _textContainerInset.left - _textContainerInset.right;
+    if (width < 1) {
+        width = 1;
+    }
+    CGSize measured = gu_measure_wrapped(_font, prefix, width, 0);
+    CGFloat y = measured.height + _textContainerInset.top - [_font lineHeight];
+    if (y < 0) {
+        y = 0;
+    }
+    [self scrollRectToVisible:CGRectMake(0, y, [self frame].size.width, [_font lineHeight]) animated:NO];
+}
+
+- (CGSize)intrinsicContentSize {
+    CGFloat height = [self gu_textHeight] + _textContainerInset.top + _textContainerInset.bottom;
+    return CGSizeMake(-1, height);
+}
+
+- (CGSize)sizeThatFits:(CGSize)size {
+    CGFloat width = size.width > 0 ? size.width : [self frame].size.width;
+    CGFloat textWidth = width - _textContainerInset.left - _textContainerInset.right;
+    if (textWidth < 1) {
+        textWidth = 1;
+    }
+    CGSize measured = gu_measure_wrapped(_font, _text, textWidth, 0);
+    return CGSizeMake(width, measured.height + _textContainerInset.top + _textContainerInset.bottom);
+}
+
+- (void)gu_syncText:(NSString *)text rangeLocation:(NSInteger)location
+        rangeLength:(NSInteger)length editing:(NSInteger)editing {
+    _text = gu_copy_string(text);
+    NSUInteger start = gu_utf16_for_chars(_text, (NSUInteger)location);
+    NSUInteger end = gu_utf16_for_chars(_text, (NSUInteger)(location + length));
+    _selectedRange = NSMakeRange(start, end - start);
+    [self gu_updateContentSize];
+}
+
+@end
+
+// --- UIStackView ----------------------------------------------
+
+@implementation UIStackView
+
+- (id)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) {
+        return nil;
+    }
+    _arrangedSubviews = [NSMutableArray array];
+    _axis = UILayoutConstraintAxisHorizontal;
+    _spacing = 0;
+    _distribution = UIStackViewDistributionFill;
+    _alignment = UIStackViewAlignmentFill;
+    _baselineRelativeArrangement = NO;
+    _layoutMarginsRelativeArrangement = NO;
+    _customSpacing = [NSMutableDictionary dictionary];
+    return self;
+}
+
+- (id)initWithArrangedSubviews:(NSArray *)views {
+    self = [self initWithFrame:CGRectMake(0, 0, 0, 0)];
+    if (!self) {
+        return nil;
+    }
+    for (NSUInteger viewIndex = 0; viewIndex < [views count]; viewIndex++) {
+        [self addArrangedSubview:[views objectAtIndex:viewIndex]];
+    }
+    return self;
+}
+
+- (void)gu_bridgeProps {
+    IOSGuestStackSetProps(self, _axis, _spacing, _distribution, _alignment,
+                          _baselineRelativeArrangement ? 1 : 0,
+                          _layoutMarginsRelativeArrangement ? 1 : 0);
+}
+
+- (NSArray *)arrangedSubviews {
+    return _arrangedSubviews;
+}
+
+- (void)addArrangedSubview:(UIView *)view {
+    [self insertArrangedSubview:view atIndex:[_arrangedSubviews count]];
+}
+
+- (void)insertArrangedSubview:(UIView *)view atIndex:(NSUInteger)index {
+    if (!view) {
+        return;
+    }
+    NSUInteger at = index > [_arrangedSubviews count] ? [_arrangedSubviews count] : index;
+    [_arrangedSubviews removeObject:view];
+    if (at > [_arrangedSubviews count]) {
+        at = [_arrangedSubviews count];
+    }
+    [_arrangedSubviews insertObject:view atIndex:at];
+    [self addSubview:view];
+    IOSGuestStackAddArranged(self, view, (NSInteger)at);
+    [self layoutSubviews];
+}
+
+- (void)removeArrangedSubview:(UIView *)view {
+    if (!view) {
+        return;
+    }
+    [_arrangedSubviews removeObject:view];
+    IOSGuestStackRemoveArranged(self, view);
+    [self layoutSubviews];
+}
+
+- (NSInteger)axis {
+    return _axis;
+}
+
+- (void)setAxis:(NSInteger)axis {
+    _axis = axis;
+    [self gu_bridgeProps];
+    [self layoutSubviews];
+}
+
+- (CGFloat)spacing {
+    return _spacing;
+}
+
+- (void)setSpacing:(CGFloat)spacing {
+    _spacing = spacing;
+    [self gu_bridgeProps];
+    [self layoutSubviews];
+}
+
+- (NSInteger)distribution {
+    return _distribution;
+}
+
+- (void)setDistribution:(NSInteger)distribution {
+    _distribution = distribution;
+    [self gu_bridgeProps];
+    [self layoutSubviews];
+}
+
+- (NSInteger)alignment {
+    return _alignment;
+}
+
+- (void)setAlignment:(NSInteger)alignment {
+    _alignment = alignment;
+    [self gu_bridgeProps];
+    [self layoutSubviews];
+}
+
+- (BOOL)isBaselineRelativeArrangement {
+    return _baselineRelativeArrangement;
+}
+
+- (void)setBaselineRelativeArrangement:(BOOL)baseline {
+    _baselineRelativeArrangement = baseline;
+    [self gu_bridgeProps];
+    [self layoutSubviews];
+}
+
+- (BOOL)isLayoutMarginsRelativeArrangement {
+    return _layoutMarginsRelativeArrangement;
+}
+
+- (void)setLayoutMarginsRelativeArrangement:(BOOL)margins {
+    _layoutMarginsRelativeArrangement = margins;
+    [self gu_bridgeProps];
+    [self layoutSubviews];
+}
+
+- (void)setCustomSpacing:(CGFloat)spacing afterView:(UIView *)view {
+    if (!view) {
+        return;
+    }
+    [_customSpacing setObject:[NSNumber numberWithDouble:spacing]
+                       forKey:[NSNumber numberWithUnsignedLong:(unsigned long)view]];
+    IOSGuestStackSetCustomSpacing(self, view, spacing);
+    [self layoutSubviews];
+}
+
+- (CGFloat)customSpacingAfterView:(UIView *)view {
+    NSNumber *custom = [_customSpacing objectForKey:[NSNumber numberWithUnsignedLong:(unsigned long)view]];
+    return custom ? [custom doubleValue] : _spacing;
+}
+
+- (void)setFrame:(CGRect)frame {
+    [super setFrame:frame];
+    [self layoutSubviews];
+}
+
+- (void)gu_childMetric:(UIView *)child vertical:(BOOL)vertical
+                 along:(CGFloat *)along across:(CGFloat *)across
+            hasMetric:(BOOL *)hasMetric {
+    CGSize intrinsic = [child intrinsicContentSize];
+    CGRect frame = [child frame];
+    CGFloat intrinsicAlong = vertical ? intrinsic.height : intrinsic.width;
+    CGFloat intrinsicAcross = vertical ? intrinsic.width : intrinsic.height;
+    *along = intrinsicAlong > 0 ? intrinsicAlong : (vertical ? frame.size.height : frame.size.width);
+    *hasMetric = intrinsicAcross > 0;
+    *across = intrinsicAcross > 0 ? intrinsicAcross : (vertical ? frame.size.width : frame.size.height);
+}
+
+- (CGFloat)gu_baselineOffset:(UIView *)child across:(CGFloat)across last:(BOOL)last {
+    UIFont *font = nil;
+    if ([child isKindOfClass:[UILabel class]]) {
+        font = [(UILabel *)child font];
+    } else if ([child isKindOfClass:[UIButton class]]) {
+        font = [[(UIButton *)child titleLabel] font];
+    } else if ([child isKindOfClass:[UITextField class]]) {
+        font = [(UITextField *)child font];
+    }
+    if (!font) {
+        return across;
+    }
+    return (across - [font lineHeight]) / 2 + [font ascender];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect synced = IOSGuestViewSyncFrame(self);
+    if (synced.size.width > 0 || synced.size.height > 0) {
+        if (!gu_rect_equal(synced, _frame)) {
+            _frame = synced;
+            _boundsOrigin = CGPointMake(0, 0);
+        }
+    }
+    BOOL vertical = _axis == UILayoutConstraintAxisVertical;
+    NSMutableArray *visible = [NSMutableArray array];
+    for (NSUInteger childIndex = 0; childIndex < [_arrangedSubviews count]; childIndex++) {
+        UIView *child = [_arrangedSubviews objectAtIndex:childIndex];
+        if (![child isHidden]) {
+            [visible addObject:child];
+        }
+    }
+    if ([visible count] == 0) {
+        return;
+    }
+    UIEdgeInsets margins = _layoutMarginsRelativeArrangement
+        ? [self layoutMargins] : UIEdgeInsetsMake(0, 0, 0, 0);
+    CGFloat availableAlong = (vertical ? _frame.size.height : _frame.size.width) -
+        (vertical ? margins.top + margins.bottom : margins.left + margins.right);
+    CGFloat availableAcross = (vertical ? _frame.size.width : _frame.size.height) -
+        (vertical ? margins.left + margins.right : margins.top + margins.bottom);
+    if (availableAlong < 0) {
+        availableAlong = 0;
+    }
+    if (availableAcross < 0) {
+        availableAcross = 0;
+    }
+    NSUInteger count = [visible count];
+    CGFloat alongs[256];
+    CGFloat acrosses[256];
+    BOOL hasMetrics[256];
+    if (count > 256) {
+        count = 256;
+    }
+    CGFloat spacingTotal = 0;
+    for (NSUInteger index = 0; index < count; index++) {
+        UIView *child = [visible objectAtIndex:index];
+        [self gu_childMetric:child vertical:vertical along:&alongs[index]
+                      across:&acrosses[index] hasMetric:&hasMetrics[index]];
+        if (index + 1 < count) {
+            spacingTotal += [self customSpacingAfterView:child];
+        }
+    }
+    CGFloat gap = 0;
+    if (_distribution == UIStackViewDistributionFillEqually) {
+        CGFloat content = availableAlong - spacingTotal;
+        if (content < 0) {
+            content = 0;
+        }
+        for (NSUInteger index = 0; index < count; index++) {
+            alongs[index] = content / (CGFloat)count;
+        }
+    } else if (_distribution == UIStackViewDistributionFillProportionally) {
+        CGFloat total = 0;
+        for (NSUInteger index = 0; index < count; index++) {
+            total += alongs[index];
+        }
+        CGFloat content = availableAlong - spacingTotal;
+        if (total > 0 && content > 0) {
+            for (NSUInteger index = 0; index < count; index++) {
+                alongs[index] = alongs[index] / total * content;
+            }
+        }
+    } else if (_distribution == UIStackViewDistributionEqualSpacing ||
+               _distribution == UIStackViewDistributionEqualCentering) {
+        CGFloat used = 0;
+        for (NSUInteger index = 0; index < count; index++) {
+            used += alongs[index];
+        }
+        if (used > availableAlong && used > 0) {
+            for (NSUInteger index = 0; index < count; index++) {
+                alongs[index] = alongs[index] / used * availableAlong;
+            }
+            used = availableAlong;
+        }
+        if (_distribution == UIStackViewDistributionEqualSpacing && count > 1) {
+            gap = (availableAlong - used) / (CGFloat)(count - 1);
+            if (gap < 0) {
+                gap = 0;
+            }
+        }
+    } else {
+        CGFloat used = spacingTotal;
+        for (NSUInteger index = 0; index < count; index++) {
+            used += alongs[index];
+        }
+        CGFloat extra = availableAlong - used;
+        if (extra > 0) {
+            NSUInteger pick = 0;
+            CGFloat best = 0;
+            BOOL havePick = NO;
+            for (NSUInteger index = 0; index < count; index++) {
+                UIView *child = [visible objectAtIndex:index];
+                CGFloat hugging = [child contentHuggingPriorityForAxis:vertical ? 1 : 0];
+                if (!havePick || hugging < best) {
+                    best = hugging;
+                    pick = index;
+                    havePick = YES;
+                }
+            }
+            alongs[pick] += extra;
+        } else if (extra < 0) {
+            CGFloat remaining = -extra;
+            while (remaining > 0.001) {
+                NSUInteger pick = 0;
+                CGFloat best = 0;
+                BOOL havePick = NO;
+                for (NSUInteger index = 0; index < count; index++) {
+                    if (alongs[index] <= 0) {
+                        continue;
+                    }
+                    UIView *child = [visible objectAtIndex:index];
+                    CGFloat resistance = [child contentCompressionResistancePriorityForAxis:vertical ? 1 : 0];
+                    if (!havePick || resistance < best) {
+                        best = resistance;
+                        pick = index;
+                        havePick = YES;
+                    }
+                }
+                if (!havePick) {
+                    break;
+                }
+                CGFloat cut = remaining < alongs[pick] ? remaining : alongs[pick];
+                alongs[pick] -= cut;
+                remaining -= cut;
+            }
+        }
+    }
+    CGFloat baselineMax = 0;
+    if ((_alignment == UIStackViewAlignmentFirstBaseline ||
+         _alignment == UIStackViewAlignmentLastBaseline) && !vertical) {
+        for (NSUInteger index = 0; index < count; index++) {
+            CGFloat offset = [self gu_baselineOffset:[visible objectAtIndex:index]
+                                              across:acrosses[index]
+                                                last:_alignment == UIStackViewAlignmentLastBaseline];
+            if (offset > baselineMax) {
+                baselineMax = offset;
+            }
+        }
+    }
+    CGFloat cursor = vertical ? margins.top : margins.left;
+    for (NSUInteger index = 0; index < count; index++) {
+        UIView *child = [visible objectAtIndex:index];
+        CGFloat along = alongs[index];
+        CGFloat across = acrosses[index];
+        CGRect current = [child frame];
+        if (_alignment == UIStackViewAlignmentFill && hasMetrics[index]) {
+            across = availableAcross;
+        }
+        if (along <= 0) {
+            along = vertical ? current.size.height : current.size.width;
+        }
+        if (across <= 0) {
+            across = vertical ? current.size.width : current.size.height;
+        }
+        CGFloat acrossPos;
+        if (_alignment == UIStackViewAlignmentCenter) {
+            CGFloat start = vertical ? margins.left : margins.top;
+            acrossPos = start + (availableAcross - across) / 2;
+        } else if (_alignment == UIStackViewAlignmentTrailing) {
+            CGFloat end = vertical ? margins.left + availableAcross : margins.top + availableAcross;
+            acrossPos = end - across;
+        } else if ((_alignment == UIStackViewAlignmentFirstBaseline ||
+                    _alignment == UIStackViewAlignmentLastBaseline) && !vertical) {
+            acrossPos = margins.top + baselineMax -
+                [self gu_baselineOffset:child across:across
+                                   last:_alignment == UIStackViewAlignmentLastBaseline];
+        } else {
+            acrossPos = vertical ? margins.left : margins.top;
+        }
+        CGFloat alongPos;
+        if (_distribution == UIStackViewDistributionEqualCentering) {
+            CGFloat center = availableAlong * ((CGFloat)index + 0.5) / (CGFloat)count;
+            CGFloat start = vertical ? margins.top : margins.left;
+            alongPos = start + center - along / 2;
+            if (alongPos < start) {
+                alongPos = start;
+            }
+        } else {
+            alongPos = cursor;
+        }
+        CGRect childFrame = vertical
+            ? CGRectMake(acrossPos, alongPos, across, along)
+            : CGRectMake(alongPos, acrossPos, along, across);
+        [child setFrame:childFrame];
+        if (_distribution == UIStackViewDistributionEqualSpacing) {
+            cursor += along + gap;
+        } else if (_distribution != UIStackViewDistributionEqualCentering) {
+            cursor += along + [self customSpacingAfterView:child];
+        }
+    }
+}
+
+- (CGSize)intrinsicContentSize {
+    BOOL vertical = _axis == UILayoutConstraintAxisVertical;
+    CGFloat alongTotal = 0;
+    CGFloat acrossMax = 0;
+    NSUInteger visibleCount = 0;
+    UIView *previous = nil;
+    for (NSUInteger childIndex = 0; childIndex < [_arrangedSubviews count]; childIndex++) {
+        UIView *child = [_arrangedSubviews objectAtIndex:childIndex];
+        if ([child isHidden]) {
+            continue;
+        }
+        CGFloat along, across;
+        BOOL hasMetric;
+        [self gu_childMetric:child vertical:vertical along:&along
+                      across:&across hasMetric:&hasMetric];
+        if (previous) {
+            alongTotal += [self customSpacingAfterView:previous];
+        }
+        alongTotal += along;
+        if (across > acrossMax) {
+            acrossMax = across;
+        }
+        previous = child;
+        visibleCount += 1;
+    }
+    if (visibleCount == 0) {
+        return CGSizeMake(-1, -1);
+    }
+    if (_layoutMarginsRelativeArrangement) {
+        UIEdgeInsets margins = [self layoutMargins];
+        if (vertical) {
+            alongTotal += margins.top + margins.bottom;
+            acrossMax += margins.left + margins.right;
+        } else {
+            alongTotal += margins.left + margins.right;
+            acrossMax += margins.top + margins.bottom;
+        }
+    }
+    return vertical ? CGSizeMake(acrossMax, alongTotal) : CGSizeMake(alongTotal, acrossMax);
+}
+
+- (CGSize)sizeThatFits:(CGSize)size {
+    return [self intrinsicContentSize];
+}
+
+@end
+
+// --- UIPickerView ---------------------------------------------
+
+@implementation UIPickerView
+
+- (id)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) {
+        return nil;
+    }
+    _showsSelectionIndicator = NO;
+    _componentCounts = [NSMutableArray array];
+    _componentTitles = [NSMutableArray array];
+    _componentWidths = [NSMutableArray array];
+    _rowHeights = [NSMutableArray array];
+    _selectedRows = [NSMutableArray array];
+    return self;
+}
+
+- (id)dataSource {
+    return _dataSource;
+}
+
+- (void)setDataSource:(id)dataSource {
+    _dataSource = dataSource;
+    IOSGuestPickerSetRefs(self, _dataSource, _delegate);
+    [self reloadAllComponents];
+}
+
+- (id)delegate {
+    return _delegate;
+}
+
+- (void)setDelegate:(id)delegate {
+    _delegate = delegate;
+    IOSGuestPickerSetRefs(self, _dataSource, _delegate);
+    [self reloadAllComponents];
+}
+
+- (BOOL)showsSelectionIndicator {
+    return _showsSelectionIndicator;
+}
+
+- (void)setShowsSelectionIndicator:(BOOL)shows {
+    _showsSelectionIndicator = shows;
+    IOSGuestPickerSetShows(self, shows ? 1 : 0);
+}
+
+- (NSInteger)gu_componentCount {
+    if (_dataSource &&
+        [_dataSource respondsToSelector:@selector(numberOfComponentsInPickerView:)]) {
+        NSInteger count = [_dataSource numberOfComponentsInPickerView:self];
+        if (count < 0) {
+            count = 0;
+        }
+        if (count > 64) {
+            count = 64;
+        }
+        return count;
+    }
+    return 1;
+}
+
+- (NSInteger)gu_rowCount:(NSInteger)component {
+    if (_dataSource &&
+        [_dataSource respondsToSelector:@selector(pickerView:numberOfRowsInComponent:)]) {
+        NSInteger count = [_dataSource pickerView:self numberOfRowsInComponent:component];
+        if (count < 0) {
+            count = 0;
+        }
+        if (count > 100000) {
+            count = 100000;
+        }
+        return count;
+    }
+    return 0;
+}
+
+- (NSString *)gu_titleForRow:(NSInteger)row component:(NSInteger)component {
+    if (_delegate &&
+        [_delegate respondsToSelector:@selector(pickerView:titleForRow:forComponent:)]) {
+        return [_delegate pickerView:self titleForRow:row forComponent:component];
+    }
+    if (_delegate &&
+        [_delegate respondsToSelector:@selector(pickerView:attributedTitleForRow:forComponent:)]) {
+        id attributed = [_delegate pickerView:self attributedTitleForRow:row forComponent:component];
+        if ([attributed respondsToSelector:@selector(string)]) {
+            return [attributed string];
+        }
+        return nil;
+    }
+    if (_delegate &&
+        [_delegate respondsToSelector:@selector(pickerView:viewForRow:forComponent:reusingView:)]) {
+        UIView *view = [_delegate pickerView:self viewForRow:row forComponent:component reusingView:nil];
+        if ([view isKindOfClass:[UILabel class]]) {
+            return [(UILabel *)view text];
+        }
+        return nil;
+    }
+    return nil;
+}
+
+- (void)gu_reloadComponent:(NSInteger)component {
+    NSInteger rows = [self gu_rowCount:component];
+    NSMutableArray *titles = [NSMutableArray array];
+    for (NSInteger row = 0; row < rows; row++) {
+        NSString *title = [self gu_titleForRow:row component:component];
+        [titles addObject:title ? title : @""];
+    }
+    while ((NSInteger)[_componentCounts count] <= component) {
+        [_componentCounts addObject:[NSNumber numberWithLong:0]];
+        [_componentTitles addObject:[NSMutableArray array]];
+        [_componentWidths addObject:[NSNumber numberWithDouble:0]];
+        [_rowHeights addObject:[NSNumber numberWithDouble:44]];
+        [_selectedRows addObject:[NSNumber numberWithLong:-1]];
+    }
+    [_componentCounts replaceObjectAtIndex:(NSUInteger)component
+                                withObject:[NSNumber numberWithLong:rows]];
+    [_componentTitles replaceObjectAtIndex:(NSUInteger)component withObject:titles];
+    CGFloat width = 0;
+    if (_delegate &&
+        [_delegate respondsToSelector:@selector(pickerView:widthForComponent:)]) {
+        width = [_delegate pickerView:self widthForComponent:component];
+    }
+    [_componentWidths replaceObjectAtIndex:(NSUInteger)component
+                                withObject:[NSNumber numberWithDouble:width]];
+    CGFloat rowHeight = 44;
+    if (_delegate &&
+        [_delegate respondsToSelector:@selector(pickerView:rowHeightForComponent:)]) {
+        rowHeight = [_delegate pickerView:self rowHeightForComponent:component];
+        if (rowHeight <= 0) {
+            rowHeight = 44;
+        }
+    }
+    [_rowHeights replaceObjectAtIndex:(NSUInteger)component
+                           withObject:[NSNumber numberWithDouble:rowHeight]];
+    NSInteger selected = [[_selectedRows objectAtIndex:(NSUInteger)component] longValue];
+    if (rows == 0) {
+        selected = -1;
+    } else if (selected < 0) {
+        selected = 0;
+    } else if (selected >= rows) {
+        selected = rows - 1;
+    }
+    [_selectedRows replaceObjectAtIndex:(NSUInteger)component
+                             withObject:[NSNumber numberWithLong:selected]];
+    const char *titleBuffer[512];
+    NSInteger buffered = rows > 512 ? 512 : rows;
+    for (NSInteger row = 0; row < buffered; row++) {
+        titleBuffer[row] = [[titles objectAtIndex:(NSUInteger)row] UTF8String];
+    }
+    IOSGuestPickerSetComponent(self, component, buffered, titleBuffer, width, rowHeight);
+    IOSGuestPickerSetSelected(self, selected, component);
+}
+
+- (void)reloadAllComponents {
+    NSInteger components = [self gu_componentCount];
+    [_componentCounts removeAllObjects];
+    [_componentTitles removeAllObjects];
+    [_componentWidths removeAllObjects];
+    [_rowHeights removeAllObjects];
+    while ((NSInteger)[_selectedRows count] > components) {
+        [_selectedRows removeLastObject];
+    }
+    for (NSInteger component = 0; component < components; component++) {
+        [self gu_reloadComponent:component];
+    }
+    [self setNeedsDisplay];
+}
+
+- (void)reloadComponent:(NSInteger)component {
+    if (component < 0 || component >= [self gu_componentCount]) {
+        return;
+    }
+    [self gu_reloadComponent:component];
+    [self setNeedsDisplay];
+}
+
+- (NSInteger)numberOfComponents {
+    return (NSInteger)[_componentCounts count];
+}
+
+- (NSInteger)numberOfRowsInComponent:(NSInteger)component {
+    if (component < 0 || component >= (NSInteger)[_componentCounts count]) {
+        return 0;
+    }
+    return [[_componentCounts objectAtIndex:(NSUInteger)component] longValue];
+}
+
+- (CGSize)rowSizeForComponent:(NSInteger)component {
+    CGFloat width = 0;
+    CGFloat height = 44;
+    if (component >= 0 && component < (NSInteger)[_componentWidths count]) {
+        width = [[_componentWidths objectAtIndex:(NSUInteger)component] doubleValue];
+        height = [[_rowHeights objectAtIndex:(NSUInteger)component] doubleValue];
+    }
+    if (width <= 0) {
+        NSInteger components = [self numberOfComponents];
+        width = components > 0 ? [self frame].size.width / components : [self frame].size.width;
+    }
+    return CGSizeMake(width, height);
+}
+
+- (UIView *)viewForRow:(NSInteger)row forComponent:(NSInteger)component {
+    if (_delegate &&
+        [_delegate respondsToSelector:@selector(pickerView:viewForRow:forComponent:reusingView:)]) {
+        return [_delegate pickerView:self viewForRow:row forComponent:component reusingView:nil];
+    }
+    return nil;
+}
+
+- (void)selectRow:(NSInteger)row inComponent:(NSInteger)component animated:(BOOL)animated {
+    NSInteger rows = [self numberOfRowsInComponent:component];
+    if (rows == 0) {
+        return;
+    }
+    NSInteger clamped = row;
+    if (clamped < 0) {
+        clamped = 0;
+    }
+    if (clamped >= rows) {
+        clamped = rows - 1;
+    }
+    [_selectedRows replaceObjectAtIndex:(NSUInteger)component
+                             withObject:[NSNumber numberWithLong:clamped]];
+    IOSGuestPickerSetSelected(self, clamped, component);
+    [self setNeedsDisplay];
+}
+
+- (NSInteger)selectedRowInComponent:(NSInteger)component {
+    if (component < 0 || component >= (NSInteger)[_selectedRows count]) {
+        return -1;
+    }
+    return [[_selectedRows objectAtIndex:(NSUInteger)component] longValue];
+}
+
+- (CGSize)intrinsicContentSize {
+    return CGSizeMake(-1, 216);
+}
+
+- (CGSize)sizeThatFits:(CGSize)size {
+    CGFloat width = size.width > 0 ? size.width : 320;
+    return CGSizeMake(width, 216);
+}
+
+- (void)gu_syncPickerRow:(NSInteger)row component:(NSInteger)component {
+    if (component < 0 || component >= (NSInteger)[_selectedRows count]) {
+        return;
+    }
+    [_selectedRows replaceObjectAtIndex:(NSUInteger)component
+                             withObject:[NSNumber numberWithLong:row]];
+}
+
+@end
 
 @implementation NSValue (GuestGeometry)
 

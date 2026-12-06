@@ -328,8 +328,15 @@ public class HomeView extends FrameLayout {
                 dock.add(item);
             }
         }
-        if (dock.isEmpty()) {
-            dock.add(find(all, INSTALL_ID));
+        // Install is pinned to the dock: always present, first
+        // slot, whatever a saved order says. A full dock gives
+        // its last slot back to the grid.
+        Item install = find(all, INSTALL_ID);
+        if (!dock.contains(install)) {
+            if (dock.size() >= DOCK_LIMIT) {
+                dock.remove(dock.size() - 1);
+            }
+            dock.add(0, install);
         }
         for (String id : gridOrder) {
             Item item = find(all, id);
@@ -542,16 +549,29 @@ public class HomeView extends FrameLayout {
         }
     }
 
+    private boolean dockRebuildPending;
+
     private void rebuildDock() {
-        dockView.removeAllViews();
-        if (getWidth() <= 0) {
+        // Cells added during a layout pass are never measured
+        // in that pass and stay 0x0 (the empty-dock device bug:
+        // setItems runs while GONE, then onSizeChanged rebuilds
+        // mid-layout). Defer to after layout instead.
+        if (getWidth() <= 0 || isInLayout()) {
+            if (!dockRebuildPending) {
+                dockRebuildPending = true;
+                post(() -> {
+                    dockRebuildPending = false;
+                    rebuildDock();
+                });
+            }
             return;
         }
+        dockView.removeAllViews();
+        int cellWidth = Math.round(78 * unit);
         for (int i = 0; i < dock.size(); i++) {
             View cell = buildCell(dock.get(i), true);
-            LayoutParams params = new LayoutParams(
-                    LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
-            params.leftMargin = Math.round(cellCenterX(getWidth(), i) - iconPx / 2f) - dp(12);
+            LayoutParams params = new LayoutParams(cellWidth, iconPx);
+            params.leftMargin = Math.round(cellCenterX(getWidth(), i) - cellWidth / 2f) - dp(12);
             params.topMargin = Math.round((dp(96) - iconPx) / 2f);
             dockView.addView(cell, params);
         }
@@ -627,7 +647,7 @@ public class HomeView extends FrameLayout {
                 setEditing(true);
                 return true;
             }
-            if (item.kind == Kind.PLACEHOLDER) {
+            if (item.kind == Kind.PLACEHOLDER || item.kind == Kind.INSTALL) {
                 return true;
             }
             ClipData data = ClipData.newPlainText("home-item", item.id);
@@ -681,7 +701,8 @@ public class HomeView extends FrameLayout {
             return true;
         }
         Item dragged = (Item) event.getLocalState();
-        if (dragged == null) {
+        if (dragged == null || dragged.kind == Kind.INSTALL) {
+            // Install is pinned to the dock; it never moves out.
             return true;
         }
         int pageIndex = pagerLayout.findFirstVisibleItemPosition();

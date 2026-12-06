@@ -93,6 +93,64 @@ pub mod guest_fn {
     pub const BAR_SET_BAR_TINT: u32 = 335;
     pub const STRING_DRAW: u32 = 336;
     pub const STRING_SIZE: u32 = 337;
+    pub const CONTROL_SET_STATE: u32 = 338;
+    pub const SWITCH_SET_ON: u32 = 339;
+    pub const SWITCH_SET_TINT: u32 = 340;
+    pub const SWITCH_SET_IMAGE: u32 = 341;
+    pub const SWITCH_SET_STYLE: u32 = 342;
+    pub const SLIDER_SET_VALUE: u32 = 343;
+    pub const SLIDER_SET_RANGE: u32 = 344;
+    pub const SLIDER_SET_CONTINUOUS: u32 = 345;
+    pub const SLIDER_SET_TINT: u32 = 346;
+    pub const SLIDER_SET_IMAGE: u32 = 347;
+    pub const STEPPER_SET_VALUE: u32 = 348;
+    pub const STEPPER_SET_PROPS: u32 = 349;
+    pub const STEPPER_SET_IMAGE: u32 = 350;
+    pub const SEGMENTED_SET_COUNT: u32 = 351;
+    pub const SEGMENTED_SET_TITLE: u32 = 352;
+    pub const SEGMENTED_SET_IMAGE: u32 = 353;
+    pub const SEGMENTED_SET_WIDTH: u32 = 354;
+    pub const SEGMENTED_SET_ENABLED: u32 = 355;
+    pub const SEGMENTED_SET_SELECTED: u32 = 356;
+    pub const SEGMENTED_SET_PROPS: u32 = 357;
+    pub const SEGMENTED_SET_TINT: u32 = 358;
+    pub const PROGRESS_SET: u32 = 359;
+    pub const PROGRESS_SET_STYLE: u32 = 360;
+    pub const PROGRESS_SET_TINT: u32 = 361;
+    pub const PROGRESS_SET_IMAGE: u32 = 362;
+    pub const INDICATOR_SET: u32 = 363;
+    pub const INDICATOR_SET_COLOR: u32 = 364;
+    pub const TEXTFIELD_SET_TEXT: u32 = 365;
+    pub const TEXTFIELD_SET_PLACEHOLDER: u32 = 366;
+    pub const TEXTFIELD_SET_FONT: u32 = 367;
+    pub const TEXTFIELD_SET_TEXT_COLOR: u32 = 368;
+    pub const TEXTFIELD_SET_PROPS_A: u32 = 369;
+    pub const TEXTFIELD_SET_PROPS_B: u32 = 370;
+    pub const TEXTFIELD_SET_SIDE_VIEW: u32 = 371;
+    pub const TEXTVIEW_SET_TEXT: u32 = 372;
+    pub const TEXTVIEW_SET_FONT: u32 = 373;
+    pub const TEXTVIEW_SET_TEXT_COLOR: u32 = 374;
+    pub const TEXTVIEW_SET_PROPS: u32 = 375;
+    pub const TEXTVIEW_SET_KEYBOARD_PROPS: u32 = 376;
+    pub const TEXT_SET_DELEGATE: u32 = 377;
+    pub const TEXT_SET_SELECTED_RANGE: u32 = 378;
+    pub const TEXT_BECOME_FIRST_RESPONDER: u32 = 379;
+    pub const TEXT_RESIGN_FIRST_RESPONDER: u32 = 380;
+    pub const STACK_SET_PROPS: u32 = 381;
+    pub const STACK_ADD_ARRANGED: u32 = 382;
+    pub const STACK_REMOVE_ARRANGED: u32 = 383;
+    pub const STACK_SET_CUSTOM_SPACING: u32 = 384;
+    pub const SCROLL_SET_DELEGATE: u32 = 385;
+    pub const SCROLL_SET_PROPS_A: u32 = 386;
+    pub const SCROLL_SET_PROPS_B: u32 = 387;
+    pub const SCROLL_SET_INSET: u32 = 388;
+    pub const SCROLL_SET_ZOOM: u32 = 389;
+    pub const SCROLL_SET_ZOOM_RANGE: u32 = 390;
+    pub const SCROLL_SET_REFRESH: u32 = 391;
+    pub const PICKER_SET_REFS: u32 = 392;
+    pub const PICKER_SET_COMPONENT: u32 = 393;
+    pub const PICKER_SET_SELECTED: u32 = 394;
+    pub const PICKER_SET_SHOWS: u32 = 395;
 }
 
 /// Symbol name to bridge index, consulted by c_fn_for_symbol.
@@ -161,6 +219,64 @@ pub fn guest_fn_for_symbol(symbol: &str) -> Option<u32> {
         "_IOSGuestBarSetBarTintColor" => guest_fn::BAR_SET_BAR_TINT,
         "_IOSGuestStringDraw" => guest_fn::STRING_DRAW,
         "_IOSGuestStringSize" => guest_fn::STRING_SIZE,
+        "_IOSGuestControlSetState" => guest_fn::CONTROL_SET_STATE,
+        "_IOSGuestSwitchSetOn" => guest_fn::SWITCH_SET_ON,
+        "_IOSGuestSwitchSetTint" => guest_fn::SWITCH_SET_TINT,
+        "_IOSGuestSwitchSetImage" => guest_fn::SWITCH_SET_IMAGE,
+        "_IOSGuestSwitchSetStyle" => guest_fn::SWITCH_SET_STYLE,
+        "_IOSGuestSliderSetValue" => guest_fn::SLIDER_SET_VALUE,
+        "_IOSGuestSliderSetRange" => guest_fn::SLIDER_SET_RANGE,
+        "_IOSGuestSliderSetContinuous" => guest_fn::SLIDER_SET_CONTINUOUS,
+        "_IOSGuestSliderSetTint" => guest_fn::SLIDER_SET_TINT,
+        "_IOSGuestSliderSetImage" => guest_fn::SLIDER_SET_IMAGE,
+        "_IOSGuestStepperSetValue" => guest_fn::STEPPER_SET_VALUE,
+        "_IOSGuestStepperSetProps" => guest_fn::STEPPER_SET_PROPS,
+        "_IOSGuestStepperSetImage" => guest_fn::STEPPER_SET_IMAGE,
+        "_IOSGuestSegmentedSetCount" => guest_fn::SEGMENTED_SET_COUNT,
+        "_IOSGuestSegmentedSetTitle" => guest_fn::SEGMENTED_SET_TITLE,
+        "_IOSGuestSegmentedSetImage" => guest_fn::SEGMENTED_SET_IMAGE,
+        "_IOSGuestSegmentedSetWidth" => guest_fn::SEGMENTED_SET_WIDTH,
+        "_IOSGuestSegmentedSetEnabled" => guest_fn::SEGMENTED_SET_ENABLED,
+        "_IOSGuestSegmentedSetSelected" => guest_fn::SEGMENTED_SET_SELECTED,
+        "_IOSGuestSegmentedSetProps" => guest_fn::SEGMENTED_SET_PROPS,
+        "_IOSGuestSegmentedSetTint" => guest_fn::SEGMENTED_SET_TINT,
+        "_IOSGuestProgressSet" => guest_fn::PROGRESS_SET,
+        "_IOSGuestProgressSetStyle" => guest_fn::PROGRESS_SET_STYLE,
+        "_IOSGuestProgressSetTint" => guest_fn::PROGRESS_SET_TINT,
+        "_IOSGuestProgressSetImage" => guest_fn::PROGRESS_SET_IMAGE,
+        "_IOSGuestIndicatorSet" => guest_fn::INDICATOR_SET,
+        "_IOSGuestIndicatorSetColor" => guest_fn::INDICATOR_SET_COLOR,
+        "_IOSGuestTextFieldSetText" => guest_fn::TEXTFIELD_SET_TEXT,
+        "_IOSGuestTextFieldSetPlaceholder" => guest_fn::TEXTFIELD_SET_PLACEHOLDER,
+        "_IOSGuestTextFieldSetFont" => guest_fn::TEXTFIELD_SET_FONT,
+        "_IOSGuestTextFieldSetTextColor" => guest_fn::TEXTFIELD_SET_TEXT_COLOR,
+        "_IOSGuestTextFieldSetPropsA" => guest_fn::TEXTFIELD_SET_PROPS_A,
+        "_IOSGuestTextFieldSetPropsB" => guest_fn::TEXTFIELD_SET_PROPS_B,
+        "_IOSGuestTextFieldSetSideView" => guest_fn::TEXTFIELD_SET_SIDE_VIEW,
+        "_IOSGuestTextViewSetText" => guest_fn::TEXTVIEW_SET_TEXT,
+        "_IOSGuestTextViewSetFont" => guest_fn::TEXTVIEW_SET_FONT,
+        "_IOSGuestTextViewSetTextColor" => guest_fn::TEXTVIEW_SET_TEXT_COLOR,
+        "_IOSGuestTextViewSetProps" => guest_fn::TEXTVIEW_SET_PROPS,
+        "_IOSGuestTextViewSetKeyboardProps" => guest_fn::TEXTVIEW_SET_KEYBOARD_PROPS,
+        "_IOSGuestTextSetDelegate" => guest_fn::TEXT_SET_DELEGATE,
+        "_IOSGuestTextSetSelectedRange" => guest_fn::TEXT_SET_SELECTED_RANGE,
+        "_IOSGuestTextBecomeFirstResponder" => guest_fn::TEXT_BECOME_FIRST_RESPONDER,
+        "_IOSGuestTextResignFirstResponder" => guest_fn::TEXT_RESIGN_FIRST_RESPONDER,
+        "_IOSGuestStackSetProps" => guest_fn::STACK_SET_PROPS,
+        "_IOSGuestStackAddArranged" => guest_fn::STACK_ADD_ARRANGED,
+        "_IOSGuestStackRemoveArranged" => guest_fn::STACK_REMOVE_ARRANGED,
+        "_IOSGuestStackSetCustomSpacing" => guest_fn::STACK_SET_CUSTOM_SPACING,
+        "_IOSGuestScrollSetDelegate" => guest_fn::SCROLL_SET_DELEGATE,
+        "_IOSGuestScrollSetPropsA" => guest_fn::SCROLL_SET_PROPS_A,
+        "_IOSGuestScrollSetPropsB" => guest_fn::SCROLL_SET_PROPS_B,
+        "_IOSGuestScrollSetInset" => guest_fn::SCROLL_SET_INSET,
+        "_IOSGuestScrollSetZoom" => guest_fn::SCROLL_SET_ZOOM,
+        "_IOSGuestScrollSetZoomRange" => guest_fn::SCROLL_SET_ZOOM_RANGE,
+        "_IOSGuestScrollSetRefresh" => guest_fn::SCROLL_SET_REFRESH,
+        "_IOSGuestPickerSetRefs" => guest_fn::PICKER_SET_REFS,
+        "_IOSGuestPickerSetComponent" => guest_fn::PICKER_SET_COMPONENT,
+        "_IOSGuestPickerSetSelected" => guest_fn::PICKER_SET_SELECTED,
+        "_IOSGuestPickerSetShows" => guest_fn::PICKER_SET_SHOWS,
         _ => return None,
     })
 }
@@ -181,6 +297,16 @@ fn kind_class(kind: u64) -> &'static str {
         12 => "UINavigationBar",
         13 => "UITabBar",
         14 => "UIToolbar",
+        15 => "UISwitch",
+        16 => "UISlider",
+        17 => "UIStepper",
+        18 => "UISegmentedControl",
+        19 => "UIProgressView",
+        20 => "UIActivityIndicatorView",
+        21 => "UITextField",
+        22 => "UITextView",
+        23 => "UIStackView",
+        24 => "UIPickerView",
         _ => "UIView",
     }
 }
@@ -224,6 +350,12 @@ fn mirror(state: &mut HleState, core: &BridgeCore, addr: u64) -> Option<(u64, &'
             Some("UIScrollView") => "UIScrollView",
             Some("UITextField") => "UITextField",
             Some("UITextView") => "UITextView",
+            Some("UIStepper") => "UIStepper",
+            Some("UISegmentedControl") => "UISegmentedControl",
+            Some("UIProgressView") => "UIProgressView",
+            Some("UIActivityIndicatorView") => "UIActivityIndicatorView",
+            Some("UIStackView") => "UIStackView",
+            Some("UIPickerView") => "UIPickerView",
             Some("UINavigationBar") => "UINavigationBar",
             Some("UITabBar") => "UITabBar",
             Some("UIToolbar") => "UIToolbar",
@@ -278,6 +410,34 @@ fn color_handle(state: &mut HleState, gate: &DirectGate, has: u64) -> u64 {
             DispatchArg::Number(double_at(gate, 3)),
         ],
     ) {
+        Ok(DispatchValue::Object(handle)) => handle,
+        _ => 0,
+    }
+}
+
+fn font_handle(state: &mut HleState, gate: &DirectGate) -> u64 {
+    let size = double_at(gate, 0);
+    let weight = double_at(gate, 1);
+    let italic = gate.x[1] != 0;
+    let mono = gate.x[2] != 0;
+    let font = if mono {
+        state.uikit.dispatch_class(
+            "UIFont",
+            "monospacedSystemFontOfSize:weight:",
+            &[DispatchArg::Number(size), DispatchArg::Number(weight)],
+        )
+    } else if italic {
+        state
+            .uikit
+            .dispatch_class("UIFont", "italicSystemFontOfSize:", &[DispatchArg::Number(size)])
+    } else {
+        state.uikit.dispatch_class(
+            "UIFont",
+            "systemFontOfSize:weight:",
+            &[DispatchArg::Number(size), DispatchArg::Number(weight)],
+        )
+    };
+    match font {
         Ok(DispatchValue::Object(handle)) => handle,
         _ => 0,
     }
@@ -493,6 +653,16 @@ pub fn call_guest_fn(
         guest_fn::DRAIN_PENDING => {
             drain_uikit_pending(cell, core);
             gate.x[0] = 0;
+            return Ok(());
+        }
+        guest_fn::TEXT_BECOME_FIRST_RESPONDER => {
+            let focused = crate::hle_dispatch::guest_text_focus(cell, core, x[0]);
+            gate.x[0] = u64::from(focused);
+            return Ok(());
+        }
+        guest_fn::TEXT_RESIGN_FIRST_RESPONDER => {
+            let resigned = crate::hle_dispatch::guest_text_resign(cell, core, x[0]);
+            gate.x[0] = u64::from(resigned);
             return Ok(());
         }
         guest_fn::NAV_PUSH => {
@@ -1620,6 +1790,1256 @@ pub fn call_guest_fn(
             gate.v[1] = h.to_bits() as u128;
             gate.x[0] = 0;
             return Ok(());
+        }
+        guest_fn::CONTROL_SET_STATE => {
+            if let Some((handle, class)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    class,
+                    "setSelected:",
+                    handle,
+                    &[DispatchArg::Bool(x[1] != 0)],
+                );
+                dispatch(
+                    &mut state,
+                    class,
+                    "setHighlighted:",
+                    handle,
+                    &[DispatchArg::Bool(x[2] != 0)],
+                );
+            }
+        }
+        guest_fn::SWITCH_SET_ON => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    "UISwitch",
+                    "setOn:animated:",
+                    handle,
+                    &[DispatchArg::Bool(x[1] != 0), DispatchArg::Bool(false)],
+                );
+            }
+        }
+        guest_fn::SWITCH_SET_TINT => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                let color = color_handle(&mut state, gate, x[2]);
+                let selector = match x[1] {
+                    0 => "setOnTintColor:",
+                    1 => "setThumbTintColor:",
+                    _ => "setTintColor:",
+                };
+                dispatch(
+                    &mut state,
+                    "UISwitch",
+                    selector,
+                    handle,
+                    &[DispatchArg::Object(color)],
+                );
+            }
+        }
+        guest_fn::SWITCH_SET_IMAGE => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                let name = cstr(core, x[2]);
+                let image = image_handle(
+                    &mut state,
+                    x[4],
+                    &name,
+                    double_at(gate, 0),
+                    double_at(gate, 1),
+                    x[3] as i64,
+                    x[5],
+                );
+                let selector = if x[1] == 0 { "setOnImage:" } else { "setOffImage:" };
+                dispatch(
+                    &mut state,
+                    "UISwitch",
+                    selector,
+                    handle,
+                    &[DispatchArg::Object(image)],
+                );
+            }
+        }
+        guest_fn::SWITCH_SET_STYLE => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    "UISwitch",
+                    "setPreferredStyle:",
+                    handle,
+                    &[DispatchArg::Int(x[1] as i64)],
+                );
+            }
+        }
+        guest_fn::SLIDER_SET_VALUE => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    "UISlider",
+                    "setValue:",
+                    handle,
+                    &[DispatchArg::Number(double_at(gate, 0))],
+                );
+            }
+        }
+        guest_fn::SLIDER_SET_RANGE => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    "UISlider",
+                    "setMinimumValue:",
+                    handle,
+                    &[DispatchArg::Number(double_at(gate, 0))],
+                );
+                dispatch(
+                    &mut state,
+                    "UISlider",
+                    "setMaximumValue:",
+                    handle,
+                    &[DispatchArg::Number(double_at(gate, 1))],
+                );
+            }
+        }
+        guest_fn::SLIDER_SET_CONTINUOUS => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    "UISlider",
+                    "setContinuous:",
+                    handle,
+                    &[DispatchArg::Bool(x[1] != 0)],
+                );
+            }
+        }
+        guest_fn::SLIDER_SET_TINT => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                let color = color_handle(&mut state, gate, x[2]);
+                let selector = match x[1] {
+                    0 => "setMinimumTrackTintColor:",
+                    1 => "setMaximumTrackTintColor:",
+                    _ => "setThumbTintColor:",
+                };
+                dispatch(
+                    &mut state,
+                    "UISlider",
+                    selector,
+                    handle,
+                    &[DispatchArg::Object(color)],
+                );
+            }
+        }
+        guest_fn::SLIDER_SET_IMAGE => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                let name = cstr(core, x[2]);
+                let image = image_handle(
+                    &mut state,
+                    x[4],
+                    &name,
+                    double_at(gate, 0),
+                    double_at(gate, 1),
+                    x[3] as i64,
+                    x[6],
+                );
+                match x[1] {
+                    0 => dispatch(
+                        &mut state,
+                        "UISlider",
+                        "setMinimumValueImage:",
+                        handle,
+                        &[DispatchArg::Object(image)],
+                    ),
+                    1 => dispatch(
+                        &mut state,
+                        "UISlider",
+                        "setMaximumValueImage:",
+                        handle,
+                        &[DispatchArg::Object(image)],
+                    ),
+                    2 => dispatch(
+                        &mut state,
+                        "UISlider",
+                        "setMinimumTrackImage:forState:",
+                        handle,
+                        &[DispatchArg::Object(image), DispatchArg::Int(x[5] as i64)],
+                    ),
+                    3 => dispatch(
+                        &mut state,
+                        "UISlider",
+                        "setMaximumTrackImage:forState:",
+                        handle,
+                        &[DispatchArg::Object(image), DispatchArg::Int(x[5] as i64)],
+                    ),
+                    _ => dispatch(
+                        &mut state,
+                        "UISlider",
+                        "setThumbImage:forState:",
+                        handle,
+                        &[DispatchArg::Object(image), DispatchArg::Int(x[5] as i64)],
+                    ),
+                }
+            }
+        }
+        guest_fn::STEPPER_SET_VALUE => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    "UIStepper",
+                    "setValue:",
+                    handle,
+                    &[DispatchArg::Number(double_at(gate, 0))],
+                );
+            }
+        }
+        guest_fn::STEPPER_SET_PROPS => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    "UIStepper",
+                    "setMinimumValue:",
+                    handle,
+                    &[DispatchArg::Number(double_at(gate, 0))],
+                );
+                dispatch(
+                    &mut state,
+                    "UIStepper",
+                    "setMaximumValue:",
+                    handle,
+                    &[DispatchArg::Number(double_at(gate, 1))],
+                );
+                dispatch(
+                    &mut state,
+                    "UIStepper",
+                    "setStepValue:",
+                    handle,
+                    &[DispatchArg::Number(double_at(gate, 2))],
+                );
+                dispatch(
+                    &mut state,
+                    "UIStepper",
+                    "setWraps:",
+                    handle,
+                    &[DispatchArg::Bool(x[1] != 0)],
+                );
+                dispatch(
+                    &mut state,
+                    "UIStepper",
+                    "setAutorepeat:",
+                    handle,
+                    &[DispatchArg::Bool(x[2] != 0)],
+                );
+                dispatch(
+                    &mut state,
+                    "UIStepper",
+                    "setContinuous:",
+                    handle,
+                    &[DispatchArg::Bool(x[3] != 0)],
+                );
+            }
+        }
+        guest_fn::STEPPER_SET_IMAGE => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                let name = cstr(core, x[2]);
+                let image = image_handle(
+                    &mut state,
+                    x[4],
+                    &name,
+                    double_at(gate, 0),
+                    double_at(gate, 1),
+                    x[3] as i64,
+                    x[6],
+                );
+                match x[1] {
+                    0 => dispatch(
+                        &mut state,
+                        "UIStepper",
+                        "setIncrementImage:forState:",
+                        handle,
+                        &[DispatchArg::Object(image), DispatchArg::Int(x[5] as i64)],
+                    ),
+                    1 => dispatch(
+                        &mut state,
+                        "UIStepper",
+                        "setDecrementImage:forState:",
+                        handle,
+                        &[DispatchArg::Object(image), DispatchArg::Int(x[5] as i64)],
+                    ),
+                    2 => dispatch(
+                        &mut state,
+                        "UIStepper",
+                        "setBackgroundImage:forState:",
+                        handle,
+                        &[DispatchArg::Object(image), DispatchArg::Int(x[5] as i64)],
+                    ),
+                    _ => dispatch(
+                        &mut state,
+                        "UIStepper",
+                        "setDividerImage:forLeftSegmentState:rightSegmentState:",
+                        handle,
+                        &[
+                            DispatchArg::Object(image),
+                            DispatchArg::Int((x[5] / 16) as i64),
+                            DispatchArg::Int((x[5] % 16) as i64),
+                        ],
+                    ),
+                }
+            }
+        }
+        guest_fn::SEGMENTED_SET_COUNT => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                let count = (x[1] as usize).min(256);
+                let view = uikit::ViewId(handle as u32);
+                if let Some(ext) = state.uikit.wave2.segmented_ext.get_mut(&view) {
+                    ext.segments.resize_with(count, Default::default);
+                    ext.widths.resize(count, 0.0);
+                    ext.images.resize(count, 0);
+                    ext.offsets.resize(count, (0.0, 0.0));
+                    ext.enabled_segments.resize(count, true);
+                    if ext.selected >= count as i64 {
+                        ext.selected = -1;
+                    }
+                }
+                if let Some(control) = state.uikit.segmented_controls.get_mut(&view) {
+                    control.segments.resize(count, String::new());
+                    if control.selected_segment_index >= count as i32 {
+                        control.selected_segment_index = -1;
+                    }
+                }
+            }
+        }
+        guest_fn::SEGMENTED_SET_TITLE => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                let title = if x[3] != 0 { cstr(core, x[2]) } else { String::new() };
+                dispatch(
+                    &mut state,
+                    "UISegmentedControl",
+                    "setTitle:forSegmentAtIndex:",
+                    handle,
+                    &[DispatchArg::Text(title), DispatchArg::Int(x[1] as i64)],
+                );
+            }
+        }
+        guest_fn::SEGMENTED_SET_IMAGE => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                let name = cstr(core, x[2]);
+                let image = image_handle(
+                    &mut state,
+                    x[4],
+                    &name,
+                    double_at(gate, 0),
+                    double_at(gate, 1),
+                    x[3] as i64,
+                    x[5],
+                );
+                dispatch(
+                    &mut state,
+                    "UISegmentedControl",
+                    "setImage:forSegmentAtIndex:",
+                    handle,
+                    &[DispatchArg::Object(image), DispatchArg::Int(x[1] as i64)],
+                );
+            }
+        }
+        guest_fn::SEGMENTED_SET_WIDTH => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    "UISegmentedControl",
+                    "setWidth:forSegmentAtIndex:",
+                    handle,
+                    &[
+                        DispatchArg::Number(double_at(gate, 0)),
+                        DispatchArg::Int(x[1] as i64),
+                    ],
+                );
+            }
+        }
+        guest_fn::SEGMENTED_SET_ENABLED => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    "UISegmentedControl",
+                    "setEnabled:forSegmentAtIndex:",
+                    handle,
+                    &[DispatchArg::Bool(x[2] != 0), DispatchArg::Int(x[1] as i64)],
+                );
+            }
+        }
+        guest_fn::SEGMENTED_SET_SELECTED => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    "UISegmentedControl",
+                    "setSelectedSegmentIndex:",
+                    handle,
+                    &[DispatchArg::Int(x[1] as i64)],
+                );
+            }
+        }
+        guest_fn::SEGMENTED_SET_PROPS => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    "UISegmentedControl",
+                    "setMomentary:",
+                    handle,
+                    &[DispatchArg::Bool(x[1] != 0)],
+                );
+                dispatch(
+                    &mut state,
+                    "UISegmentedControl",
+                    "setApportionsSegmentWidthsByContent:",
+                    handle,
+                    &[DispatchArg::Bool(x[2] != 0)],
+                );
+            }
+        }
+        guest_fn::SEGMENTED_SET_TINT => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                let color = color_handle(&mut state, gate, x[2]);
+                let selector = if x[1] == 0 {
+                    "setSelectedSegmentTintColor:"
+                } else {
+                    "setTintColor:"
+                };
+                dispatch(
+                    &mut state,
+                    "UISegmentedControl",
+                    selector,
+                    handle,
+                    &[DispatchArg::Object(color)],
+                );
+            }
+        }
+        guest_fn::PROGRESS_SET => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    "UIProgressView",
+                    "setProgress:",
+                    handle,
+                    &[DispatchArg::Number(double_at(gate, 0))],
+                );
+            }
+        }
+        guest_fn::PROGRESS_SET_STYLE => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    "UIProgressView",
+                    "setProgressViewStyle:",
+                    handle,
+                    &[DispatchArg::Int(x[1] as i64)],
+                );
+            }
+        }
+        guest_fn::PROGRESS_SET_TINT => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                let color = color_handle(&mut state, gate, x[2]);
+                let selector = if x[1] == 0 {
+                    "setProgressTintColor:"
+                } else {
+                    "setTrackTintColor:"
+                };
+                dispatch(
+                    &mut state,
+                    "UIProgressView",
+                    selector,
+                    handle,
+                    &[DispatchArg::Object(color)],
+                );
+            }
+        }
+        guest_fn::PROGRESS_SET_IMAGE => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                let name = cstr(core, x[2]);
+                let image = image_handle(
+                    &mut state,
+                    x[4],
+                    &name,
+                    double_at(gate, 0),
+                    double_at(gate, 1),
+                    x[3] as i64,
+                    x[5],
+                );
+                let selector = if x[1] == 0 { "setProgressImage:" } else { "setTrackImage:" };
+                dispatch(
+                    &mut state,
+                    "UIProgressView",
+                    selector,
+                    handle,
+                    &[DispatchArg::Object(image)],
+                );
+            }
+        }
+        guest_fn::INDICATOR_SET => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    "UIActivityIndicatorView",
+                    "setActivityIndicatorViewStyle:",
+                    handle,
+                    &[DispatchArg::Int(x[1] as i64)],
+                );
+                dispatch(
+                    &mut state,
+                    "UIActivityIndicatorView",
+                    "setHidesWhenStopped:",
+                    handle,
+                    &[DispatchArg::Bool(x[3] != 0)],
+                );
+                dispatch(
+                    &mut state,
+                    "UIActivityIndicatorView",
+                    if x[2] != 0 { "startAnimating" } else { "stopAnimating" },
+                    handle,
+                    &[],
+                );
+            }
+        }
+        guest_fn::INDICATOR_SET_COLOR => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                let color = color_handle(&mut state, gate, x[1]);
+                dispatch(
+                    &mut state,
+                    "UIActivityIndicatorView",
+                    "setColor:",
+                    handle,
+                    &[DispatchArg::Object(color)],
+                );
+            }
+        }
+        guest_fn::TEXTFIELD_SET_TEXT => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                let text = cstr(core, x[1]);
+                dispatch(
+                    &mut state,
+                    "UITextField",
+                    "setText:",
+                    handle,
+                    &[DispatchArg::Text(text)],
+                );
+            }
+        }
+        guest_fn::TEXTFIELD_SET_PLACEHOLDER => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                let text = if x[2] != 0 { cstr(core, x[1]) } else { String::new() };
+                dispatch(
+                    &mut state,
+                    "UITextField",
+                    "setPlaceholder:",
+                    handle,
+                    &[DispatchArg::Text(text)],
+                );
+            }
+        }
+        guest_fn::TEXTFIELD_SET_FONT => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                let font = font_handle(&mut state, gate);
+                if font != 0 {
+                    dispatch(
+                        &mut state,
+                        "UITextField",
+                        "setFont:",
+                        handle,
+                        &[DispatchArg::Object(font)],
+                    );
+                }
+            }
+        }
+        guest_fn::TEXTFIELD_SET_TEXT_COLOR => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                let color = color_handle(&mut state, gate, x[1]);
+                dispatch(
+                    &mut state,
+                    "UITextField",
+                    "setTextColor:",
+                    handle,
+                    &[DispatchArg::Object(color)],
+                );
+            }
+        }
+        guest_fn::TEXTFIELD_SET_PROPS_A => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    "UITextField",
+                    "setTextAlignment:",
+                    handle,
+                    &[DispatchArg::Int(x[1] as i64)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextField",
+                    "setBorderStyle:",
+                    handle,
+                    &[DispatchArg::Int(x[2] as i64)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextField",
+                    "setSecureTextEntry:",
+                    handle,
+                    &[DispatchArg::Bool(x[3] != 0)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextField",
+                    "setKeyboardType:",
+                    handle,
+                    &[DispatchArg::Int(x[4] as i64)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextField",
+                    "setReturnKeyType:",
+                    handle,
+                    &[DispatchArg::Int(x[5] as i64)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextField",
+                    "setClearButtonMode:",
+                    handle,
+                    &[DispatchArg::Int(x[6] as i64)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextField",
+                    "setClearsOnBeginEditing:",
+                    handle,
+                    &[DispatchArg::Bool(x[7] != 0)],
+                );
+            }
+        }
+        guest_fn::TEXTFIELD_SET_PROPS_B => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    "UITextField",
+                    "setAutocapitalizationType:",
+                    handle,
+                    &[DispatchArg::Int(x[1] as i64)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextField",
+                    "setAutocorrectionType:",
+                    handle,
+                    &[DispatchArg::Int(x[2] as i64)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextField",
+                    "setSpellCheckingType:",
+                    handle,
+                    &[DispatchArg::Int(x[3] as i64)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextField",
+                    "setAdjustsFontSizeToFitWidth:",
+                    handle,
+                    &[DispatchArg::Bool(x[4] != 0)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextField",
+                    "setEnablesReturnKeyAutomatically:",
+                    handle,
+                    &[DispatchArg::Bool(x[5] != 0)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextField",
+                    "setKeyboardAppearance:",
+                    handle,
+                    &[DispatchArg::Int(x[6] as i64)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextField",
+                    "setMinimumFontSize:",
+                    handle,
+                    &[DispatchArg::Number(double_at(gate, 0))],
+                );
+            }
+        }
+        guest_fn::TEXTFIELD_SET_SIDE_VIEW => {
+            let field = mirror(&mut state, core, x[0]);
+            let child = if x[2] != 0 {
+                mirror(&mut state, core, x[2]).map(|(handle, _)| handle).unwrap_or(0)
+            } else {
+                0
+            };
+            if let Some((handle, _)) = field {
+                let (view_selector, mode_selector) = if x[1] == 0 {
+                    ("setLeftView:", "setLeftViewMode:")
+                } else {
+                    ("setRightView:", "setRightViewMode:")
+                };
+                dispatch(
+                    &mut state,
+                    "UITextField",
+                    view_selector,
+                    handle,
+                    &[DispatchArg::Object(child)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextField",
+                    mode_selector,
+                    handle,
+                    &[DispatchArg::Int(x[3] as i64)],
+                );
+            }
+        }
+        guest_fn::TEXTVIEW_SET_TEXT => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                let text = cstr(core, x[1]);
+                dispatch(
+                    &mut state,
+                    "UITextView",
+                    "setText:",
+                    handle,
+                    &[DispatchArg::Text(text)],
+                );
+            }
+        }
+        guest_fn::TEXTVIEW_SET_FONT => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                let font = font_handle(&mut state, gate);
+                if font != 0 {
+                    dispatch(
+                        &mut state,
+                        "UITextView",
+                        "setFont:",
+                        handle,
+                        &[DispatchArg::Object(font)],
+                    );
+                }
+            }
+        }
+        guest_fn::TEXTVIEW_SET_TEXT_COLOR => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                let color = color_handle(&mut state, gate, x[1]);
+                dispatch(
+                    &mut state,
+                    "UITextView",
+                    "setTextColor:",
+                    handle,
+                    &[DispatchArg::Object(color)],
+                );
+            }
+        }
+        guest_fn::TEXTVIEW_SET_PROPS => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    "UITextView",
+                    "setTextAlignment:",
+                    handle,
+                    &[DispatchArg::Int(x[1] as i64)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextView",
+                    "setEditable:",
+                    handle,
+                    &[DispatchArg::Bool(x[2] != 0)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextView",
+                    "setSelectable:",
+                    handle,
+                    &[DispatchArg::Bool(x[3] != 0)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextView",
+                    "setDataDetectorTypes:",
+                    handle,
+                    &[DispatchArg::Int(x[4] as i64)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextView",
+                    "setClearsOnInsertion:",
+                    handle,
+                    &[DispatchArg::Bool(x[5] != 0)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextView",
+                    "setAllowsEditingTextAttributes:",
+                    handle,
+                    &[DispatchArg::Bool(x[6] != 0)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextView",
+                    "setTextContainerInset:",
+                    handle,
+                    &[DispatchArg::Insets(
+                        double_at(gate, 0) as f32,
+                        double_at(gate, 1) as f32,
+                        double_at(gate, 2) as f32,
+                        double_at(gate, 3) as f32,
+                    )],
+                );
+            }
+        }
+        guest_fn::TEXTVIEW_SET_KEYBOARD_PROPS => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    "UITextView",
+                    "setKeyboardType:",
+                    handle,
+                    &[DispatchArg::Int(x[1] as i64)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextView",
+                    "setReturnKeyType:",
+                    handle,
+                    &[DispatchArg::Int(x[2] as i64)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextView",
+                    "setAutocapitalizationType:",
+                    handle,
+                    &[DispatchArg::Int(x[3] as i64)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextView",
+                    "setAutocorrectionType:",
+                    handle,
+                    &[DispatchArg::Int(x[4] as i64)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextView",
+                    "setSpellCheckingType:",
+                    handle,
+                    &[DispatchArg::Int(x[5] as i64)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextView",
+                    "setSecureTextEntry:",
+                    handle,
+                    &[DispatchArg::Bool(x[6] != 0)],
+                );
+                dispatch(
+                    &mut state,
+                    "UITextView",
+                    "setEnablesReturnKeyAutomatically:",
+                    handle,
+                    &[DispatchArg::Bool(x[7] != 0)],
+                );
+            }
+        }
+        guest_fn::TEXT_SET_DELEGATE => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                let class = if x[2] != 0 { "UITextView" } else { "UITextField" };
+                dispatch(
+                    &mut state,
+                    class,
+                    "setDelegate:",
+                    handle,
+                    &[DispatchArg::Object(x[1])],
+                );
+            }
+        }
+        guest_fn::TEXT_SET_SELECTED_RANGE => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                let class = if x[3] != 0 { "UITextView" } else { "UITextField" };
+                dispatch(
+                    &mut state,
+                    class,
+                    "setSelectedRange:",
+                    handle,
+                    &[DispatchArg::Range(x[1], x[2])],
+                );
+            }
+        }
+        guest_fn::STACK_SET_PROPS => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    "UIStackView",
+                    "setAxis:",
+                    handle,
+                    &[DispatchArg::Int(x[1] as i64)],
+                );
+                dispatch(
+                    &mut state,
+                    "UIStackView",
+                    "setSpacing:",
+                    handle,
+                    &[DispatchArg::Number(double_at(gate, 0))],
+                );
+                dispatch(
+                    &mut state,
+                    "UIStackView",
+                    "setDistribution:",
+                    handle,
+                    &[DispatchArg::Int(x[2] as i64)],
+                );
+                dispatch(
+                    &mut state,
+                    "UIStackView",
+                    "setAlignment:",
+                    handle,
+                    &[DispatchArg::Int(x[3] as i64)],
+                );
+                dispatch(
+                    &mut state,
+                    "UIStackView",
+                    "setBaselineRelativeArrangement:",
+                    handle,
+                    &[DispatchArg::Bool(x[4] != 0)],
+                );
+                dispatch(
+                    &mut state,
+                    "UIStackView",
+                    "setLayoutMarginsRelativeArrangement:",
+                    handle,
+                    &[DispatchArg::Bool(x[5] != 0)],
+                );
+            }
+        }
+        guest_fn::STACK_ADD_ARRANGED => {
+            let stack = mirror(&mut state, core, x[0]);
+            let child = mirror(&mut state, core, x[1]);
+            if let (Some((handle, _)), Some((child_handle, _))) = (stack, child) {
+                dispatch(
+                    &mut state,
+                    "UIStackView",
+                    "insertArrangedSubview:atIndex:",
+                    handle,
+                    &[
+                        DispatchArg::Object(child_handle),
+                        DispatchArg::Int(x[2] as i64),
+                    ],
+                );
+            }
+        }
+        guest_fn::STACK_REMOVE_ARRANGED => {
+            let stack = mirror(&mut state, core, x[0]);
+            let child = mirror(&mut state, core, x[1]);
+            if let (Some((handle, _)), Some((child_handle, _))) = (stack, child) {
+                dispatch(
+                    &mut state,
+                    "UIStackView",
+                    "removeArrangedSubview:",
+                    handle,
+                    &[DispatchArg::Object(child_handle)],
+                );
+            }
+        }
+        guest_fn::STACK_SET_CUSTOM_SPACING => {
+            let stack = mirror(&mut state, core, x[0]);
+            let child = mirror(&mut state, core, x[1]);
+            if let (Some((handle, _)), Some((child_handle, _))) = (stack, child) {
+                dispatch(
+                    &mut state,
+                    "UIStackView",
+                    "setCustomSpacing:afterView:",
+                    handle,
+                    &[
+                        DispatchArg::Number(double_at(gate, 0)),
+                        DispatchArg::Object(child_handle),
+                    ],
+                );
+            }
+        }
+        guest_fn::SCROLL_SET_DELEGATE => {
+            if let Some((handle, class)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    class,
+                    "setDelegate:",
+                    handle,
+                    &[DispatchArg::Object(x[1])],
+                );
+            }
+        }
+        guest_fn::SCROLL_SET_PROPS_A => {
+            if let Some((handle, class)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    class,
+                    "setPagingEnabled:",
+                    handle,
+                    &[DispatchArg::Bool(x[1] != 0)],
+                );
+                dispatch(
+                    &mut state,
+                    class,
+                    "setBounces:",
+                    handle,
+                    &[DispatchArg::Bool(x[2] != 0)],
+                );
+                dispatch(
+                    &mut state,
+                    class,
+                    "setAlwaysBounceVertical:",
+                    handle,
+                    &[DispatchArg::Bool(x[3] != 0)],
+                );
+                dispatch(
+                    &mut state,
+                    class,
+                    "setAlwaysBounceHorizontal:",
+                    handle,
+                    &[DispatchArg::Bool(x[4] != 0)],
+                );
+                dispatch(
+                    &mut state,
+                    class,
+                    "setScrollEnabled:",
+                    handle,
+                    &[DispatchArg::Bool(x[5] != 0)],
+                );
+                dispatch(
+                    &mut state,
+                    class,
+                    "setShowsVerticalScrollIndicator:",
+                    handle,
+                    &[DispatchArg::Bool(x[6] != 0)],
+                );
+                dispatch(
+                    &mut state,
+                    class,
+                    "setShowsHorizontalScrollIndicator:",
+                    handle,
+                    &[DispatchArg::Bool(x[7] != 0)],
+                );
+            }
+        }
+        guest_fn::SCROLL_SET_PROPS_B => {
+            if let Some((handle, class)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    class,
+                    "setIndicatorStyle:",
+                    handle,
+                    &[DispatchArg::Int(x[1] as i64)],
+                );
+                dispatch(
+                    &mut state,
+                    class,
+                    "setDecelerationRate:",
+                    handle,
+                    &[DispatchArg::Number(double_at(gate, 0))],
+                );
+                dispatch(
+                    &mut state,
+                    class,
+                    "setKeyboardDismissMode:",
+                    handle,
+                    &[DispatchArg::Int(x[2] as i64)],
+                );
+                dispatch(
+                    &mut state,
+                    class,
+                    "setContentInsetAdjustmentBehavior:",
+                    handle,
+                    &[DispatchArg::Int(x[3] as i64)],
+                );
+                dispatch(
+                    &mut state,
+                    class,
+                    "setDirectionalLockEnabled:",
+                    handle,
+                    &[DispatchArg::Bool(x[4] != 0)],
+                );
+                dispatch(
+                    &mut state,
+                    class,
+                    "setDelaysContentTouches:",
+                    handle,
+                    &[DispatchArg::Bool(x[5] != 0)],
+                );
+                dispatch(
+                    &mut state,
+                    class,
+                    "setCanCancelContentTouches:",
+                    handle,
+                    &[DispatchArg::Bool(x[6] != 0)],
+                );
+            }
+        }
+        guest_fn::SCROLL_SET_INSET => {
+            if let Some((handle, class)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    class,
+                    "setContentInset:",
+                    handle,
+                    &[DispatchArg::Insets(
+                        double_at(gate, 0) as f32,
+                        double_at(gate, 1) as f32,
+                        double_at(gate, 2) as f32,
+                        double_at(gate, 3) as f32,
+                    )],
+                );
+            }
+        }
+        guest_fn::SCROLL_SET_ZOOM => {
+            if let Some((handle, class)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    class,
+                    "setZoomScale:animated:",
+                    handle,
+                    &[
+                        DispatchArg::Number(double_at(gate, 0)),
+                        DispatchArg::Bool(x[1] != 0),
+                    ],
+                );
+            }
+        }
+        guest_fn::SCROLL_SET_ZOOM_RANGE => {
+            if let Some((handle, class)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    class,
+                    "setMinimumZoomScale:",
+                    handle,
+                    &[DispatchArg::Number(double_at(gate, 0))],
+                );
+                dispatch(
+                    &mut state,
+                    class,
+                    "setMaximumZoomScale:",
+                    handle,
+                    &[DispatchArg::Number(double_at(gate, 1))],
+                );
+                dispatch(
+                    &mut state,
+                    class,
+                    "setBouncesZoom:",
+                    handle,
+                    &[DispatchArg::Bool(x[1] != 0)],
+                );
+            }
+        }
+        guest_fn::SCROLL_SET_REFRESH => {
+            let scroll = mirror(&mut state, core, x[0]);
+            let refresh = if x[1] != 0 {
+                mirror(&mut state, core, x[1]).map(|(handle, _)| handle).unwrap_or(0)
+            } else {
+                0
+            };
+            if let Some((handle, class)) = scroll {
+                dispatch(
+                    &mut state,
+                    class,
+                    "setRefreshControl:",
+                    handle,
+                    &[DispatchArg::Object(refresh)],
+                );
+            }
+        }
+        guest_fn::PICKER_SET_REFS => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    "UIPickerView",
+                    "setDataSource:",
+                    handle,
+                    &[DispatchArg::Object(x[1])],
+                );
+                dispatch(
+                    &mut state,
+                    "UIPickerView",
+                    "setDelegate:",
+                    handle,
+                    &[DispatchArg::Object(x[2])],
+                );
+            }
+        }
+        guest_fn::PICKER_SET_COMPONENT => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                let component = x[1] as usize;
+                let count = (x[2] as usize).min(512);
+                let title_addrs = guest_addr_array(core, x[3], count as u64);
+                let titles: Vec<String> = title_addrs
+                    .iter()
+                    .map(|addr| if *addr == 0 { String::new() } else { cstr(core, *addr) })
+                    .collect();
+                let view = uikit::ViewId(handle as u32);
+                if let Some(ext) = state.uikit.wave2.picker_ext.get_mut(&view) {
+                    while ext.component_counts.len() <= component {
+                        ext.component_counts.push(0);
+                        ext.titles.push(Vec::new());
+                        ext.component_widths.push(0.0);
+                        ext.row_heights.push(44.0);
+                        ext.selected.push(-1);
+                    }
+                    ext.component_counts[component] = count;
+                    ext.titles[component] = titles.clone();
+                    ext.component_widths[component] = double_at(gate, 0) as f32;
+                    ext.row_heights[component] = double_at(gate, 1) as f32;
+                    let selected = ext.selected[component];
+                    ext.selected[component] = if count == 0 {
+                        -1
+                    } else if selected < 0 {
+                        0
+                    } else if selected >= count as i64 {
+                        count as i64 - 1
+                    } else {
+                        selected
+                    };
+                }
+                if let Some(picker) = state.uikit.pickers.get_mut(&view) {
+                    while picker.components.len() <= component {
+                        picker.components.push(Vec::new());
+                        picker.selected_rows.push(-1);
+                    }
+                    picker.components[component] = titles;
+                    let selected = picker.selected_rows[component];
+                    picker.selected_rows[component] = if count == 0 {
+                        -1
+                    } else if selected < 0 {
+                        0
+                    } else if selected >= count as i32 {
+                        count as i32 - 1
+                    } else {
+                        selected
+                    };
+                }
+            }
+        }
+        guest_fn::PICKER_SET_SELECTED => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    "UIPickerView",
+                    "selectRow:inComponent:animated:",
+                    handle,
+                    &[
+                        DispatchArg::Int(x[1] as i64),
+                        DispatchArg::Int(x[2] as i64),
+                        DispatchArg::Bool(false),
+                    ],
+                );
+            }
+        }
+        guest_fn::PICKER_SET_SHOWS => {
+            if let Some((handle, _)) = mirror(&mut state, core, x[0]) {
+                dispatch(
+                    &mut state,
+                    "UIPickerView",
+                    "setShowsSelectionIndicator:",
+                    handle,
+                    &[DispatchArg::Bool(x[1] != 0)],
+                );
+            }
         }
         _ => {}
     }

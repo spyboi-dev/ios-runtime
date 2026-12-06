@@ -121,6 +121,11 @@ pub struct RealLaunchReport {
     /// export graph, sorted. These definitions are guest
     /// dylib code, not HLE stubs.
     pub system_bound_symbols: Vec<String>,
+    /// Guest system images skipped because the binary is
+    /// not arm64 (a wrong-architecture dylib in the image,
+    /// e.g. an x86_64 overlay): dyld refuses such images,
+    /// so their symbols bind as missing.
+    pub system_skipped_images: Vec<String>,
     /// Dispatches served by guest IMPs: (class, selector,
     /// count), most-used first. A covered (class, selector)
     /// appears here and not in `host_dispatches`.
@@ -1155,7 +1160,7 @@ fn convert_guest_return(
     match return_type.chars().next() {
         Some('v') => MsgSendResult::Void,
         Some('d') => MsgSendResult::Double(double_at(0)),
-        Some('f') => MsgSendResult::Double(f32::from_bits(ret.v[0] as u32) as f64),
+        Some('f') => MsgSendResult::Float(f32::from_bits(ret.v[0] as u32)),
         Some('{') => {
             let name: String = return_type[1..]
                 .chars()
@@ -10836,7 +10841,7 @@ fn call_c_fn(
             return ui_application_main(cell, core, gate);
         }
         crate::guest_uikit::guest_fn::VIEW_CREATED
-            ..=crate::guest_uikit::guest_fn::STRING_SIZE => {
+            ..=crate::guest_uikit::guest_fn::PICKER_SET_SHOWS => {
             return crate::guest_uikit::call_guest_fn(cell, core, index, gate);
         }
         // GCD runs synchronously on the calling path: blocks
@@ -15128,14 +15133,28 @@ fn discover_shipped_images(
 /// shipped, and main-executable mappings never collide.
 /// Encrypted images are refused: a system image is ours to
 /// build, never FairPlay content.
-fn discover_system_images(root: &std::path::Path) -> Result<Vec<ShippedImage>, BridgeError> {
+fn discover_system_images(
+    root: &std::path::Path,
+) -> Result<(Vec<ShippedImage>, Vec<String>), BridgeError> {
     // P3: the system image may be a directory tree or a packed
     // EROFS file; guest_image yields the same sorted entries
     // for both, so parsing and slide assignment below are
     // packaging-independent.
     let entries = crate::guest_image::system_image_entries(root)?;
     let mut images: Vec<ShippedImage> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
     for (label, bytes) in entries {
+        // A wrong-architecture dylib in the image (the P2
+        // artifact ships one x86_64 overlay) is refused the
+        // way dyld refuses it: skipped, not a launch error.
+        let cpu_type = bytes
+            .get(4..8)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .unwrap_or(0);
+        if cpu_type != 0x0100_000c {
+            skipped.push(label);
+            continue;
+        }
         let image = <macho_parser::Parser as macho_parser::MachOParser>::parse(&bytes)
             .map_err(|e| BridgeError::Dispatch(format!("system image {label}: {e}")))?;
         if image.encryption_info.as_ref().map(|e| e.cryptid).unwrap_or(0) != 0 {
@@ -15158,7 +15177,7 @@ fn discover_system_images(root: &std::path::Path) -> Result<Vec<ShippedImage>, B
         let step = span.div_ceil(0x1000_0000).max(1) * 0x1000_0000;
         cursor = cursor.saturating_add(step);
     }
-    Ok(images)
+    Ok((images, skipped))
 }
 
 /// Order a combined image set dependencies-first. A cycle
@@ -15265,7 +15284,10 @@ fn graph_resolve(
 /// Resolve one import: shipped-image definitions first
 /// (real guest code), then HLE implementations, then bulk
 /// stubs so the app runs as far as its real behavior
-/// allows instead of failing to bind.
+/// allows instead of failing to bind. A weak import that
+/// neither the graph nor the HLE resolves returns `None`
+/// so the fixup layer binds it to 0, matching dyld (the
+/// Swift runtime probes weak symbols by address).
 #[allow(clippy::too_many_arguments)]
 fn resolve_import(
     graph: &ExportGraph,
@@ -15279,6 +15301,7 @@ fn resolve_import(
     system_names: &HashSet<String>,
     name: &str,
     ordinal: i64,
+    weak: bool,
 ) -> Option<u64> {
     if let Some((address, image)) = graph_resolve(graph, deps, self_name, name, ordinal) {
         if system_names.contains(&image) {
@@ -15288,7 +15311,13 @@ fn resolve_import(
         }
         return Some(address);
     }
-    resolve_hle_symbol(core, state, name).or_else(|| {
+    if let Some(address) = resolve_hle_symbol(core, state, name) {
+        return Some(address);
+    }
+    if weak {
+        return None;
+    }
+    None.or_else(|| {
         if !bulk_bound.iter().any(|n| n == name) {
             bulk_bound.push(name.to_string());
         }
@@ -15304,9 +15333,10 @@ fn resolve_import(
 }
 
 /// Apply an image's fixups (chained or classic dyld-info)
-/// with the shared import resolver. Chained imports carry
-/// library ordinals the `apply_fixups_to_file` resolver
-/// does not surface, so chained binds resolve flat.
+/// with the shared import resolver. Both fixup layers
+/// surface the import's library ordinal and weak flag, so
+/// chained binds resolve two-level like classic binds and
+/// unresolved weak imports bind to 0.
 #[allow(clippy::too_many_arguments)]
 fn apply_image_fixups(
     image: &macho_parser::MachOImage,
@@ -15340,12 +15370,14 @@ fn apply_image_fixups(
             system_names,
             name,
             ordinal,
+            false,
         )
     };
     if image.chained_fixups.is_some() {
         let chained = |name: &str| resolver(name, -2);
-        let (patched, applied) = apply_fixups_to_file(image, file, slide, &chained)
-            .map_err(|e| BridgeError::Dispatch(format!("chained fixups: {e}")))?;
+        let (patched, applied) = apply_fixups_to_file(image, file, slide, &chained).map_err(|e| {
+            BridgeError::Dispatch(format!("chained fixups in {self_name}: {e}"))
+        })?;
         Ok((patched, applied.len(), Vec::new()))
     } else {
         let (patched, report) = apply_dyld_info_fixups(image, file, slide, &resolver)
@@ -15781,6 +15813,244 @@ fn resign_text_input(cell: &Rc<RefCell<HleState>>, core: &mut BridgeCore, view: 
     } else {
         uikit::wave2::Wave2Event::TextViewDidEnd { view }
     });
+}
+
+/// The guest view address mirroring a host view, when the
+/// view is guest-backed.
+fn guest_addr_for_view(state: &HleState, view: uikit::ViewId) -> Option<u64> {
+    state
+        .guest_views
+        .iter()
+        .find(|(_, handle)| **handle == view.0 as u64)
+        .map(|(addr, _)| *addr)
+}
+
+/// Push host interaction state into a guest view's ivars
+/// before guest code observes it. The host touch, keyboard,
+/// and tick pipelines own live control state; the guest
+/// object is the app's source of truth, so every fired
+/// action and delegate callback syncs first.
+fn sync_guest_view_state(cell: &Rc<RefCell<HleState>>, core: &mut BridgeCore, view: uikit::ViewId) {
+    let guest_addr = {
+        let state = cell.borrow();
+        match guest_addr_for_view(&state, view) {
+            Some(addr) => addr,
+            None => return,
+        }
+    };
+    let mut calls: Vec<(&'static str, Vec<u64>, Vec<f64>)> = Vec::new();
+    {
+        let mut state = cell.borrow_mut();
+        let wave2 = &state.uikit.wave2;
+        if let Some(control) = wave2.control_ext.get(&view) {
+            calls.push((
+                "gu_syncControlState:highlighted:touchInside:tracking:",
+                vec![
+                    u64::from(control.selected),
+                    u64::from(control.highlighted),
+                    u64::from(control.touch_inside),
+                    u64::from(control.tracking),
+                ],
+                Vec::new(),
+            ));
+        }
+        if let Some(switch) = wave2.switch_ext.get(&view) {
+            calls.push(("gu_syncOn:", vec![u64::from(switch.on)], Vec::new()));
+        }
+        if let Some(slider) = wave2.slider_ext.get(&view) {
+            calls.push(("gu_syncValue:", Vec::new(), vec![f64::from(slider.value)]));
+        }
+        if let Some(stepper) = wave2.stepper_ext.get(&view) {
+            calls.push(("gu_syncValue:", Vec::new(), vec![stepper.value]));
+        }
+        if let Some(segmented) = wave2.segmented_ext.get(&view) {
+            calls.push((
+                "gu_syncSelected:",
+                vec![segmented.selected as u64],
+                Vec::new(),
+            ));
+        }
+        if let Some(progress) = wave2.progress_ext.get(&view) {
+            calls.push((
+                "gu_syncProgress:",
+                Vec::new(),
+                vec![f64::from(progress.progress)],
+            ));
+        }
+        if let Some(indicator) = wave2.indicator_ext.get(&view) {
+            calls.push((
+                "gu_syncAnimating:",
+                vec![u64::from(indicator.animating)],
+                Vec::new(),
+            ));
+        }
+        let editing = state.uikit.first_responder == Some(view);
+        let text_state = if let Some(field) = wave2.text_field_ext.get(&view) {
+            Some((field.text.clone(), field.selected_range))
+        } else {
+            wave2
+                .text_view_ext
+                .get(&view)
+                .map(|tv| (tv.text.clone(), tv.selected_range))
+        };
+        if let Some(scroll) = state.uikit.scroll_views.get(&view) {
+            let ext = wave2.scroll_ext.get(&view);
+            let (dragging, decelerating, tracking, zoom) = match ext {
+                Some(ext) => (ext.dragging, ext.decelerating, ext.tracking, ext.zoom),
+                None => (false, false, false, 1.0),
+            };
+            calls.push((
+                "gu_syncScrollOffsetX:y:dragging:decelerating:tracking:zoomScale:",
+                vec![
+                    u64::from(dragging),
+                    u64::from(decelerating),
+                    u64::from(tracking),
+                ],
+                vec![
+                    f64::from(scroll.content_offset.x),
+                    f64::from(scroll.content_offset.y),
+                    f64::from(zoom),
+                ],
+            ));
+        }
+        if let Some(picker) = wave2.picker_ext.get(&view) {
+            for (component, selected) in picker.selected.iter().enumerate() {
+                calls.push((
+                    "gu_syncPickerRow:component:",
+                    vec![*selected as u64, component as u64],
+                    Vec::new(),
+                ));
+            }
+        }
+        // After the last wave2 borrow: nsstring mutates state.
+        if let Some((text, range)) = text_state {
+            let id = state.foundation.nsstring(&text);
+            let text_addr = state.addr_of(core, id);
+            calls.push((
+                "gu_syncText:rangeLocation:rangeLength:editing:",
+                vec![
+                    text_addr,
+                    range.0 as u64,
+                    range.1 as u64,
+                    u64::from(editing),
+                ],
+                Vec::new(),
+            ));
+        }
+    }
+    for (selector, ints, floats) in calls {
+        let _ = guest_call_full(cell, core, guest_addr, selector, &ints, &floats);
+    }
+}
+
+/// The view a pending event concerns, for state sync.
+fn event_view(event: &uikit::wave2::Wave2Event) -> Option<uikit::ViewId> {
+    use uikit::wave2::Wave2Event as E;
+    match event {
+        E::ScrollDidScroll { view }
+        | E::ScrollWillBeginDragging { view }
+        | E::ScrollDidEndDragging { view, .. }
+        | E::ScrollDidEndDecelerating { view }
+        | E::ScrollDidZoom { view }
+        | E::ScrollWillBeginZooming { view }
+        | E::ScrollDidEndZooming { view, .. }
+        | E::TableDidSelect { view, .. }
+        | E::TableDidDeselect { view, .. }
+        | E::TableWillDisplayCell { view, .. }
+        | E::TableDidEndDisplayingCell { view, .. }
+        | E::CollectionDidSelect { view, .. }
+        | E::CollectionDidDeselect { view, .. }
+        | E::CollectionWillDisplayCell { view, .. }
+        | E::CollectionDidEndDisplayingCell { view, .. }
+        | E::PickerDidSelect { view, .. }
+        | E::LayoutSubviews { view }
+        | E::TraitChanged { view }
+        | E::TintChanged { view }
+        | E::TextFieldDidBegin { view }
+        | E::TextFieldDidEnd { view }
+        | E::TextFieldDidChange { view }
+        | E::TextViewDidBegin { view }
+        | E::TextViewDidEnd { view }
+        | E::TextViewDidChange { view }
+        | E::DidAddSubview { view, .. }
+        | E::WillRemoveSubview { view, .. }
+        | E::WillMoveToSuperview { view, .. }
+        | E::DidMoveToSuperview { view }
+        | E::WillMoveToWindow { view, .. }
+        | E::DidMoveToWindow { view }
+        | E::ReloadTable { view }
+        | E::ReloadCollection { view }
+        | E::ReloadPicker { view } => Some(*view),
+        E::Action { sender, .. } => Some(*sender),
+        E::SearchTextChanged { bar }
+        | E::SearchButtonClicked { bar }
+        | E::SearchCancelClicked { bar }
+        | E::SearchScopeChanged { bar } => Some(*bar),
+        _ => None,
+    }
+}
+
+/// Guest `becomeFirstResponder` on a text input: run the
+/// host focus path (delegate gates, keyboard) and sync the
+/// guest editing state.
+pub(crate) fn guest_text_focus(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    guest_addr: u64,
+) -> bool {
+    let view = {
+        let state = cell.borrow();
+        match state.guest_views.get(&guest_addr).copied() {
+            Some(handle) => uikit::ViewId(handle as u32),
+            None => return false,
+        }
+    };
+    let focused = focus_text_input(cell, core, view);
+    drain_uikit_pending(cell, core);
+    sync_guest_view_state(cell, core, view);
+    focused
+}
+
+/// Guest `resignFirstResponder` on a text input: apply the
+/// shouldEnd gate, resign, and sync the guest state.
+pub(crate) fn guest_text_resign(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    guest_addr: u64,
+) -> bool {
+    let view = {
+        let state = cell.borrow();
+        match state.guest_views.get(&guest_addr).copied() {
+            Some(handle) => uikit::ViewId(handle as u32),
+            None => return false,
+        }
+    };
+    if cell.borrow().uikit.first_responder != Some(view) {
+        return false;
+    }
+    let (is_field, delegate) = {
+        let state = cell.borrow();
+        if let Some(tf) = state.uikit.wave2.text_field_ext.get(&view) {
+            (true, tf.delegate)
+        } else if let Some(tv) = state.uikit.wave2.text_view_ext.get(&view) {
+            (false, tv.delegate)
+        } else {
+            return false;
+        }
+    };
+    let addr = view_addr(cell, core, view);
+    let end_selector = if is_field {
+        "textFieldShouldEndEditing:"
+    } else {
+        "textViewShouldEndEditing:"
+    };
+    if !delegate_gate(cell, core, delegate, end_selector, &[addr]) {
+        return false;
+    }
+    resign_text_input(cell, core, view);
+    drain_uikit_pending(cell, core);
+    sync_guest_view_state(cell, core, view);
+    true
 }
 
 /// The bar tap at a point, when the hit view is a bar.
@@ -17492,10 +17762,11 @@ pub fn launch_real_ipa_session_with_system(
     let system_root_owned: Option<std::path::PathBuf> = system_root
         .map(|path| path.to_path_buf())
         .or_else(|| std::env::var_os("IOS_RUNTIME_SYSTEM_IMAGE").map(std::path::PathBuf::from));
-    let mut system_images: Vec<ShippedImage> = match &system_root_owned {
-        Some(root) => discover_system_images(root)?,
-        None => Vec::new(),
-    };
+    let (mut system_images, system_skipped_images): (Vec<ShippedImage>, Vec<String>) =
+        match &system_root_owned {
+            Some(root) => discover_system_images(root)?,
+            None => (Vec::new(), Vec::new()),
+        };
     system_images.retain(|system| {
         !shipped_images
             .iter()
@@ -17548,6 +17819,9 @@ pub fn launch_real_ipa_session_with_system(
     let mut system_bound: HashSet<String> = HashSet::new();
     let mut shipped_reals: Vec<macho_loader::RealImage> = Vec::new();
     for shipped in &all_images {
+        if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+            eprintln!("trace: bind {}", shipped.install_name);
+        }
         let deps: Vec<String> = shipped
             .image
             .dependencies
@@ -17591,6 +17865,9 @@ pub fn launch_real_ipa_session_with_system(
                 .add_range(segment.guest_addr, segment.guest_addr, segment.len as u64);
         }
         shipped_reals.push(real);
+    }
+    if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+        eprintln!("trace: all images bound+mapped, binding main");
     }
 
     // Bind, then map at guest addresses; retry with the next
@@ -17668,6 +17945,9 @@ pub fn launch_real_ipa_session_with_system(
         } else {
             HashSet::new()
         };
+        if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+            eprintln!("trace: register classes {}", shipped.install_name);
+        }
         bridge
             .core
             .register_guest_classes(&shipped.image, shipped.slide)?;
@@ -17701,6 +17981,17 @@ pub fn launch_real_ipa_session_with_system(
                                    img_slide: u64,
                                    category_count: &mut usize,
                                    initializers: &mut Vec<u64>| {
+        // __init_offsets entries are u32 offsets from the
+        // __TEXT segment vmaddr (the modern initializer
+        // table the Swift runtime dylibs use instead of
+        // __mod_init_func).
+        let text_base = img
+            .segments
+            .iter()
+            .find(|s| s.name == "__TEXT")
+            .or_else(|| img.segments.first())
+            .map(|s| s.vmaddr)
+            .unwrap_or(0);
         for segment in &img.segments {
             for section in &segment.sections {
                 if section.name == "__objc_catlist" {
@@ -17710,6 +18001,17 @@ pub fn launch_real_ipa_session_with_system(
                     for i in 0..section.size / 8 {
                         if let Ok(addr) = core.read_u64(section.addr + img_slide + i * 8) {
                             initializers.push(addr);
+                        }
+                    }
+                }
+                if section.name == "__init_offsets" {
+                    if let Ok(bytes) =
+                        core.read_bytes(section.addr + img_slide, section.size as usize)
+                    {
+                        for chunk in bytes.chunks_exact(4) {
+                            let offset =
+                                u32::from_le_bytes(chunk.try_into().unwrap()) as u64;
+                            initializers.push(text_base + img_slide + offset);
                         }
                     }
                 }
@@ -17893,6 +18195,7 @@ pub fn launch_real_ipa_session_with_system(
             bound.sort();
             bound
         },
+        system_skipped_images,
         guest_imp_dispatches: aggregate_dispatch_routes(&bridge.core).0,
         host_dispatches: aggregate_dispatch_routes(&bridge.core).1,
     };
@@ -18137,6 +18440,7 @@ pub(crate) fn drain_uikit_pending(cell: &Rc<RefCell<HleState>>, core: &mut Bridg
             break;
         }
         for action in &fired {
+            sync_guest_view_state(cell, core, action.button);
             if deliver_action(cell, core, action.button, action.target, &action.action)
                 && action.events & TOUCH_UP_INSIDE != 0
             {
@@ -18144,6 +18448,9 @@ pub(crate) fn drain_uikit_pending(cell: &Rc<RefCell<HleState>>, core: &mut Bridg
             }
         }
         for event in events {
+            if let Some(view) = event_view(&event) {
+                sync_guest_view_state(cell, core, view);
+            }
             deliver_wave2_event(cell, core, event);
         }
     }
@@ -21034,7 +21341,7 @@ mod tests {
             // probes assert its presence when run for proof.
             return;
         }
-        let images = discover_system_images(&root).expect("discover");
+        let (images, _) = discover_system_images(&root).expect("discover");
         let guest = images
             .iter()
             .find(|image| {
@@ -21048,7 +21355,7 @@ mod tests {
             guest.slide
         );
         // A missing root discovers nothing instead of failing.
-        let empty = discover_system_images(std::path::Path::new("/nonexistent-guest-system"))
+        let (empty, _) = discover_system_images(std::path::Path::new("/nonexistent-guest-system"))
             .expect("empty discovery");
         assert!(empty.is_empty());
     }

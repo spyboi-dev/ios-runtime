@@ -66,6 +66,13 @@ public class MainActivity extends AppCompatActivity {
     /** The runtime window is 200x200 points; render at 3x. */
     private static final int FRAME_SIZE = 600;
     private static final float WINDOW_POINTS = 200f;
+    /** Guest render canvas: a 390x844 phone window at 2x. */
+    private static final int GUEST_CANVAS_W = 780;
+    private static final int GUEST_CANVAS_H = 1688;
+    /** True while the runner shows a guest app's own window. */
+    private boolean guestFrameMode;
+    /** Guest content bounds in canvas pixels, or null. */
+    private int[] guestBounds;
     private static final String PREFS = "home-order";
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -619,10 +626,18 @@ public class MainActivity extends AppCompatActivity {
         frameView = new ImageView(this) {
             @Override
             protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-                int size = Math.min(
-                        MeasureSpec.getSize(widthMeasureSpec),
-                        MeasureSpec.getSize(heightMeasureSpec));
-                setMeasuredDimension(size, size);
+                int maxW = MeasureSpec.getSize(widthMeasureSpec);
+                int maxH = MeasureSpec.getSize(heightMeasureSpec);
+                if (guestFrameMode) {
+                    // Full-bleed: fill the width at the guest
+                    // canvas aspect, capped by the height.
+                    float[] rect = GuestFrameTransform.fitRect(
+                            maxW, maxH, GUEST_CANVAS_W, GUEST_CANVAS_H);
+                    setMeasuredDimension(Math.round(rect[2]), Math.round(rect[3]));
+                } else {
+                    int size = Math.min(maxW, maxH);
+                    setMeasuredDimension(size, size);
+                }
             }
         };
         frameView.setScaleType(ImageView.ScaleType.FIT_XY);
@@ -935,8 +950,11 @@ public class MainActivity extends AppCompatActivity {
         String[] info = parseAppInfo(bridge.nativeLastAppInfo());
         String name = info[0].isEmpty() ? fallbackName : info[0];
         boolean guestWindow = bridge.nativeWindowIsGuest() != 0;
+        guestFrameMode = guestWindow;
+        guestBounds = null;
         String failure = bridge.nativeLoadFailure();
         runOnUiThread(() -> {
+            frameView.requestLayout();
             showRunner(name);
             placeholderCaption.setVisibility(guestWindow ? View.GONE : View.VISIBLE);
         });
@@ -956,18 +974,31 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void renderAndShow() {
-        int size = frameView.getWidth() > 0 ? frameView.getWidth() : FRAME_SIZE;
-        if (bridge.nativeRenderFrame(size, size) != 0) {
+        int width = guestFrameMode ? GUEST_CANVAS_W
+                : (frameView.getWidth() > 0 ? frameView.getWidth() : FRAME_SIZE);
+        int height = guestFrameMode ? GUEST_CANVAS_H : width;
+        if (bridge.nativeRenderFrame(width, height) != 0) {
             return;
         }
-        ByteBuffer buffer = ByteBuffer.allocateDirect(size * size * 4);
+        ByteBuffer buffer = ByteBuffer.allocateDirect(width * height * 4);
         int copied = bridge.nativePullFrame(buffer);
         if (copied <= 0) {
             return;
         }
-        Bitmap bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
         buffer.rewind();
         bitmap.copyPixelsFromBuffer(buffer);
+        if (guestFrameMode) {
+            // The guest rect inside the canvas drives touch
+            // mapping. A degenerate scan (all-black frame)
+            // keeps the last good rect.
+            int[] pixels = new int[width * height];
+            bitmap.getPixels(pixels, 0, width, 0, 0, width, height);
+            int[] bounds = GuestFrameTransform.contentBounds(pixels, width, height);
+            if (bounds != null && bounds[2] - bounds[0] >= 8 && bounds[3] - bounds[1] >= 8) {
+                guestBounds = bounds;
+            }
+        }
         runOnUiThread(() -> {
             frameView.setImageBitmap(bitmap);
             adaptIndicator(bitmap);
@@ -983,8 +1014,21 @@ public class MainActivity extends AppCompatActivity {
         if (width <= 0 || height <= 0) {
             return false;
         }
-        float x = event.getX() * WINDOW_POINTS / width;
-        float y = event.getY() * WINDOW_POINTS / height;
+        float x;
+        float y;
+        int[] bounds = guestBounds;
+        if (guestFrameMode && bounds != null) {
+            float[] rect = GuestFrameTransform.fitRect(
+                    width, height, GUEST_CANVAS_W, GUEST_CANVAS_H);
+            float[] square = GuestFrameTransform.screenToSquare(
+                    event.getX(), event.getY(), rect,
+                    GUEST_CANVAS_W, GUEST_CANVAS_H, bounds);
+            x = square[0];
+            y = square[1];
+        } else {
+            x = event.getX() * WINDOW_POINTS / width;
+            y = event.getY() * WINDOW_POINTS / height;
+        }
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 worker.execute(() -> bridge.nativeTouchDown(x, y));
