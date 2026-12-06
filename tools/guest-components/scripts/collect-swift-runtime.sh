@@ -47,9 +47,15 @@ libswiftDeclaredAgeRange.dylib libswiftGroupActivities.dylib \
 libswiftSpatial.dylib"
 
 missing=0
+# Xcode 26 splits runtime libs across dirs; search the whole developer
+# dir for each library by name (iphoneos paths only).
+CANDIDATES="$(find "$(xcode-select -p)" -name 'libswift*.dylib' -path '*iphoneos*' 2>/dev/null)"
+echo "candidate runtime libs found: $(echo "$CANDIDATES" | grep -c . || true)"
+echo "$CANDIDATES" | sed 's|/[^/]*$||' | sort -u
 for lib in $LIBS; do
-  if [ -f "$SWIFT_LIB/$lib" ]; then
-    cp "$SWIFT_LIB/$lib" "$OUT/swift-runtime/$lib"
+  src="$(echo "$CANDIDATES" | grep "/$lib\$" | head -1)"
+  if [ -n "$src" ]; then
+    cp "$src" "$OUT/swift-runtime/$lib"
   else
     echo "MISSING $lib"; missing=$((missing+1))
   fi
