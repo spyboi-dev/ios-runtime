@@ -102,6 +102,7 @@ jobs:
           ls -lh guest-image.tar.gz out/fixture/SwiftFixture.ipa
 
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: guest-components
           path: |

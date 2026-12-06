@@ -56,12 +56,21 @@ for lib in $LIBS; do
   # Prefer the newest swift-<version> dir; || true keeps pipefail+set -e
   # from killing the script on a library that is simply absent.
   src="$(echo "$CANDIDATES" | grep "/$lib\$" | sort -r | head -1 || true)"
+  if [ -z "$src" ]; then
+    # Fallback: search the whole developer dir without the iphoneos
+    # path filter (some libs live outside iphoneos-named dirs).
+    src="$(find "$(xcode-select -p)" -name "$lib" 2>/dev/null | sort -r | head -1 || true)"
+  fi
   if [ -n "$src" ]; then
     cp "$src" "$OUT/swift-runtime/$lib"
   else
     echo "MISSING $lib"; missing=$((missing+1))
   fi
 done
+echo "== swift-6.2 runtime dir listing"
+ls "$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-6.2/iphoneos" 2>/dev/null | head -60 || true
+echo "== libswiftCore type-by-name exports"
+nm -gU "$OUT/swift-runtime/libswiftCore.dylib" 2>/dev/null | grep -i "getTypeByMangledName" | head -10 || true
 echo "collected: $(ls "$OUT/swift-runtime" | wc -l) libs, missing: $missing"
 for core in libswiftCore.dylib libswift_Concurrency.dylib; do
   [ -f "$OUT/swift-runtime/$core" ] || { echo "FAIL: core runtime lib $core not collected"; exit 1; }
