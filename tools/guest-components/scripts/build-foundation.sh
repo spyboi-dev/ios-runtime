@@ -62,7 +62,7 @@ if [ "$status" -ne 0 ]; then
   exit "$status"
 fi
 
-DYLIB="$(find "$OUT/foundation-derived" -name "libswiftFoundation.dylib" | grep -v dSYM | head -1)"
+DYLIB="$(find "$OUT/foundation-derived" -path "*swiftFoundation.framework/swiftFoundation" -type f | grep -v dSYM | head -1)"
 echo "foundation binary: $DYLIB"
 cp "$DYLIB" "$OUT/foundation/libswiftFoundation.dylib"
 install_name_tool -id /usr/lib/swift/libswiftFoundation.dylib "$OUT/foundation/libswiftFoundation.dylib"
