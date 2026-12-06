@@ -32,7 +32,7 @@ done
 
 set +e
 xcodebuild build \
-  -scheme swiftFoundation \
+  -scheme GuestFoundation \
   -destination 'generic/platform=iOS' \
   -configuration Release \
   -derivedDataPath "$OUT/foundation-derived" \
