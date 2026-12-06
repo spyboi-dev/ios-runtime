@@ -53,7 +53,13 @@ mkdir -p icu-host icu-cross
 (cd icu-cross && ../icu/source/configure --host=arm-apple-darwin \
   --with-cross-build="$SRC/icu-host" --prefix="$OUT/c-libs-prefix" \
   --disable-tests --disable-samples --disable-static --enable-shared \
-  --with-data-packaging=archive >/dev/null && make -j"$(sysctl -n hw.ncpu)" >/dev/null && make install >/dev/null)
+  --with-data-packaging=archive >/dev/null && \
+  make -j"$(sysctl -n hw.ncpu)" -C stubdata >/dev/null && \
+  make -j"$(sysctl -n hw.ncpu)" -C common >/dev/null && \
+  make -j"$(sysctl -n hw.ncpu)" -C i18n >/dev/null && \
+  make -j"$(sysctl -n hw.ncpu)" -C data >/dev/null && \
+  make -C common install >/dev/null && make -C i18n install >/dev/null && \
+  make -C data install >/dev/null && make -C stubdata install >/dev/null)
 # Merge ICU libs into one libicucore.A.dylib-shaped product: keep the three libs
 # and record them; guest CoreFoundation links libicucore.A.dylib, so also emit a
 # combined re-export dylib.
