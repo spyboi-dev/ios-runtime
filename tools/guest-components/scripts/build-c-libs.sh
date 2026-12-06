@@ -49,7 +49,7 @@ echo "== ICU 76.1 (host tools, then cross)"
 curl -fsSL https://github.com/unicode-org/icu/releases/download/release-76-1/icu4c-76_1-src.tgz -o icu.tgz
 tar xzf icu.tgz
 mkdir -p icu-host icu-cross
-(cd icu-host && ../icu/source/configure --disable-tests --disable-samples >/dev/null && make -j"$(sysctl -n hw.ncpu)" >/dev/null)
+(cd icu-host && env -u CFLAGS -u LDFLAGS CC=clang CXX=clang++ ../icu/source/configure --disable-tests --disable-samples >/dev/null && make -j"$(sysctl -n hw.ncpu)" >/dev/null)
 (cd icu-cross && ../icu/source/configure --host=arm-apple-darwin \
   --with-cross-build="$SRC/icu-host" --prefix="$OUT/c-libs-prefix" \
   --disable-tests --disable-samples --disable-static --enable-shared \
