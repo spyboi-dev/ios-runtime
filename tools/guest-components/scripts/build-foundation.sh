@@ -22,12 +22,10 @@ if [ ! -d "$SRC/swift-foundation" ]; then
     https://github.com/swiftlang/swift-foundation.git "$SRC/swift-foundation"
 fi
 (cd "$SRC/swift-foundation" && git rev-parse HEAD)
-# swift-foundation declares iOS 18 minimum; the guest target is iOS 16.5.
-# Essentials/Internationalization back-deploy (they ship in toolchains for
-# older deployment targets), so lower the declared platform in our clone.
-sed -i '' 's/platforms: \[.macOS("15"), .iOS("18"), .tvOS("18"), .watchOS("11")\]/platforms: [.macOS("14"), .iOS("16.5"), .tvOS("16.5"), .watchOS("9")]/' \
-  "$SRC/swift-foundation/Package.swift"
-grep -n "platforms:" "$SRC/swift-foundation/Package.swift" | head -2
+# swift-foundation declares iOS 18 minimum and its sources use iOS 18
+# availability internally, so the guest Foundation ships with minos 18.0.
+# The guest loader must accept minos-18 dylibs for apps with lower minimums
+# (real dyld loads them; our loader controls this check).
 
 cd "$GC_DIR/foundation-shim"
 for attempt in 1 2 3; do

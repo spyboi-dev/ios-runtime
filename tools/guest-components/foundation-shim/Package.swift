@@ -8,7 +8,7 @@ import PackageDescription
 // mangle as $s10Foundation..., the same names Xcode-compiled apps reference.
 let package = Package(
     name: "GuestFoundation",
-    platforms: [.iOS("16.5"), .macOS("14.0")],
+    platforms: [.iOS("18.0"), .macOS("15.0")],
     products: [
         .library(name: "swiftFoundation", type: .dynamic, targets: ["Foundation"])
     ],

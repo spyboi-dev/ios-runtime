@@ -14,7 +14,7 @@ RESULT="$("$OUT/fixture/SwiftFixture-host")"
 echo "host result: $RESULT"
 [ "$RESULT" = "RESULT 42 2026-12-06 56" ] || { echo "unexpected host result"; exit 1; }
 
-echo "== guest build (arm64-apple-ios16.5)"
+echo "== guest build (arm64-apple-ios18.0)"
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 TOOLCHAIN="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain"
 # Link against our guest libswiftFoundation and the collected runtime libs.
@@ -26,7 +26,7 @@ if [ -d "$OUT/foundation/Foundation.swiftmodule" ]; then
   EXTRA+=(-I "$OUT/foundation")
 fi
 swiftc -O \
-  -target arm64-apple-ios16.5 \
+  -target arm64-apple-ios18.0 \
   -sdk "$SDK" \
   "${EXTRA[@]}" \
   -L "$OUT/foundation" -L "$OUT/swift-runtime" \
@@ -51,7 +51,7 @@ cat > "$APP/Info.plist" <<'PLIST'
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>CFBundleShortVersionString</key><string>1.0</string>
 	<key>CFBundleVersion</key><string>1</string>
-	<key>MinimumOSVersion</key><string>16.5</string>
+	<key>MinimumOSVersion</key><string>18.0</string>
 </dict>
 </plist>
 PLIST
