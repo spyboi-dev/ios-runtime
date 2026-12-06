@@ -47,11 +47,12 @@ libswiftDeclaredAgeRange.dylib libswiftGroupActivities.dylib \
 libswiftSpatial.dylib"
 
 missing=0
-# Xcode 26 splits runtime libs across dirs; search the whole developer
-# dir for each library by name (iphoneos paths only).
-CANDIDATES="$(find -L "$(xcode-select -p)" -name 'libswift*.dylib' \( -path '*iphoneos*' -o -path '*iPhoneOS*' \) 2>/dev/null)"
-echo "== all libswiftCore.dylib locations in Xcode app"
-find -L /Applications/Xcode_26.2.app -name 'libswiftCore.dylib' 2>/dev/null | head -20 || true
+# One traversal of the developer dir collects every libswift*.dylib;
+# per-library matching happens against this list (a find per library
+# over the whole Xcode app is far too slow).
+CANDIDATES="$(find -L "$(xcode-select -p)" -name 'libswift*.dylib' 2>/dev/null)"
+echo "== all libswiftCore.dylib locations"
+echo "$CANDIDATES" | grep '/libswiftCore\.dylib$' || true
 echo "== SDK swift dir listing"
 ls "$(xcrun --sdk iphoneos --show-sdk-path)/usr/lib/swift" 2>/dev/null | head -40 || true
 echo "== toolchain usr/lib listing"
@@ -59,13 +60,12 @@ ls "$TOOLCHAIN/usr/lib" 2>/dev/null | head -40 || true
 echo "candidate runtime libs found: $(echo "$CANDIDATES" | grep -c . || true)"
 echo "$CANDIDATES" | sed 's|/[^/]*$||' | sort -u
 for lib in $LIBS; do
-  # Prefer the newest swift-<version> dir; || true keeps pipefail+set -e
-  # from killing the script on a library that is simply absent.
-  src="$(echo "$CANDIDATES" | grep "/$lib\$" | sort -r | head -1 || true)"
+  # Prefer iphoneos paths, then the newest swift-<version> dir.
+  # || true keeps pipefail+set -e from killing the script on a
+  # library that is simply absent.
+  src="$(echo "$CANDIDATES" | grep "/$lib\$" | grep -i 'iphoneos' | sort -r | head -1 || true)"
   if [ -z "$src" ]; then
-    # Fallback: search the whole developer dir without the iphoneos
-    # path filter (some libs live outside iphoneos-named dirs).
-    src="$(find -L /Applications/Xcode_26.2.app -name "$lib" 2>/dev/null | sort -r | head -1 || true)"
+    src="$(echo "$CANDIDATES" | grep "/$lib\$" | sort -r | head -1 || true)"
   fi
   if [ -n "$src" ]; then
     cp "$src" "$OUT/swift-runtime/$lib"
