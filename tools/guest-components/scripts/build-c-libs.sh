@@ -56,7 +56,7 @@ mkdir -p icu-host icu-cross
 (cd icu-cross && ../icu/source/configure --host=arm-apple-darwin \
   --with-cross-build="$SRC/icu-host" --prefix="$OUT/c-libs-prefix" \
   --disable-tests --disable-samples --disable-static --enable-shared \
-  --with-data-packaging=archive >/dev/null && \
+  --with-data-packaging=archive >/dev/null && mkdir -p lib bin && \
   make -j"$(sysctl -n hw.ncpu)" -C stubdata >/dev/null && \
   make -j"$(sysctl -n hw.ncpu)" -C common >/dev/null && \
   make -j"$(sysctl -n hw.ncpu)" -C i18n >/dev/null && \
