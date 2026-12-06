@@ -8,12 +8,12 @@ mkdir -p "$OUT/openswiftui" "$SRC"
 REPORT="$OUT/openswiftui/openswiftui-report.txt"
 {
   echo "OpenSwiftUI assessment $(date -u +%FT%TZ)"
-  echo "pin: 0.26.0, repo: https://github.com/OpenSwiftUIProject/OpenSwiftUI"
+  echo "pin: 0.18.0 (tools 6.1; 0.26.0 requires swift-tools 6.3, see report), repo: https://github.com/OpenSwiftUIProject/OpenSwiftUI"
 } > "$REPORT"
 
 cd "$SRC"
 if [ ! -d OpenSwiftUI ]; then
-  git clone --depth 1 --branch 0.26.0 https://github.com/OpenSwiftUIProject/OpenSwiftUI.git >>"$REPORT" 2>&1
+  git clone --depth 1 --branch 0.18.0 https://github.com/OpenSwiftUIProject/OpenSwiftUI.git >>"$REPORT" 2>&1
 fi
 cd OpenSwiftUI
 {

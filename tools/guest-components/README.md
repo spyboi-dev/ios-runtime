@@ -25,7 +25,7 @@ artifacts, never committed. Sources, scripts, pins and manifests live here.
 | libiconv | 1.17 | LGPL-2.1+ | `libiconv.2.dylib` |
 | sqlite | 3.47.2 | Public Domain | `libsqlite3.dylib` |
 | zlib | 1.3.1 | zlib | `libz.1.dylib` |
-| OpenSwiftUI | 0.26.0 | MIT | assessment + build attempt |
+| OpenSwiftUI | 0.18.0 (0.26.0 needs swift-tools 6.3) | MIT | assessment + build attempt |
 
 Full pins: `pins.json`.
 
