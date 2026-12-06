@@ -49,7 +49,13 @@ libswiftSpatial.dylib"
 missing=0
 # Xcode 26 splits runtime libs across dirs; search the whole developer
 # dir for each library by name (iphoneos paths only).
-CANDIDATES="$(find "$(xcode-select -p)" -name 'libswift*.dylib' \( -path '*iphoneos*' -o -path '*iPhoneOS*' \) 2>/dev/null)"
+CANDIDATES="$(find -L "$(xcode-select -p)" -name 'libswift*.dylib' \( -path '*iphoneos*' -o -path '*iPhoneOS*' \) 2>/dev/null)"
+echo "== all libswiftCore.dylib locations in Xcode app"
+find -L /Applications/Xcode_26.2.app -name 'libswiftCore.dylib' 2>/dev/null | head -20 || true
+echo "== SDK swift dir listing"
+ls "$(xcrun --sdk iphoneos --show-sdk-path)/usr/lib/swift" 2>/dev/null | head -40 || true
+echo "== toolchain usr/lib listing"
+ls "$TOOLCHAIN/usr/lib" 2>/dev/null | head -40 || true
 echo "candidate runtime libs found: $(echo "$CANDIDATES" | grep -c . || true)"
 echo "$CANDIDATES" | sed 's|/[^/]*$||' | sort -u
 for lib in $LIBS; do
@@ -59,7 +65,7 @@ for lib in $LIBS; do
   if [ -z "$src" ]; then
     # Fallback: search the whole developer dir without the iphoneos
     # path filter (some libs live outside iphoneos-named dirs).
-    src="$(find "$(xcode-select -p)" -name "$lib" 2>/dev/null | sort -r | head -1 || true)"
+    src="$(find -L /Applications/Xcode_26.2.app -name "$lib" 2>/dev/null | sort -r | head -1 || true)"
   fi
   if [ -n "$src" ]; then
     cp "$src" "$OUT/swift-runtime/$lib"
