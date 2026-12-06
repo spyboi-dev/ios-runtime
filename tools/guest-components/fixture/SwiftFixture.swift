@@ -39,10 +39,10 @@ func compute() -> String {
     comps.host = "example.com"
     comps.path = "/guest"
     precondition(comps.url?.absoluteString == "https://example.com/guest")
-    // CharacterSet membership (String.trimmingCharacters is NSString
-    // bridging from ObjC Foundation, outside this module's surface)
+    // Stdlib whitespace filter (CharacterSet and trimmingCharacters are
+    // ObjC Foundation surface, outside this module)
     let cleaned = String("  \(payload.label)  ".unicodeScalars.filter {
-        !CharacterSet.whitespaces.contains($0)
+        !$0.properties.isWhitespace
     })
     precondition(cleaned == "guest")
 
