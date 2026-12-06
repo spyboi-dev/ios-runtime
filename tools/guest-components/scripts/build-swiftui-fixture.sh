@@ -29,10 +29,18 @@ done
 for mm in "$OUT/swiftui-derived/SourcePackages/checkouts"/*/Sources/*Cxx/include/module.modulemap; do
   [ -f "$mm" ] && MODULEMAPS+=(-Xcc "-fmodule-map-file=$mm" -Xcc "-I$(dirname "$mm")")
 done
+# SwiftUI's interface also requires Apple's UIFoundation_Private clang
+# module, declared in UIFoundation's private modulemap in the SDK.
+for mm in "$SDK/System/Library/Frameworks/UIFoundation.framework/Modules/module.private.modulemap" \
+          "$SDK/System/Library/PrivateFrameworks/UIFoundation.framework/Modules/module.private.modulemap" \
+          "$SDK/System/Library/PrivateFrameworks/UIFoundation.framework/Modules/module.modulemap"; do
+  [ -f "$mm" ] && MODULEMAPS+=(-Xcc "-fmodule-map-file=$mm")
+done
 swiftc -O \
   -target arm64-apple-ios18.0 \
   -sdk "$SDK" \
   -cxx-interoperability-mode=default \
+  -F "$SDK/System/Library/PrivateFrameworks" \
   "${MODULEMAPS[@]}" \
   -I "$OUT/swiftui/modules" \
   -I "$OUT/foundation" \
