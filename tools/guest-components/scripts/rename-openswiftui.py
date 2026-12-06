@@ -55,10 +55,11 @@ for dirpath, _, files in os.walk(os.path.join(root, "Sources")):
         new = new.replace('"OpenSwiftUICore.EnvironmentKey"', '"SwiftUICore.EnvironmentKey"')
         # Module-qualified references (OpenSwiftUI.View, @OpenSwiftUI.Binding,
         # OpenSwiftUICore.UniqueID). The lookbehind keeps string literals
-        # such as "OpenSwiftUI.updateSchedule" and org.OpenSwiftUIProject.*
-        # identifiers untouched.
-        new = re.sub(r"(?<![\w\".])OpenSwiftUICore\.", "SwiftUICore.", new)
-        new = re.sub(r"(?<![\w\".])OpenSwiftUI\.", "SwiftUI.", new)
+        # such as "OpenSwiftUI.updateSchedule", org.OpenSwiftUIProject.*
+        # identifiers, and file-name references such as
+        # "CGPath+OpenSwiftUI.h" untouched.
+        new = re.sub(r"(?<![\w\".+/])OpenSwiftUICore\.", "SwiftUICore.", new)
+        new = re.sub(r"(?<![\w\".+/])OpenSwiftUI\.", "SwiftUI.", new)
         # Hardcoded mangled names (@_silgen_name, C protocol-descriptor
         # tables). ABI symbols use the module ABI name (OpenSwiftUI ->
         # SwiftUI); internal symbols use the real module name
@@ -81,7 +82,7 @@ for dirpath, _, files in os.walk(os.path.join(root, "Sources")):
         for i, line in enumerate(open(path), 1):
             if re.search(r"\bimport OpenSwiftUI(Core)?\b", line):
                 leftovers.append(f"{path}:{i}: {line.strip()}")
-            if re.search(r"(?<![\w\".])OpenSwiftUI(Core)?\.[A-Z]", line):
+            if re.search(r"(?<![\w\".+/])OpenSwiftUI(Core)?\.[A-Z]", line):
                 leftovers.append(f"{path}:{i}: {line.strip()}")
             if "s11OpenSwiftUI" in line or "s15OpenSwiftUICore" in line:
                 leftovers.append(f"{path}:{i}: {line.strip()}")
