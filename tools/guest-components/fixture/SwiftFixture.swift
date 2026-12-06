@@ -39,7 +39,11 @@ func compute() -> String {
     comps.host = "example.com"
     comps.path = "/guest"
     precondition(comps.url?.absoluteString == "https://example.com/guest")
-    let cleaned = "  \(payload.label)  ".trimmingCharacters(in: .whitespaces)
+    // CharacterSet membership (String.trimmingCharacters is NSString
+    // bridging from ObjC Foundation, outside this module's surface)
+    let cleaned = String("  \(payload.label)  ".unicodeScalars.filter {
+        !CharacterSet.whitespaces.contains($0)
+    })
     precondition(cleaned == "guest")
 
     return "RESULT \(sum) \(stamp) \(productInt)"
