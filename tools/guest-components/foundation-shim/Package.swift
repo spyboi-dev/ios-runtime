@@ -65,10 +65,6 @@ let package = Package(
                 .product(name: "_FoundationICU", package: "swift-foundation-icu")
             ],
             swiftSettings: [
-                // Amalgamation switch: sources use #if FOUNDATION_FRAMEWORK
-                // branches that qualify names with Foundation. (this module)
-                // instead of FoundationEssentials.
-                .define("FOUNDATION_FRAMEWORK"),
                 .enableExperimentalFeature("VariadicGenerics"),
                 .enableExperimentalFeature("LifetimeDependence"),
                 .enableExperimentalFeature("AddressableTypes"),
