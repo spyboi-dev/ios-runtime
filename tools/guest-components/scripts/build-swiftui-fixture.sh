@@ -22,6 +22,9 @@ MODULEMAPS=()
 for mm in "$OUT/swiftui-derived/Build/Intermediates.noindex/GeneratedModuleMaps-iphoneos"/*.modulemap; do
   [ -f "$mm" ] && MODULEMAPS+=(-Xcc "-fmodule-map-file=$mm")
 done
+for mm in "$OUT/swiftui-derived/SourcePackages/checkouts"/*/Sources/*/include/module.modulemap; do
+  [ -f "$mm" ] && MODULEMAPS+=(-Xcc "-fmodule-map-file=$mm" -Xcc "-I$(dirname "$mm")")
+done
 swiftc -O \
   -target arm64-apple-ios18.0 \
   -sdk "$SDK" \
