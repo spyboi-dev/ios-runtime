@@ -1,58 +1,59 @@
 #!/bin/bash
-# Build swift-corelibs-foundation (module Foundation) for arm64-apple-ios.
-# Pin: swift-6.2-RELEASE (edfa17dd3623877a38967ae3edd356942fe4f655).
+# Build guest Foundation from swift-foundation (swift-6.2-RELEASE,
+# a1c611f6ecc0164b5a489f23013e5c637e9e5cd1) via the foundation-shim package:
+# FoundationEssentials + FoundationInternationalization linked into one
+# dynamic library with module name Foundation.
+#
+# Why not swift-corelibs-foundation: its Package.swift states "This package
+# only builds for non-Darwin targets" (platforms macOS 99.9) and it pulls
+# swift-foundation from branch main, whose manifest currently fails to
+# type-check under Swift 6.2.3. The Darwin Foundation Swift module is built
+# from swift-foundation sources; Essentials types carry
+# @_originallyDefinedIn(module: "Foundation") so symbols mangle as
+# $s10Foundation..., matching Xcode-compiled guest apps.
 set -euo pipefail
 OUT="${OUT:-$PWD/out}"
 SRC="${SRC:-$PWD/src}"
+GC_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 mkdir -p "$OUT/foundation" "$SRC"
-cd "$SRC"
-if [ ! -d swift-corelibs-foundation ]; then
-  git clone --depth 1 --branch swift-6.2-RELEASE \
-    https://github.com/swiftlang/swift-corelibs-foundation.git
-fi
-cd swift-corelibs-foundation
-git rev-parse HEAD
 
-# SwiftPM resolve first so dependency pins are visible in logs.
-# The swift-foundation manifest occasionally hits the type-check time limit
-# on shared runners; retrying is the known workaround.
-for attempt in 1 2 3 4 5; do
+if [ ! -d "$SRC/swift-foundation" ]; then
+  git clone --depth 1 --branch swift-6.2-RELEASE \
+    https://github.com/swiftlang/swift-foundation.git "$SRC/swift-foundation"
+fi
+(cd "$SRC/swift-foundation" && git rev-parse HEAD)
+
+cd "$GC_DIR/foundation-shim"
+for attempt in 1 2 3; do
   if swift package resolve; then break; fi
-  echo "resolve attempt $attempt failed; retrying"
-  sleep 10
-  [ "$attempt" = 5 ] && exit 1
+  echo "resolve attempt $attempt failed; retrying"; sleep 10
+  [ "$attempt" = 3 ] && exit 1
 done
 
-# Build the Foundation product for generic iOS. SwiftPM packages build via
-# xcodebuild schemes named after products/targets.
 set +e
 xcodebuild build \
-  -scheme Foundation \
+  -scheme swiftFoundation \
   -destination 'generic/platform=iOS' \
   -configuration Release \
   -derivedDataPath "$OUT/foundation-derived" \
-  BUILD_LIBRARY_FOR_DISTRIBUTION=YES \
-  SKIP_INSTALL=NO 2>&1 | tail -60
+  BUILD_LIBRARY_FOR_DISTRIBUTION=YES 2>&1 | tail -60
 status=${PIPESTATUS[0]}
 set -e
-echo "xcodebuild Foundation exit: $status"
+echo "xcodebuild swiftFoundation exit: $status"
 if [ "$status" -ne 0 ]; then
-  echo "Foundation scheme failed; listing schemes for diagnosis"
-  xcodebuild -list 2>&1 | head -60
+  xcodebuild -list 2>&1 | head -40
   exit "$status"
 fi
 
-# Collect products: dylib + swiftmodules
-find "$OUT/foundation-derived" -name "*.dylib" -o -name "*.framework" | head -20
-DYLIB="$(find "$OUT/foundation-derived" -name "libFoundation.dylib" -o -name "Foundation" -type f | grep -v dSYM | head -1)"
+DYLIB="$(find "$OUT/foundation-derived" -name "libswiftFoundation.dylib" | grep -v dSYM | head -1)"
 echo "foundation binary: $DYLIB"
 cp "$DYLIB" "$OUT/foundation/libswiftFoundation.dylib"
 install_name_tool -id /usr/lib/swift/libswiftFoundation.dylib "$OUT/foundation/libswiftFoundation.dylib"
-# Swift modules for fixture builds and guest image reference
 find "$OUT/foundation-derived" -name "Foundation.swiftmodule" -exec cp -R {} "$OUT/foundation/" \; 2>/dev/null || true
-find "$OUT/foundation-derived" -name "*.swiftmodule" | head -20
+find "$OUT/foundation-derived" -name "FoundationEssentials.swiftmodule" -exec cp -R {} "$OUT/foundation/" \; 2>/dev/null || true
+find "$OUT/foundation-derived" -name "FoundationInternationalization.swiftmodule" -exec cp -R {} "$OUT/foundation/" \; 2>/dev/null || true
 ls -lh "$OUT/foundation"
 otool -L "$OUT/foundation/libswiftFoundation.dylib"
-echo "== exported Foundation module symbols (sample)"
+echo "== Foundation-module symbols exported"
 nm -gU "$OUT/foundation/libswiftFoundation.dylib" | grep -c 's10Foundation' || true
 nm -gU "$OUT/foundation/libswiftFoundation.dylib" | grep 's10Foundation' | head -5 || true

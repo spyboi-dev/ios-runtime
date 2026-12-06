@@ -17,8 +17,8 @@ artifacts, never committed. Sources, scripts, pins and manifests live here.
 
 | Component | Pin | License | Product |
 |---|---|---|---|
-| swift-corelibs-foundation | swift-6.2-RELEASE `edfa17d` | Apache-2.0 | `libswiftFoundation.dylib` (module `Foundation`) |
-| swift-foundation | swift-6.2-RELEASE `a1c611f` | Apache-2.0 | Essentials/Internationalization sources compiled into module Foundation |
+| swift-corelibs-foundation | swift-6.2-RELEASE `edfa17d` | Apache-2.0 | not built (non-Darwin only; see below) |
+| swift-foundation | swift-6.2-RELEASE `a1c611f` | Apache-2.0 | `libswiftFoundation.dylib` (module `Foundation`) |
 | Swift runtime libraries | Xcode 26 toolchain (Swift 6.2.x) | Apache-2.0 | `libswiftCore`, `libswift_Concurrency`, overlays, … |
 | ICU | 76.1 | ICU License | `libicucore.A.dylib`, `icudt76l.dat` |
 | libxml2 | 2.13.5 | MIT | `libxml2.2.dylib` |
@@ -36,10 +36,14 @@ use to embed the runtime). Building the stdlib from source with
 `swift/utils/build-script` for `iphoneos-arm64` is follow-up work; the
 provenance file in the image records the exact toolchain used.
 
-Foundation is built from source. corelibs-foundation compiles the
-swift-foundation Essentials/Internationalization sources into module
-`Foundation`, so guest symbols mangle as `$s10Foundation…`, matching what
-Xcode-compiled guest apps reference.
+Foundation is built from source: swift-foundation's FoundationEssentials
+and FoundationInternationalization linked into one dynamic library whose
+module is named `Foundation` (see `foundation-shim/`). Essentials types
+carry `@_originallyDefinedIn(module: "Foundation")`, so guest symbols
+mangle as `$s10Foundation…`, matching what Xcode-compiled guest apps
+reference. swift-corelibs-foundation is not used: its Package.swift
+states it only builds for non-Darwin targets, and it pulls swift-foundation
+from branch main, whose manifest fails to type-check under Swift 6.2.3.
 
 ## Layout
 

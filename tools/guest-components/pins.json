@@ -1,22 +1,22 @@
 {
  "components": [
   {
-   "build": "xcodebuild SwiftPM, generic/platform=iOS, arm64",
+   "build": "not built: corelibs Package.swift states non-Darwin only (platforms macOS 99.9) and pulls swift-foundation branch main whose manifest fails type-check under Swift 6.2.3. Guest Foundation is built from swift-foundation directly.",
    "license": "Apache-2.0",
    "name": "swift-corelibs-foundation",
    "pin": "swift-6.2-RELEASE",
-   "products": [
-    "libswiftFoundation.dylib (module Foundation)"
-   ],
+   "products": [],
    "repo": "https://github.com/swiftlang/swift-corelibs-foundation",
    "sha": "edfa17dd3623877a38967ae3edd356942fe4f655"
   },
   {
-   "build": "pulled in as corelibs dependency (FoundationEssentials/FoundationInternationalization sources compiled into module Foundation)",
+   "build": "xcodebuild via foundation-shim package (module Foundation re-exporting FoundationEssentials + FoundationInternationalization), generic/platform=iOS",
    "license": "Apache-2.0",
    "name": "swift-foundation",
    "pin": "swift-6.2-RELEASE",
-   "products": [],
+   "products": [
+    "libswiftFoundation.dylib (module Foundation)"
+   ],
    "repo": "https://github.com/swiftlang/swift-foundation",
    "sha": "a1c611f6ecc0164b5a489f23013e5c637e9e5cd1"
   },
