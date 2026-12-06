@@ -15,9 +15,18 @@ SHIMS=()
 for shim in "$OUT/swiftui"/OpenRenderBoxShims "$OUT/swiftui"/OpenCoreGraphicsShims*; do
   [ -f "$shim" ] && SHIMS+=("$shim")
 done
+# SwiftUI's interface pulls in C/C++ modules (ComputeCxx and friends);
+# hand the compiler the modulemaps Xcode generated for the SwiftUI
+# build, and enable C++ interop to match how those modules were built.
+MODULEMAPS=()
+for mm in "$OUT/swiftui-derived/Build/Intermediates.noindex/GeneratedModuleMaps-iphoneos"/*.modulemap; do
+  [ -f "$mm" ] && MODULEMAPS+=(-Xcc "-fmodule-map-file=$mm")
+done
 swiftc -O \
   -target arm64-apple-ios18.0 \
   -sdk "$SDK" \
+  -cxx-interoperability-mode=default \
+  "${MODULEMAPS[@]}" \
   -I "$OUT/swiftui/modules" \
   -I "$OUT/foundation" \
   -L "$OUT/swift-runtime" \
