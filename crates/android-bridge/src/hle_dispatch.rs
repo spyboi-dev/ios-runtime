@@ -220,6 +220,8 @@ pub struct HleState {
     pub(crate) groups: HashMap<u64, GroupState>,
     /// libSystem bridge state (heap, fds, pthread, dyld).
     pub(crate) libsys: crate::guest_libsystem::LibSysState,
+    /// Nib/storyboard loading state.
+    pub(crate) nib: crate::guest_nib::NibState,
     next_generic_handle: u64,
     /// NSData bytes pointers handed to guest code, per object.
     data_ptrs: HashMap<ObjectId, (u64, Vec<u8>)>,
@@ -374,6 +376,7 @@ impl HleState {
             queues: HashMap::new(),
             groups: HashMap::new(),
             libsys: crate::guest_libsystem::LibSysState::new(),
+            nib: crate::guest_nib::NibState::default(),
             next_generic_handle: 1000,
             data_ptrs: HashMap::new(),
             mutation_slots: HashMap::new(),
@@ -932,7 +935,7 @@ impl DirectDispatcher for HleDispatcher {
 /// per class: guest IMP (the class's own methods and merged
 /// categories), then HLE routing; the NSObject basics run at
 /// the NSObject step so guest overrides win.
-fn dispatch_call(
+pub(crate) fn dispatch_call(
     cell: &Rc<RefCell<HleState>>,
     core: &mut BridgeCore,
     call: &MsgCall,
@@ -1107,7 +1110,7 @@ fn dispatch_call(
 }
 
 /// The guest address a dispatch result refers to.
-fn result_addr(core: &mut BridgeCore, result: &MsgSendResult) -> u64 {
+pub(crate) fn result_addr(core: &mut BridgeCore, result: &MsgSendResult) -> u64 {
     match result {
         MsgSendResult::Value(addr) => *addr,
         MsgSendResult::Object { class, handle } => core.object_addr_for(class, *handle),
@@ -10346,6 +10349,9 @@ fn c_fn_for_symbol(name: &str) -> Option<u32> {
     if let Some(index) = crate::guest_quartzcore::layer_fn_for_symbol(name) {
         return Some(index);
     }
+    if name == "_IOSGuestNibBridge" {
+        return Some(crate::guest_nib::NIB_BRIDGE);
+    }
     Some(match name {
         "_UIApplicationMain" => c_fn::UI_APPLICATION_MAIN,
         "_NSStringFromClass" => c_fn::NS_STRING_FROM_CLASS,
@@ -10813,6 +10819,7 @@ fn ui_application_main(
                 &[app_addr, options],
             )?;
             cell.borrow_mut().app.launch();
+            crate::guest_nib::storyboard_launch_if_needed(cell, core)?;
             call_delegate_method(
                 core,
                 name,
@@ -10851,6 +10858,7 @@ fn ui_application_main(
                     &[app_addr, options],
                 )?;
                 cell.borrow_mut().app.launch();
+                crate::guest_nib::storyboard_launch_if_needed(cell, core)?;
                 call_delegate_method(
                     core,
                     &class,
@@ -10863,6 +10871,7 @@ fn ui_application_main(
     }
     if !launched_guest {
         cell.borrow_mut().app.launch();
+        crate::guest_nib::storyboard_launch_if_needed(cell, core)?;
     }
     gate.x[0] = 0;
     Ok(())
@@ -10896,6 +10905,9 @@ fn call_c_fn(
         .contains(&index)
     {
         return crate::guest_quartzcore::call_layer_fn(cell, core, index, gate);
+    }
+    if index == crate::guest_nib::NIB_BRIDGE {
+        return crate::guest_nib::call_nib_fn(cell, core, gate);
     }
     if index >= crate::guest_libsystem::libsys_fn::FIRST
         && index <= crate::guest_libsystem::libsys_fn::LAST
@@ -16233,8 +16245,7 @@ fn deliver_bar_item(
 
 /// Slider value from a window x coordinate.
 fn slider_set_from_x(state: &mut HleState, view: uikit::ViewId, x: f32, fire: bool) {
-    let frames = state.uikit.layout_frames(view);
-    let frame = state.uikit.frame_in_window(view, &frames);
+    let frame = window_frame_of(&*state, view);
     let track_inset = 12.0f32;
     let track_width = (frame.size.width - track_inset * 2.0).max(1.0);
     let fraction = ((x - frame.origin.x - track_inset) / track_width).clamp(0.0, 1.0);
@@ -16290,6 +16301,24 @@ fn stepper_step(state: &mut HleState, view: uikit::ViewId, direction: i32) {
 /// test, controls, scroll, cells, bars, gestures, responder
 /// chain. Returns the number of TouchUpInside deliveries
 /// that reached a handler.
+/// A view's frame in window coordinates, laid out from
+/// the tree root so container chrome (nav and tab content
+/// offsets) is included. Laying out from the view itself
+/// falls back to stored ancestor frames and misses those
+/// offsets, which misjudges touch-inside for controls
+/// hosted in containers.
+fn window_frame_of(state: &HleState, view: uikit::ViewId) -> coregraphics::CGRect {
+    let mut root = view;
+    for _ in 0..512 {
+        match state.uikit.views.get(&root).and_then(|v| v.superview) {
+            Some(parent) => root = parent,
+            None => break,
+        }
+    }
+    let frames = state.uikit.layout_frames(root);
+    state.uikit.frame_in_window(view, &frames)
+}
+
 fn bridge_touch(
     cell: &Rc<RefCell<HleState>>,
     core: &mut BridgeCore,
@@ -16501,8 +16530,7 @@ fn bridge_touch(
                             slider_set_from_x(&mut state, control_view, x, continuous);
                         }
                         if state.uikit.wave2.stepper_ext.contains_key(&control_view) {
-                            let frames = state.uikit.layout_frames(control_view);
-                            let frame = state.uikit.frame_in_window(control_view, &frames);
+                            let frame = window_frame_of(&*state, control_view);
                             let direction = if x < frame.origin.x + frame.size.width / 2.0 {
                                 -1
                             } else {
@@ -16680,8 +16708,7 @@ fn bridge_touch(
                 // Control drag tracking.
                 if let Some(control_view) = touch.control_view {
                     if !touch.scroll_started {
-                        let frames = state.uikit.layout_frames(control_view);
-                        let frame = state.uikit.frame_in_window(control_view, &frames);
+                        let frame = window_frame_of(&*state, control_view);
                         let inside = frame.contains(coregraphics::CGPoint::new(x, y));
                         if let Some(ext) = state.uikit.wave2.control_ext.get_mut(&control_view) {
                             if ext.tracking {
@@ -16915,8 +16942,7 @@ fn bridge_touch(
             if let Some(control_view) = touch.control_view {
                 let inside = {
                     let state = cell.borrow();
-                    let frames = state.uikit.layout_frames(control_view);
-                    let frame = state.uikit.frame_in_window(control_view, &frames);
+                    let frame = window_frame_of(&*state, control_view);
                     frame.contains(coregraphics::CGPoint::new(x, y))
                 };
                 let tracking = cell
@@ -16976,9 +17002,7 @@ fn bridge_touch(
                             }
                             // Segmented selection.
                             if state.uikit.wave2.segmented_ext.contains_key(&control_view) {
-                                let frames = state.uikit.layout_frames(control_view);
-                                let frame =
-                                    state.uikit.frame_in_window(control_view, &frames);
+                                let frame = window_frame_of(&*state, control_view);
                                 let (count, momentary, widths) = state
                                     .uikit
                                     .wave2
@@ -17049,9 +17073,7 @@ fn bridge_touch(
                             }
                             // Page control side tap.
                             if state.uikit.wave2.page_ext.contains_key(&control_view) {
-                                let frames = state.uikit.layout_frames(control_view);
-                                let frame =
-                                    state.uikit.frame_in_window(control_view, &frames);
+                                let frame = window_frame_of(&*state, control_view);
                                 let (pages, current) = state
                                     .uikit
                                     .wave2
@@ -17082,9 +17104,7 @@ fn bridge_touch(
                             }
                             // Picker row tap.
                             if state.uikit.wave2.picker_ext.contains_key(&control_view) {
-                                let frames = state.uikit.layout_frames(control_view);
-                                let frame =
-                                    state.uikit.frame_in_window(control_view, &frames);
+                                let frame = window_frame_of(&*state, control_view);
                                 let (counts, selected, widths, heights) = state
                                     .uikit
                                     .wave2
@@ -17782,7 +17802,7 @@ fn prepare_guest_draw(
 
 /// URL schemes and the principal class from an Info.plist,
 /// read through Foundation's plist serialization.
-fn bundle_info_facts(state: &mut HleState, info: &[u8]) -> (Vec<String>, Option<String>) {
+fn bundle_info_facts(state: &mut HleState, info: &[u8]) -> (Vec<String>, Option<String>, Option<String>) {
     let data = state.foundation.nsdata(info);
     let root = match state.foundation.send_class_message(
         "NSPropertyListSerialization",
@@ -17795,14 +17815,18 @@ fn bundle_info_facts(state: &mut HleState, info: &[u8]) -> (Vec<String>, Option<
         ],
     ) {
         Ok(FoundationValue::Object(id)) => id,
-        _ => return (Vec::new(), None),
+        _ => return (Vec::new(), None, None),
     };
     let mut schemes = Vec::new();
     let mut principal = None;
+    let mut storyboard = None;
     for (key, value) in state.foundation.nsdictionary_entries(root).unwrap_or_default() {
         match state.foundation.nsstring_value(key).as_deref() {
             Some("NSPrincipalClass") => {
                 principal = state.foundation.nsstring_value(value);
+            }
+            Some("UIMainStoryboardFile") => {
+                storyboard = state.foundation.nsstring_value(value);
             }
             Some("CFBundleURLTypes") => {
                 let count = state.foundation.nsarray_count(value).unwrap_or(0);
@@ -17834,7 +17858,7 @@ fn bundle_info_facts(state: &mut HleState, info: &[u8]) -> (Vec<String>, Option<
             _ => {}
         }
     }
-    (schemes, principal)
+    (schemes, principal, storyboard)
 }
 
 /// A stable identifierForVendor for a bundle id: an FNV-1a
@@ -17915,9 +17939,10 @@ pub fn launch_real_ipa_session_with_system(
         }
         let mut state_ref = state.borrow_mut();
         if let Some(info) = files.get("Info.plist").cloned() {
-            let (schemes, principal) = bundle_info_facts(&mut state_ref, &info);
+            let (schemes, principal, storyboard) = bundle_info_facts(&mut state_ref, &info);
             state_ref.uikit.wave2.app.bundle_schemes = schemes;
             state_ref.principal_class_name = principal;
+            state_ref.nib.main_storyboard = storyboard;
         }
         state_ref.uikit.wave2.app.vendor_identifier = vendor_uuid(&parsed.bundle_id);
         state_ref

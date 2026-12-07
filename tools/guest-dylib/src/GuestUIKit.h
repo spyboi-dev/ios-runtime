@@ -400,6 +400,9 @@ typedef double NSTimeInterval;
 @class UICollectionViewFlowLayout;
 @class UICollectionViewLayoutAttributes;
 @class UILayoutGuide;
+@class UINib;
+@class UIStoryboard;
+@class UIStoryboardSegue;
 @class NSIndexSet;
 
 // --- Host presentation bridge ---------------------------------
@@ -453,6 +456,12 @@ void IOSGuestImageViewSetImage(id view, const char *name, double pointSize,
                                unsigned long token);
 void IOSGuestControlSetEnabled(id view, NSInteger enabled);
 void IOSGuestViewControllerSetView(id viewController, id view);
+// Nib/storyboard bridge (host: crates/android-bridge/src/
+// guest_nib.rs). Ops: 1 instantiate by name, 2 instantiate
+// from data, 3 top-level object at index, 4 storyboard
+// initial view controller, 5 storyboard scene by id,
+// 6 perform segue. Returns count or object address.
+long IOSGuestNibBridge(long op, long a, long b, long c);
 void IOSGuestWindowSetRoot(id window, id viewController);
 void IOSGuestWindowMakeKeyAndVisible(id window);
 void IOSGuestWindowMakeKey(id window);
@@ -2153,8 +2162,14 @@ typedef enum {
     NSArray *_toolbarItems;
     NSString *_restorationIdentifier;
     BOOL _guSuppressAppearanceForward;
+    NSString *_nibName;
+    UIStoryboard *_storyboard;
 }
 - (id)initWithNibName:(NSString *)nibName bundle:(NSBundle *)bundle;
+- (UIStoryboard *)storyboard;
+- (void)setStoryboard:(UIStoryboard *)storyboard;
+- (void)performSegueWithIdentifier:(NSString *)identifier sender:(id)sender;
+- (void)prepareForSegue:(UIStoryboardSegue *)segue sender:(id)sender;
 - (UIView *)view;
 - (void)setView:(UIView *)view;
 - (void)loadView;
@@ -2613,6 +2628,43 @@ extern NSString *const UICollectionElementKindSectionFooter;
 - (void)setBackgroundImage:(UIImage *)image;
 - (id)delegate;
 - (void)setDelegate:(id)delegate;
+@end
+
+@interface UINib : NSObject {
+@public
+    NSString *_nibName;
+    NSData *_nibData;
+}
++ (UINib *)nibWithNibName:(NSString *)name bundle:(NSBundle *)bundle;
++ (UINib *)nibWithData:(NSData *)data bundle:(NSBundle *)bundle;
+- (id)initWithNibName:(NSString *)name bundle:(NSBundle *)bundle;
+- (id)initWithData:(NSData *)data bundle:(NSBundle *)bundle;
+- (NSArray *)instantiateWithOwner:(id)owner options:(NSDictionary *)options;
+@end
+
+@interface UIStoryboardSegue : NSObject {
+@public
+    NSString *_identifier;
+    UIViewController *_sourceViewController;
+    UIViewController *_destinationViewController;
+}
+- (id)initWithIdentifier:(NSString *)identifier
+                  source:(UIViewController *)source
+             destination:(UIViewController *)destination;
+- (NSString *)identifier;
+- (UIViewController *)sourceViewController;
+- (UIViewController *)destinationViewController;
+- (void)perform;
+@end
+
+@interface UIStoryboard : NSObject {
+@public
+    NSString *_name;
+}
++ (UIStoryboard *)storyboardWithName:(NSString *)name bundle:(NSBundle *)bundle;
+- (id)initWithName:(NSString *)name bundle:(NSBundle *)bundle;
+- (UIViewController *)instantiateInitialViewController;
+- (UIViewController *)instantiateViewControllerWithIdentifier:(NSString *)identifier;
 @end
 
 @interface UINavigationController : UIViewController {

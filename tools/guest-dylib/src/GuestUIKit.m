@@ -4165,13 +4165,35 @@ static void gu_sync_bar_button_item(UIViewController *owner, NSInteger side,
     _editing = NO;
     _toolbarItems = nil;
     _restorationIdentifier = nil;
+    _nibName = nil;
+    _storyboard = nil;
     return self;
 }
 
 - (id)initWithNibName:(NSString *)nibName bundle:(NSBundle *)bundle {
-    // Nib/storyboard loading arrives with a later slice; the
-    // controller still loads a default view.
-    return [self init];
+    self = [self init];
+    if (!self) {
+        return nil;
+    }
+    _nibName = nibName;
+    return self;
+}
+
+- (UIStoryboard *)storyboard {
+    return _storyboard;
+}
+
+- (void)setStoryboard:(UIStoryboard *)storyboard {
+    _storyboard = storyboard;
+}
+
+- (void)performSegueWithIdentifier:(NSString *)identifier sender:(id)sender {
+    IOSGuestNibBridge(6, (long)self,
+                      (long)(identifier ? [identifier UTF8String] : ""),
+                      (long)sender);
+}
+
+- (void)prepareForSegue:(UIStoryboardSegue *)segue sender:(id)sender {
 }
 
 - (UIView *)view {
@@ -4188,6 +4210,17 @@ static void gu_sync_bar_button_item(UIViewController *owner, NSInteger side,
 }
 
 - (void)loadView {
+    if (_nibName) {
+        long count = IOSGuestNibBridge(
+            1, (long)[_nibName UTF8String], (long)self, 0);
+        for (long i = 0; i < count; i++) {
+            id top = (id)IOSGuestNibBridge(3, i, 0, 0);
+            if (top && [top isKindOfClass:[UIView class]]) {
+                [self setView:(UIView *)top];
+                return;
+            }
+        }
+    }
     UIView *view = [[UIView alloc]
         initWithFrame:[[UIScreen mainScreen] bounds]];
     [view setBackgroundColor:[UIColor whiteColor]];
@@ -4556,7 +4589,7 @@ static void gu_sync_bar_button_item(UIViewController *owner, NSInteger side,
 }
 
 - (NSString *)nibName {
-    return nil;
+    return _nibName;
 }
 
 - (NSBundle *)nibBundle {
@@ -12960,6 +12993,131 @@ static void gu_draw_style(NSDictionary *attributes, double *size,
         measured.height *= whole;
     }
     return CGRectMake(0, 0, measured.width, measured.height);
+}
+
+@end
+
+// --- UINib -----------------------------------------------------
+
+@implementation UINib
+
++ (UINib *)nibWithNibName:(NSString *)name bundle:(NSBundle *)bundle {
+    return [[UINib alloc] initWithNibName:name bundle:bundle];
+}
+
++ (UINib *)nibWithData:(NSData *)data bundle:(NSBundle *)bundle {
+    return [[UINib alloc] initWithData:data bundle:bundle];
+}
+
+- (id)initWithNibName:(NSString *)name bundle:(NSBundle *)bundle {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _nibName = name;
+    _nibData = nil;
+    return self;
+}
+
+- (id)initWithData:(NSData *)data bundle:(NSBundle *)bundle {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _nibName = nil;
+    _nibData = data;
+    return self;
+}
+
+- (NSArray *)instantiateWithOwner:(id)owner options:(NSDictionary *)options {
+    long count;
+    if (_nibData) {
+        count = IOSGuestNibBridge(2, (long)[_nibData bytes],
+                                  (long)[_nibData length], (long)owner);
+    } else {
+        count = IOSGuestNibBridge(
+            1, (long)(_nibName ? [_nibName UTF8String] : ""),
+            (long)owner, 0);
+    }
+    NSMutableArray *topLevels = [NSMutableArray array];
+    for (long i = 0; i < count; i++) {
+        id top = (id)IOSGuestNibBridge(3, i, 0, 0);
+        if (top) {
+            [topLevels addObject:top];
+        }
+    }
+    return topLevels;
+}
+
+@end
+
+// --- UIStoryboardSegue -----------------------------------------
+
+@implementation UIStoryboardSegue
+
+- (id)initWithIdentifier:(NSString *)identifier
+                  source:(UIViewController *)source
+             destination:(UIViewController *)destination {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _identifier = identifier;
+    _sourceViewController = source;
+    _destinationViewController = destination;
+    return self;
+}
+
+- (NSString *)identifier {
+    return _identifier;
+}
+
+- (UIViewController *)sourceViewController {
+    return _sourceViewController;
+}
+
+- (UIViewController *)destinationViewController {
+    return _destinationViewController;
+}
+
+- (void)perform {
+    // The host performs the transition inside
+    // performSegueWithIdentifier: (push or present) after
+    // prepareForSegue; perform is the no-op tail of that.
+}
+
+@end
+
+// --- UIStoryboard ----------------------------------------------
+
+@implementation UIStoryboard
+
++ (UIStoryboard *)storyboardWithName:(NSString *)name bundle:(NSBundle *)bundle {
+    return [[UIStoryboard alloc] initWithName:name bundle:bundle];
+}
+
+- (id)initWithName:(NSString *)name bundle:(NSBundle *)bundle {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _name = name;
+    return self;
+}
+
+- (UIViewController *)instantiateInitialViewController {
+    UIViewController *vc = (UIViewController *)IOSGuestNibBridge(
+        4, (long)(_name ? [_name UTF8String] : ""), 0, 0);
+    [vc setStoryboard:self];
+    return vc;
+}
+
+- (UIViewController *)instantiateViewControllerWithIdentifier:(NSString *)identifier {
+    UIViewController *vc = (UIViewController *)IOSGuestNibBridge(
+        5, (long)(_name ? [_name UTF8String] : ""),
+        (long)(identifier ? [identifier UTF8String] : ""), 0);
+    [vc setStoryboard:self];
+    return vc;
 }
 
 @end
