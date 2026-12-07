@@ -24,19 +24,24 @@ build_overlay() {
   [ -f "$orig" ] || { echo "FAIL: $orig not collected"; exit 1; }
   cp "$orig" "$stub"
   install_name_tool -id "@rpath/libswift${name}Stub.dylib" "$stub"
-  # Overlay modules merge with the clang module of the same name;
-  # point swiftc at the SDK modulemap for it explicitly.
+  # Overlay modules merge with the clang module of the same name.
+  # For os, the SDK modulemap does not surface OSLog to the overlay,
+  # so generate a modulemap over the os headers directly. For
+  # QuartzCore, use the framework modulemap.
   local mm_args=()
-  for mm in "$SDK/usr/include/$module/module.modulemap" \
-            "$SDK/System/Library/Frameworks/$module.framework/Modules/module.modulemap" \
-            "$SDK/usr/include/module.modulemap"; do
-    if [ -f "$mm" ] && grep -q "^module $module" "$mm"; then
-      mm_args=(-Xcc "-fmodule-map-file=$mm"); break
-    fi
-  done
-  if [ "${#mm_args[@]}" -eq 0 ]; then
-    mm="$(grep -rl "^module $module" "$SDK/usr/include" 2>/dev/null | head -1 || true)"
-    [ -n "$mm" ] && mm_args=(-Xcc "-fmodule-map-file=$mm")
+  if [ "$module" = "os" ]; then
+    mkdir -p "$OUT/overlay-modulemaps"
+    cat > "$OUT/overlay-modulemaps/os.modulemap" <<EOF
+module os [system] {
+  header "$SDK/usr/include/os/log.h"
+  header "$SDK/usr/include/os/signpost.h"
+  export *
+}
+EOF
+    mm_args=(-Xcc "-fmodule-map-file=$OUT/overlay-modulemaps/os.modulemap")
+  else
+    local mm="$SDK/System/Library/Frameworks/$module.framework/Modules/module.modulemap"
+    [ -f "$mm" ] && mm_args=(-Xcc "-fmodule-map-file=$mm")
   fi
   echo "overlay $module modulemap: ${mm_args[*]:-none found}"
   swiftc -O -emit-library -parse-as-library \
