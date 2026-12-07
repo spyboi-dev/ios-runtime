@@ -39,6 +39,12 @@ jobs:
           OUT: ${{ github.workspace }}/tools/guest-components/out
         run: bash scripts/collect-swift-runtime.sh
 
+      - name: Build guest Swift overlays (os, QuartzCore)
+        working-directory: tools/guest-components
+        env:
+          OUT: ${{ github.workspace }}/tools/guest-components/out
+        run: bash scripts/build-swift-overlays.sh
+
       - name: Cache Foundation derived data
         uses: actions/cache@v4
         with:

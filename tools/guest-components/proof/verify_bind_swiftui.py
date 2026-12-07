@@ -52,6 +52,13 @@ EXTERNAL_DYLIBS = (
     '/usr/lib/swift/libswiftDemangle.dylib',
 )
 
+# Linker force-load markers the runtime loader itself provides
+# (crates/android-bridge/src/guest_libsystem.rs returns a data slot
+# for these), so binds to them resolve at load time even though the
+# guest libswiftFoundation.dylib does not export the marker.
+LOADER_PROVIDED = ('__swift_FORCE_LOAD_$_swiftFoundation',
+                   '__swift_FORCE_LOAD_$_swiftContacts')
+
 FLAT_PREFIXES = ('_OBJC_CLASS_$_NS', '_OBJC_CLASS_$_UI', '_OBJC_CLASS_$_CA',
                  '_OBJC_CLASS_$_MTL', '_OBJC_METACLASS_$_NS',
                  '_OBJC_METACLASS_$_UI', '_CF', '_CG', '_CA', '_CT', '_CM',
@@ -75,7 +82,9 @@ def check(binary, by_install, all_exports):
             resolved += 1
             continue
         provider = guest['dylibs'][ordinal - 1] if 1 <= ordinal <= len(guest['dylibs']) else ''
-        if provider in EXTERNAL_DYLIBS:
+        if sym in LOADER_PROVIDED:
+            external.setdefault('loader-provided (guest_libsystem.rs)', []).append(sym)
+        elif provider in EXTERNAL_DYLIBS:
             external.setdefault(provider, []).append(sym)
         elif ordinal == 0 and sym.startswith(FLAT_PREFIXES):
             flat.append(sym)
