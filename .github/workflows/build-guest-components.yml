@@ -13,7 +13,10 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-26
+    # macos-26 jobs were cancelled after 15 min queued with no
+    # runner assigned (2026-12-07, three attempts); macos-15
+    # carries Xcode 26 and queues normally.
+    runs-on: macos-15
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
