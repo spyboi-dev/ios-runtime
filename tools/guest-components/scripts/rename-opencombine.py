@@ -29,7 +29,13 @@ os.makedirs(out_dir, exist_ok=True)
 # (OpenCombineFoundation/Helpers/Locking.swift only re-declares
 # the UnfairLock typealiases OpenCombine/Helpers/Locking.swift
 # already provides).
-skip = {os.path.join("OpenCombineFoundation", "Helpers", "Locking.swift")}
+skip = {
+    os.path.join("OpenCombineFoundation", "Helpers", "Locking.swift"),
+    # Violations.swift only re-declares the assertNonZero helper
+    # OpenCombine/Helpers/Violations.swift already defines;
+    # keeping both makes the merged module ambiguous.
+    os.path.join("OpenCombineFoundation", "Helpers", "Violations.swift"),
+}
 
 count = 0
 for module in modules:
@@ -55,6 +61,25 @@ for module in modules:
             # We are Combine: enable the branches OpenCombine guards
             # for platforms without the system framework.
             text = text.replace("#if !canImport(Combine)", "#if true")
+            # OperationQueue+Scheduler uses DispatchQueue/DispatchTime
+            # relying on Foundation's Dispatch re-export, which the
+            # guest Foundation module does not provide; import it.
+            if name == "OperationQueue+Scheduler.swift":
+                text = text.replace("import Foundation\n",
+                                    "import Foundation\nimport Dispatch\n", 1)
+            # Portability uses the Swift CF overlay's CFRunLoopMode
+            # struct; the guest CoreFoundation surface exposes the C
+            # CFString form, so spell the two uses directly.
+            # `options ?? .init()` infers an optional SchedulerOptions
+            # in the merged module; spell the type out.
+            if name == "DispatchQueue+Scheduler.swift":
+                text = text.replace("let options = options ?? .init()",
+                                    "let options: SchedulerOptions = options ?? SchedulerOptions()")
+            if name == "Portability.swift":
+                text = text.replace("CFRunLoopMode.defaultMode.rawValue",
+                                    "kCFRunLoopDefaultMode")
+                text = text.replace("return CFRunLoopMode(rawValue as CFString)",
+                                    "return rawValue as CFString")
             rel = os.path.relpath(path, src)
             # swiftc rejects duplicate basenames across the
             # merged module (Utils.swift exists in two trees);

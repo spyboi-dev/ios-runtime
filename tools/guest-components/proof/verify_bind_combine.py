@@ -19,6 +19,8 @@ EXTERNAL_DYLIBS = (
     '/usr/lib/libobjc.A.dylib',
     '/usr/lib/libc++.1.dylib',
     '/usr/lib/libc++abi.dylib',
+    '/usr/lib/libBlocksRuntime.dylib',
+    '/usr/lib/system/libdispatch.dylib',
     '/System/Library/Frameworks/Foundation.framework/Foundation',
     '/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation',
     '/System/Library/Frameworks/UIKit.framework/UIKit',

@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 const EXPECTED: &str =
     "COMBINE squares=4,9 current=10,20 just=5 fail=1 empty=1 compact=1,3 count=7 will=3";
 
+
 fn fixture_path() -> PathBuf {
     std::env::var_os("COMBINE_FIXTURE_IPA")
         .map(PathBuf::from)

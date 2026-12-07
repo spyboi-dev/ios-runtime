@@ -2,7 +2,7 @@
 //! and guest Foundation bind against (malloc, pthread, file
 //! IO, stdio, time, dlopen, dyld image APIs, dispatch extras,
 //! math, CMTime). Indices continue the C_FN table after the
-//! guest UIKit bridge (275-395) and the QuartzCore bridge (990-1019); libSystem sits between them at 396-989.
+//! guest UIKit bridge (275-395) and the QuartzCore bridge (990-1019); libSystem sits between them at 396-989, with swift_once at 1020 past the QuartzCore table.
 //!
 //! Honest limits: one guest thread (pthread_create returns
 //! EAGAIN; cond waits return immediately), file IO is real
@@ -455,9 +455,12 @@ pub mod libsys_fn {
     pub const UMODTI3: u32 = 987;
     pub const CXX_EXCEPTION_CTOR: u32 = 988;
     pub const WHAT_FN: u32 = 989;
-    pub const SWIFT_ONCE: u32 = 990;
+    // 990-1019 belong to the QuartzCore bridge, which
+    // dispatch checks first; swift_once sits past it so
+    // the HLE path cannot misroute into a layer call.
+    pub const SWIFT_ONCE: u32 = 1020;
     pub const FIRST: u32 = 396;
-    pub const LAST: u32 = 990;
+    pub const LAST: u32 = 1020;
 }
 
 /// Map a libSystem symbol to its bridge index. Math
@@ -1720,6 +1723,41 @@ fn read_cstr_lossy(core: &BridgeCore, addr: u64) -> String {
     core.read_cstr(addr).unwrap_or_default()
 }
 
+/// Read raw bytes up to `limit` or a NUL byte, whichever
+/// comes first. Unlike `read_cstr_lossy` this never reads
+/// past `limit` and never validates UTF-8: `strncmp`
+/// callers pass non-terminated StringRef buffers (the
+/// Swift demangler compares module names this way), and
+/// reading past the limit into arena garbage made equal
+/// strings compare unequal.
+fn read_cstr_bytes(core: &BridgeCore, addr: u64, limit: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    if addr == 0 {
+        return out;
+    }
+    while out.len() < limit {
+        let want = (limit - out.len()).min(64);
+        let chunk = match core.read_bytes(addr + out.len() as u64, want) {
+            Ok(chunk) => chunk,
+            Err(_) => break,
+        };
+        for &b in &chunk {
+            if b == 0 {
+                return out;
+            }
+            out.push(b);
+        }
+        if chunk.len() < want {
+            break;
+        }
+    }
+    out
+}
+
+fn guest_byte(core: &BridgeCore, addr: u64) -> u8 {
+    core.read_bytes(addr, 1).map(|b| b[0]).unwrap_or(0)
+}
+
 fn write_cstr(core: &mut BridgeCore, addr: u64, text: &str, max: usize) -> usize {
     let bytes = text.as_bytes();
     let n = bytes.len().min(max.saturating_sub(1));
@@ -2398,13 +2436,21 @@ pub fn call_libsys_fn(
             }
             let old_size = state.libsys.heap_size_of(ptr);
             if size <= old_size {
-                // Shrink in place; free a large tail.
+                // Shrink in place; free a large tail. The
+                // block total spans from the block base
+                // (which may precede ptr by an alignment
+                // front), so the freed tail starts at
+                // base + front + size,
+                // not ptr + size with a total-relative tail.
                 if let Some(entry) = state.libsys.heap_used.get_mut(&ptr) {
-                    let tail = entry.2 - size;
+                    let front = ptr - entry.1;
+                    let needed = front + size;
+                    let tail = entry.2.saturating_sub(needed);
                     entry.0 = size;
                     if tail >= 32 {
-                        entry.2 = size;
-                        state.libsys.heap_free.push((ptr + size, tail));
+                        let free_addr = entry.1 + needed;
+                        entry.2 = needed;
+                        state.libsys.heap_free.push((free_addr, tail));
                     }
                 }
                 ret(gate, ptr);
@@ -4617,17 +4663,20 @@ fn call_libsys_fn_rest(
         }
         // --- strings ---
         f::STRCMP | f::STRNCMP => {
-            let a = read_cstr_lossy(core, x[0]);
-            let b = read_cstr_lossy(core, x[1]);
+            // Byte-wise compare over raw guest memory:
+            // strncmp buffers may be non-terminated
+            // StringRefs, so never read past the limit
+            // and never require valid UTF-8.
             let limit = if index == f::STRNCMP {
                 x[2] as usize
             } else {
                 usize::MAX
             };
             let mut result = 0i64;
-            for i in 0..limit {
-                let ca = a.as_bytes().get(i).copied().unwrap_or(0);
-                let cb = b.as_bytes().get(i).copied().unwrap_or(0);
+            let mut i = 0usize;
+            while i < limit {
+                let ca = guest_byte(core, x[0] + i as u64);
+                let cb = guest_byte(core, x[1] + i as u64);
                 if ca != cb {
                     result = ca as i64 - cb as i64;
                     break;
@@ -4635,6 +4684,7 @@ fn call_libsys_fn_rest(
                 if ca == 0 {
                     break;
                 }
+                i += 1;
             }
             ret_i64(gate, result);
         }
@@ -4702,7 +4752,7 @@ fn call_libsys_fn_rest(
             ret(gate, addr);
         }
         f::STRLEN => {
-            ret(gate, read_cstr_lossy(core, x[0]).len() as u64);
+            ret(gate, read_cstr_bytes(core, x[0], usize::MAX).len() as u64);
         }
         f::MEMCHR => {
             let bytes = guest_bytes(core, x[0], x[2] as usize);
