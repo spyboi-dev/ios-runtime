@@ -1,0 +1,132 @@
+name: Build guest Combine
+
+# Fallback route while macos-15/26 queues cancel jobs after 15 min
+# queued (2026-12-07): build only Combine + its fixture on
+# macos-14, reusing the guest image from the last green
+# guest-components run (47738465993). Combine compiles against
+# the SDK Foundation interface and links the guest
+# libswiftFoundation by path, so binds record the guest install
+# names; the bind proof attributes any Foundation symbols the
+# guest dylib lacks to the Foundation.framework surface.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [combine-slice]
+    paths:
+      - 'tools/guest-components/scripts/build-opencombine.sh'
+      - 'tools/guest-components/scripts/rename-opencombine.py'
+      - 'tools/guest-components/scripts/build-combine-fixture.sh'
+      - 'tools/guest-components/fixture-combine/**'
+      - '.github/workflows/build-combine.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          for x in /Applications/Xcode_16.4.app /Applications/Xcode_16.3.app /Applications/Xcode_16.2.app /Applications/Xcode_16.1.app /Applications/Xcode_16.0.app; do
+            if [ -d "$x" ]; then sudo xcode-select -s "$x"; break; fi
+          done
+          xcodebuild -version
+          swift --version
+
+      - name: Download base guest image (run 47738465993)
+        working-directory: tools/guest-components
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p out/base
+          gh run download 47738465993 --name guest-components --dir out/base
+          tar xzf out/base/guest-image.tar.gz -C out/base
+          ls out/base/guest-image/usr/lib/swift/libswiftFoundation.dylib
+          ls out/base/guest-image/System/Library/Frameworks/SwiftUI.framework/SwiftUI
+
+      - name: Build guest Combine (OpenCombine 0.14.0, merged module)
+        working-directory: tools/guest-components
+        env:
+          OUT: ${{ github.workspace }}/tools/guest-components/out
+          SRC: ${{ github.workspace }}/tools/guest-components/src
+        run: |
+          mkdir -p out/foundation out/swift-runtime
+          cp out/base/guest-image/usr/lib/swift/libswiftFoundation.dylib out/foundation/
+          cp out/base/guest-image/usr/lib/swift/*.dylib out/swift-runtime/
+          bash scripts/build-opencombine.sh
+
+      - name: Build Combine fixture app (host proof + guest Mach-O + IPA)
+        working-directory: tools/guest-components
+        env:
+          OUT: ${{ github.workspace }}/tools/guest-components/out
+        run: bash scripts/build-combine-fixture.sh
+
+      - name: Merge Combine into guest image + manifest
+        working-directory: tools/guest-components
+        run: |
+          cp -R out/base/guest-image out/guest-image
+          mkdir -p out/guest-image/System/Library/Frameworks/Combine.framework
+          cp out/combine/Combine out/guest-image/System/Library/Frameworks/Combine.framework/Combine
+          mkdir -p out/guest-image/usr/share/licenses
+          cp out/combine/licenses/opencombine.txt out/guest-image/usr/share/licenses/
+          python3 - out/guest-image out/manifest.json <<'PY'
+          import hashlib, json, os, sys
+          img, out = sys.argv[1], sys.argv[2]
+          entries = []
+          for root, _, files in os.walk(img):
+              for f in sorted(files):
+                  p = os.path.join(root, f)
+                  rel = os.path.relpath(p, img)
+                  h = hashlib.sha256(open(p, 'rb').read()).hexdigest()
+                  entries.append({"path": "/" + rel, "bytes": os.path.getsize(p), "sha256": h})
+          manifest = {"target": "arm64-apple-ios (C libraries 16.5, Foundation 18.0)", "files": entries,
+                      "required_guest_deps_not_in_image": [
+                          "/usr/lib/libSystem.B.dylib (host Darwin bridge)",
+                          "/usr/lib/libobjc.A.dylib (guest ObjC runtime, P1)",
+                          "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation (P1/P3)",
+                          "/System/Library/Frameworks/Foundation.framework/Foundation (ObjC classes, P1)",
+                          "/System/Library/Frameworks/UIKit.framework/UIKit (P1 guest UIKit)",
+                          "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics (P1/P3)",
+                          "/System/Library/Frameworks/QuartzCore.framework/QuartzCore (P1/P3)",
+                          "/System/Library/Frameworks/Accessibility.framework/Accessibility (P3 stub)",
+                          "/System/Library/Frameworks/CoreTransferable.framework/CoreTransferable (P3 stub)",
+                          "/System/Library/Frameworks/Network.framework/Network (P3 stub)",
+                          "/usr/lib/libMobileGestalt.dylib (host bridge stub)"]}
+          json.dump(manifest, open(out, 'w'), indent=2)
+          print(f"manifest: {len(entries)} files")
+          PY
+          cp out/manifest.json out/guest-image/manifest.json
+
+      - name: Mach-O bind proof (Combine fixture + Combine dylib vs guest image)
+        working-directory: tools/guest-components
+        run: |
+          set -o pipefail
+          python3 proof/verify_bind_combine.py out/guest-image \
+            out/combine-fixture/CombineFixture-guest \
+            out/guest-image/System/Library/Frameworks/Combine.framework/Combine \
+            | tee out/bind-proof-combine.txt
+
+      - name: Package artifacts
+        if: always()
+        working-directory: tools/guest-components
+        run: |
+          tar czf guest-image.tar.gz -C out guest-image manifest.json
+          ls -lh guest-image.tar.gz out/combine-fixture/CombineFixture.ipa
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: guest-components-combine
+          path: |
+            tools/guest-components/guest-image.tar.gz
+            tools/guest-components/out/manifest.json
+            tools/guest-components/out/bind-proof-combine.txt
+            tools/guest-components/out/combine-fixture/CombineFixture.ipa
+            tools/guest-components/out/combine/combine-report.txt
+          retention-days: 30
