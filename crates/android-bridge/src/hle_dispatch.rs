@@ -16218,8 +16218,7 @@ fn deliver_bar_item(
 
 /// Slider value from a window x coordinate.
 fn slider_set_from_x(state: &mut HleState, view: uikit::ViewId, x: f32, fire: bool) {
-    let frames = state.uikit.layout_frames(view);
-    let frame = state.uikit.frame_in_window(view, &frames);
+    let frame = window_frame_of(&*state, view);
     let track_inset = 12.0f32;
     let track_width = (frame.size.width - track_inset * 2.0).max(1.0);
     let fraction = ((x - frame.origin.x - track_inset) / track_width).clamp(0.0, 1.0);
@@ -16275,6 +16274,24 @@ fn stepper_step(state: &mut HleState, view: uikit::ViewId, direction: i32) {
 /// test, controls, scroll, cells, bars, gestures, responder
 /// chain. Returns the number of TouchUpInside deliveries
 /// that reached a handler.
+/// A view's frame in window coordinates, laid out from
+/// the tree root so container chrome (nav and tab content
+/// offsets) is included. Laying out from the view itself
+/// falls back to stored ancestor frames and misses those
+/// offsets, which misjudges touch-inside for controls
+/// hosted in containers.
+fn window_frame_of(state: &HleState, view: uikit::ViewId) -> coregraphics::CGRect {
+    let mut root = view;
+    for _ in 0..512 {
+        match state.uikit.views.get(&root).and_then(|v| v.superview) {
+            Some(parent) => root = parent,
+            None => break,
+        }
+    }
+    let frames = state.uikit.layout_frames(root);
+    state.uikit.frame_in_window(view, &frames)
+}
+
 fn bridge_touch(
     cell: &Rc<RefCell<HleState>>,
     core: &mut BridgeCore,
@@ -16408,8 +16425,7 @@ fn bridge_touch(
                             slider_set_from_x(&mut state, control_view, x, continuous);
                         }
                         if state.uikit.wave2.stepper_ext.contains_key(&control_view) {
-                            let frames = state.uikit.layout_frames(control_view);
-                            let frame = state.uikit.frame_in_window(control_view, &frames);
+                            let frame = window_frame_of(&*state, control_view);
                             let direction = if x < frame.origin.x + frame.size.width / 2.0 {
                                 -1
                             } else {
@@ -16587,8 +16603,7 @@ fn bridge_touch(
                 // Control drag tracking.
                 if let Some(control_view) = touch.control_view {
                     if !touch.scroll_started {
-                        let frames = state.uikit.layout_frames(control_view);
-                        let frame = state.uikit.frame_in_window(control_view, &frames);
+                        let frame = window_frame_of(&*state, control_view);
                         let inside = frame.contains(coregraphics::CGPoint::new(x, y));
                         if let Some(ext) = state.uikit.wave2.control_ext.get_mut(&control_view) {
                             if ext.tracking {
@@ -16814,8 +16829,7 @@ fn bridge_touch(
             if let Some(control_view) = touch.control_view {
                 let inside = {
                     let state = cell.borrow();
-                    let frames = state.uikit.layout_frames(control_view);
-                    let frame = state.uikit.frame_in_window(control_view, &frames);
+                    let frame = window_frame_of(&*state, control_view);
                     frame.contains(coregraphics::CGPoint::new(x, y))
                 };
                 let tracking = cell
@@ -16875,9 +16889,7 @@ fn bridge_touch(
                             }
                             // Segmented selection.
                             if state.uikit.wave2.segmented_ext.contains_key(&control_view) {
-                                let frames = state.uikit.layout_frames(control_view);
-                                let frame =
-                                    state.uikit.frame_in_window(control_view, &frames);
+                                let frame = window_frame_of(&*state, control_view);
                                 let (count, momentary, widths) = state
                                     .uikit
                                     .wave2
@@ -16948,9 +16960,7 @@ fn bridge_touch(
                             }
                             // Page control side tap.
                             if state.uikit.wave2.page_ext.contains_key(&control_view) {
-                                let frames = state.uikit.layout_frames(control_view);
-                                let frame =
-                                    state.uikit.frame_in_window(control_view, &frames);
+                                let frame = window_frame_of(&*state, control_view);
                                 let (pages, current) = state
                                     .uikit
                                     .wave2
@@ -16981,9 +16991,7 @@ fn bridge_touch(
                             }
                             // Picker row tap.
                             if state.uikit.wave2.picker_ext.contains_key(&control_view) {
-                                let frames = state.uikit.layout_frames(control_view);
-                                let frame =
-                                    state.uikit.frame_in_window(control_view, &frames);
+                                let frame = window_frame_of(&*state, control_view);
                                 let (counts, selected, widths, heights) = state
                                     .uikit
                                     .wave2
