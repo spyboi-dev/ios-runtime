@@ -40,6 +40,7 @@ else
   exit 1
 fi
 swiftc -O \
+  -parse-as-library \
   -target arm64-apple-ios18.0 \
   -sdk "$SDK" \
   -cxx-interoperability-mode=default \

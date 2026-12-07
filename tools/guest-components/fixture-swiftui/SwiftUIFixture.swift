@@ -27,8 +27,8 @@ struct ContentView: View {
                 Text("Row \(row)")
             }
             Text("Count: \(count)")
-            Button("Increment") {
-                count += 1
+            Button(action: { count += 1 }) {
+                Text("Increment")
             }
         }
     }
