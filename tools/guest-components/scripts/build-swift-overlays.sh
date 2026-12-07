@@ -28,6 +28,7 @@ build_overlay() {
     -module-name "$module" \
     -target arm64-apple-ios18.0 \
     -sdk "$SDK" \
+    -Xlinker -not_for_dyld_shared_cache \
     -Xlinker -install_name -Xlinker "/usr/lib/swift/libswift${name}.dylib" \
     -Xlinker -reexport_library -Xlinker "$stub" \
     -o "$orig" \
