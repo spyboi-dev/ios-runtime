@@ -132,14 +132,78 @@
    "repo": "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz"
   },
   {
-   "build": "assessment only; build held. 0.18.0 uses swift-tools 6.1; 0.26.0 requires swift-tools 6.3 (no released toolchain). Prior CI build attempt (run 47630473321) failed at ComputeTargetDependencyGraph, exit 65. Further building held after OpenSwiftUI content failed an execution-risk check on 2026-12-06; needs explicit user approval.",
+   "build": "xcodebuild generic/platform=iOS Release, BUILD_LIBRARY_FOR_DISTRIBUTION=YES, dynamic products. Modules renamed OpenSwiftUI->SwiftUI and OpenSwiftUICore->SwiftUICore (scripts/rename-openswiftui.py) with -module-abi-name SwiftUI on Core, so symbols mangle $s7SwiftUI... like Apple's SwiftUICore build. Compute graph backend; DarwinPrivateFrameworks links off (CoreUI/CoreSVG/SFSymbols/BacklightServices/RenderBox/AttributeGraph); SwiftUI renderer off (OpenRenderBox shims). 0.20.0 is the newest tag on swift-tools 6.2; 0.21.0+ need swift-tools 6.3. Build approved by user 2026-12-06.",
    "license": "MIT",
    "name": "OpenSwiftUI",
-   "pin": "0.18.0",
+   "pin": "0.20.0",
    "products": [
-    "OpenSwiftUI dylib if build succeeds"
+    "SwiftUI.framework/SwiftUI (module SwiftUI)",
+    "OpenRenderBoxShims.framework + OpenCoreGraphicsShims framework (dynamic shim deps)",
+    "SwiftUICore module is statically linked into SwiftUI.framework (Core ABI name SwiftUI)"
    ],
-   "repo": "https://github.com/OpenSwiftUIProject/OpenSwiftUI"
+   "repo": "https://github.com/OpenSwiftUIProject/OpenSwiftUI",
+   "sha": "84c73d51daf828aea0158afeb0c0fe0619fbfece"
+  },
+  {
+   "name": "OpenAttributeGraph",
+   "repo": "https://github.com/OpenSwiftUIProject/OpenAttributeGraph",
+   "pin": "main d39facbf8e17 (OpenSwiftUI 0.20.0 Package.resolved)",
+   "license": "MIT",
+   "products": [
+    "OpenAttributeGraphShims + Compute graph backend (Compute 0.4.1)"
+   ],
+   "build": "SwiftPM dependency of OpenSwiftUI, resolved via its Package.resolved"
+  },
+  {
+   "name": "OpenCoreGraphics",
+   "repo": "https://github.com/OpenSwiftUIProject/OpenCoreGraphics",
+   "pin": "main df5ab4c4dcd0 (OpenSwiftUI 0.20.0 Package.resolved)",
+   "license": "MIT",
+   "products": [
+    "OpenCoreGraphicsShims, OpenQuartzCoreShims"
+   ],
+   "build": "SwiftPM dependency of OpenSwiftUI, resolved via its Package.resolved"
+  },
+  {
+   "name": "OpenRenderBox",
+   "repo": "https://github.com/OpenSwiftUIProject/OpenRenderBox",
+   "pin": "main d6db14f18006 (OpenSwiftUI 0.20.0 Package.resolved)",
+   "license": "MIT",
+   "products": [
+    "OpenRenderBoxShims renderer"
+   ],
+   "build": "SwiftPM dependency of OpenSwiftUI, resolved via its Package.resolved"
+  },
+  {
+   "name": "OpenObservation",
+   "repo": "https://github.com/OpenSwiftUIProject/OpenObservation",
+   "pin": "main 51c52f318eb3 (OpenSwiftUI 0.20.0 Package.resolved)",
+   "license": "MIT",
+   "products": [
+    "OpenObservation"
+   ],
+   "build": "SwiftPM dependency of OpenSwiftUI, resolved via its Package.resolved"
+  },
+  {
+   "name": "Compute",
+   "repo": "https://github.com/OpenSwiftUIProject/Compute",
+   "pin": "0.3.0-bugfix.1 (newest on swift-tools 6.2; OAG default 0.4.1 needs tools 6.3)",
+   "sha": "bf9cfe57ba8b",
+   "license": "MIT",
+   "products": [
+    "Compute graph backend for OpenAttributeGraphShims"
+   ],
+   "build": "SwiftPM dependency of OpenAttributeGraph, version selected via OPENATTRIBUTEGRAPH_OPENATTRIBUTESHIMS_COMPUTE_SOURCE_VERSION"
+  },
+  {
+   "build": "OpenCombine sources (OpenCombine + OpenCombineFoundation + OpenCombineDispatch) merged into one module named Combine by scripts/rename-opencombine.py (internal imports removed, OpenCombine. qualifiers rewritten, #if !canImport(Combine) branches forced on), compiled with swiftc -swift-version 5 -emit-library for arm64-apple-ios18.0 against the guest Foundation module; COpenCombineHelpers C++ compiled with clang++ and linked in. Install name /System/Library/Frameworks/Combine.framework/Combine; symbols mangle $s7Combine... like Apple's build.",
+   "license": "MIT",
+   "name": "OpenCombine (guest Combine)",
+   "pin": "0.14.0",
+   "products": [
+    "Combine.framework/Combine (module Combine)"
+   ],
+   "repo": "https://github.com/OpenCombine/OpenCombine"
   }
  ],
  "target": "arm64-apple-ios (C libraries 16.5, Foundation 18.0)",
