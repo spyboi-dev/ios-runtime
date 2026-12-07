@@ -1,0 +1,78 @@
+name: Verify
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'verify/**']
+    paths:
+      - 'crates/**'
+      - 'tools/guest-dylib/**'
+      - 'tests/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/verify.yml'
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: host
+      - name: Install lavapipe
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq mesa-vulkan-drivers
+      - name: Host tests (workspace)
+        run: cargo test --release --workspace --exclude ipa-audit 2>&1 | tee host-tests.log; test ${PIPESTATUS[0]} -eq 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: host-tests-log
+          path: host-tests.log
+
+  qemu-probes:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        probe:
+          - guest_dylib_probe
+          - guest_uikit_probe
+          - guest_uikit_containers_probe
+          - guest_uikit_controls_probe
+          - guest_quartzcore_probe
+          - guest_gestures_probe
+          - uikit_fixture_probe
+          - shipped_framework_probe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: qemu-${{ matrix.probe }}
+      - name: Install qemu
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user-static
+      - name: Run probe under qemu
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_RUNNER: qemu-aarch64-static
+        run: |
+          NDK=$(ls -d /usr/local/lib/android/sdk/ndk/* | sort -V | tail -1)
+          export CC_aarch64_linux_android=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
+          export AR_aarch64_linux_android=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar
+          mkdir -p .cargo
+          printf '[target.aarch64-linux-android]\nlinker = "aarch64-linux-android34-clang"\nar = "llvm-ar"\n' > .cargo/config.toml
+          export PATH="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          cargo test --release --target aarch64-linux-android -p android-bridge --test ${{ matrix.probe }} -- --nocapture 2>&1 | tee probe.log; test ${PIPESTATUS[0]} -eq 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-${{ matrix.probe }}-log
+          path: probe.log
