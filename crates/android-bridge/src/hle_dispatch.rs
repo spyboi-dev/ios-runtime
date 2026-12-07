@@ -165,6 +165,8 @@ pub struct HleState {
     /// Guest layer address to its host layer id (guest
     /// QuartzCore bridge). View layers use the view id.
     pub(crate) guest_layers: HashMap<u64, u32>,
+    pub(crate) media_web: crate::guest_media::MediaWebMap,
+    pub(crate) media_players: crate::guest_media::MediaPlayerMap,
     /// Registered guest display links: address to paused.
     pub(crate) display_links: HashMap<u64, bool>,
     /// Session start for CACurrentMediaTime.
@@ -331,6 +333,8 @@ impl HleState {
             guest_window_handle: 0,
             guest_view_kinds: HashMap::new(),
             guest_layers: HashMap::new(),
+            media_web: HashMap::new(),
+            media_players: HashMap::new(),
             display_links: HashMap::new(),
             media_epoch: std::time::Instant::now(),
             guest_controllers: HashMap::new(),
@@ -1153,8 +1157,21 @@ fn call_guest_imp(
     core.guest_imp_dispatches
         .push((call.class.clone(), call.selector.clone()));
     let sel = core.intern_selector(&call.selector);
-    let ret = core.call_guest_method(imp, call.object_addr, sel, &call.args, call.stret_dest)?;
-    Ok(convert_guest_return(core, types, &ret, call.stret_dest))
+    // x8 is a struct-return destination only for indirect
+    // returns: non-HFA structs over 16 bytes (CMTime and
+    // friends). HFA geometry returns in v registers and
+    // NSRange in x0/x1; for those the forwarded x8 is
+    // caller scratch and must not be read or written.
+    let return_enc = parse_method_types(types).0;
+    let indirect = return_enc.starts_with('{')
+        && !matches!(
+            struct_name(&return_enc).as_deref(),
+            Some("CGRect" | "CGPoint" | "CGSize" | "UIEdgeInsets" | "CGAffineTransform" | "NSRange" | "_NSRange")
+        )
+        && type_size(&return_enc) > 16;
+    let stret_dest = if indirect { call.stret_dest } else { 0 };
+    let ret = core.call_guest_method(imp, call.object_addr, sel, &call.args, stret_dest)?;
+    Ok(convert_guest_return(core, types, &ret, stret_dest))
 }
 
 /// Convert a guest IMP's return registers to a dispatch
@@ -4151,7 +4168,7 @@ fn foundation_result(
             state.object_result(core, id)
         }
         FoundationValue::StructBytes(bytes) => {
-            if call.stret_dest != 0 {
+            if call.stret_dest != 0 && bytes.len() > 16 {
                 let _ = core.write_bytes(call.stret_dest, &bytes);
                 MsgSendResult::StructWritten
             } else {
@@ -4187,7 +4204,7 @@ fn zero_result(core: &mut BridgeCore, types: Option<&str>, call: &MsgCall) -> Ms
                     MsgSendResult::AffineTransform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
                 }
                 _ => {
-                    if call.stret_dest != 0 {
+                    if call.stret_dest != 0 && type_size(enc) > 16 {
                         let size = type_size(enc);
                         let _ = core.write_bytes(call.stret_dest, &vec![0u8; size]);
                         MsgSendResult::StructWritten
@@ -10322,6 +10339,9 @@ fn c_fn_for_symbol(name: &str) -> Option<u32> {
     if let Some(index) = crate::guest_quartzcore::layer_fn_for_symbol(name) {
         return Some(index);
     }
+    if let Some(index) = crate::guest_media::media_fn_for_symbol(name) {
+        return Some(index);
+    }
     Some(match name {
         "_UIApplicationMain" => c_fn::UI_APPLICATION_MAIN,
         "_NSStringFromClass" => c_fn::NS_STRING_FROM_CLASS,
@@ -10869,6 +10889,9 @@ fn call_c_fn(
         .contains(&index)
     {
         return crate::guest_quartzcore::call_layer_fn(cell, core, index, gate);
+    }
+    if index == crate::guest_media::MEDIA_BRIDGE {
+        return crate::guest_media::call_media_fn(cell, core, gate);
     }
     if index >= crate::guest_libsystem::libsys_fn::FIRST
         && index <= crate::guest_libsystem::libsys_fn::LAST
@@ -20058,6 +20081,7 @@ impl RealAppSession {
         let render_h = ((win_h * scale).round() as u32).clamp(1, height);
         let _guard = self.bridge.activate();
         crate::guest_quartzcore::tick_display_links(&self.state, &mut self.bridge.core);
+        crate::guest_media::tick_players(&self.state, &mut self.bridge.core);
         prepare_guest_draw(&self.state, &mut self.bridge.core, self.window_handle);
         drain_uikit_pending(&self.state, &mut self.bridge.core);
         let state = self.state.borrow();
@@ -20088,6 +20112,7 @@ impl RealAppSession {
     pub fn render_png(&mut self, width: u32, height: u32, path: &str) -> Result<(), String> {
         let _guard = self.bridge.activate();
         crate::guest_quartzcore::tick_display_links(&self.state, &mut self.bridge.core);
+        crate::guest_media::tick_players(&self.state, &mut self.bridge.core);
         prepare_guest_draw(&self.state, &mut self.bridge.core, self.window_handle);
         drain_uikit_pending(&self.state, &mut self.bridge.core);
         let state = self.state.borrow();

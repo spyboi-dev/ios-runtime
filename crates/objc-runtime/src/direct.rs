@@ -3397,7 +3397,13 @@ impl DirectBridge {
                 stack,
             },
             super_class: super_start,
-            stret_dest: if stret { gate.x[8] } else { 0 },
+            // arm64: x8 is the indirect-result register and
+            // plain objc_msgSend forwards it; struct returns
+            // over 16 bytes (e.g. CMTime) arrive through x8
+            // without the stret stub. Forward it always; the
+            // dispatcher decides by return type whether it is
+            // a real destination.
+            stret_dest: gate.x[8],
         };
         let Self {
             core, dispatcher, ..

@@ -1,0 +1,8 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/WebKit.framework/WebKit'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _OBJC_CLASS_$_WKWebView, _OBJC_METACLASS_$_WKWebView, _OBJC_CLASS_$_WKWebViewConfiguration, _OBJC_METACLASS_$_WKWebViewConfiguration, _OBJC_CLASS_$_WKPreferences, _OBJC_METACLASS_$_WKPreferences, _OBJC_CLASS_$_WKNavigation, _OBJC_METACLASS_$_WKNavigation, _OBJC_CLASS_$_WKUserContentController, _OBJC_METACLASS_$_WKUserContentController, _OBJC_CLASS_$_WKWebsiteDataStore, _OBJC_METACLASS_$_WKWebsiteDataStore, _OBJC_CLASS_$_WKUserScript, _OBJC_METACLASS_$_WKUserScript, _OBJC_CLASS_$_WKProcessPool, _OBJC_METACLASS_$_WKProcessPool ]
+...

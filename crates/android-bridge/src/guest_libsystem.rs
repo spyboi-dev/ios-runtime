@@ -1535,7 +1535,7 @@ impl LibSysState {
     /// Map a guest path to a host path. System paths read
     /// from the guest system image; everything else lands in
     /// the sandbox. Returns (host path, under_system).
-    fn resolve_path(&mut self, guest: &str) -> (PathBuf, bool) {
+    pub(crate) fn resolve_path(&mut self, guest: &str) -> (PathBuf, bool) {
         if let Some(rest) = guest
             .strip_prefix("/usr/")
             .map(|r| format!("usr/{r}"))

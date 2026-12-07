@@ -307,6 +307,10 @@ fn kind_class(kind: u64) -> &'static str {
         22 => "UITextView",
         23 => "UIStackView",
         24 => "UIPickerView",
+        // WKWebView mirrors as a plain UIView; the guest
+        // media bridge paints web content into its layer
+        // contents (guest_media.rs render_web).
+        25 => "UIView",
         _ => "UIView",
     }
 }

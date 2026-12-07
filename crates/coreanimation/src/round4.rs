@@ -374,26 +374,53 @@ fn render_layer_into(ctx: &mut CGContext, layer: &CALayer, origin_x: f32, origin
         ctx.fill_rect(frame);
     }
     if let Some(contents) = &layer.contents {
-        let x0 = frame.x().round() as i32;
-        let y0 = frame.y().round() as i32;
-        for y in 0..contents.height {
-            for x in 0..contents.width {
-                let i = (y * contents.width + x) * 4;
-                let px = contents.pixels();
-                let a = (px[i + 3] as f32 * layer.opacity).round() as u8;
-                if a == 0 {
-                    continue;
+        // Contents map into the layer frame by gravity:
+        // resize stretches, resizeAspect fits centered,
+        // resizeAspectFill fills centered (clipped to the
+        // frame). Sampling is nearest-neighbor.
+        let fw = frame.width();
+        let fh = frame.height();
+        let iw = contents.width as f32;
+        let ih = contents.height as f32;
+        if fw > 0.0 && fh > 0.0 && iw > 0.0 && ih > 0.0 {
+            let (dw, dh) = match layer.contents_gravity.as_str() {
+                "resizeAspect" => {
+                    let s = (fw / iw).min(fh / ih);
+                    (iw * s, ih * s)
                 }
-                let dx = x0 + x as i32;
-                let dy = y0 + y as i32;
-                if dx < 0 || dy < 0 {
-                    continue;
+                "resizeAspectFill" => {
+                    let s = (fw / iw).max(fh / ih);
+                    (iw * s, ih * s)
                 }
-                ctx.set_pixel(
-                    dx as usize,
-                    dy as usize,
-                    CGColor::from_rgba_u8(px[i], px[i + 1], px[i + 2], a),
-                );
+                _ => (fw, fh),
+            };
+            let dx0 = frame.x() + (fw - dw) / 2.0;
+            let dy0 = frame.y() + (fh - dh) / 2.0;
+            let px = contents.pixels();
+            let x_start = dx0.floor() as i32;
+            let y_start = dy0.floor() as i32;
+            let x_end = (dx0 + dw).ceil() as i32;
+            let y_end = (dy0 + dh).ceil() as i32;
+            for dy in y_start..y_end {
+                for dx in x_start..x_end {
+                    let u = (dx as f32 + 0.5 - dx0) / dw;
+                    let v = (dy as f32 + 0.5 - dy0) / dh;
+                    if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+                        continue;
+                    }
+                    let sx = ((u * iw) as usize).min(contents.width - 1);
+                    let sy = ((v * ih) as usize).min(contents.height - 1);
+                    let i = (sy * contents.width + sx) * 4;
+                    let a = (px[i + 3] as f32 * layer.opacity).round() as u8;
+                    if a == 0 || dx < 0 || dy < 0 {
+                        continue;
+                    }
+                    ctx.set_pixel(
+                        dx as usize,
+                        dy as usize,
+                        CGColor::from_rgba_u8(px[i], px[i + 1], px[i + 2], a),
+                    );
+                }
             }
         }
     }
