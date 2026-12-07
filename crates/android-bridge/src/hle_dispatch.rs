@@ -150,6 +150,10 @@ pub(crate) struct GroupState {
 pub struct HleState {
     pub(crate) uikit: UIKitRuntime,
     pub(crate) foundation: FoundationRuntime,
+    /// Sandbox file backing NSUserDefaults persistence.
+    pub(crate) defaults_path: Option<std::path::PathBuf>,
+    pub(crate) defaults_last_export: String,
+    pub(crate) foundation_clock_base: Option<f64>,
     app: UIApplication,
     app_delegate_addr: u64,
     pub(crate) app_window_addr: u64,
@@ -345,6 +349,9 @@ impl HleState {
         Self {
             uikit: UIKitRuntime::new(),
             foundation: FoundationRuntime::new(),
+            defaults_path: None,
+            defaults_last_export: String::new(),
+            foundation_clock_base: None,
             app: UIApplication::new(),
             app_delegate_addr: 0,
             app_window_addr: 0,
@@ -2205,7 +2212,7 @@ fn dispatch_object_arg(state: &mut HleState, core: &mut BridgeCore, addr: u64) -
                 }
             }
             if class == "NSArray" || class == "NSMutableArray" {
-                if let Some(elements) = guest_array_elements(core, addr) {
+            if let Some(elements) = guest_array_elements(core, addr) {
                     let converted: Vec<DispatchArg> = elements
                         .iter()
                         .map(|element| dispatch_object_arg(state, core, *element))
@@ -17455,6 +17462,22 @@ fn bridge_tick(
         state.uikit.wave2.clock_ms = state.clock_ms;
         let now = state.clock_ms;
         uikit::wave2::misc::gesture_tick(&mut state.uikit, now);
+        // Fire due NSTimers/performs on the virtual clock:
+        // foundation time starts at the wall clock at launch
+        // (first tick pins the override) and advances with
+        // tick() so timer gates are deterministic.
+        let base = match state.foundation_clock_base {
+            Some(base) => base,
+            None => {
+                let base = state.foundation.now();
+                state.foundation_clock_base = Some(base);
+                base
+            }
+        };
+        let virtual_now = base + (now as f64) / 1000.0;
+        state.foundation.set_now_override(Some(virtual_now));
+        let limit = state.foundation.now_reference();
+        state.foundation.advance_run_loop(limit);
         // Stepper auto-repeat while held.
         if let Some(touch) = state.touch_state.as_ref() {
             if let Some(control_view) = touch.control_view {
@@ -17523,6 +17546,8 @@ fn bridge_tick(
         now
     };
     let _ = now_ms;
+    // Deliver timers/performs the run-loop advance fired.
+    drain_foundation_pending(cell, core);
     Ok(drain_uikit_pending(cell, core))
 }
 
@@ -17921,6 +17946,22 @@ pub fn launch_real_ipa_session_with_system(
     let file = &parsed.executable;
 
     let state = Rc::new(RefCell::new(HleState::new()));
+    {
+        // NSUserDefaults persistence: load the sandbox
+        // preferences file written by previous launches.
+        let tmp = std::env::var_os("TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+        let base = tmp.join(format!("ios-runtime-guest-{}", std::process::id()));
+        let path = base
+            .join("var/mobile/Containers/Data/Application/GuestApp/Library/Preferences/defaults.txt");
+        let mut state_ref = state.borrow_mut();
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            state_ref.foundation.import_defaults(&text);
+            state_ref.defaults_last_export = text;
+        }
+        state_ref.defaults_path = Some(path);
+    }
     let mut bridge = DirectBridge::new(
         Box::new(HleDispatcher {
             state: state.clone(),
@@ -18841,6 +18882,60 @@ fn run_guest_block(core: &mut BridgeCore, block: u64, arg: Option<u64>) -> Resul
 /// reached a handler. Reentrant drains return at once; the
 /// outer loop runs until the queues stay empty.
 pub(crate) fn drain_uikit_pending(cell: &Rc<RefCell<HleState>>, core: &mut BridgeCore) -> usize {
+    {
+        // Materialize guest defaults values (guest NSArray /
+        // NSString) into foundation values so they persist.
+        let entries = cell.borrow().foundation.defaults_entries();
+        for (suite, key, id) in entries {
+            let addr = cell.borrow().foundation.external_addr(id);
+            let Some(addr) = addr.filter(|a| *a != 0) else {
+                continue;
+            };
+            if let Some(elements) = guest_array_elements(core, addr) {
+                let mut strings: Vec<String> = Vec::new();
+                let mut complete = true;
+                for el in &elements {
+                    let text = guest_string_value(core, *el).or_else(|| {
+                        let mut state_ref = cell.borrow_mut();
+                        let id = state_ref.foundation_id_of(core, *el)?;
+                        state_ref.foundation.nsstring_value(id)
+                    });
+                    match text {
+                        Some(text) => strings.push(text),
+                        None => {
+                            complete = false;
+                            break;
+                        }
+                    }
+                }
+                let strings = complete.then_some(strings);
+                if let Some(strings) = strings {
+                    let mut state_ref = cell.borrow_mut();
+                    let array = state_ref.foundation.make_string_array(&strings);
+                    state_ref.foundation.set_default_value(&suite, &key, array);
+                }
+            } else if let Some(text) = guest_string_value(core, addr) {
+                let mut state_ref = cell.borrow_mut();
+                let string = state_ref.foundation.make_string(text.clone());
+                state_ref.foundation.set_default_value(&suite, &key, string);
+            }
+        }
+    }
+    {
+        // Persist NSUserDefaults when the app changed them.
+        let mut state_ref = cell.borrow_mut();
+        if let Some(path) = state_ref.defaults_path.clone() {
+            let exported = state_ref.foundation.export_defaults();
+            if exported != state_ref.defaults_last_export {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::write(&path, &exported).is_ok() {
+                    state_ref.defaults_last_export = exported;
+                }
+            }
+        }
+    }
     {
         let mut state = cell.borrow_mut();
         if state.uikit_draining {

@@ -49,10 +49,11 @@ jobs:
           - guest_gestures_probe
           - uikit_fixture_probe
           - shipped_framework_probe
-          - guest_webview_probe
-          - guest_player_probe
-          - nib_probe
+          - sample_suite_probe
           - storyboard_probe
+          - nib_probe
+          - guest_player_probe
+          - guest_webview_probe
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -63,22 +64,21 @@ jobs:
           shared-key: qemu-${{ matrix.probe }}
       - name: Install qemu
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-user-static || sudo apt-get install -y -qq qemu-user
-          QEMU=$(command -v qemu-aarch64-static || command -v qemu-aarch64)
-          echo "QEMU_BIN=$QEMU" >> "$GITHUB_ENV"
-          "$QEMU" --version
+          curl -fsSL -o /tmp/qemu-aarch64.tar.gz https://github.com/multiarch/qemu-user-static/releases/download/v7.2.0-1/qemu-aarch64-static.tar.gz
+          tar -xzf /tmp/qemu-aarch64.tar.gz -C /tmp
+          sudo install -m 755 /tmp/qemu-aarch64-static /usr/local/bin/qemu-aarch64-static
+          qemu-aarch64-static --version
       - name: Run probe under qemu
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-          CARGO_TARGET_AARCH64_LINUX_ANDROID_RUNNER: ${{ env.QEMU_BIN }}
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_RUNNER: qemu-aarch64-static
         run: |
-          # Probes render frames to /home/hatch/workspace/*.png.
-          sudo mkdir -p /home/hatch/workspace
-          sudo chown -R "$USER" /home/hatch
           NDK=$(ls -d /usr/local/lib/android/sdk/ndk/27.* 2>/dev/null | sort -V | tail -1)
-          if [ -z "$NDK" ]; then NDK=$(ls -d /usr/local/lib/android/sdk/ndk/* | sort -V | tail -1); fi
-          echo "NDK: $NDK"
+          if [ -z "$NDK" ]; then
+            yes | /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager "ndk;27.2.12479018" >/dev/null
+            NDK=/usr/local/lib/android/sdk/ndk/27.2.12479018
+          fi
+          echo "Using NDK: $NDK"
           export CC_aarch64_linux_android=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
           export AR_aarch64_linux_android=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar
           mkdir -p .cargo

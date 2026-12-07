@@ -1397,6 +1397,148 @@ impl FoundationRuntime {
 
     /// The UTF-8 contents of an NSString or NSMutableString, or
     /// None for other types.
+    /// Serialize NSUserDefaults persistent domains to a
+    /// line format the bridge persists in the app sandbox:
+    /// suite, key, type tag, escaped value. Strings, numbers,
+    /// booleans, and arrays of strings round-trip; other
+    /// value types are skipped.
+    /// All persistent-domain entries as (suite, key, id),
+    /// for bridge-side materialization of guest values.
+    pub fn defaults_entries(&self) -> Vec<(String, String, ObjectId)> {
+        let mut out = Vec::new();
+        for (suite, store) in &self.defaults_stores {
+            for (key, id) in store {
+                out.push((suite.clone(), key.clone(), *id));
+            }
+        }
+        out
+    }
+
+    /// Replace one persistent-domain value (materialized
+    /// guest values become foundation values here).
+    pub fn set_default_value(&mut self, suite: &str, key: &str, id: ObjectId) {
+        let store = self.defaults_stores.entry(suite.to_string()).or_default();
+        if let Some(slot) = store.iter_mut().find(|(k, _)| k == key) {
+            slot.1 = id;
+        } else {
+            store.push((key.to_string(), id));
+        }
+    }
+
+    /// A foundation NSArray of foundation NSStrings.
+    pub fn make_string_array(&mut self, items: &[String]) -> ObjectId {
+        let ids: Vec<ObjectId> = items
+            .iter()
+            .map(|item| self.alloc(FoundationObject::String(item.clone())))
+            .collect();
+        self.alloc(FoundationObject::Array(ids))
+    }
+
+    pub fn export_defaults(&self) -> String {
+        fn esc(v: &str) -> String {
+            v.replace('\\', "\\\\")
+                .replace('\t', "\\t")
+                .replace('\n', "\\n")
+                .replace('\u{1f}', "\\u001f")
+        }
+        let mut out = String::new();
+        let mut suites: Vec<&String> = self.defaults_stores.keys().collect();
+        suites.sort();
+        for suite in suites {
+            for (key, id) in &self.defaults_stores[suite] {
+                let (tag, value) = match self.objects.get(id) {
+                    Some(FoundationObject::String(v))
+                    | Some(FoundationObject::MutableString(v)) => ("s", esc(v)),
+                    Some(FoundationObject::Number(n)) => match n {
+                        NumberValue::Bool(b) => ("b", if *b { "1".into() } else { "0".into() }),
+                        NumberValue::Int(i) => ("i", i.to_string()),
+                        NumberValue::UInt(u) => ("i", u.to_string()),
+                        NumberValue::Double(d) => ("f", d.to_string()),
+                        NumberValue::Float(f) => ("f", f.to_string()),
+                        other => ("i", format!("{}", other.as_i64())),
+                    },
+                    Some(FoundationObject::Array(items))
+                    | Some(FoundationObject::MutableArray(items)) => {
+                        let parts: Vec<String> = items
+                            .iter()
+                            .filter_map(|item| self.nsstring_value(*item))
+                            .map(|v| esc(&v))
+                            .collect();
+                        ("a", parts.join("\u{1f}"))
+                    }
+                    _ => continue,
+                };
+                out.push_str(&format!("{}\t{}\t{}\t{}\n", esc(suite), esc(key), tag, value));
+            }
+        }
+        out
+    }
+
+    /// Load NSUserDefaults persistent domains written by
+    /// `export_defaults`.
+    pub fn import_defaults(&mut self, text: &str) {
+        fn unesc(v: &str) -> String {
+            let mut out = String::new();
+            let mut chars = v.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    match chars.next() {
+                        Some('t') => out.push('\t'),
+                        Some('n') => out.push('\n'),
+                        Some('u') => {
+                            let hex: String = chars.by_ref().take(4).collect();
+                            if let Ok(n) = u32::from_str_radix(&hex, 16) {
+                                if let Some(ch) = char::from_u32(n) {
+                                    out.push(ch);
+                                }
+                            }
+                        }
+                        Some(other) => out.push(other),
+                        None => out.push('\\'),
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        }
+        for line in text.lines() {
+            let fields: Vec<&str> = line.splitn(4, '\t').collect();
+            if fields.len() != 4 {
+                continue;
+            }
+            let suite = unesc(fields[0]);
+            let key = unesc(fields[1]);
+            let id = match fields[2] {
+                "s" => self.alloc(FoundationObject::String(unesc(fields[3]))),
+                "b" => self.alloc(FoundationObject::Number(NumberValue::Bool(fields[3] == "1"))),
+                "i" => match fields[3].parse::<i64>() {
+                    Ok(v) => self.alloc(FoundationObject::Number(NumberValue::Int(v))),
+                    Err(_) => continue,
+                },
+                "f" => match fields[3].parse::<f64>() {
+                    Ok(v) => self.alloc(FoundationObject::Number(NumberValue::Double(v))),
+                    Err(_) => continue,
+                },
+                "a" => {
+                    let items: Vec<ObjectId> = if fields[3].is_empty() {
+                        Vec::new()
+                    } else {
+                        fields[3]
+                            .split('\u{1f}')
+                            .map(|v| self.alloc(FoundationObject::String(unesc(v))))
+                            .collect()
+                    };
+                    self.alloc(FoundationObject::Array(items))
+                }
+                _ => continue,
+            };
+            let store = self.defaults_stores.entry(suite).or_default();
+            store.retain(|(k, _)| *k != key);
+            store.push((key, id));
+        }
+    }
+
     pub fn nsstring_value(&self, id: ObjectId) -> Option<String> {
         match self.objects.get(&id) {
             Some(FoundationObject::String(s)) => Some(s.clone()),

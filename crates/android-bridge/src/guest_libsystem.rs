@@ -1526,8 +1526,24 @@ impl LibSysState {
         if let Some(dir) = &self.sandbox_dir {
             return dir.clone();
         }
-        let base = std::env::temp_dir().join(format!("ios-runtime-guest-{}", std::process::id()));
+        // Android's temp_dir falls back to /data/local/tmp,
+        // which does not exist off-device; the sandbox must
+        // land somewhere writable on every host.
+        let tmp = std::env::var_os("TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+        let base = tmp.join(format!("ios-runtime-guest-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&base);
+        // App container skeleton, as installd creates it:
+        // HOME/Documents, Library/Preferences, tmp.
+        for sub in [
+            "var/mobile/Containers/Data/Application/GuestApp/Documents",
+            "var/mobile/Containers/Data/Application/GuestApp/Library/Preferences",
+            "var/mobile/Containers/Data/Application/GuestApp/tmp",
+            "tmp",
+        ] {
+            let _ = std::fs::create_dir_all(base.join(sub));
+        }
         self.sandbox_dir = Some(base.clone());
         base
     }

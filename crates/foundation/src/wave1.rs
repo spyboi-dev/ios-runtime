@@ -2781,12 +2781,12 @@ fn service_classes() -> Vec<ObjCClass> {
             ("userInfo", "@@:"),
         ]),
         cls("NSTimer", &[
-            ("timerWithTimeInterval:target:selector:userInfo:repeats:", "@@:d@:@ @c"),
-            ("scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:", "@@:d@:@ @c"),
+            ("timerWithTimeInterval:target:selector:userInfo:repeats:", "@@:d@:@c"),
+            ("scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:", "@@:d@:@c"),
             ("timerWithTimeInterval:repeats:block:", "@@:dc@"),
             ("scheduledTimerWithTimeInterval:repeats:block:", "@@:dc@"),
-            ("timerWithFireDate:interval:target:selector:userInfo:repeats:", "@@:@d@:@ @c"),
-            ("initWithFireDate:interval:target:selector:userInfo:repeats:", "@@:@d@:@ @c"),
+            ("timerWithFireDate:interval:target:selector:userInfo:repeats:", "@@:@d@:@c"),
+            ("initWithFireDate:interval:target:selector:userInfo:repeats:", "@@:@d@:@c"),
             ("initWithFireDate:interval:repeats:block:", "@@:@dc@"),
             ("fire", "v@:"),
             ("invalidate", "v@:"),
@@ -34713,6 +34713,23 @@ impl FoundationRuntime {
             Some(FoundationObject::Dictionary { entries, .. }) => entries
                 .iter()
                 .all(|(k, v)| self.is_plist_type(*k) && self.is_plist_type(*v)),
+            // Guest objects standing in for plist classes
+            // (guest NSString/NSArray from a guest dylib):
+            // the bridge materializes them into foundation
+            // values before persistence.
+            Some(FoundationObject::External { class, .. }) => matches!(
+                class.as_str(),
+                "NSString"
+                    | "NSMutableString"
+                    | "NSNumber"
+                    | "NSArray"
+                    | "NSMutableArray"
+                    | "NSDictionary"
+                    | "NSMutableDictionary"
+                    | "NSData"
+                    | "NSMutableData"
+                    | "NSDate"
+            ),
             _ => false,
         }
     }
@@ -40002,6 +40019,10 @@ impl FoundationRuntime {
 
     pub fn take_pending_notifications(&mut self) -> Vec<PendingNotification> {
         std::mem::take(&mut self.pending_notifications)
+    }
+
+    pub fn pending_timer_count(&self) -> usize {
+        self.pending_timers.len()
     }
 
     pub fn take_pending_timers(&mut self) -> Vec<PendingTimer> {
