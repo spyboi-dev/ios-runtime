@@ -7096,6 +7096,7 @@ fn text_view_dispatch(
             if let Some(tv) = rt.wave2.text_view_ext.get_mut(&id) {
                 tv.selected_range = r;
             }
+            sync_text_view(rt, id);
             DispatchValue::Void
         }
         "selectedRange" => {
@@ -7220,6 +7221,7 @@ fn text_view_dispatch(
                     tv.selected_range = (s, l);
                 }
             }
+            sync_text_view(rt, id);
             DispatchValue::Void
         }
         "markedTextRange" => DispatchValue::Object(0),

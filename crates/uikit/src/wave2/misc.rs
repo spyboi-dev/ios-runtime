@@ -1052,6 +1052,30 @@ fn gesture_class(rt: &UIKitRuntime, handle: u64) -> String {
 
 fn fire_gesture(rt: &mut UIKitRuntime, handle: u64) {
     let key = gesture_key(handle);
+    // Snapshot the firing state first: discrete recognizers
+    // reset to possible right after firing, and the bridge
+    // syncs guest state from this snapshot at drain time.
+    if let Some(ext) = rt.wave2.gesture_ext.get_mut(&key) {
+        // Continuous recognizers track internally as
+        // changed (2); the first fire of a sequence is
+        // delivered as began (1), as in UIKit.
+        ext.fired_state = if ext.state == 2 && !ext.begun_fired {
+            1
+        } else {
+            ext.state
+        };
+        if ext.state == 1 || ext.state == 2 {
+            ext.begun_fired = true;
+        }
+        ext.fired_translation = ext.translation;
+        ext.fired_velocity = ext.velocity;
+        ext.fired_scale = ext.scale;
+        ext.fired_rotation = ext.rotation;
+        ext.fired_scale_velocity = ext.scale_velocity;
+        ext.fired_rotation_velocity = ext.rotation_velocity;
+        ext.fired_location = ext.location;
+        ext.fired_touch_count = ext.touch_count;
+    }
     rt.wave2.pending_events.push(Wave2Event::GestureFired { gesture: key });
     let targets = rt
         .wave2
@@ -1073,6 +1097,7 @@ fn fire_gesture(rt: &mut UIKitRuntime, handle: u64) {
 /// Touch began on a view: arm its gesture recognizers.
 pub fn gesture_touch_began(rt: &mut UIKitRuntime, view: ViewId, point: CGPoint, ms: u64) {
     let gestures = rt.view_ext(view).gestures.clone();
+    let view_frame = rt.view(view).map(|v| v.frame).unwrap_or_default();
     for handle in gestures {
         let key = gesture_key(handle);
         let class = gesture_class(rt, handle);
@@ -1090,8 +1115,21 @@ pub fn gesture_touch_began(rt: &mut UIKitRuntime, view: ViewId, point: CGPoint, 
         ext.last_ms = ms;
         ext.translation = (0.0, 0.0);
         ext.velocity = (0.0, 0.0);
-        if class == "UIPanGestureRecognizer" || class == "UIScreenEdgePanGestureRecognizer" {
+        ext.begun_fired = false;
+        if class == "UIPanGestureRecognizer" {
             ext.state = 1;
+        }
+        if class == "UIScreenEdgePanGestureRecognizer" {
+            // Arm only when the touch starts within 20 pt of
+            // a configured edge (edges: 1 top, 2 left,
+            // 4 bottom, 8 right).
+            let near = (ext.edges & 2 != 0 && point.x <= 20.0)
+                || (ext.edges & 8 != 0 && point.x >= view_frame.width() - 20.0)
+                || (ext.edges & 1 != 0 && point.y <= 20.0)
+                || (ext.edges & 4 != 0 && point.y >= view_frame.height() - 20.0);
+            if near {
+                ext.state = 1;
+            }
         }
         if class == "UILongPressGestureRecognizer" {
             ext.state = 1;
@@ -1169,6 +1207,7 @@ pub fn gesture_touch_ended(rt: &mut UIKitRuntime, view: ViewId, point: CGPoint, 
             let mut fire = false;
             match class.as_str() {
                 "UITapGestureRecognizer" => {
+                    ext.last_tap_ms = ms;
                     if !cancelled && distance < 20.0 && duration < 500 {
                         ext.tap_count += 1;
                         if ext.tap_count >= taps_required {
@@ -1179,7 +1218,10 @@ pub fn gesture_touch_ended(rt: &mut UIKitRuntime, view: ViewId, point: CGPoint, 
                     }
                 }
                 "UILongPressGestureRecognizer" => {
-                    if ext.state == 1 {
+                    if ext.state == 2 {
+                        ext.state = if cancelled { 5 } else { 3 };
+                        fire = true;
+                    } else if ext.state == 1 {
                         ext.state = if cancelled { 5 } else { 4 };
                     }
                 }
@@ -1219,12 +1261,74 @@ pub fn gesture_touch_ended(rt: &mut UIKitRuntime, view: ViewId, point: CGPoint, 
             }
             fire
         };
+        // Failure requirements: a recognizer that must wait
+        // for another to fail defers its fire until the
+        // double-tap window closes (gesture_tick releases
+        // it), and fails outright if the blocker recognizes.
+        let mut fire_now = should_fire;
         if should_fire {
-            fire_gesture(rt, handle);
+            let blockers: Vec<u64> = rt
+                .wave2
+                .gesture_ext
+                .get(&key)
+                .map(|ext| {
+                    ext.fail_requirements
+                        .iter()
+                        .copied()
+                        .filter(|other| {
+                            rt.wave2
+                                .gesture_ext
+                                .get(&gesture_key(*other))
+                                .map(|o| o.view_handle == ext.view_handle && o.enabled)
+                                .unwrap_or(false)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !blockers.is_empty() {
+                fire_now = false;
+                rt.wave2.pending_tap_failures.push((key, ms));
+            }
         }
-        if let Some(ext) = rt.wave2.gesture_ext.get_mut(&key) {
-            if ext.state == 3 || ext.state == 4 || ext.state == 5 {
-                ext.state = 0;
+        if fire_now {
+            fire_gesture(rt, handle);
+            // This recognition fails every pending tap that
+            // was waiting on it.
+            let mut kept = Vec::new();
+            for (pending, at) in rt.wave2.pending_tap_failures.drain(..) {
+                let waits = rt
+                    .wave2
+                    .gesture_ext
+                    .get(&pending)
+                    .map(|ext| {
+                        ext.fail_requirements
+                            .iter()
+                            .any(|h| gesture_key(*h) == key)
+                    })
+                    .unwrap_or(false);
+                if waits {
+                    if let Some(ext) = rt.wave2.gesture_ext.get_mut(&pending) {
+                        ext.state = 5;
+                    }
+                } else {
+                    kept.push((pending, at));
+                }
+            }
+            rt.wave2.pending_tap_failures = kept;
+        }
+        // A deferred tap keeps state 3 until gesture_tick
+        // releases or fails it.
+        let deferred = rt
+            .wave2
+            .pending_tap_failures
+            .iter()
+            .any(|(pending, _)| *pending == key);
+        if !deferred {
+            if let Some(ext) = rt.wave2.gesture_ext.get_mut(&key) {
+                if ext.state == 3 || ext.state == 4 || ext.state == 5 {
+                    ext.state = 0;
+                    ext.begun_fired = false;
+                }
             }
         }
     }
@@ -1232,6 +1336,42 @@ pub fn gesture_touch_ended(rt: &mut UIKitRuntime, view: ViewId, point: CGPoint, 
 
 /// Long-press timer check (bridge calls on its clock ticks).
 pub fn gesture_tick(rt: &mut UIKitRuntime, ms: u64) {
+    // Deferred taps fire once the 350 ms double-tap window
+    // closes without their blocker recognizing; stale
+    // multi-tap counts expire on the same window.
+    let mut kept = Vec::new();
+    let pending_taps = std::mem::take(&mut rt.wave2.pending_tap_failures);
+    for (pending, at) in pending_taps {
+        if ms.saturating_sub(at) >= 350 {
+            let waiting = rt
+                .wave2
+                .gesture_ext
+                .get(&pending)
+                .map(|ext| ext.state == 3)
+                .unwrap_or(false);
+            if waiting {
+                fire_gesture(rt, pending.0 as u64);
+                if let Some(ext) = rt.wave2.gesture_ext.get_mut(&pending) {
+                    ext.state = 0;
+                }
+            }
+        } else {
+            kept.push((pending, at));
+        }
+    }
+    rt.wave2.pending_tap_failures = kept;
+    let stale: Vec<GestureId> = rt
+        .wave2
+        .gesture_ext
+        .iter()
+        .filter(|(_, e)| e.tap_count > 0 && ms.saturating_sub(e.last_tap_ms) >= 350)
+        .map(|(id, _)| *id)
+        .collect();
+    for id in stale {
+        if let Some(ext) = rt.wave2.gesture_ext.get_mut(&id) {
+            ext.tap_count = 0;
+        }
+    }
     let handles: Vec<u64> = rt
         .wave2
         .gesture_ext
@@ -1273,11 +1413,13 @@ pub fn gesture_two_touch(rt: &mut UIKitRuntime, view: ViewId, scale: f64, rotati
         };
         match class.as_str() {
             "UIPinchGestureRecognizer" => {
+                ext.scale_velocity = scale - ext.scale;
                 ext.scale = scale;
                 ext.state = 2;
                 fire_gesture(rt, handle);
             }
             "UIRotationGestureRecognizer" => {
+                ext.rotation_velocity = rotation - ext.rotation;
                 ext.rotation = rotation;
                 ext.state = 2;
                 fire_gesture(rt, handle);

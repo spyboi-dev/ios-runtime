@@ -167,6 +167,24 @@ pub struct HleState {
     pub(crate) guest_layers: HashMap<u64, u32>,
     /// Registered guest display links: address to paused.
     pub(crate) display_links: HashMap<u64, bool>,
+    /// Guest gesture recognizer address to its host mirror
+    /// handle (guest gestures slice).
+    pub(crate) guest_gestures: HashMap<u64, u64>,
+    /// Guest gesture targets by recognizer address:
+    /// (target address, action selector). Kept bridge-side
+    /// so delivery runs the delegate gates first.
+    pub(crate) guest_gesture_targets: HashMap<u64, Vec<(u64, String)>>,
+    /// Guest gesture delegate address by recognizer address.
+    pub(crate) guest_gesture_delegates: HashMap<u64, u64>,
+    /// Recognizers delivered during the current touch
+    /// sequence (simultaneous-recognition gate).
+    pub(crate) gesture_fired_this_touch: Vec<u64>,
+    /// Mirror handles whose enabled flag the
+    /// shouldReceiveTouch gate forced off for this touch.
+    pub(crate) gesture_suppressed: Vec<u64>,
+    /// Guest recognizers currently in a begun/changed
+    /// sequence (shouldBegin already passed).
+    pub(crate) gesture_begun: Vec<u64>,
     /// Session start for CACurrentMediaTime.
     pub(crate) media_epoch: std::time::Instant,
     /// Guest view controller address to its UIKit controller
@@ -330,6 +348,12 @@ impl HleState {
             guest_window_addr: 0,
             guest_window_handle: 0,
             guest_view_kinds: HashMap::new(),
+            guest_gestures: HashMap::new(),
+            guest_gesture_targets: HashMap::new(),
+            guest_gesture_delegates: HashMap::new(),
+            gesture_fired_this_touch: Vec::new(),
+            gesture_suppressed: Vec::new(),
+            gesture_begun: Vec::new(),
             guest_layers: HashMap::new(),
             display_links: HashMap::new(),
             media_epoch: std::time::Instant::now(),
@@ -10865,6 +10889,9 @@ fn call_c_fn(
     {
         return crate::guest_uikit::call_guest_fn(cell, core, index, gate);
     }
+    if index == crate::guest_uikit::guest_fn::GESTURE_BRIDGE {
+        return crate::guest_uikit::call_guest_fn(cell, core, index, gate);
+    }
     if (crate::guest_quartzcore::layer_fn::FIRST..=crate::guest_quartzcore::layer_fn::LAST)
         .contains(&index)
     {
@@ -16354,6 +16381,84 @@ fn bridge_touch(
                     .map(|k| k + 1)
                     .unwrap_or(0x7000_0000)
             };
+            // shouldReceiveTouch gate: guest recognizers on
+            // the hit chain may refuse this touch; refused
+            // mirrors are disabled for the sequence and
+            // restored at touch end.
+            {
+                let mut state = cell.borrow_mut();
+                state.gesture_fired_this_touch.clear();
+            }
+            {
+                let candidates: Vec<(u64, u64)> = {
+                    let state = cell.borrow();
+                    let mut out = Vec::new();
+                    for view in &chain {
+                        if let Some(ext) = state.uikit.wave2.view_ext.get(view) {
+                            for handle in &ext.gestures {
+                                if let Some((addr, _)) = state
+                                    .guest_gestures
+                                    .iter()
+                                    .find(|(_, h)| *h == handle)
+                                {
+                                    out.push((*addr, *handle));
+                                }
+                            }
+                        }
+                    }
+                    out
+                };
+                if !candidates.is_empty() {
+                    let touch_addr = core.object_addr_for("UITouch", touch_handle);
+                    for (addr, handle) in candidates {
+                        let has_delegate = cell
+                            .borrow()
+                            .guest_gesture_delegates
+                            .contains_key(&addr);
+                        if !has_delegate {
+                            continue;
+                        }
+                        let delegate = cell
+                            .borrow()
+                            .guest_gesture_delegates
+                            .get(&addr)
+                            .copied()
+                            .unwrap_or(0);
+                        let allowed = if delegate != 0
+                            && object_implements(
+                                cell,
+                                core,
+                                delegate,
+                                "gestureRecognizer:shouldReceiveTouch:",
+                            ) {
+                            guest_call_full(
+                                cell,
+                                core,
+                                delegate,
+                                "gestureRecognizer:shouldReceiveTouch:",
+                                &[addr, touch_addr],
+                                &[],
+                            )
+                            .map(|r| matches!(r, MsgSendResult::Value(v) if v != 0))
+                            .unwrap_or(true)
+                        } else {
+                            true
+                        };
+                        if !allowed {
+                            let mut state = cell.borrow_mut();
+                            let gid = uikit::GestureId(handle as u32);
+                            if let Some(ext) =
+                                state.uikit.wave2.gesture_ext.get_mut(&gid)
+                            {
+                                if ext.enabled {
+                                    ext.enabled = false;
+                                    state.gesture_suppressed.push(handle);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             {
                 let mut state = cell.borrow_mut();
                 // Gestures see the touch first.
@@ -16634,6 +16739,14 @@ fn bridge_touch(
                         now_ms,
                         cancelled,
                     );
+                }
+                // Restore recognizers the shouldReceiveTouch
+                // gate suppressed for this touch.
+                for handle in std::mem::take(&mut state.gesture_suppressed) {
+                    let gid = uikit::GestureId(handle as u32);
+                    if let Some(ext) = state.uikit.wave2.gesture_ext.get_mut(&gid) {
+                        ext.enabled = true;
+                    }
                 }
                 if gesture_cancels_control(&state, &chain) {
                     // A fired gesture with cancelsTouchesInView
@@ -19271,7 +19384,220 @@ fn deliver_wave2_event(
         E::ReloadTable { view } => refresh_table_data_source(cell, core, view),
         E::ReloadCollection { view } => refresh_collection_data_source(cell, core, view),
         E::ReloadPicker { view } => refresh_picker_data_source(cell, core, view),
-        E::GestureFired { .. } | E::BarItemTapped { .. } => {}
+        E::GestureFired { gesture } => deliver_gesture_fired(cell, core, gesture),
+        E::BarItemTapped { .. } => {}
+    }
+}
+
+/// Deliver one fired gesture recognizer to guest code:
+/// sync guest state from the fire snapshot, run the
+/// delegate gates (shouldBegin, simultaneous recognition,
+/// failure requirements), then deliver target-actions.
+/// Host-created recognizers (no guest mirror) already
+/// delivered through their Action events and skip here.
+fn deliver_gesture_fired(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    gesture: uikit::GestureId,
+) {
+    let (addr, snap) = {
+        let state = cell.borrow();
+        let Some((addr, _)) = state
+            .guest_gestures
+            .iter()
+            .find(|(_, h)| **h == gesture.0 as u64)
+        else {
+            return;
+        };
+        let addr = *addr;
+        let Some(ext) = state.uikit.wave2.gesture_ext.get(&gesture) else {
+            return;
+        };
+        let kind = state
+            .uikit
+            .gestures
+            .get(&gesture)
+            .map(|g| g.kind)
+            .unwrap_or(uikit::GestureKind::Tap);
+        let velocity = match kind {
+            uikit::GestureKind::Pinch => (ext.fired_scale_velocity as f32, 0.0),
+            uikit::GestureKind::Rotation => {
+                (ext.fired_rotation_velocity as f32, 0.0)
+            }
+            _ => ext.fired_velocity,
+        };
+        (
+            addr,
+            (
+                ext.fired_state,
+                ext.fired_location,
+                ext.fired_translation,
+                velocity,
+                ext.fired_scale,
+                ext.fired_rotation,
+                ext.fired_touch_count,
+                ext.fail_requirements.clone(),
+                kind,
+            ),
+        )
+    };
+    let (fired_state, location, translation, velocity, scale, rotation, touch_count, fail_reqs, kind) =
+        snap;
+    // Sync guest state before any handler reads it.
+    let _ = guest_call_full(
+        cell,
+        core,
+        addr,
+        "gu_syncGestureState:locationX:locationY:translationX:translationY:velocityX:velocityY:scale:rotation:touchCount:",
+        &[fired_state as u64, touch_count as u64],
+        &[
+            f64::from(location.0),
+            f64::from(location.1),
+            f64::from(translation.0),
+            f64::from(translation.1),
+            f64::from(velocity.0),
+            f64::from(velocity.1),
+            scale,
+            rotation,
+        ],
+    );
+    let has_delegate = cell.borrow().guest_gesture_delegates.contains_key(&addr);
+    let begun = cell.borrow().gesture_begun.contains(&addr);
+    // shouldBegin: asked at the first fire of a sequence
+    // (began for continuous recognizers, recognized for
+    // discrete ones).
+    let discrete = matches!(kind, uikit::GestureKind::Tap | uikit::GestureKind::Swipe);
+    let first_fire = fired_state == 1 || (discrete && fired_state == 3) || !begun;
+    let delegate_addr = cell
+        .borrow()
+        .guest_gesture_delegates
+        .get(&addr)
+        .copied()
+        .unwrap_or(0);
+    if has_delegate && first_fire && fired_state != 4 && fired_state != 5 {
+        let allowed = if object_implements(
+            cell,
+            core,
+            delegate_addr,
+            "gestureRecognizerShouldBegin:",
+        ) {
+            guest_call_full(
+                cell,
+                core,
+                delegate_addr,
+                "gestureRecognizerShouldBegin:",
+                &[addr],
+                &[],
+            )
+            .map(|r| matches!(r, MsgSendResult::Value(v) if v != 0))
+            .unwrap_or(true)
+        } else {
+            true
+        };
+        if !allowed {
+            let mut state = cell.borrow_mut();
+            if let Some(ext) = state.uikit.wave2.gesture_ext.get_mut(&gesture) {
+                ext.state = 0;
+            }
+            state.gesture_begun.retain(|a| *a != addr);
+            return;
+        }
+    }
+    // Failure requirements: a blocker that already
+    // recognized this touch suppresses this recognizer.
+    {
+        let state = cell.borrow();
+        let blocked = fail_reqs.iter().any(|other| {
+            state
+                .guest_gestures
+                .iter()
+                .find(|(_, h)| *h == other)
+                .map(|(other_addr, _)| {
+                    state.gesture_fired_this_touch.contains(other_addr)
+                })
+                .unwrap_or(false)
+        });
+        if blocked {
+            return;
+        }
+    }
+    // Simultaneous recognition: when another recognizer
+    // already delivered this touch, this one needs the
+    // delegate's yes (default no, as in UIKit).
+    let others: Vec<u64> = {
+        let state = cell.borrow();
+        state
+            .gesture_fired_this_touch
+            .iter()
+            .copied()
+            .filter(|a| *a != addr)
+            .collect()
+    };
+    if !others.is_empty() {
+        let allowed = if has_delegate
+            && object_implements(
+                cell,
+                core,
+                delegate_addr,
+                "gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:",
+            ) {
+            guest_call_full(
+                cell,
+                core,
+                delegate_addr,
+                "gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:",
+                &[addr, others[0]],
+                &[],
+            )
+            .map(|r| matches!(r, MsgSendResult::Value(v) if v != 0))
+            .unwrap_or(false)
+        } else {
+            false
+        };
+        if !allowed {
+            return;
+        }
+    }
+    let targets = {
+        let state = cell.borrow();
+        state
+            .guest_gesture_targets
+            .get(&addr)
+            .cloned()
+            .unwrap_or_default()
+    };
+    for (target, action) in &targets {
+        if *target != 0 {
+            deliver_action_to(cell, core, *target, action, addr);
+        } else {
+            // Nil target: walk the responder chain from
+            // the recognizer's view.
+            let view = {
+                let state = cell.borrow();
+                state
+                    .uikit
+                    .wave2
+                    .gesture_ext
+                    .get(&gesture)
+                    .map(|ext| uikit::ViewId(ext.view_handle as u32))
+            };
+            if let Some(view) = view {
+                deliver_action(cell, core, view, 0, action);
+            }
+        }
+    }
+    {
+        let mut state = cell.borrow_mut();
+        if !state.gesture_fired_this_touch.contains(&addr) {
+            state.gesture_fired_this_touch.push(addr);
+        }
+        if matches!(fired_state, 1 | 2) {
+            if !state.gesture_begun.contains(&addr) {
+                state.gesture_begun.push(addr);
+            }
+        } else {
+            state.gesture_begun.retain(|a| *a != addr);
+        }
     }
 }
 
@@ -20191,6 +20517,9 @@ impl RealAppSession {
         let _guard = self.bridge.activate();
         {
             let mut state = self.state.borrow_mut();
+            // A two-touch update is its own touch sequence
+            // for the simultaneous-recognition gate.
+            state.gesture_fired_this_touch.clear();
             let backing = uikit::ViewId(self.window_handle as u32);
             let hit = state
                 .uikit

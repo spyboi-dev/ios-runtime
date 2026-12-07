@@ -83,6 +83,9 @@ int UIApplicationMain(int argc, char *argv[], NSString *principalClassName, NSSt
 - (CGFloat)contentCompressionResistancePriorityForAxis:(NSInteger)axis;
 - (CGSize)intrinsicContentSize;
 - (void)invalidateIntrinsicContentSize;
+- (void)addGestureRecognizer:(id)recognizer;
+- (void)removeGestureRecognizer:(id)recognizer;
+- (NSArray *)gestureRecognizers;
 @end
 
 @interface UILabel : UIView
@@ -165,8 +168,120 @@ static inline UIEdgeInsets UIEdgeInsetsMake(CGFloat top, CGFloat left,
 - (void)scrollRectToVisible:(CGRect)rect animated:(BOOL)animated;
 @end
 
+typedef enum {
+    UIGestureRecognizerStatePossible = 0,
+    UIGestureRecognizerStateBegan = 1,
+    UIGestureRecognizerStateChanged = 2,
+    UIGestureRecognizerStateEnded = 3,
+    UIGestureRecognizerStateCancelled = 4,
+    UIGestureRecognizerStateFailed = 5,
+    UIGestureRecognizerStateRecognized = 3
+} UIGestureRecognizerState;
+
+typedef enum {
+    UISwipeGestureRecognizerDirectionRight = 1 << 0,
+    UISwipeGestureRecognizerDirectionLeft = 1 << 1,
+    UISwipeGestureRecognizerDirectionUp = 1 << 2,
+    UISwipeGestureRecognizerDirectionDown = 1 << 3
+} UISwipeGestureRecognizerDirection;
+
+typedef enum {
+    UIRectEdgeNone = 0,
+    UIRectEdgeTop = 1 << 0,
+    UIRectEdgeLeft = 1 << 1,
+    UIRectEdgeBottom = 1 << 2,
+    UIRectEdgeRight = 1 << 3,
+    UIRectEdgeAll = UIRectEdgeTop | UIRectEdgeLeft | UIRectEdgeBottom |
+                    UIRectEdgeRight
+} UIRectEdge;
+
+@class UIGestureRecognizer;
+@class UITouch;
+@class UIPress;
+@class UIEvent;
+
+@protocol UIGestureRecognizerDelegate <NSObject>
+@optional
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer;
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:
+        (UIGestureRecognizer *)otherGestureRecognizer;
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+    shouldRequireFailureOfGestureRecognizer:
+        (UIGestureRecognizer *)otherGestureRecognizer;
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+    shouldBeRequiredToFailByGestureRecognizer:
+        (UIGestureRecognizer *)otherGestureRecognizer;
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+    shouldReceiveTouch:(UITouch *)touch;
+@end
+
+typedef double NSTimeInterval;
+
 @interface UIGestureRecognizer : NSObject
-@property (nonatomic) NSInteger state;
+@property (nonatomic, readonly) UIGestureRecognizerState state;
+@property (nonatomic, readonly) UIView *view;
+@property (nonatomic, assign) id<UIGestureRecognizerDelegate> delegate;
+@property (nonatomic, getter=isEnabled) BOOL enabled;
+@property (nonatomic) BOOL cancelsTouchesInView;
+@property (nonatomic) BOOL delaysTouchesBegan;
+@property (nonatomic) BOOL delaysTouchesEnded;
+@property (nonatomic) BOOL requiresExclusiveTouchType;
+@property (nonatomic, copy) NSString *name;
+- (id)initWithTarget:(id)target action:(SEL)action;
+- (void)addTarget:(id)target action:(SEL)action;
+- (void)removeTarget:(id)target action:(SEL)action;
+- (void)requireGestureRecognizerToFail:(UIGestureRecognizer *)other;
+- (CGPoint)locationInView:(UIView *)view;
+- (CGPoint)locationOfTouch:(NSUInteger)touchIndex inView:(UIView *)view;
+- (NSUInteger)numberOfTouches;
+- (void)reset;
+@end
+
+@interface UITapGestureRecognizer : UIGestureRecognizer
+@property (nonatomic) NSUInteger numberOfTapsRequired;
+@property (nonatomic) NSUInteger numberOfTouchesRequired;
+@property (nonatomic) NSInteger buttonMask;
+@end
+
+@interface UILongPressGestureRecognizer : UIGestureRecognizer
+@property (nonatomic) NSTimeInterval minimumPressDuration;
+@property (nonatomic) NSUInteger numberOfTouchesRequired;
+@property (nonatomic) NSUInteger numberOfTapsRequired;
+@property (nonatomic) CGFloat allowableMovement;
+@property (nonatomic) NSInteger buttonMask;
+@end
+
+@interface UIPanGestureRecognizer : UIGestureRecognizer
+@property (nonatomic) NSUInteger minimumNumberOfTouches;
+@property (nonatomic) NSUInteger maximumNumberOfTouches;
+@property (nonatomic) NSInteger buttonMask;
+- (CGPoint)translationInView:(UIView *)view;
+- (void)setTranslation:(CGPoint)translation inView:(UIView *)view;
+- (CGPoint)velocityInView:(UIView *)view;
+@end
+
+@interface UIScreenEdgePanGestureRecognizer : UIPanGestureRecognizer
+@property (nonatomic) UIRectEdge edges;
+@end
+
+@interface UISwipeGestureRecognizer : UIGestureRecognizer
+@property (nonatomic) UISwipeGestureRecognizerDirection direction;
+@property (nonatomic) NSUInteger numberOfTouchesRequired;
+@property (nonatomic) NSInteger buttonMask;
+@end
+
+@interface UIPinchGestureRecognizer : UIGestureRecognizer
+@property (nonatomic) CGFloat scale;
+@property (nonatomic, readonly) CGFloat velocity;
+@end
+
+@interface UIRotationGestureRecognizer : UIGestureRecognizer
+@property (nonatomic) CGFloat rotation;
+@property (nonatomic, readonly) CGFloat velocity;
+@end
+
+@interface UIHoverGestureRecognizer : UIGestureRecognizer
 @end
 
 @interface UIStackView : UIView
@@ -330,6 +445,21 @@ typedef enum {
     UITextBorderStyleRoundedRect = 3
 } UITextBorderStyle;
 
+@interface UITextPosition : NSObject
++ (id)positionWithOffset:(NSInteger)offset;
+- (NSInteger)offset;
+@end
+
+@interface UITextRange : NSObject
++ (id)rangeWithStart:(UITextPosition *)start end:(UITextPosition *)end;
+- (UITextPosition *)start;
+- (UITextPosition *)end;
+- (BOOL)isEmpty;
+@end
+
+@interface UITextInputStringTokenizer : NSObject
+@end
+
 @interface UITextField : UIControl
 @property (nonatomic, strong) NSString *text;
 @property (nonatomic, strong) NSString *placeholder;
@@ -344,6 +474,24 @@ typedef enum {
 - (void)insertText:(NSString *)text;
 - (void)deleteBackward;
 - (BOOL)hasText;
+- (void)scrollRangeToVisible:(NSRange)range;
+@property (nonatomic, strong) UITextRange *selectedTextRange;
+@property (nonatomic, readonly) UITextRange *markedTextRange;
+@property (nonatomic, strong) UIView *inputAccessoryView;
+@property (nonatomic, strong) UIView *inputView;
+- (UITextPosition *)beginningOfDocument;
+- (UITextPosition *)endOfDocument;
+- (UITextPosition *)positionFromPosition:(UITextPosition *)position offset:(NSInteger)offset;
+- (UITextPosition *)positionFromPosition:(UITextPosition *)position inDirection:(NSInteger)direction offset:(NSInteger)offset;
+- (NSInteger)comparePosition:(UITextPosition *)position toPosition:(UITextPosition *)other;
+- (NSInteger)offsetFromPosition:(UITextPosition *)from toPosition:(UITextPosition *)to;
+- (UITextPosition *)positionWithinRange:(UITextRange *)range farthestInDirection:(NSInteger)direction;
+- (UITextRange *)characterRangeByExtendingPosition:(UITextPosition *)position inDirection:(NSInteger)direction;
+- (NSString *)textInRange:(UITextRange *)range;
+- (void)replaceRange:(UITextRange *)range withText:(NSString *)text;
+- (void)setMarkedText:(NSString *)markedText selectedRange:(NSRange)selectedRange;
+- (void)unmarkText;
+- (id)tokenizer;
 @end
 
 @protocol UITextViewDelegate <NSObject>
@@ -370,6 +518,23 @@ typedef enum {
 - (void)deleteBackward;
 - (BOOL)hasText;
 - (void)scrollRangeToVisible:(NSRange)range;
+@property (nonatomic, strong) UITextRange *selectedTextRange;
+@property (nonatomic, readonly) UITextRange *markedTextRange;
+@property (nonatomic, strong) UIView *inputAccessoryView;
+@property (nonatomic, strong) UIView *inputView;
+- (UITextPosition *)beginningOfDocument;
+- (UITextPosition *)endOfDocument;
+- (UITextPosition *)positionFromPosition:(UITextPosition *)position offset:(NSInteger)offset;
+- (UITextPosition *)positionFromPosition:(UITextPosition *)position inDirection:(NSInteger)direction offset:(NSInteger)offset;
+- (NSInteger)comparePosition:(UITextPosition *)position toPosition:(UITextPosition *)other;
+- (NSInteger)offsetFromPosition:(UITextPosition *)from toPosition:(UITextPosition *)to;
+- (UITextPosition *)positionWithinRange:(UITextRange *)range farthestInDirection:(NSInteger)direction;
+- (UITextRange *)characterRangeByExtendingPosition:(UITextPosition *)position inDirection:(NSInteger)direction;
+- (NSString *)textInRange:(UITextRange *)range;
+- (void)replaceRange:(UITextRange *)range withText:(NSString *)text;
+- (void)setMarkedText:(NSString *)markedText selectedRange:(NSRange)selectedRange;
+- (void)unmarkText;
+- (id)tokenizer;
 @end
 
 @interface UIStepper : UIControl

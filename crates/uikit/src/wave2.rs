@@ -212,6 +212,9 @@ pub struct Wave2State {
     pub bundle_files: HashMap<String, Vec<u8>>,
     pub bundle_fonts: HashMap<String, CGFont>,
     pub gesture_ext: HashMap<GestureId, GestureExt>,
+    /// Text input view -> input accessory view, drawn above
+    /// the keyboard while the input is first responder.
+    pub input_accessory_views: HashMap<ViewId, ViewId>,
     pub constraints: HashMap<u64, ConstraintState>,
     pub anchors: HashMap<u64, AnchorState>,
     pub guides: HashMap<u64, GuideState>,
@@ -1922,6 +1925,29 @@ pub struct GestureExt {
     pub scale: f64,
     pub rotation: f64,
     pub translation: (f32, f32),
+    /// Per-update scale/rotation deltas (pinch/rotation
+    /// velocity; the two-touch feed carries no timestamps).
+    pub scale_velocity: f64,
+    pub rotation_velocity: f64,
+    /// Snapshot captured when the recognizer fired, so the
+    /// bridge can sync guest state after the live state has
+    /// already reset to possible.
+    pub fired_state: i64,
+    pub fired_translation: (f32, f32),
+    pub fired_velocity: (f32, f32),
+    pub fired_scale: f64,
+    pub fired_rotation: f64,
+    pub fired_scale_velocity: f64,
+    pub fired_rotation_velocity: f64,
+    pub fired_location: (f32, f32),
+    pub fired_touch_count: usize,
+    /// Millisecond time of the last completed tap, for the
+    /// double-tap failure window.
+    pub last_tap_ms: u64,
+    /// Whether this sequence already delivered a began
+    /// fire (continuous recognizers report began once,
+    /// then changed).
+    pub begun_fired: bool,
 }
 
 impl Default for GestureExt {
@@ -1958,6 +1984,19 @@ impl Default for GestureExt {
             state: 0,
             scale: 1.0,
             rotation: 0.0,
+            scale_velocity: 0.0,
+            rotation_velocity: 0.0,
+            fired_state: 0,
+            fired_translation: (0.0, 0.0),
+            fired_velocity: (0.0, 0.0),
+            fired_scale: 1.0,
+            fired_rotation: 0.0,
+            fired_scale_velocity: 0.0,
+            fired_rotation_velocity: 0.0,
+            fired_location: (0.0, 0.0),
+            fired_touch_count: 0,
+            last_tap_ms: 0,
+            begun_fired: false,
             translation: (0.0, 0.0),
         }
     }

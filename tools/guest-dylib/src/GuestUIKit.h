@@ -375,6 +375,8 @@ enum {
 @class UIGestureRecognizer;
 @class UIEvent;
 @class UITouch;
+@class UIPress;
+typedef double NSTimeInterval;
 @class NSLayoutConstraint;
 @class NSLayoutAnchor;
 @class NSAttributedString;
@@ -638,6 +640,91 @@ void IOSGuestPickerSetComponent(id view, NSInteger component, NSInteger count,
                                 double rowHeight);
 void IOSGuestPickerSetSelected(id view, NSInteger row, NSInteger component);
 void IOSGuestPickerSetShows(id view, NSInteger shows);
+// Gestures + text depth slice. Gesture kinds: 0 tap,
+// 1 longPress, 2 pan, 3 swipe, 4 pinch, 5 rotation,
+// 6 screenEdgePan, 7 hover.
+// Gesture/text-depth bridge: one multiplexed C function
+// (host C-function index 256; the stub table caps at
+// 1024 slots and the ranges above are taken). Ops:
+// 0 created, 1 addTarget, 2 removeTarget, 3 propsA
+// (bit-packed bools + delegate), 4 propsB, 5 propsC,
+// 6 propsD, 7 setName, 8 viewAddGesture,
+// 9 viewRemoveGesture, 10 requireFail, 11 setTranslation,
+// 12 setScaleRotation, 13 reset, 14 textSetAccessory,
+// 15 textScrollToSelection.
+void IOSGuestGestureBridge(long op, void *a, void *b,
+                           const char *c, long d, long e,
+                           long f, long g, double v0, double v1);
+
+static inline void IOSGuestGestureCreated(void *self, long kind) {
+    IOSGuestGestureBridge(0, self, 0, 0, kind, 0, 0, 0, 0.0, 0.0);
+}
+static inline void IOSGuestGestureAddTarget(void *self, void *target,
+                                            const char *action) {
+    IOSGuestGestureBridge(1, self, target, action, 0, 0, 0, 0, 0.0, 0.0);
+}
+static inline void IOSGuestGestureRemoveTarget(void *self, void *target,
+                                               const char *action,
+                                               long hasSelector) {
+    IOSGuestGestureBridge(2, self, target, action, hasSelector, 0, 0, 0, 0.0, 0.0);
+}
+static inline void IOSGuestGestureSetPropsA(void *self, long enabled,
+                                            long cancels, long delaysBegan,
+                                            long delaysEnded,
+                                            long requiresExclusive,
+                                            void *delegate) {
+    long bits = (enabled ? 1 : 0) | (cancels ? 2 : 0) |
+                (delaysBegan ? 4 : 0) | (delaysEnded ? 8 : 0) |
+                (requiresExclusive ? 16 : 0);
+    IOSGuestGestureBridge(3, self, delegate, 0, bits, 0, 0, 0, 0.0, 0.0);
+}
+static inline void IOSGuestGestureSetPropsB(void *self, long tapsRequired,
+                                            long touchesRequired,
+                                            long minimumTouches,
+                                            long maximumTouches) {
+    IOSGuestGestureBridge(4, self, 0, 0, tapsRequired, touchesRequired,
+                          minimumTouches, maximumTouches, 0.0, 0.0);
+}
+static inline void IOSGuestGestureSetPropsC(void *self, double duration,
+                                            double allowableMovement) {
+    IOSGuestGestureBridge(5, self, 0, 0, 0, 0, 0, 0, duration,
+                          allowableMovement);
+}
+static inline void IOSGuestGestureSetPropsD(void *self, long direction,
+                                            long edges, long buttonMask) {
+    IOSGuestGestureBridge(6, self, 0, 0, direction, edges, buttonMask, 0, 0.0, 0.0);
+}
+static inline void IOSGuestGestureSetName(void *self, const char *name,
+                                          long has) {
+    IOSGuestGestureBridge(7, self, 0, name, has, 0, 0, 0, 0.0, 0.0);
+}
+static inline void IOSGuestViewAddGesture(void *view, void *recognizer) {
+    IOSGuestGestureBridge(8, view, recognizer, 0, 0, 0, 0, 0, 0.0, 0.0);
+}
+static inline void IOSGuestViewRemoveGesture(void *view, void *recognizer) {
+    IOSGuestGestureBridge(9, view, recognizer, 0, 0, 0, 0, 0, 0.0, 0.0);
+}
+static inline void IOSGuestGestureRequireFail(void *self, void *other) {
+    IOSGuestGestureBridge(10, self, other, 0, 0, 0, 0, 0, 0.0, 0.0);
+}
+static inline void IOSGuestGestureSetTranslation(void *self, double x,
+                                                 double y) {
+    IOSGuestGestureBridge(11, self, 0, 0, 0, 0, 0, 0, x, y);
+}
+static inline void IOSGuestGestureSetScaleRotation(void *self, double scale,
+                                                   double rotation) {
+    IOSGuestGestureBridge(12, self, 0, 0, 0, 0, 0, 0, scale, rotation);
+}
+static inline void IOSGuestGestureReset(void *self) {
+    IOSGuestGestureBridge(13, self, 0, 0, 0, 0, 0, 0, 0.0, 0.0);
+}
+static inline void IOSGuestTextSetAccessory(void *self, void *accessory,
+                                            long isTextView) {
+    IOSGuestGestureBridge(14, self, accessory, 0, isTextView, 0, 0, 0, 0.0, 0.0);
+}
+static inline void IOSGuestTextScrollToSelection(void *self) {
+    IOSGuestGestureBridge(15, self, 0, 0, 0, 0, 0, 0, 0.0, 0.0);
+}
 NSInteger IOSGuestNamedImageSize(const char *name, double *width, double *height);
 unsigned long IOSGuestImageFromNSData(id data, double scale,
                                       double *width, double *height);
@@ -1205,6 +1292,225 @@ int UIApplicationMain(int argc, char **argv, NSString *principalClassName,
 
 // --- UITextPosition / UITextRange -----------------------------
 
+// --- Gesture recognizers --------------------------------------
+//
+// Guest recognizers own the API surface; the host mirror
+// recognizer runs the touch state machine and the drain
+// path syncs state back through gu_syncGesture before
+// target delivery, so handlers read current values.
+
+typedef enum {
+    UIGestureRecognizerStatePossible = 0,
+    UIGestureRecognizerStateBegan = 1,
+    UIGestureRecognizerStateChanged = 2,
+    UIGestureRecognizerStateEnded = 3,
+    UIGestureRecognizerStateCancelled = 4,
+    UIGestureRecognizerStateFailed = 5,
+    UIGestureRecognizerStateRecognized = 3
+} UIGestureRecognizerState;
+
+typedef enum {
+    UISwipeGestureRecognizerDirectionRight = 1 << 0,
+    UISwipeGestureRecognizerDirectionLeft = 1 << 1,
+    UISwipeGestureRecognizerDirectionUp = 1 << 2,
+    UISwipeGestureRecognizerDirectionDown = 1 << 3
+} UISwipeGestureRecognizerDirection;
+
+typedef enum {
+    UIRectEdgeNone = 0,
+    UIRectEdgeTop = 1 << 0,
+    UIRectEdgeLeft = 1 << 1,
+    UIRectEdgeBottom = 1 << 2,
+    UIRectEdgeRight = 1 << 3,
+    UIRectEdgeAll = UIRectEdgeTop | UIRectEdgeLeft | UIRectEdgeBottom |
+                    UIRectEdgeRight
+} UIRectEdge;
+
+@protocol UIGestureRecognizerDelegate
+@optional
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer;
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:
+        (UIGestureRecognizer *)otherGestureRecognizer;
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+    shouldRequireFailureOfGestureRecognizer:
+        (UIGestureRecognizer *)otherGestureRecognizer;
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+    shouldBeRequiredToFailByGestureRecognizer:
+        (UIGestureRecognizer *)otherGestureRecognizer;
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+    shouldReceiveTouch:(UITouch *)touch;
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+    shouldReceivePress:(UIPress *)press;
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+    shouldReceiveEvent:(UIEvent *)event;
+@end
+
+@interface UIGestureRecognizer : NSObject {
+@public
+    NSInteger _state;
+    BOOL _enabled;
+    UIView *_view;
+    id _delegate;
+    NSMutableArray *_targets;
+    BOOL _cancelsTouchesInView;
+    BOOL _delaysTouchesBegan;
+    BOOL _delaysTouchesEnded;
+    BOOL _requiresExclusiveTouchType;
+    NSString *_name;
+    NSMutableArray *_failRequirements;
+    CGPoint _location;
+    NSInteger _numberOfTouches;
+    NSInteger _kind;
+    BOOL _bridgeCreated;
+}
+- (id)initWithTarget:(id)target action:(SEL)action;
+- (void)addTarget:(id)target action:(SEL)action;
+- (void)removeTarget:(id)target action:(SEL)action;
+- (NSInteger)state;
+- (UIView *)view;
+- (id)delegate;
+- (void)setDelegate:(id)delegate;
+- (BOOL)isEnabled;
+- (void)setEnabled:(BOOL)enabled;
+- (BOOL)cancelsTouchesInView;
+- (void)setCancelsTouchesInView:(BOOL)cancels;
+- (BOOL)delaysTouchesBegan;
+- (void)setDelaysTouchesBegan:(BOOL)delays;
+- (BOOL)delaysTouchesEnded;
+- (void)setDelaysTouchesEnded:(BOOL)delays;
+- (BOOL)requiresExclusiveTouchType;
+- (void)setRequiresExclusiveTouchType:(BOOL)requires;
+- (NSString *)name;
+- (void)setName:(NSString *)name;
+- (void)requireGestureRecognizerToFail:(UIGestureRecognizer *)other;
+- (BOOL)canPreventGestureRecognizer:(UIGestureRecognizer *)other;
+- (BOOL)canBePreventedByGestureRecognizer:(UIGestureRecognizer *)other;
+- (BOOL)shouldRequireFailureOfGestureRecognizer:(UIGestureRecognizer *)other;
+- (BOOL)shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)other;
+- (CGPoint)locationInView:(UIView *)view;
+- (CGPoint)locationOfTouch:(NSUInteger)touchIndex inView:(UIView *)view;
+- (NSUInteger)numberOfTouches;
+- (void)reset;
+- (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event;
+- (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event;
+- (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event;
+- (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event;
+- (void)pressesBegan:(NSSet *)presses withEvent:(UIEvent *)event;
+- (void)pressesChanged:(NSSet *)presses withEvent:(UIEvent *)event;
+- (void)pressesEnded:(NSSet *)presses withEvent:(UIEvent *)event;
+- (void)pressesCancelled:(NSSet *)presses withEvent:(UIEvent *)event;
+- (void)gu_syncGestureState:(NSInteger)state locationX:(double)x
+    locationY:(double)y translationX:(double)tx translationY:(double)ty
+    velocityX:(double)vx velocityY:(double)vy scale:(double)scale
+    rotation:(double)rotation touchCount:(NSInteger)touchCount;
+- (BOOL)gu_shouldBegin;
+- (BOOL)gu_shouldRecognizeSimultaneouslyWith:(UIGestureRecognizer *)other;
+- (BOOL)gu_shouldReceiveTouch:(UITouch *)touch;
+- (void)gu_bridgeProps;
+- (NSInteger)gu_kind;
+@end
+
+@interface UITapGestureRecognizer : UIGestureRecognizer {
+@public
+    NSUInteger _numberOfTapsRequired;
+    NSUInteger _numberOfTouchesRequired;
+    NSInteger _buttonMask;
+}
+- (NSUInteger)numberOfTapsRequired;
+- (void)setNumberOfTapsRequired:(NSUInteger)taps;
+- (NSUInteger)numberOfTouchesRequired;
+- (void)setNumberOfTouchesRequired:(NSUInteger)touches;
+- (NSInteger)buttonMask;
+- (void)setButtonMask:(NSInteger)mask;
+@end
+
+@interface UILongPressGestureRecognizer : UIGestureRecognizer {
+@public
+    NSTimeInterval _minimumPressDuration;
+    NSUInteger _numberOfTouchesRequired;
+    NSUInteger _numberOfTapsRequired;
+    CGFloat _allowableMovement;
+    NSInteger _buttonMask;
+}
+- (NSTimeInterval)minimumPressDuration;
+- (void)setMinimumPressDuration:(NSTimeInterval)duration;
+- (NSUInteger)numberOfTouchesRequired;
+- (void)setNumberOfTouchesRequired:(NSUInteger)touches;
+- (NSUInteger)numberOfTapsRequired;
+- (void)setNumberOfTapsRequired:(NSUInteger)taps;
+- (CGFloat)allowableMovement;
+- (void)setAllowableMovement:(CGFloat)movement;
+- (NSInteger)buttonMask;
+- (void)setButtonMask:(NSInteger)mask;
+@end
+
+@interface UIPanGestureRecognizer : UIGestureRecognizer {
+@public
+    CGPoint _translation;
+    CGPoint _velocity;
+    NSUInteger _minimumNumberOfTouches;
+    NSUInteger _maximumNumberOfTouches;
+    NSInteger _buttonMask;
+}
+- (CGPoint)translationInView:(UIView *)view;
+- (void)setTranslation:(CGPoint)translation inView:(UIView *)view;
+- (CGPoint)velocityInView:(UIView *)view;
+- (NSUInteger)minimumNumberOfTouches;
+- (void)setMinimumNumberOfTouches:(NSUInteger)touches;
+- (NSUInteger)maximumNumberOfTouches;
+- (void)setMaximumNumberOfTouches:(NSUInteger)touches;
+- (NSInteger)buttonMask;
+- (void)setButtonMask:(NSInteger)mask;
+@end
+
+@interface UIScreenEdgePanGestureRecognizer : UIPanGestureRecognizer {
+@public
+    NSInteger _edges;
+}
+- (NSInteger)edges;
+- (void)setEdges:(NSInteger)edges;
+@end
+
+@interface UISwipeGestureRecognizer : UIGestureRecognizer {
+@public
+    NSInteger _direction;
+    NSUInteger _numberOfTouchesRequired;
+    NSInteger _buttonMask;
+}
+- (NSInteger)direction;
+- (void)setDirection:(NSInteger)direction;
+- (NSUInteger)numberOfTouchesRequired;
+- (void)setNumberOfTouchesRequired:(NSUInteger)touches;
+- (NSInteger)buttonMask;
+- (void)setButtonMask:(NSInteger)mask;
+@end
+
+@interface UIPinchGestureRecognizer : UIGestureRecognizer {
+@public
+    CGFloat _scale;
+    CGFloat _velocity;
+}
+- (CGFloat)scale;
+- (void)setScale:(CGFloat)scale;
+- (CGFloat)velocity;
+@end
+
+@interface UIRotationGestureRecognizer : UIGestureRecognizer {
+@public
+    CGFloat _rotation;
+    CGFloat _velocity;
+}
+- (CGFloat)rotation;
+- (void)setRotation:(CGFloat)rotation;
+- (CGFloat)velocity;
+@end
+
+// Zero-method shell: the class registers so class probes
+// pass; hover input has no host source yet.
+@interface UIHoverGestureRecognizer : UIGestureRecognizer
+@end
+
 @interface UITextPosition : NSObject {
 @public
     NSInteger _offset;
@@ -1222,6 +1528,12 @@ int UIApplicationMain(int argc, char **argv, NSString *principalClassName,
 - (UITextPosition *)start;
 - (UITextPosition *)end;
 - (BOOL)isEmpty;
+@end
+
+// Zero-method shell: the class registers so class probes
+// pass; tokenization granularity stays character-level in
+// the position methods above.
+@interface UITextInputStringTokenizer : NSObject
 @end
 
 // --- UITextField ----------------------------------------------
@@ -1259,6 +1571,8 @@ int UIApplicationMain(int argc, char **argv, NSString *principalClassName,
     id _attributedPlaceholder;
     NSDictionary *_typingAttributes;
     NSString *_textContentType;
+    NSRange _markedRange;
+    BOOL _hasMarkedText;
 }
 - (NSString *)text;
 - (void)setText:(NSString *)text;
@@ -1303,6 +1617,22 @@ int UIApplicationMain(int argc, char **argv, NSString *principalClassName,
 - (void)setSelectedRange:(NSRange)range;
 - (UITextRange *)selectedTextRange;
 - (void)setSelectedTextRange:(UITextRange *)range;
+- (UITextPosition *)beginningOfDocument;
+- (UITextPosition *)endOfDocument;
+- (UITextPosition *)positionFromPosition:(UITextPosition *)position offset:(NSInteger)offset;
+- (UITextPosition *)positionFromPosition:(UITextPosition *)position inDirection:(NSInteger)direction offset:(NSInteger)offset;
+- (NSInteger)comparePosition:(UITextPosition *)position toPosition:(UITextPosition *)other;
+- (NSInteger)offsetFromPosition:(UITextPosition *)from toPosition:(UITextPosition *)to;
+- (UITextPosition *)positionWithinRange:(UITextRange *)range farthestInDirection:(NSInteger)direction;
+- (UITextRange *)characterRangeByExtendingPosition:(UITextPosition *)position inDirection:(NSInteger)direction;
+- (NSString *)textInRange:(UITextRange *)range;
+- (void)replaceRange:(UITextRange *)range withText:(NSString *)text;
+- (UITextRange *)markedTextRange;
+- (void)setMarkedText:(NSString *)markedText selectedRange:(NSRange)selectedRange;
+- (void)unmarkText;
+- (id)tokenizer;
+- (void)scrollRangeToVisible:(NSRange)range;
+
 - (UIView *)leftView;
 - (void)setLeftView:(UIView *)view;
 - (NSInteger)leftViewMode;
@@ -2104,6 +2434,8 @@ extern NSString *const UICollectionElementKindSectionFooter;
     UIView *_inputView;
     UIView *_inputAccessoryView;
     NSString *_textContentType;
+    NSRange _markedRange;
+    BOOL _hasMarkedText;
 }
 - (id)initWithFrame:(CGRect)frame textContainer:(id)container;
 - (NSString *)text;
@@ -2124,6 +2456,22 @@ extern NSString *const UICollectionElementKindSectionFooter;
 - (void)setSelectedRange:(NSRange)range;
 - (UITextRange *)selectedTextRange;
 - (void)setSelectedTextRange:(UITextRange *)range;
+- (UITextPosition *)beginningOfDocument;
+- (UITextPosition *)endOfDocument;
+- (UITextPosition *)positionFromPosition:(UITextPosition *)position offset:(NSInteger)offset;
+- (UITextPosition *)positionFromPosition:(UITextPosition *)position inDirection:(NSInteger)direction offset:(NSInteger)offset;
+- (NSInteger)comparePosition:(UITextPosition *)position toPosition:(UITextPosition *)other;
+- (NSInteger)offsetFromPosition:(UITextPosition *)from toPosition:(UITextPosition *)to;
+- (UITextPosition *)positionWithinRange:(UITextRange *)range farthestInDirection:(NSInteger)direction;
+- (UITextRange *)characterRangeByExtendingPosition:(UITextPosition *)position inDirection:(NSInteger)direction;
+- (NSString *)textInRange:(UITextRange *)range;
+- (void)replaceRange:(UITextRange *)range withText:(NSString *)text;
+- (UITextRange *)markedTextRange;
+- (void)setMarkedText:(NSString *)markedText selectedRange:(NSRange)selectedRange;
+- (void)unmarkText;
+- (id)tokenizer;
+- (void)scrollRangeToVisible:(NSRange)range;
+
 - (UIEdgeInsets)textContainerInset;
 - (void)setTextContainerInset:(UIEdgeInsets)inset;
 - (NSUInteger)dataDetectorTypes;

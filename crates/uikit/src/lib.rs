@@ -7667,6 +7667,7 @@ impl UIKitRuntime {
             ctx.translate_ctm(-frame.x(), -frame.y());
         }
         self.draw_hierarchy(id, &mut ctx)?;
+        self.draw_input_accessory(&mut ctx, frame.height());
         std::fs::write(path, ctx.to_png_bytes())
             .map_err(|e| UIKitError::RenderError(e.to_string()))?;
         Ok((width, height))
@@ -7698,6 +7699,31 @@ impl UIKitRuntime {
         self.render_view_to_png(view, width, height, path)
     }
 
+    /// Draw the first responder's input accessory view as a
+    /// bar directly above the keyboard (300 pt tall), when
+    /// one is set. The accessory view is not part of the
+    /// window hierarchy; it renders at window width.
+    fn draw_input_accessory(&self, ctx: &mut CGContext, window_height: f32) {
+        let Some(first) = self.first_responder else {
+            return;
+        };
+        let Some(accessory) = self.wave2.input_accessory_views.get(&first).copied() else {
+            return;
+        };
+        let Ok(acc_view) = self.view(accessory) else {
+            return;
+        };
+        if acc_view.hidden {
+            return;
+        }
+        let acc_frame = acc_view.frame;
+        let height = if acc_frame.height() > 0.0 { acc_frame.height() } else { 44.0 };
+        let y = window_height - 300.0 - height;
+        ctx.translate_ctm(-acc_frame.x(), y - acc_frame.y());
+        let _ = self.draw_hierarchy(accessory, ctx);
+        ctx.translate_ctm(acc_frame.x(), acc_frame.y() - y);
+    }
+
     /// Render a window's root view controller view into raw RGBA
     /// bytes, row-major, top to bottom. The Android bridge hands
     /// these bytes to the surface callback; no PNG is written.
@@ -7723,6 +7749,7 @@ impl UIKitRuntime {
             ctx.translate_ctm(-frame.x(), -frame.y());
         }
         self.draw_hierarchy(view, &mut ctx)?;
+        self.draw_input_accessory(&mut ctx, frame.height());
         Ok(RenderedFrame {
             width,
             height,

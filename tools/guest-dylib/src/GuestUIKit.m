@@ -1255,10 +1255,16 @@ static void gu_uninstall_constraint(NSLayoutConstraint *constraint);
         _gestureRecognizers = [NSMutableArray array];
     }
     [_gestureRecognizers addObject:recognizer];
+    recognizer->_view = self;
+    IOSGuestViewAddGesture(self, recognizer);
 }
 
 - (void)removeGestureRecognizer:(UIGestureRecognizer *)recognizer {
     [_gestureRecognizers removeObject:recognizer];
+    if (recognizer && recognizer->_view == self) {
+        recognizer->_view = nil;
+    }
+    IOSGuestViewRemoveGesture(self, recognizer);
 }
 
 - (NSArray *)constraints {
@@ -10052,6 +10058,647 @@ static NSMutableDictionary *gu_segment_new(NSString *title, UIImage *image) {
 
 @end
 
+// --- Gesture recognizers --------------------------------------
+//
+// The guest recognizer owns the API surface and target
+// list; the host mirror recognizer runs the touch state
+// machine. Props bridge on every set; the drain path
+// syncs state back through gu_syncGestureState before
+// delivering targets, so handlers read current values.
+
+@implementation UIGestureRecognizer
+
+- (NSInteger)gu_kind {
+    return 0;
+}
+
+- (id)init {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _state = UIGestureRecognizerStatePossible;
+    _enabled = YES;
+    _cancelsTouchesInView = YES;
+    _delaysTouchesBegan = NO;
+    _delaysTouchesEnded = YES;
+    _requiresExclusiveTouchType = NO;
+    _targets = [NSMutableArray array];
+    _failRequirements = [NSMutableArray array];
+    _location = CGPointMake(0, 0);
+    _numberOfTouches = 0;
+    _kind = [self gu_kind];
+    IOSGuestGestureCreated(self, _kind);
+    _bridgeCreated = YES;
+    [self gu_bridgeProps];
+    return self;
+}
+
+- (id)initWithTarget:(id)target action:(SEL)action {
+    self = [self init];
+    if (!self) {
+        return nil;
+    }
+    [self addTarget:target action:action];
+    return self;
+}
+
+- (void)gu_bridgeProps {
+    IOSGuestGestureSetPropsA(self, _enabled ? 1 : 0,
+                             _cancelsTouchesInView ? 1 : 0,
+                             _delaysTouchesBegan ? 1 : 0,
+                             _delaysTouchesEnded ? 1 : 0,
+                             _requiresExclusiveTouchType ? 1 : 0, _delegate);
+}
+
+- (void)addTarget:(id)target action:(SEL)action {
+    if (!action) {
+        return;
+    }
+    NSString *actionName = [NSString stringWithUTF8String:(const char *)action];
+    NSDictionary *entry = [NSDictionary dictionaryWithObjectsAndKeys:
+        target ? target : (id)[NSNull null], @"target",
+        actionName, @"action", nil];
+    [_targets addObject:entry];
+    IOSGuestGestureAddTarget(self, target, (const char *)action);
+}
+
+- (void)removeTarget:(id)target action:(SEL)action {
+    NSString *actionName = action
+        ? [NSString stringWithUTF8String:(const char *)action] : nil;
+    NSMutableArray *kept = [NSMutableArray array];
+    for (NSUInteger i = 0; i < [_targets count]; i++) {
+        NSDictionary *entry = [_targets objectAtIndex:i];
+        id entryTarget = [entry objectForKey:@"target"];
+        if (entryTarget == [NSNull null]) {
+            entryTarget = nil;
+        }
+        NSString *entryAction = [entry objectForKey:@"action"];
+        BOOL targetMatches = target == nil || entryTarget == target;
+        BOOL actionMatches = actionName == nil ||
+                             [entryAction isEqualToString:actionName];
+        if (!(targetMatches && actionMatches)) {
+            [kept addObject:entry];
+        }
+    }
+    _targets = kept;
+    IOSGuestGestureRemoveTarget(self, target,
+                                action ? (const char *)action : "",
+                                action ? 1 : 0);
+}
+
+- (NSInteger)state {
+    return _state;
+}
+
+- (UIView *)view {
+    return _view;
+}
+
+- (id)delegate {
+    return _delegate;
+}
+
+- (void)setDelegate:(id)delegate {
+    _delegate = delegate;
+    [self gu_bridgeProps];
+}
+
+- (BOOL)isEnabled {
+    return _enabled;
+}
+
+- (void)setEnabled:(BOOL)enabled {
+    _enabled = enabled;
+    [self gu_bridgeProps];
+}
+
+- (BOOL)cancelsTouchesInView {
+    return _cancelsTouchesInView;
+}
+
+- (void)setCancelsTouchesInView:(BOOL)cancels {
+    _cancelsTouchesInView = cancels;
+    [self gu_bridgeProps];
+}
+
+- (BOOL)delaysTouchesBegan {
+    return _delaysTouchesBegan;
+}
+
+- (void)setDelaysTouchesBegan:(BOOL)delays {
+    _delaysTouchesBegan = delays;
+    [self gu_bridgeProps];
+}
+
+- (BOOL)delaysTouchesEnded {
+    return _delaysTouchesEnded;
+}
+
+- (void)setDelaysTouchesEnded:(BOOL)delays {
+    _delaysTouchesEnded = delays;
+    [self gu_bridgeProps];
+}
+
+- (BOOL)requiresExclusiveTouchType {
+    return _requiresExclusiveTouchType;
+}
+
+- (void)setRequiresExclusiveTouchType:(BOOL)requires {
+    _requiresExclusiveTouchType = requires;
+    [self gu_bridgeProps];
+}
+
+- (NSString *)name {
+    return _name;
+}
+
+- (void)setName:(NSString *)name {
+    _name = name;
+    IOSGuestGestureSetName(self, name ? [name UTF8String] : "",
+                           name ? 1 : 0);
+}
+
+- (void)requireGestureRecognizerToFail:(UIGestureRecognizer *)other {
+    if (!other) {
+        return;
+    }
+    [_failRequirements addObject:other];
+    IOSGuestGestureRequireFail(self, other);
+}
+
+- (BOOL)canPreventGestureRecognizer:(UIGestureRecognizer *)other {
+    return YES;
+}
+
+- (BOOL)canBePreventedByGestureRecognizer:(UIGestureRecognizer *)other {
+    return YES;
+}
+
+- (BOOL)shouldRequireFailureOfGestureRecognizer:(UIGestureRecognizer *)other {
+    return [_failRequirements containsObject:other];
+}
+
+- (BOOL)shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)other {
+    return [other shouldRequireFailureOfGestureRecognizer:self];
+}
+
+- (CGPoint)locationInView:(UIView *)view {
+    if (!view || view == _view || !_view) {
+        return _location;
+    }
+    return [_view convertPoint:_location toView:view];
+}
+
+- (CGPoint)locationOfTouch:(NSUInteger)touchIndex inView:(UIView *)view {
+    return [self locationInView:view];
+}
+
+- (NSUInteger)numberOfTouches {
+    return (NSUInteger)_numberOfTouches;
+}
+
+- (void)reset {
+    _state = UIGestureRecognizerStatePossible;
+    _numberOfTouches = 0;
+    IOSGuestGestureReset(self);
+}
+
+- (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
+}
+
+- (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
+}
+
+- (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
+}
+
+- (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
+}
+
+- (void)pressesBegan:(NSSet *)presses withEvent:(UIEvent *)event {
+}
+
+- (void)pressesChanged:(NSSet *)presses withEvent:(UIEvent *)event {
+}
+
+- (void)pressesEnded:(NSSet *)presses withEvent:(UIEvent *)event {
+}
+
+- (void)pressesCancelled:(NSSet *)presses withEvent:(UIEvent *)event {
+}
+
+- (void)gu_syncGestureState:(NSInteger)state locationX:(double)x
+    locationY:(double)y translationX:(double)tx translationY:(double)ty
+    velocityX:(double)vx velocityY:(double)vy scale:(double)scale
+    rotation:(double)rotation touchCount:(NSInteger)touchCount {
+    _state = state;
+    _location = CGPointMake(x, y);
+    _numberOfTouches = touchCount;
+    if ([self isKindOfClass:[UIPanGestureRecognizer class]]) {
+        UIPanGestureRecognizer *pan = (UIPanGestureRecognizer *)self;
+        pan->_translation = CGPointMake(tx, ty);
+        pan->_velocity = CGPointMake(vx, vy);
+    }
+    if ([self isKindOfClass:[UIPinchGestureRecognizer class]]) {
+        UIPinchGestureRecognizer *pinch = (UIPinchGestureRecognizer *)self;
+        pinch->_scale = scale;
+        pinch->_velocity = vx;
+    }
+    if ([self isKindOfClass:[UIRotationGestureRecognizer class]]) {
+        UIRotationGestureRecognizer *rot =
+            (UIRotationGestureRecognizer *)self;
+        rot->_rotation = rotation;
+        rot->_velocity = vx;
+    }
+}
+
+- (BOOL)gu_shouldBegin {
+    if (_delegate &&
+        [_delegate respondsToSelector:@selector(gestureRecognizerShouldBegin:)]) {
+        return [_delegate gestureRecognizerShouldBegin:self];
+    }
+    return YES;
+}
+
+- (BOOL)gu_shouldRecognizeSimultaneouslyWith:(UIGestureRecognizer *)other {
+    if (_delegate &&
+        [_delegate respondsToSelector:@selector(gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:)]) {
+        return [_delegate gestureRecognizer:self
+            shouldRecognizeSimultaneouslyWithGestureRecognizer:other];
+    }
+    return NO;
+}
+
+- (BOOL)gu_shouldReceiveTouch:(UITouch *)touch {
+    if (_delegate &&
+        [_delegate respondsToSelector:@selector(gestureRecognizer:shouldReceiveTouch:)]) {
+        return [_delegate gestureRecognizer:self shouldReceiveTouch:touch];
+    }
+    return YES;
+}
+
+@end
+
+@implementation UITapGestureRecognizer
+
+- (NSInteger)gu_kind {
+    return 0;
+}
+
+- (id)init {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _numberOfTapsRequired = 1;
+    _numberOfTouchesRequired = 1;
+    _buttonMask = 0;
+    [self gu_bridgeTapProps];
+    return self;
+}
+
+- (void)gu_bridgeTapProps {
+    IOSGuestGestureSetPropsB(self, (NSInteger)_numberOfTapsRequired,
+                             (NSInteger)_numberOfTouchesRequired, 1, 0);
+    IOSGuestGestureSetPropsD(self, 0, 0, _buttonMask);
+}
+
+- (NSUInteger)numberOfTapsRequired {
+    return _numberOfTapsRequired;
+}
+
+- (void)setNumberOfTapsRequired:(NSUInteger)taps {
+    _numberOfTapsRequired = taps;
+    [self gu_bridgeTapProps];
+}
+
+- (NSUInteger)numberOfTouchesRequired {
+    return _numberOfTouchesRequired;
+}
+
+- (void)setNumberOfTouchesRequired:(NSUInteger)touches {
+    _numberOfTouchesRequired = touches;
+    [self gu_bridgeTapProps];
+}
+
+- (NSInteger)buttonMask {
+    return _buttonMask;
+}
+
+- (void)setButtonMask:(NSInteger)mask {
+    _buttonMask = mask;
+    [self gu_bridgeTapProps];
+}
+
+@end
+
+@implementation UILongPressGestureRecognizer
+
+- (NSInteger)gu_kind {
+    return 1;
+}
+
+- (id)init {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _minimumPressDuration = 0.5;
+    _numberOfTouchesRequired = 1;
+    _numberOfTapsRequired = 0;
+    _allowableMovement = 10;
+    _buttonMask = 0;
+    [self gu_bridgeLongProps];
+    return self;
+}
+
+- (void)gu_bridgeLongProps {
+    IOSGuestGestureSetPropsB(self, (NSInteger)_numberOfTapsRequired,
+                             (NSInteger)_numberOfTouchesRequired, 1, 0);
+    IOSGuestGestureSetPropsC(self, _minimumPressDuration,
+                             _allowableMovement);
+    IOSGuestGestureSetPropsD(self, 0, 0, _buttonMask);
+}
+
+- (NSTimeInterval)minimumPressDuration {
+    return _minimumPressDuration;
+}
+
+- (void)setMinimumPressDuration:(NSTimeInterval)duration {
+    _minimumPressDuration = duration;
+    [self gu_bridgeLongProps];
+}
+
+- (NSUInteger)numberOfTouchesRequired {
+    return _numberOfTouchesRequired;
+}
+
+- (void)setNumberOfTouchesRequired:(NSUInteger)touches {
+    _numberOfTouchesRequired = touches;
+    [self gu_bridgeLongProps];
+}
+
+- (NSUInteger)numberOfTapsRequired {
+    return _numberOfTapsRequired;
+}
+
+- (void)setNumberOfTapsRequired:(NSUInteger)taps {
+    _numberOfTapsRequired = taps;
+    [self gu_bridgeLongProps];
+}
+
+- (CGFloat)allowableMovement {
+    return _allowableMovement;
+}
+
+- (void)setAllowableMovement:(CGFloat)movement {
+    _allowableMovement = movement;
+    [self gu_bridgeLongProps];
+}
+
+- (NSInteger)buttonMask {
+    return _buttonMask;
+}
+
+- (void)setButtonMask:(NSInteger)mask {
+    _buttonMask = mask;
+    [self gu_bridgeLongProps];
+}
+
+@end
+
+@implementation UIPanGestureRecognizer
+
+- (NSInteger)gu_kind {
+    return 2;
+}
+
+- (id)init {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _translation = CGPointMake(0, 0);
+    _velocity = CGPointMake(0, 0);
+    _minimumNumberOfTouches = 1;
+    _maximumNumberOfTouches = 0;
+    _buttonMask = 0;
+    [self gu_bridgePanProps];
+    return self;
+}
+
+- (void)gu_bridgePanProps {
+    IOSGuestGestureSetPropsB(self, 0, 1,
+                             (NSInteger)_minimumNumberOfTouches,
+                             (NSInteger)_maximumNumberOfTouches);
+    IOSGuestGestureSetPropsD(self, 0, 0, _buttonMask);
+}
+
+- (CGPoint)translationInView:(UIView *)view {
+    if (!view || view == _view || !_view) {
+        return _translation;
+    }
+    CGPoint origin = [_view convertPoint:CGPointMake(0, 0) toView:view];
+    CGPoint moved = [_view convertPoint:_translation toView:view];
+    return CGPointMake(moved.x - origin.x, moved.y - origin.y);
+}
+
+- (void)setTranslation:(CGPoint)translation inView:(UIView *)view {
+    _translation = translation;
+    IOSGuestGestureSetTranslation(self, translation.x, translation.y);
+}
+
+- (CGPoint)velocityInView:(UIView *)view {
+    return _velocity;
+}
+
+- (NSUInteger)minimumNumberOfTouches {
+    return _minimumNumberOfTouches;
+}
+
+- (void)setMinimumNumberOfTouches:(NSUInteger)touches {
+    _minimumNumberOfTouches = touches;
+    [self gu_bridgePanProps];
+}
+
+- (NSUInteger)maximumNumberOfTouches {
+    return _maximumNumberOfTouches;
+}
+
+- (void)setMaximumNumberOfTouches:(NSUInteger)touches {
+    _maximumNumberOfTouches = touches;
+    [self gu_bridgePanProps];
+}
+
+- (NSInteger)buttonMask {
+    return _buttonMask;
+}
+
+- (void)setButtonMask:(NSInteger)mask {
+    _buttonMask = mask;
+    [self gu_bridgePanProps];
+}
+
+@end
+
+@implementation UIScreenEdgePanGestureRecognizer
+
+- (NSInteger)gu_kind {
+    return 6;
+}
+
+- (id)init {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _edges = UIRectEdgeNone;
+    [self gu_bridgeEdgeProps];
+    return self;
+}
+
+- (void)gu_bridgeEdgeProps {
+    IOSGuestGestureSetPropsD(self, 0, _edges, _buttonMask);
+}
+
+- (NSInteger)edges {
+    return _edges;
+}
+
+- (void)setEdges:(NSInteger)edges {
+    _edges = edges;
+    [self gu_bridgeEdgeProps];
+}
+
+@end
+
+@implementation UISwipeGestureRecognizer
+
+- (NSInteger)gu_kind {
+    return 3;
+}
+
+- (id)init {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _direction = UISwipeGestureRecognizerDirectionRight;
+    _numberOfTouchesRequired = 1;
+    _buttonMask = 0;
+    [self gu_bridgeSwipeProps];
+    return self;
+}
+
+- (void)gu_bridgeSwipeProps {
+    IOSGuestGestureSetPropsB(self, 0,
+                             (NSInteger)_numberOfTouchesRequired, 1, 0);
+    IOSGuestGestureSetPropsD(self, _direction, 0, _buttonMask);
+}
+
+- (NSInteger)direction {
+    return _direction;
+}
+
+- (void)setDirection:(NSInteger)direction {
+    _direction = direction;
+    [self gu_bridgeSwipeProps];
+}
+
+- (NSUInteger)numberOfTouchesRequired {
+    return _numberOfTouchesRequired;
+}
+
+- (void)setNumberOfTouchesRequired:(NSUInteger)touches {
+    _numberOfTouchesRequired = touches;
+    [self gu_bridgeSwipeProps];
+}
+
+- (NSInteger)buttonMask {
+    return _buttonMask;
+}
+
+- (void)setButtonMask:(NSInteger)mask {
+    _buttonMask = mask;
+    [self gu_bridgeSwipeProps];
+}
+
+@end
+
+@implementation UIPinchGestureRecognizer
+
+- (NSInteger)gu_kind {
+    return 4;
+}
+
+- (id)init {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _scale = 1;
+    _velocity = 0;
+    return self;
+}
+
+- (CGFloat)scale {
+    return _scale;
+}
+
+- (void)setScale:(CGFloat)scale {
+    _scale = scale;
+    IOSGuestGestureSetScaleRotation(self, scale, 0);
+}
+
+- (CGFloat)velocity {
+    return _velocity;
+}
+
+@end
+
+@implementation UIRotationGestureRecognizer
+
+- (NSInteger)gu_kind {
+    return 5;
+}
+
+- (id)init {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _rotation = 0;
+    _velocity = 0;
+    return self;
+}
+
+- (CGFloat)rotation {
+    return _rotation;
+}
+
+- (void)setRotation:(CGFloat)rotation {
+    _rotation = rotation;
+    IOSGuestGestureSetScaleRotation(self, 1, rotation);
+}
+
+- (CGFloat)velocity {
+    return _velocity;
+}
+
+@end
+
+@implementation UIHoverGestureRecognizer
+
+- (NSInteger)gu_kind {
+    return 7;
+}
+
+@end
+
+@implementation UITextInputStringTokenizer
+@end
+
 // --- UITextPosition / UITextRange -----------------------------
 
 @implementation UITextPosition
@@ -10090,6 +10737,104 @@ static NSMutableDictionary *gu_segment_new(NSString *title, UIImage *image) {
 }
 
 @end
+
+// UITextInput depth: position math over the plain string.
+// Offsets are UTF-16 units, matching the guest NSRange
+// surface. Directions: forward 0, backward 1, right 2,
+// left 3, up 4, down 5 (UITextDirection/UITextLayoutDirection).
+
+static NSInteger gu_text_clamp_offset(NSInteger offset, NSUInteger length) {
+    if (offset < 0) {
+        return 0;
+    }
+    if (offset > (NSInteger)length) {
+        return (NSInteger)length;
+    }
+    return offset;
+}
+
+static UITextPosition *gu_text_position_from(NSString *text,
+                                             UITextPosition *position,
+                                             NSInteger direction,
+                                             NSInteger offset) {
+    NSUInteger length = [text length];
+    NSInteger base = position ? [position offset] : 0;
+    NSInteger delta = 0;
+    if (direction == 0 || direction == 2) {
+        delta = offset;
+    } else if (direction == 1 || direction == 3) {
+        delta = -offset;
+    } else if (direction == 4 || direction == 5) {
+        // Line motion: move to the same column on the
+        // adjacent line, offset lines away.
+        NSInteger target = gu_text_clamp_offset(base, length);
+        for (NSInteger step = 0; step < offset; step++) {
+            if (direction == 4) {
+                NSInteger lineStart = target;
+                while (lineStart > 0 &&
+                       [text characterAtIndex:(NSUInteger)(lineStart - 1)] != '\n') {
+                    lineStart--;
+                }
+                if (lineStart == 0) {
+                    target = 0;
+                    break;
+                }
+                NSInteger column = target - lineStart;
+                NSInteger prevEnd = lineStart - 1;
+                NSInteger prevStart = prevEnd;
+                while (prevStart > 0 &&
+                       [text characterAtIndex:(NSUInteger)(prevStart - 1)] != '\n') {
+                    prevStart--;
+                }
+                NSInteger prevLength = prevEnd - prevStart;
+                target = prevStart + (column < prevLength ? column : prevLength);
+            } else {
+                NSInteger lineEnd = target;
+                while (lineEnd < (NSInteger)length &&
+                       [text characterAtIndex:(NSUInteger)lineEnd] != '\n') {
+                    lineEnd++;
+                }
+                if (lineEnd >= (NSInteger)length) {
+                    target = (NSInteger)length;
+                    break;
+                }
+                NSInteger lineStart = target;
+                while (lineStart > 0 &&
+                       [text characterAtIndex:(NSUInteger)(lineStart - 1)] != '\n') {
+                    lineStart--;
+                }
+                NSInteger column = target - lineStart;
+                NSInteger nextStart = lineEnd + 1;
+                NSInteger nextEnd = nextStart;
+                while (nextEnd < (NSInteger)length &&
+                       [text characterAtIndex:(NSUInteger)nextEnd] != '\n') {
+                    nextEnd++;
+                }
+                NSInteger nextLength = nextEnd - nextStart;
+                target = nextStart + (column < nextLength ? column : nextLength);
+            }
+        }
+        return [UITextPosition positionWithOffset:target];
+    }
+    return [UITextPosition
+        positionWithOffset:gu_text_clamp_offset(base + delta, length)];
+}
+
+static NSRange gu_text_range_from(UITextRange *range, NSUInteger length) {
+    if (!range) {
+        return NSMakeRange(0, 0);
+    }
+    NSInteger start = [[range start] offset];
+    NSInteger end = [[range end] offset];
+    if (end < start) {
+        NSInteger swap = start;
+        start = end;
+        end = swap;
+    }
+    start = gu_text_clamp_offset(start, length);
+    end = gu_text_clamp_offset(end, length);
+    return NSMakeRange((NSUInteger)start, (NSUInteger)(end - start));
+}
 
 // --- UITextField ----------------------------------------------
 
@@ -10373,6 +11118,143 @@ static NSMutableDictionary *gu_segment_new(NSString *title, UIImage *image) {
     [self setSelectedRange:NSMakeRange((NSUInteger)start, (NSUInteger)(end - start))];
 }
 
+
+- (UITextPosition *)beginningOfDocument {
+    return [UITextPosition positionWithOffset:0];
+}
+
+- (UITextPosition *)endOfDocument {
+    return [UITextPosition positionWithOffset:(NSInteger)[_text length]];
+}
+
+- (UITextPosition *)positionFromPosition:(UITextPosition *)position
+                                  offset:(NSInteger)offset {
+    return gu_text_position_from(_text, position, 0, offset);
+}
+
+- (UITextPosition *)positionFromPosition:(UITextPosition *)position
+                             inDirection:(NSInteger)direction
+                                  offset:(NSInteger)offset {
+    return gu_text_position_from(_text, position, direction, offset);
+}
+
+- (NSInteger)comparePosition:(UITextPosition *)position
+                  toPosition:(UITextPosition *)other {
+    NSInteger a = position ? [position offset] : 0;
+    NSInteger b = other ? [other offset] : 0;
+    if (a < b) {
+        return -1;
+    }
+    if (a > b) {
+        return 1;
+    }
+    return 0;
+}
+
+- (NSInteger)offsetFromPosition:(UITextPosition *)from
+                     toPosition:(UITextPosition *)to {
+    NSInteger a = from ? [from offset] : 0;
+    NSInteger b = to ? [to offset] : 0;
+    return b - a;
+}
+
+- (UITextPosition *)positionWithinRange:(UITextRange *)range
+                    farthestInDirection:(NSInteger)direction {
+    if (!range) {
+        return nil;
+    }
+    if (direction == 1 || direction == 3 || direction == 4) {
+        return [range start];
+    }
+    return [range end];
+}
+
+- (UITextRange *)characterRangeByExtendingPosition:(UITextPosition *)position
+                                       inDirection:(NSInteger)direction {
+    if (!position) {
+        return nil;
+    }
+    UITextPosition *other =
+        gu_text_position_from(_text, position, direction, 1);
+    NSInteger a = [position offset];
+    NSInteger b = [other offset];
+    if (a == b) {
+        return [UITextRange rangeWithStart:position end:position];
+    }
+    if (b < a) {
+        return [UITextRange rangeWithStart:other end:position];
+    }
+    return [UITextRange rangeWithStart:position end:other];
+}
+
+- (NSString *)textInRange:(UITextRange *)range {
+    if (!range) {
+        return nil;
+    }
+    NSRange clamped = gu_text_range_from(range, [_text length]);
+    return [_text substringWithRange:clamped];
+}
+
+- (void)replaceRange:(UITextRange *)range withText:(NSString *)text {
+    if (!range || !text) {
+        return;
+    }
+    NSRange clamped = gu_text_range_from(range, [_text length]);
+    if (![self gu_shouldChangeRange:clamped replacement:text]) {
+        return;
+    }
+    _selectedRange = clamped;
+    [self gu_applyChange:text];
+}
+
+- (UITextRange *)markedTextRange {
+    if (!_hasMarkedText) {
+        return nil;
+    }
+    return [UITextRange
+        rangeWithStart:[UITextPosition
+                           positionWithOffset:(NSInteger)_markedRange.location]
+                   end:[UITextPosition
+                           positionWithOffset:(NSInteger)(_markedRange.location +
+                                                          _markedRange.length)]];
+}
+
+- (void)setMarkedText:(NSString *)markedText
+        selectedRange:(NSRange)selectedRange {
+    if (!markedText) {
+        markedText = @"";
+    }
+    NSRange replace = _hasMarkedText
+        ? gu_clamp_range(_markedRange, [_text length])
+        : gu_clamp_range(_selectedRange, [_text length]);
+    [_text replaceCharactersInRange:replace withString:markedText];
+    _markedRange = NSMakeRange(replace.location, [markedText length]);
+    _hasMarkedText = YES;
+    NSRange selection = NSMakeRange(
+        _markedRange.location + selectedRange.location, selectedRange.length);
+    _selectedRange = gu_clamp_range(selection, [_text length]);
+    [self gu_bridgeText];
+    [self gu_bridgeRange];
+    [self setNeedsDisplay];
+}
+
+- (void)unmarkText {
+    _hasMarkedText = NO;
+    _markedRange = NSMakeRange(0, 0);
+}
+
+- (id)tokenizer {
+    return [[UITextInputStringTokenizer alloc] init];
+}
+
+- (void)scrollRangeToVisible:(NSRange)range {
+    NSRange clamped = gu_clamp_range(range, [_text length]);
+    _selectedRange = clamped;
+    [self gu_bridgeRange];
+    IOSGuestTextScrollToSelection(self);
+    [self setNeedsDisplay];
+}
+
 - (UIView *)leftView {
     return _leftView;
 }
@@ -10427,6 +11309,7 @@ static NSMutableDictionary *gu_segment_new(NSString *title, UIImage *image) {
 
 - (void)setInputAccessoryView:(UIView *)view {
     _inputAccessoryView = view;
+    IOSGuestTextSetAccessory(self, view, 0);
 }
 
 - (id)attributedText {
@@ -10782,6 +11665,136 @@ static NSMutableDictionary *gu_segment_new(NSString *title, UIImage *image) {
     [self setSelectedRange:NSMakeRange((NSUInteger)start, (NSUInteger)(end - start))];
 }
 
+
+- (UITextPosition *)beginningOfDocument {
+    return [UITextPosition positionWithOffset:0];
+}
+
+- (UITextPosition *)endOfDocument {
+    return [UITextPosition positionWithOffset:(NSInteger)[_text length]];
+}
+
+- (UITextPosition *)positionFromPosition:(UITextPosition *)position
+                                  offset:(NSInteger)offset {
+    return gu_text_position_from(_text, position, 0, offset);
+}
+
+- (UITextPosition *)positionFromPosition:(UITextPosition *)position
+                             inDirection:(NSInteger)direction
+                                  offset:(NSInteger)offset {
+    return gu_text_position_from(_text, position, direction, offset);
+}
+
+- (NSInteger)comparePosition:(UITextPosition *)position
+                  toPosition:(UITextPosition *)other {
+    NSInteger a = position ? [position offset] : 0;
+    NSInteger b = other ? [other offset] : 0;
+    if (a < b) {
+        return -1;
+    }
+    if (a > b) {
+        return 1;
+    }
+    return 0;
+}
+
+- (NSInteger)offsetFromPosition:(UITextPosition *)from
+                     toPosition:(UITextPosition *)to {
+    NSInteger a = from ? [from offset] : 0;
+    NSInteger b = to ? [to offset] : 0;
+    return b - a;
+}
+
+- (UITextPosition *)positionWithinRange:(UITextRange *)range
+                    farthestInDirection:(NSInteger)direction {
+    if (!range) {
+        return nil;
+    }
+    if (direction == 1 || direction == 3 || direction == 4) {
+        return [range start];
+    }
+    return [range end];
+}
+
+- (UITextRange *)characterRangeByExtendingPosition:(UITextPosition *)position
+                                       inDirection:(NSInteger)direction {
+    if (!position) {
+        return nil;
+    }
+    UITextPosition *other =
+        gu_text_position_from(_text, position, direction, 1);
+    NSInteger a = [position offset];
+    NSInteger b = [other offset];
+    if (a == b) {
+        return [UITextRange rangeWithStart:position end:position];
+    }
+    if (b < a) {
+        return [UITextRange rangeWithStart:other end:position];
+    }
+    return [UITextRange rangeWithStart:position end:other];
+}
+
+- (NSString *)textInRange:(UITextRange *)range {
+    if (!range) {
+        return nil;
+    }
+    NSRange clamped = gu_text_range_from(range, [_text length]);
+    return [_text substringWithRange:clamped];
+}
+
+- (void)replaceRange:(UITextRange *)range withText:(NSString *)text {
+    if (!range || !text) {
+        return;
+    }
+    NSRange clamped = gu_text_range_from(range, [_text length]);
+    if (![self gu_shouldChangeRange:clamped replacement:text]) {
+        return;
+    }
+    _selectedRange = clamped;
+    [self gu_applyChange:text];
+}
+
+- (UITextRange *)markedTextRange {
+    if (!_hasMarkedText) {
+        return nil;
+    }
+    return [UITextRange
+        rangeWithStart:[UITextPosition
+                           positionWithOffset:(NSInteger)_markedRange.location]
+                   end:[UITextPosition
+                           positionWithOffset:(NSInteger)(_markedRange.location +
+                                                          _markedRange.length)]];
+}
+
+- (void)setMarkedText:(NSString *)markedText
+        selectedRange:(NSRange)selectedRange {
+    if (!markedText) {
+        markedText = @"";
+    }
+    NSRange replace = _hasMarkedText
+        ? gu_clamp_range(_markedRange, [_text length])
+        : gu_clamp_range(_selectedRange, [_text length]);
+    [_text replaceCharactersInRange:replace withString:markedText];
+    _markedRange = NSMakeRange(replace.location, [markedText length]);
+    _hasMarkedText = YES;
+    NSRange selection = NSMakeRange(
+        _markedRange.location + selectedRange.location, selectedRange.length);
+    _selectedRange = gu_clamp_range(selection, [_text length]);
+    [self gu_bridgeText];
+    [self gu_bridgeRange];
+    [self setNeedsDisplay];
+}
+
+- (void)unmarkText {
+    _hasMarkedText = NO;
+    _markedRange = NSMakeRange(0, 0);
+}
+
+- (id)tokenizer {
+    return [[UITextInputStringTokenizer alloc] init];
+}
+
+
 - (UIEdgeInsets)textContainerInset {
     return _textContainerInset;
 }
@@ -10924,6 +11937,7 @@ static NSMutableDictionary *gu_segment_new(NSString *title, UIImage *image) {
 
 - (void)setInputAccessoryView:(UIView *)view {
     _inputAccessoryView = view;
+    IOSGuestTextSetAccessory(self, view, 1);
 }
 
 - (NSString *)textContentType {
@@ -10981,6 +11995,7 @@ static NSMutableDictionary *gu_segment_new(NSString *title, UIImage *image) {
     [self gu_bridgeText];
     [self gu_bridgeRange];
     [self gu_updateContentSize];
+    [self scrollRangeToVisible:_selectedRange];
     [self setNeedsDisplay];
     if (_delegate && [_delegate respondsToSelector:@selector(textViewDidChange:)]) {
         [_delegate textViewDidChange:self];
@@ -11032,6 +12047,7 @@ static NSMutableDictionary *gu_segment_new(NSString *title, UIImage *image) {
         y = 0;
     }
     [self scrollRectToVisible:CGRectMake(0, y, [self frame].size.width, [_font lineHeight]) animated:NO];
+    IOSGuestTextScrollToSelection(self);
 }
 
 - (CGSize)intrinsicContentSize {

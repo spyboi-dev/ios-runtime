@@ -151,6 +151,11 @@ pub mod guest_fn {
     pub const PICKER_SET_COMPONENT: u32 = 393;
     pub const PICKER_SET_SELECTED: u32 = 394;
     pub const PICKER_SET_SHOWS: u32 = 395;
+    // Slice 4: gestures + text depth ride one multiplexed
+    // index (256, the free slot in the host table; the
+    // stub table caps at 1024 and 396..=1019 are taken by
+    // the libSystem and QuartzCore tables).
+    pub const GESTURE_BRIDGE: u32 = 256;
 }
 
 /// Symbol name to bridge index, consulted by c_fn_for_symbol.
@@ -277,6 +282,7 @@ pub fn guest_fn_for_symbol(symbol: &str) -> Option<u32> {
         "_IOSGuestPickerSetComponent" => guest_fn::PICKER_SET_COMPONENT,
         "_IOSGuestPickerSetSelected" => guest_fn::PICKER_SET_SELECTED,
         "_IOSGuestPickerSetShows" => guest_fn::PICKER_SET_SHOWS,
+        "_IOSGuestGestureBridge" => guest_fn::GESTURE_BRIDGE,
         _ => return None,
     })
 }
@@ -327,6 +333,282 @@ fn rect_arg(gate: &DirectGate) -> DispatchArg {
 /// The mirror handle and class for a guest view address,
 /// creating the mirror when the guest view has none yet
 /// (a view the dylib initialized before this bridge ran).
+
+/// Host mirror class and kind for a guest recognizer kind:
+/// 0 tap, 1 longPress, 2 pan, 3 swipe, 4 pinch,
+/// 5 rotation, 6 screenEdgePan, 7 hover.
+fn gesture_kind_class(kind: u64) -> (&'static str, uikit::GestureKind) {
+    match kind {
+        1 => ("UILongPressGestureRecognizer", uikit::GestureKind::LongPress),
+        2 => ("UIPanGestureRecognizer", uikit::GestureKind::Pan),
+        3 => ("UISwipeGestureRecognizer", uikit::GestureKind::Swipe),
+        4 => ("UIPinchGestureRecognizer", uikit::GestureKind::Pinch),
+        5 => ("UIRotationGestureRecognizer", uikit::GestureKind::Rotation),
+        6 => (
+            "UIScreenEdgePanGestureRecognizer",
+            uikit::GestureKind::ScreenEdgePan,
+        ),
+        7 => ("UIHoverGestureRecognizer", uikit::GestureKind::Hover),
+        _ => ("UITapGestureRecognizer", uikit::GestureKind::Tap),
+    }
+}
+
+/// The host mirror handle for a guest recognizer address,
+/// creating the mirror on first sight.
+fn gesture_mirror(state: &mut HleState, addr: u64, kind: u64) -> u64 {
+    if let Some(handle) = state.guest_gestures.get(&addr).copied() {
+        return handle;
+    }
+    let (class, gkind) = gesture_kind_class(kind);
+    let handle = state.uikit.alloc_aux(class);
+    let gid = uikit::GestureId(handle as u32);
+    state.uikit.gestures.insert(
+        gid,
+        uikit::UIGestureRecognizer {
+            id: gid,
+            view: uikit::ViewId(0),
+            kind: gkind,
+            state: uikit::GestureState::Possible,
+            taps_required: 1,
+            scale: 1.0,
+            rotation: 0.0,
+            translation_x: 0.0,
+            translation_y: 0.0,
+            velocity_x: 0.0,
+            velocity_y: 0.0,
+        },
+    );
+    state
+        .uikit
+        .wave2
+        .gesture_ext
+        .entry(gid)
+        .or_insert_with(uikit::wave2::GestureExt::default);
+    state.guest_gestures.insert(addr, handle);
+    handle
+}
+
+/// Slice 4 bridge: one multiplexed C function. Integer
+/// args ride x[0..8] as (op, a, b, c, d, e, f, g);
+/// doubles ride v0/v1. Ops: 0 created, 1 addTarget,
+/// 2 removeTarget, 3 propsA, 4 propsB, 5 propsC,
+/// 6 propsD, 7 setName, 8 viewAddGesture,
+/// 9 viewRemoveGesture, 10 requireFail, 11 setTranslation,
+/// 12 setScaleRotation, 13 reset, 14 textSetAccessory,
+/// 15 textScrollToSelection.
+fn gesture_bridge(state: &mut HleState, core: &mut BridgeCore, gate: &DirectGate) {
+    let x = gate.x;
+    let (op, a, b) = (x[0], x[1], x[2]);
+    match op {
+        0 => {
+            gesture_mirror(state, a, x[4]);
+        }
+        1 => {
+            let action = cstr(core, x[3]);
+            let targets = state.guest_gesture_targets.entry(a).or_default();
+            if !targets.iter().any(|(t, s)| *t == b && *s == action) {
+                targets.push((b, action));
+            }
+        }
+        2 => {
+            let action = cstr(core, x[3]);
+            let has_selector = x[4] != 0;
+            if let Some(targets) = state.guest_gesture_targets.get_mut(&a) {
+                targets.retain(|(t, s)| {
+                    if b != 0 && *t != b {
+                        return true;
+                    }
+                    if has_selector && *s != action {
+                        return true;
+                    }
+                    false
+                });
+            }
+        }
+        3 => {
+            let handle = gesture_mirror(state, a, 0);
+            let gid = uikit::GestureId(handle as u32);
+            let bits = x[4];
+            if let Some(ext) = state.uikit.wave2.gesture_ext.get_mut(&gid) {
+                ext.enabled = bits & 1 != 0;
+                ext.cancels_touches = bits & 2 != 0;
+                ext.delays_began = bits & 4 != 0;
+                ext.delays_ended = bits & 8 != 0;
+                ext.requires_exclusive = bits & 16 != 0;
+            }
+            if b != 0 {
+                state.guest_gesture_delegates.insert(a, b);
+            } else {
+                state.guest_gesture_delegates.remove(&a);
+            }
+        }
+        4 => {
+            let handle = gesture_mirror(state, a, 0);
+            let gid = uikit::GestureId(handle as u32);
+            if let Some(g) = state.uikit.gestures.get_mut(&gid) {
+                g.taps_required = (x[4] as u32).max(1);
+            }
+            if let Some(ext) = state.uikit.wave2.gesture_ext.get_mut(&gid) {
+                ext.number_of_touches_required = x[5] as i64;
+                ext.minimum_touches = x[6] as i64;
+                ext.maximum_touches = x[7] as i64;
+            }
+        }
+        5 => {
+            let handle = gesture_mirror(state, a, 0);
+            let gid = uikit::GestureId(handle as u32);
+            if let Some(ext) = state.uikit.wave2.gesture_ext.get_mut(&gid) {
+                ext.minimum_press_duration = double_at(gate, 0);
+                ext.allowable_movement = double_at(gate, 1) as f32;
+            }
+        }
+        6 => {
+            let handle = gesture_mirror(state, a, 0);
+            let gid = uikit::GestureId(handle as u32);
+            if let Some(ext) = state.uikit.wave2.gesture_ext.get_mut(&gid) {
+                ext.direction = x[4];
+                ext.edges = x[5];
+                ext.button_mask = x[6];
+            }
+        }
+        7 => {
+            let handle = gesture_mirror(state, a, 0);
+            let gid = uikit::GestureId(handle as u32);
+            let name = if x[4] != 0 { cstr(core, x[3]) } else { String::new() };
+            if let Some(ext) = state.uikit.wave2.gesture_ext.get_mut(&gid) {
+                ext.name = name;
+            }
+        }
+        8 => {
+            let handle = gesture_mirror(state, b, 0);
+            if let Some((view_handle, _)) = mirror(state, core, a) {
+                let _ = uikit::wave2::misc::attach_gesture(
+                    &mut state.uikit,
+                    uikit::ViewId(view_handle as u32),
+                    handle,
+                );
+            }
+        }
+        9 => {
+            if let Some(handle) = state.guest_gestures.get(&b).copied() {
+                if let Some((view_handle, _)) = mirror(state, core, a) {
+                    uikit::wave2::misc::detach_gesture(
+                        &mut state.uikit,
+                        uikit::ViewId(view_handle as u32),
+                        handle,
+                    );
+                }
+            }
+        }
+        10 => {
+            let handle = gesture_mirror(state, a, 0);
+            let other = gesture_mirror(state, b, 0);
+            let gid = uikit::GestureId(handle as u32);
+            if let Some(ext) = state.uikit.wave2.gesture_ext.get_mut(&gid) {
+                if !ext.fail_requirements.contains(&other) {
+                    ext.fail_requirements.push(other);
+                }
+            }
+        }
+        11 => {
+            let handle = gesture_mirror(state, a, 0);
+            let gid = uikit::GestureId(handle as u32);
+            if let Some(ext) = state.uikit.wave2.gesture_ext.get_mut(&gid) {
+                ext.translation = (double_at(gate, 0) as f32, double_at(gate, 1) as f32);
+            }
+        }
+        12 => {
+            let handle = gesture_mirror(state, a, 0);
+            let gid = uikit::GestureId(handle as u32);
+            if let Some(ext) = state.uikit.wave2.gesture_ext.get_mut(&gid) {
+                ext.scale = double_at(gate, 0);
+                ext.rotation = double_at(gate, 1);
+            }
+        }
+        13 => {
+            let handle = gesture_mirror(state, a, 0);
+            let gid = uikit::GestureId(handle as u32);
+            if let Some(ext) = state.uikit.wave2.gesture_ext.get_mut(&gid) {
+                ext.state = 0;
+                ext.tap_count = 0;
+            }
+            state
+                .uikit
+                .wave2
+                .pending_tap_failures
+                .retain(|(pending, _)| *pending != gid);
+        }
+        14 => {
+            if let Some((handle, _)) = mirror(state, core, a) {
+                let view = uikit::ViewId(handle as u32);
+                if b == 0 {
+                    state.uikit.wave2.input_accessory_views.remove(&view);
+                } else if let Some((acc_handle, _)) = mirror(state, core, b) {
+                    state
+                        .uikit
+                        .wave2
+                        .input_accessory_views
+                        .insert(view, uikit::ViewId(acc_handle as u32));
+                }
+            }
+        }
+        15 => {
+            text_scroll_to_selection(state, core, a);
+        }
+        _ => {}
+    }
+}
+
+/// Scroll a text view so the caret line is visible, using
+/// the host wrap the renderer uses.
+fn text_scroll_to_selection(state: &mut HleState, core: &mut BridgeCore, addr: u64) {
+    let Some((handle, _)) = mirror(state, core, addr) else {
+        return;
+    };
+    let view = uikit::ViewId(handle as u32);
+    let (text, font, caret, inset) = {
+        let Some(te) = state.uikit.wave2.text_view_ext.get(&view) else {
+            return;
+        };
+        (
+            te.text.clone(),
+            te.font.clone(),
+            te.selected_range.0,
+            te.text_container_inset,
+        )
+    };
+    let frame = match state.uikit.view(view) {
+        Ok(v) => v.frame,
+        Err(_) => return,
+    };
+    let width = (frame.width() - inset.1 - inset.3).max(1.0);
+    let lines = uikit::wave2::text::wrap_text(&text, &font, width);
+    let mut line = 0usize;
+    let mut consumed = 0usize;
+    for (i, l) in lines.iter().enumerate() {
+        let len = l.chars().count();
+        if caret <= consumed + len {
+            line = i;
+            break;
+        }
+        consumed += len + 1;
+        line = i + 1;
+    }
+    let line_height = font.line_height();
+    let caret_top = inset.0 + line as f32 * line_height;
+    let caret_bottom = caret_top + line_height;
+    let height = frame.height();
+    if let Some(scroll) = state.uikit.scroll_views.get_mut(&view) {
+        let mut offset = scroll.content_offset;
+        if caret_top < offset.y {
+            offset.y = caret_top;
+        } else if caret_bottom > offset.y + height {
+            offset.y = caret_bottom - height;
+        }
+        scroll.content_offset = offset;
+    }
+}
+
 fn mirror(state: &mut HleState, core: &mut BridgeCore, addr: u64) -> Option<(u64, &'static str)> {
     if addr == 0 {
         return None;
@@ -3040,6 +3322,9 @@ pub fn call_guest_fn(
                     &[DispatchArg::Bool(x[1] != 0)],
                 );
             }
+        }
+        guest_fn::GESTURE_BRIDGE => {
+            gesture_bridge(&mut state, core, gate);
         }
         _ => {}
     }

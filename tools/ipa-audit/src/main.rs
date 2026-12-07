@@ -28,6 +28,9 @@ fn main() -> ExitCode {
     let mut json_path: Option<String> = None;
     let mut launch = false;
     let mut registry = false;
+    let mut guest_inventory: Option<String> = None;
+    let mut swift_inventory: Option<String> = None;
+    let mut dump_real: Option<String> = None;
     let mut top = 25usize;
     let mut i = 0;
     while i < args.len() {
@@ -38,6 +41,18 @@ fn main() -> ExitCode {
             }
             "--launch" => launch = true,
             "--registry" => registry = true,
+            "--guest-inventory" => {
+                i += 1;
+                guest_inventory = args.get(i).cloned();
+            }
+            "--swift-inventory" => {
+                i += 1;
+                swift_inventory = args.get(i).cloned();
+            }
+            "--dump-real" => {
+                i += 1;
+                dump_real = args.get(i).cloned();
+            }
             "--top" => {
                 i += 1;
                 top = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(top);
@@ -47,7 +62,10 @@ fn main() -> ExitCode {
         i += 1;
     }
     if registry {
-        return print_registry_coverage();
+        return print_registry_coverage(guest_inventory.as_deref(), swift_inventory.as_deref());
+    }
+    if let Some(path) = dump_real {
+        return dump_real_set(&path);
     }
     let Some(ipa_path) = ipa_path else {
         eprintln!(
@@ -95,7 +113,122 @@ fn pct(done: usize, total: usize) -> String {
     }
 }
 
-fn print_registry_coverage() -> ExitCode {
+/// Guest-adjusted coverage: union the guest-dylib IMP
+/// inventory (and the Swift guest inventory) into the host
+/// registry numbers without double counting. A registry
+/// selector counts real when the host covered set has it OR
+/// the guest inventory verdict is "real" for its
+/// (owner, selector). A registry class counts real when the
+/// host routes it OR the guest implements at least one real
+/// method on it. Swift types/functions count real when the
+/// Swift inventory carries the type path / Type.member.
+/// Denominators are the registry totals, unchanged.
+fn print_guest_adjusted(
+    coverage: &android_bridge::audit::RegistryCoverage,
+    probe: &mut CoverageProbe,
+    guest_inventory: Option<&str>,
+    swift_inventory: Option<&str>,
+) {
+    use std::collections::{HashMap, HashSet};
+    let covered = probe.covered_selector_set();
+    let mut guest_real: HashSet<(String, String)> = HashSet::new();
+    let mut guest_classes: HashSet<String> = HashSet::new();
+    if let Some(path) = guest_inventory {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        for line in text.lines().skip(1) {
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() >= 3 && f[2] == "real" {
+                guest_real.insert((f[0].to_string(), f[1].to_string()));
+                guest_classes.insert(f[0].to_string());
+            }
+        }
+    }
+    let mut swift_types: HashSet<String> = HashSet::new();
+    let mut swift_members: HashSet<String> = HashSet::new();
+    if let Some(path) = swift_inventory {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        for line in text.lines().skip(1) {
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() >= 3 {
+                match f[1] {
+                    "type" => {
+                        swift_types.insert(f[2].to_string());
+                    }
+                    "function" => {
+                        swift_members.insert(f[2].to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    // Per-framework additions beyond the host numbers.
+    let mut sel_added: HashMap<&str, usize> = HashMap::new();
+    for (framework, owner, selector, _) in api_registry::SELECTORS {
+        let key = (owner.to_string(), selector.to_string());
+        if guest_real.contains(&key) && !covered.contains(&key) {
+            *sel_added.entry(framework).or_default() += 1;
+        }
+    }
+    let mut class_added: HashMap<&str, usize> = HashMap::new();
+    for (framework, name, _) in api_registry::CLASSES {
+        if guest_classes.contains(*name) && !probe.class_routed(name) {
+            *class_added.entry(framework).or_default() += 1;
+        }
+    }
+    // The Swift inventory is libswiftFoundation exports, so
+    // matches count only under Foundation; a same-named type
+    // in another framework is a different API.
+    let mut type_added: HashMap<&str, usize> = HashMap::new();
+    for (framework, name, _) in api_registry::SWIFT_TYPES {
+        if *framework == "Foundation" && swift_types.contains(*name) {
+            *type_added.entry(framework).or_default() += 1;
+        }
+    }
+    let mut fn_added: HashMap<&str, usize> = HashMap::new();
+    for (framework, name) in api_registry::SWIFT_FUNCTIONS {
+        let base = name.split('(').next().unwrap_or(name);
+        if *framework == "Foundation" && swift_members.contains(base) {
+            *fn_added.entry(framework).or_default() += 1;
+        }
+    }
+    println!("-- guest-adjusted coverage (host union guest dylibs)");
+    let (mut total_real, mut total_all) = (0usize, 0usize);
+    for fw in &coverage.frameworks {
+        if fw.total() == 0 {
+            continue;
+        }
+        let added = sel_added.get(fw.framework.as_str()).copied().unwrap_or(0)
+            + class_added.get(fw.framework.as_str()).copied().unwrap_or(0)
+            + type_added.get(fw.framework.as_str()).copied().unwrap_or(0)
+            + fn_added.get(fw.framework.as_str()).copied().unwrap_or(0);
+        let real = fw.real() + added;
+        total_real += real;
+        total_all += fw.total();
+        if added > 0 || matches!(fw.framework.as_str(), "UIKit" | "Foundation" | "QuartzCore" | "SwiftUI") {
+            println!(
+                "   {:<28} host {:>5.1}%  guest +{:<5} adjusted {:>5.1}%  (sel +{} class +{} swift-type +{} swift-fn +{})",
+                fw.framework,
+                fw.real_percent(),
+                added,
+                100.0 * real as f64 / fw.total() as f64,
+                sel_added.get(fw.framework.as_str()).copied().unwrap_or(0),
+                class_added.get(fw.framework.as_str()).copied().unwrap_or(0),
+                type_added.get(fw.framework.as_str()).copied().unwrap_or(0),
+                fn_added.get(fw.framework.as_str()).copied().unwrap_or(0),
+            );
+        }
+    }
+    println!(
+        "== guest-adjusted overall real coverage: {:.1}%",
+        100.0 * total_real as f64 / total_all as f64
+    );
+}
+
+fn print_registry_coverage(
+    guest_inventory: Option<&str>,
+    swift_inventory: Option<&str>,
+) -> ExitCode {
     let (classes, protocols, selectors, functions, constants, swift_types, swift_functions) =
         api_registry::totals();
     println!("== API registry ({})", api_registry::SDK_SOURCE);
@@ -143,6 +276,9 @@ fn print_registry_coverage() -> ExitCode {
         "== overall real coverage: {:.1}% (rest binds as bulk stubs)",
         coverage.overall_real_percent
     );
+    if guest_inventory.is_some() || swift_inventory.is_some() {
+        print_guest_adjusted(&coverage, &mut probe, guest_inventory, swift_inventory);
+    }
     println!("-- implementation wave order (third-party demand x stub share)");
     for (framework, demand, score) in coverage.wave_order.iter().take(15) {
         println!("   {framework:<28} demand {demand:<3} score {score:.1}");
@@ -487,4 +623,61 @@ fn report_json(report: &CoverageReport, audit: &ipa_loader::audit::IpaAudit) -> 
     }
     out.push_str("  ]\n}\n");
     out
+}
+
+/// Dump the host-real surface as TSV for the guest stub
+/// generator: selectors the host implements for real, classes
+/// with host routing, and C symbols with real host behavior.
+/// The P3 survey stubs must not shadow any of these; they
+/// cover exactly the bulk-stub remainder.
+fn dump_real_set(path: &str) -> ExitCode {
+    let mut probe = match CoverageProbe::new() {
+        Ok(probe) => probe,
+        Err(e) => {
+            eprintln!("probe: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut lines: Vec<String> = Vec::new();
+    let covered = probe.covered_selector_set();
+    let mut covered_sorted: Vec<(&String, &String)> =
+        covered.iter().map(|(c, s)| (c, s)).collect();
+    covered_sorted.sort();
+    for (class, selector) in covered_sorted {
+        lines.push(format!("selector\t{class}\t{selector}"));
+    }
+    let mut classes: Vec<&str> = api_registry::CLASSES
+        .iter()
+        .map(|(_, name, _)| *name)
+        .collect();
+    classes.sort_unstable();
+    classes.dedup();
+    for class in classes {
+        if probe.class_routed(class) {
+            lines.push(format!("class\t{class}"));
+        }
+    }
+    let mut symbols: Vec<&str> = api_registry::FUNCTIONS
+        .iter()
+        .map(|(_, symbol)| *symbol)
+        .chain(api_registry::CONSTANTS.iter().map(|(_, symbol)| *symbol))
+        .collect();
+    symbols.sort_unstable();
+    symbols.dedup();
+    for symbol in symbols {
+        if probe.symbol_real(symbol) {
+            lines.push(format!("symbol\t{symbol}"));
+        }
+    }
+    lines.sort();
+    match std::fs::write(path, lines.join("\n") + "\n") {
+        Ok(()) => {
+            eprintln!("wrote {} host-real entries to {path}", lines.len());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("write {path}: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
