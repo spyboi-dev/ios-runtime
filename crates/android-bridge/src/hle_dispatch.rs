@@ -17310,10 +17310,18 @@ fn bridge_tick(
         // foundation time starts at the wall clock at launch
         // (first tick pins the override) and advances with
         // tick() so timer gates are deterministic.
-        let base = *state.foundation_clock_base.get_or_insert_with(|| state.foundation.now());
+        let base = match state.foundation_clock_base {
+            Some(base) => base,
+            None => {
+                let base = state.foundation.now();
+                state.foundation_clock_base = Some(base);
+                base
+            }
+        };
         let virtual_now = base + (now as f64) / 1000.0;
         state.foundation.set_now_override(Some(virtual_now));
-        state.foundation.advance_run_loop(state.foundation.now_reference());
+        let limit = state.foundation.now_reference();
+        state.foundation.advance_run_loop(limit);
         // Stepper auto-repeat while held.
         if let Some(touch) = state.touch_state.as_ref() {
             if let Some(control_view) = touch.control_view {
