@@ -108,6 +108,33 @@ fn nib_call(
     }
 }
 
+/// Strict variant: unknown selectors surface as errors so
+/// callers can fall back (outlet setter -> ivar write).
+fn nib_call_strict(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    addr: u64,
+    class: &str,
+    selector: &str,
+    int_args: &[u64],
+) -> Result<MsgSendResult, BridgeError> {
+    let mut args = empty_args();
+    for (i, arg) in int_args.iter().take(6).enumerate() {
+        args.ints[i] = *arg;
+    }
+    let call = MsgCall {
+        class: class.to_string(),
+        is_class_method: false,
+        object: None,
+        object_addr: addr,
+        selector: selector.to_string(),
+        args,
+        super_class: None,
+        stret_dest: 0,
+    };
+    dispatch_call(cell, core, &call)
+}
+
 fn class_of(core: &mut BridgeCore, addr: u64) -> String {
     core.lookup_object(addr)
         .map(|(class, _)| class)
@@ -618,18 +645,34 @@ pub fn instantiate_graph(
                     &mut Vec::new(),
                 )?;
                 if source_addr != 0 {
-                    let key = guest_string(cell, core, label)?;
-                    instance_call(
-                        cell,
-                        core,
-                        source_addr,
-                        "setValue:forKey:",
-                        &[dest_addr, key],
-                        &[],
-                    )?;
-                    // Ivar fallback: outlets named for ivars
-                    // without a setter still connect.
-                    set_outlet_ivar(core, source_addr, label, dest_addr);
+                    // KVC order: setter first, then the ivar.
+                    // The host setValue:forKey: path cannot
+                    // serve guest app classes (its Foundation
+                    // fallback rejects them), so dispatch the
+                    // setter directly and fall back to an
+                    // ivar write.
+                    let class = class_of(core, source_addr);
+                    let setter = format!(
+                        "set{}:",
+                        label
+                            .chars()
+                            .next()
+                            .map(|c| c.to_ascii_uppercase())
+                            .into_iter()
+                            .collect::<String>()
+                            + &label.chars().skip(1).collect::<String>()
+                    );
+                    match nib_call_strict(cell, core, source_addr, &class, &setter, &[dest_addr]) {
+                        Ok(_) => {}
+                        Err(BridgeError::UnknownSelector { .. }) => {
+                            if !set_outlet_ivar(core, source_addr, label, dest_addr) {
+                                cell.borrow_mut()
+                                    .nib
+                                    .note_census(format!("outlet {class}.{label}"));
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
             }
             Connection::Action {
