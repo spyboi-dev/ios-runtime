@@ -4,5 +4,5 @@ targets: [ arm64-ios ]
 install-name: '/usr/lib/libobjc.A.dylib'
 exports:
   - targets: [ arm64-ios ]
-    symbols: [ _objc_enumerationMutation, _objc_msgSend, _objc_msgSendSuper2, _objc_autoreleasePoolPush, _objc_autoreleasePoolPop, _objc_setProperty_nonatomic, _objc_alloc, __objc_empty_cache, _OBJC_CLASS_$_NSObject, _OBJC_METACLASS_$_NSObject ]
+    symbols: [ _objc_enumerationMutation, _objc_msgSend, _objc_msgSendSuper2, _objc_autoreleasePoolPush, _objc_autoreleasePoolPop, _objc_setProperty_nonatomic, _objc_alloc, _objc_getClass, _objc_getMetaClass, _sel_registerName, __objc_empty_cache, _OBJC_CLASS_$_NSObject, _OBJC_METACLASS_$_NSObject ]
 ...

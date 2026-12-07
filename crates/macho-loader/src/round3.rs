@@ -152,7 +152,14 @@ impl ImageExports {
             }
         } else {
             ResolvedExport::Defined {
-                address: self.slide + entry.address,
+                // Absolute symbols carry their value in the
+                // trie address (e.g. __swiftImmortalRefCount);
+                // the slide must not be added.
+                address: if entry.kind == ExportSymbolKind::Absolute {
+                    entry.address
+                } else {
+                    self.slide + entry.address
+                },
                 weak: entry.is_weak_definition(),
                 kind: entry.kind,
             }
@@ -226,7 +233,14 @@ impl ExportGraph {
     /// follow reexports into the libraries they name. A
     /// reexport cycle ends as `Unresolved`, not a hang.
     pub fn resolve_in(&self, image: &str, name: &str) -> GraphResolution {
-        let mut current_image = image.to_string();
+        // Dependencies name images by load-command path
+        // (@rpath/libswiftCore.dylib, /usr/lib/libSystem.B.dylib)
+        // while the graph keys by LC_ID_DYLIB; canonicalize the
+        // entry image the same way reexport hops do.
+        let mut current_image = self
+            .find_image(image)
+            .map(|found| found.to_string())
+            .unwrap_or_else(|| image.to_string());
         let mut current_name = name.to_string();
         let mut visited: HashSet<(String, String)> = HashSet::new();
         let mut hops = 0usize;
@@ -354,13 +368,34 @@ pub struct LoadPlan {
 /// a typed error naming the images left in the cycle.
 pub fn load_order(nodes: &[ImageNode]) -> Result<LoadPlan, LoaderError> {
     let known: HashSet<&str> = nodes.iter().map(|n| n.install_name.as_str()).collect();
+    // Dependencies record load-command paths (@rpath/libswiftCore.dylib)
+    // while nodes key by LC_ID_DYLIB; canonicalize a dependency to
+    // the node whose install name shares its final component when
+    // that match is unique, so edges and externals reflect the set.
+    let canonical = |dep: &str| -> Option<&str> {
+        if known.contains(dep) {
+            return nodes
+                .iter()
+                .map(|n| n.install_name.as_str())
+                .find(|name| *name == dep);
+        }
+        let base = dep.rsplit('/').next().unwrap_or(dep);
+        let mut hits = nodes
+            .iter()
+            .map(|n| n.install_name.as_str())
+            .filter(|name| name.rsplit('/').next().unwrap_or(name) == base);
+        match (hits.next(), hits.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        }
+    };
     let mut externals: Vec<String> = Vec::new();
     let mut remaining: Vec<&ImageNode> = nodes.iter().collect();
     let mut placed: HashSet<&str> = HashSet::new();
     let mut order: Vec<String> = Vec::new();
     for node in nodes {
         for dep in &node.dependencies {
-            if !known.contains(dep.as_str()) && !externals.contains(dep) {
+            if canonical(dep).is_none() && !externals.contains(dep) {
                 externals.push(dep.clone());
             }
         }
@@ -369,10 +404,10 @@ pub fn load_order(nodes: &[ImageNode]) -> Result<LoadPlan, LoaderError> {
         let before = remaining.len();
         let mut next: Vec<&ImageNode> = Vec::new();
         for node in remaining {
-            let ready = node
-                .dependencies
-                .iter()
-                .all(|dep| !known.contains(dep.as_str()) || placed.contains(dep.as_str()));
+            let ready = node.dependencies.iter().all(|dep| match canonical(dep) {
+                Some(name) => placed.contains(name),
+                None => true,
+            });
             if ready {
                 placed.insert(node.install_name.as_str());
                 order.push(node.install_name.clone());
@@ -788,5 +823,48 @@ mod tests {
         // Empty input orders to an empty plan.
         let plan = load_order(&[]).expect("orders");
         assert!(plan.order.is_empty() && plan.externals.is_empty());
+    }
+
+    #[test]
+    fn absolute_exports_resolve_without_slide() {
+        let exports = ImageExports {
+            entries: vec![
+                ExportEntry {
+                    name: "__swiftImmortalRefCount".to_string(),
+                    flags: 2,
+                    kind: ExportSymbolKind::Absolute,
+                    address: 0x8000_0004_ffff_ffff,
+                    reexport_from: None,
+                    resolver: None,
+                },
+                ExportEntry {
+                    name: "_regular".to_string(),
+                    flags: 0,
+                    kind: ExportSymbolKind::Regular,
+                    address: 0x1234,
+                    reexport_from: None,
+                    resolver: None,
+                },
+            ],
+            slide: 0x5e00_0000,
+            source: TrieSource::ExportsTrieCommand,
+            dependencies: Vec::new(),
+        };
+        assert_eq!(
+            exports.resolve("__swiftImmortalRefCount"),
+            Some(ResolvedExport::Defined {
+                address: 0x8000_0004_ffff_ffff,
+                weak: false,
+                kind: ExportSymbolKind::Absolute,
+            })
+        );
+        assert_eq!(
+            exports.resolve("_regular"),
+            Some(ResolvedExport::Defined {
+                address: 0x5e00_1234,
+                weak: false,
+                kind: ExportSymbolKind::Regular,
+            })
+        );
     }
 }

@@ -12,18 +12,20 @@
 //! * Chained fixups: `dyld_chained_fixups_header` (seven u32s),
 //!   `dyld_chained_starts_in_image`, `dyld_chained_starts_in_segment`.
 //!   `DYLD_CHAINED_PTR_64` (2): rebase target:36, high8:8, reserved:7,
-//!   next:12, bind:1 (bit 63). Bind: ordinal:24, addend:8, reserved:19,
-//!   next:12, bind:1. `next` is in 4-byte units. `DYLD_CHAINED_PTR_64`
-//!   target is a preferred vmaddr, resolved as target + slide.
-//!   `DYLD_CHAINED_PTR_64_OFFSET` (6): target is a runtime offset,
-//!   resolved as preferred base + slide + target.
-//! * arm64e fixups live in `arm64e`: `DYLD_CHAINED_PTR_ARM64E` (1)
-//!   and `DYLD_CHAINED_PTR_ARM64E_OFFSET` (7), 8-byte chain stride,
-//!   bind at bit 62 and auth at bit 63, with authenticated
-//!   rebases and binds carrying key, diversity, and address
-//!   diversity. The runtime strips authentication (it holds no
-//!   signing keys) and records the auth data; a `PtrauthPolicy`
-//!   rejects keys it does not allow.
+//!   next:12, bind:1 (bit 63). Bind: ordinal:16, addend:8 at bit 24,
+//!   reserved:19, next:12, bind:1. `next` is in 4-byte units.
+//!   `DYLD_CHAINED_PTR_64` target is a preferred vmaddr, resolved
+//!   as target + slide. `DYLD_CHAINED_PTR_64_OFFSET` (9) and
+//!   `DYLD_CHAINED_PTR_ARM64E_OFFSET` (6) share the 64 entry
+//!   layout with offset targets, resolved as preferred base +
+//!   slide + target (the Swift runtime dylibs prove the layout:
+//!   GOT binds set bit 63 with the ordinal in the low 16 bits).
+//! * arm64e fixups live in `arm64e`: `DYLD_CHAINED_PTR_ARM64E` (1),
+//!   8-byte chain stride, bind at bit 62 and auth at bit 63, with
+//!   authenticated rebases and binds carrying key, diversity, and
+//!   address diversity. The runtime strips authentication (it
+//!   holds no signing keys) and records the auth data; a
+//!   `PtrauthPolicy` rejects keys it does not allow.
 //! * Launch closures live in `closure`: the dyld3 pre-linked
 //!   image list with dependencies, initializers, and the main
 //!   executable. Closures are metadata only, never executed.
@@ -61,7 +63,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 pub const DYLD_CHAINED_PTR_64: u16 = 2;
-pub const DYLD_CHAINED_PTR_64_OFFSET: u16 = 6;
+pub const DYLD_CHAINED_PTR_64_OFFSET: u16 = 9;
 pub const DYLD_CHAINED_PTR_START_NONE: u16 = 0xFFFF;
 pub const DYLD_CHAINED_PTR_START_MULTI: u16 = 0x8000;
 
@@ -71,6 +73,8 @@ pub const DYLD_CHAINED_IMPORT_ADDEND64: u32 = 3;
 
 // Export terminal flag bits, per dyld's ExportTrie.h. The low two
 // bits are the symbol kind (regular 0, thread-local 1, absolute 2).
+pub const EXPORT_SYMBOL_FLAGS_KIND_MASK: u64 = 0x03;
+pub const EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE: u64 = 0x02;
 pub const EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION: u64 = 0x04;
 pub const EXPORT_SYMBOL_FLAGS_REEXPORT: u64 = 0x08;
 pub const EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER: u64 = 0x10;
@@ -246,6 +250,12 @@ impl ExportSymbol {
 
     pub fn is_stub_and_resolver(&self) -> bool {
         self.flags & EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER != 0
+    }
+
+    /// Absolute symbols carry their value in `address`
+    /// (e.g. `__swiftImmortalRefCount`); no slide is added.
+    pub fn is_absolute(&self) -> bool {
+        self.flags & EXPORT_SYMBOL_FLAGS_KIND_MASK == EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE
     }
 }
 
@@ -574,7 +584,7 @@ pub fn apply_chained_fixups(
     image: &mut [u8],
     preferred_base: u64,
     slide: u64,
-    resolver: &dyn Fn(&str) -> Option<u64>,
+    resolver: &dyn Fn(&str, i64, bool) -> Option<u64>,
 ) -> Result<Vec<AppliedFixup>, DyldError> {
     apply_chained_fixups_with_policy(
         fixups_data,
@@ -597,7 +607,7 @@ pub fn apply_chained_fixups_with_policy(
     image: &mut [u8],
     preferred_base: u64,
     slide: u64,
-    resolver: &dyn Fn(&str) -> Option<u64>,
+    resolver: &dyn Fn(&str, i64, bool) -> Option<u64>,
     policy: &PtrauthPolicy,
 ) -> Result<Vec<AppliedFixup>, DyldError> {
     let header = ChainedFixupsHeader::parse(fixups_data)?;
@@ -638,17 +648,32 @@ pub fn apply_chained_fixups_with_policy(
         }
         let page_size = read_u16_at(fixups_data, seg_base + 4, "segment page_size")?;
         let pointer_format = read_u16_at(fixups_data, seg_base + 6, "pointer_format")?;
-        let is_arm64e = pointer_format == arm64e::DYLD_CHAINED_PTR_ARM64E
-            || pointer_format == arm64e::DYLD_CHAINED_PTR_ARM64E_OFFSET;
+        // Only format 1 (ARM64E) uses the arm64e entry layout
+        // (bind at bit 62, auth at bit 63). Format 6
+        // (ARM64E_OFFSET), as emitted for arm64 slices, uses
+        // the 64 layout (bind at bit 63, next:12, ordinal:16,
+        // addend:8 at bit 24; rebase target:36, high8 at bit
+        // 36) with offset rebase semantics: the Swift runtime
+        // dylibs' GOT binds carry bit 63 set with the import
+        // ordinal in the low 16 bits, and vtable binds carry
+        // addend 16 at bit 24.
+        let is_arm64e = pointer_format == arm64e::DYLD_CHAINED_PTR_ARM64E;
         if !is_arm64e
             && pointer_format != DYLD_CHAINED_PTR_64
             && pointer_format != DYLD_CHAINED_PTR_64_OFFSET
+            && pointer_format != arm64e::DYLD_CHAINED_PTR_ARM64E_OFFSET
         {
             return Err(DyldError::UnsupportedPointerFormat(pointer_format));
         }
-        // `next` is in 4-byte units for DYLD_CHAINED_PTR_64 and
-        // in 8-byte units for arm64e formats.
-        let stride: u64 = if is_arm64e { 8 } else { 4 };
+        // `next` is in 8-byte units only for
+        // DYLD_CHAINED_PTR_ARM64E (1); the OFFSET formats
+        // (ARM64E_OFFSET 6, 64_OFFSET 9) and 64 use 4-byte
+        // units, as the Swift runtime dylibs prove.
+        let stride: u64 = if pointer_format == arm64e::DYLD_CHAINED_PTR_ARM64E {
+            8
+        } else {
+            4
+        };
         let segment_offset = read_u64_at(fixups_data, seg_base + 8, "segment_offset")?;
         let max_valid_pointer = read_u32_at(fixups_data, seg_base + 16, "max_valid_pointer")?;
         let page_count = read_u16_at(fixups_data, seg_base + 20, "page_count")? as usize;
@@ -711,7 +736,11 @@ pub fn apply_chained_fixups_with_policy(
                     let import = imports.get(ordinal).ok_or(DyldError::InvalidImport {
                         ordinal,
                     })?;
-                    let target = match resolver(&import.name) {
+                    let target = match resolver(
+                        &import.name,
+                        import.lib_ordinal as i64,
+                        import.weak_import,
+                    ) {
                         Some(t) => t,
                         None if import.weak_import => 0,
                         None => {
@@ -806,7 +835,7 @@ pub fn apply_chained_fixups_with_policy(
                         let is_bind = (raw >> 63) & 1 == 1;
                         let next = ((raw >> 51) & 0xfff) as u64;
                         let (kind, value) = if is_bind {
-                            let ordinal = (raw & 0xff_ffff) as usize;
+                            let ordinal = (raw & 0xffff) as usize;
                             let addend = ((raw >> 24) & 0xff) as i64;
                             (FixupKind::Bind, resolve_bind(ordinal, addend)?)
                         } else {
@@ -877,7 +906,7 @@ pub fn apply_fixups_to_file(
     image: &MachOImage,
     file: &[u8],
     slide: u64,
-    resolver: &dyn Fn(&str) -> Option<u64>,
+    resolver: &dyn Fn(&str, i64, bool) -> Option<u64>,
 ) -> Result<(Vec<u8>, Vec<AppliedFixup>), DyldError> {
     let Some(region) = &image.chained_fixups else {
         return Ok((file.to_vec(), Vec::new()));
@@ -1178,12 +1207,16 @@ impl DependencyGraph {
                 offset: start,
             })?;
             for export in walk_exports(trie)? {
-                let addr = export.address.checked_add(slide).ok_or(
-                    DyldError::InvalidPointer {
-                        offset: export.address,
-                        value: slide,
-                    },
-                )?;
+                let addr = if export.is_absolute() {
+                    export.address
+                } else {
+                    export.address.checked_add(slide).ok_or(
+                        DyldError::InvalidPointer {
+                            offset: export.address,
+                            value: slide,
+                        },
+                    )?
+                };
                 if export.is_reexport() {
                     match &export.reexport {
                         Some(target) => match self.resolve_symbol(target) {
@@ -1833,8 +1866,8 @@ mod tests {
     }
 
     fn bind_word(ordinal: u64, addend: u64, next: u64) -> u64 {
-        // ordinal:24, addend:8, reserved:19 (0), next:12, bind:1
-        (ordinal & 0xff_ffff) | ((addend & 0xff) << 24) | (next << 51) | (1u64 << 63)
+        // ordinal:16, addend:8 at bit 24, reserved:19 (0), next:12, bind:1
+        (ordinal & 0xffff) | ((addend & 0xff) << 24) | (next << 51) | (1u64 << 63)
     }
 
     #[test]
@@ -1843,7 +1876,7 @@ mod tests {
         let second = rebase_word(0x1000_0300, 0);
         let (fixups, mut image) =
             build_fixups_fixture(DYLD_CHAINED_PTR_64, first, second, &[]);
-        let applied = apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0x2000, &|_| None)
+        let applied = apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0x2000, &|_, _, _| None)
             .unwrap();
         assert_eq!(applied.len(), 2);
         assert_eq!(applied[0].kind, FixupKind::Rebase);
@@ -1865,7 +1898,7 @@ mod tests {
         let (fixups, mut image) =
             build_fixups_fixture(DYLD_CHAINED_PTR_64_OFFSET, first, 0, &[]);
         let applied =
-            apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0x2000, &|_| None).unwrap();
+            apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0x2000, &|_, _, _| None).unwrap();
         assert_eq!(applied.len(), 1);
         assert_eq!(applied[0].value, 0x1000_0000 + 0x2000 + 0x200);
     }
@@ -1875,7 +1908,7 @@ mod tests {
         let first = bind_word(0, 0x10, 0);
         let (fixups, mut image) =
             build_fixups_fixture(DYLD_CHAINED_PTR_64, first, 0, &[("_printf", 0)]);
-        let applied = apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0, &|name| {
+        let applied = apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0, &|name, _, _| {
             if name == "_printf" {
                 Some(0x5000)
             } else {
@@ -1898,7 +1931,7 @@ mod tests {
         let (fixups, mut image) =
             build_fixups_fixture(DYLD_CHAINED_PTR_64, first, 0, &[("_missing", 0)]);
         assert!(matches!(
-            apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0, &|_| None),
+            apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0, &|_, _, _| None),
             Err(DyldError::UnresolvedImport { .. })
         ));
     }
@@ -1910,7 +1943,7 @@ mod tests {
         // pointer_format lives at starts+8+6 = 28+8+6 = 42.
         fixups[42..44].copy_from_slice(&99u16.to_le_bytes());
         assert!(matches!(
-            apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0, &|_| None),
+            apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0, &|_, _, _| None),
             Err(DyldError::UnsupportedPointerFormat(99))
         ));
     }
@@ -1927,7 +1960,7 @@ mod tests {
             &[],
         );
         let applied =
-            apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0x2000, &|_| None).unwrap();
+            apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0x2000, &|_, _, _| None).unwrap();
         assert_eq!(applied.len(), 2);
         assert_eq!(applied[0].kind, FixupKind::Rebase);
         assert_eq!(applied[0].value, 0x1000_0200 + 0x2000);
@@ -1945,9 +1978,35 @@ mod tests {
             &[],
         );
         let applied =
-            apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0x2000, &|_| None).unwrap();
+            apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0x2000, &|_, _, _| None).unwrap();
         assert_eq!(applied.len(), 1);
         assert_eq!(applied[0].value, 0x1000_0000 + 0x2000 + 0x200);
+    }
+
+    #[test]
+    fn chained_fixups_offset_format_bind_uses_64_layout() {
+        // Format 6 binds set bit 63 with the ordinal in the
+        // low 16 bits and the addend at bit 24, as the Swift
+        // runtime dylibs' GOT entries prove (a vtable bind
+        // carries addend 16).
+        let first = (1u64 << 63) | (16u64 << 24);
+        let (fixups, mut image) = build_fixups_fixture(
+            arm64e::DYLD_CHAINED_PTR_ARM64E_OFFSET,
+            first,
+            0,
+            &[("_printf", 0)],
+        );
+        let applied = apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0, &|name, _, _| {
+            if name == "_printf" {
+                Some(0x5000)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].kind, FixupKind::Bind);
+        assert_eq!(applied[0].value, 0x5000 + 16);
     }
 
     #[test]
@@ -1959,7 +2018,7 @@ mod tests {
             0,
             &[("_printf", 0)],
         );
-        let applied = apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0, &|name| {
+        let applied = apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0, &|name, _, _| {
             if name == "_printf" {
                 Some(0x5000)
             } else {
@@ -1982,7 +2041,7 @@ mod tests {
             &[],
         );
         let applied =
-            apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0x2000, &|_| None).unwrap();
+            apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0x2000, &|_, _, _| None).unwrap();
         assert_eq!(applied.len(), 1);
         assert_eq!(applied[0].value, 0x1000_0000 + 0x2000 + 0x200);
         assert_eq!(
@@ -2010,7 +2069,7 @@ mod tests {
             0,
             &[("_printf", 0)],
         );
-        let applied = apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0, &|name| {
+        let applied = apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0, &|name, _, _| {
             if name == "_printf" {
                 Some(0x5000)
             } else {
@@ -2046,7 +2105,7 @@ mod tests {
                 &mut image,
                 0x1000_0000,
                 0x2000,
-                &|_| None,
+                &|_, _, _| None,
                 &PtrauthPolicy::code_only(),
             ),
             Err(DyldError::UnsupportedAuthKey(3))
@@ -2057,7 +2116,7 @@ mod tests {
             &mut image,
             0x1000_0000,
             0x2000,
-            &|_| None,
+            &|_, _, _| None,
             &PtrauthPolicy::permissive(),
         )
         .unwrap();
@@ -2090,7 +2149,7 @@ mod tests {
         let first = bind_word(0, 0, 0);
         let (fixups, mut image) =
             build_fixups_fixture(DYLD_CHAINED_PTR_64, first, 0, &[("_missing_weak", 1)]);
-        let applied = apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0, &|_| None)
+        let applied = apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0, &|_, _, _| None)
             .unwrap();
         assert_eq!(applied.len(), 1);
         assert_eq!(applied[0].kind, FixupKind::Bind);
@@ -2381,7 +2440,7 @@ mod tests {
         let (image, file) = parse_graph_dylib("libB.dylib");
         let a_value = 0x5000_4000u64;
         let (patched, applied) =
-            apply_fixups_to_file(&image, &file, 0x2000, &|name| {
+            apply_fixups_to_file(&image, &file, 0x2000, &|name, _, _| {
                 if name == "_a_value" { Some(a_value) } else { None }
             })
             .unwrap();
@@ -2404,7 +2463,7 @@ mod tests {
         let (image, file) = parse_graph_dylib("libW.dylib");
         let a_value = 0x6000_4000u64;
         let (patched, applied) =
-            apply_fixups_to_file(&image, &file, 0x2000, &|name| {
+            apply_fixups_to_file(&image, &file, 0x2000, &|name, _, _| {
                 if name == "_a_value" { Some(a_value) } else { None }
             })
             .unwrap();
@@ -2422,7 +2481,7 @@ mod tests {
         }
         // With the missing library present, both bind.
         let missing = 0x7000_4000u64;
-        let (_, applied) = apply_fixups_to_file(&image, &file, 0x2000, &|name| {
+        let (_, applied) = apply_fixups_to_file(&image, &file, 0x2000, &|name, _, _| {
             match name {
                 "_a_value" => Some(a_value),
                 "_missing_fn" => Some(missing),
@@ -2439,7 +2498,7 @@ mod tests {
     fn fixups_on_image_without_chained_fixups_are_noop() {
         let (image, file) = parse_graph_dylib("libA_classic.dylib");
         let (patched, applied) =
-            apply_fixups_to_file(&image, &file, 0x2000, &|_| None).unwrap();
+            apply_fixups_to_file(&image, &file, 0x2000, &|_, _, _| None).unwrap();
         assert!(applied.is_empty());
         assert_eq!(patched, file);
     }
@@ -2532,7 +2591,7 @@ mod tests {
         // Bind time: libB's GOT slot for _a_value takes the
         // replacement when the resolver consults the table.
         let (image_b, file_b) = parse_graph_dylib("libB.dylib");
-        let (patched, applied) = apply_fixups_to_file(&image_b, &file_b, 0x2000, &|name| {
+        let (patched, applied) = apply_fixups_to_file(&image_b, &file_b, 0x2000, &|name, _, _| {
             graph
                 .resolve_symbol_interposed_pure(name, Some("@rpath/libB.dylib"))
                 .ok()

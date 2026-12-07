@@ -14,6 +14,19 @@
 #import "GuestUIKit.h"
 #import "GuestFontMetrics.h"
 
+// The QuartzCore guest slice binds a view's layer through
+// these entry points; the CALayer class itself resolves
+// at runtime so UIKit keeps no link dependency on
+// QuartzCore.
+Class objc_getClass(const char *name);
+
+@protocol GUViewLayerBinding
+- (void)gu_bindToView:(UIView *)view;
+- (void)gu_syncAffineTransform:(CGAffineTransform)transform;
+- (void)gu_setMasksToBoundsFromView:(BOOL)masks;
+- (void)gu_viewSizeChanged;
+@end
+
 // CoreGraphics entry points the color setters use. These
 // bind to host C functions at load, like any guest import.
 typedef struct CGContext *CGContextRef;
@@ -632,6 +645,10 @@ static void gu_uninstall_constraint(NSLayoutConstraint *constraint);
     _frame = frame;
     IOSGuestViewSetFrame(self, frame.origin.x, frame.origin.y,
                          frame.size.width, frame.size.height);
+    if (_layer &&
+        (oldSize.width != frame.size.width || oldSize.height != frame.size.height)) {
+        [(id<GUViewLayerBinding>)_layer gu_viewSizeChanged];
+    }
     [self setNeedsDisplay];
     if (_autoresizesSubviews &&
         (oldSize.width != frame.size.width || oldSize.height != frame.size.height)) {
@@ -657,6 +674,10 @@ static void gu_uninstall_constraint(NSLayoutConstraint *constraint);
         IOSGuestViewSetFrame(self, _frame.origin.x, _frame.origin.y,
                              _frame.size.width, _frame.size.height);
     }
+    if (_layer) {
+        IOSGuestLayerSetBounds(_layer, bounds.origin.x, bounds.origin.y,
+                               bounds.size.width, bounds.size.height);
+    }
     [self setNeedsDisplay];
 }
 
@@ -679,6 +700,9 @@ static void gu_uninstall_constraint(NSLayoutConstraint *constraint);
     _transform = transform;
     IOSGuestViewSetTransform(self, transform.a, transform.b, transform.c,
                              transform.d, transform.tx, transform.ty);
+    if (_layer) {
+        [(id<GUViewLayerBinding>)_layer gu_syncAffineTransform:transform];
+    }
     [self setNeedsDisplay];
 }
 
@@ -1033,6 +1057,12 @@ static void gu_uninstall_constraint(NSLayoutConstraint *constraint);
 
 - (void)setClipsToBounds:(BOOL)clips {
     _clipsToBounds = clips;
+    // clipsToBounds is the layer's masksToBounds; route
+    // through the layer so the host clip follows.
+    CALayer *layer = [self layer];
+    if (layer) {
+        [(id<GUViewLayerBinding>)layer gu_setMasksToBoundsFromView:clips];
+    }
 }
 
 - (BOOL)isUserInteractionEnabled {
@@ -1357,10 +1387,27 @@ static void gu_uninstall_constraint(NSLayoutConstraint *constraint);
     _semanticContentAttribute = attribute;
 }
 
-- (id)layer {
-    // CALayer arrives with the QuartzCore guest slice; nil
-    // keeps layer messages safe no-ops until then.
-    return nil;
++ (Class)layerClass {
+    // Resolved at runtime: nil when the QuartzCore guest
+    // image is absent, which keeps -layer returning nil
+    // exactly as before the QuartzCore slice.
+    return objc_getClass("CALayer");
+}
+
+- (CALayer *)layer {
+    if (!_layer) {
+        Class layerClass = [[self class] layerClass];
+        if (!layerClass) {
+            return nil;
+        }
+        CALayer *layer = [[layerClass alloc] init];
+        if (!layer) {
+            return nil;
+        }
+        _layer = layer;
+        [(id<GUViewLayerBinding>)layer gu_bindToView:self];
+    }
+    return _layer;
 }
 
 @end
@@ -3388,7 +3435,10 @@ static UIImage *gu_image_copy(UIImage *source) {
 }
 
 - (id)CGImage {
-    return nil;
+    // The guest CGImage is the image object itself (the
+    // same convention as UIColor's CGColor): CALayer
+    // contents accepts it and bridges the image parts.
+    return self;
 }
 
 - (NSInteger)imageOrientation {

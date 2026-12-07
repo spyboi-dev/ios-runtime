@@ -246,6 +246,45 @@ impl UIView {
     }
 }
 
+/// Find a layer by id in a layer tree (the root included).
+fn find_layer(layer: &CALayer, id: u32) -> Option<&CALayer> {
+    if layer.id.0 == id {
+        return Some(layer);
+    }
+    for sub in &layer.sublayers {
+        if let Some(found) = find_layer(sub, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Find a layer by id in a layer tree (the root included).
+fn find_layer_mut(layer: &mut CALayer, id: u32) -> Option<&mut CALayer> {
+    if layer.id.0 == id {
+        return Some(layer);
+    }
+    for sub in &mut layer.sublayers {
+        if let Some(found) = find_layer_mut(sub, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Remove a layer by id from a layer tree's sublayers.
+fn remove_layer(layer: &mut CALayer, id: u32) -> Option<CALayer> {
+    if let Some(at) = layer.sublayers.iter().position(|sub| sub.id.0 == id) {
+        return Some(layer.sublayers.remove(at));
+    }
+    for sub in &mut layer.sublayers {
+        if let Some(found) = remove_layer(sub, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone)]
 pub struct UILabel {
     pub view: ViewId,
@@ -5934,6 +5973,138 @@ impl UIKitRuntime {
             layer.sublayers.push(self.layer_tree(*child)?);
         }
         Ok(layer)
+    }
+
+    /// Allocate a standalone host layer for the guest
+    /// QuartzCore bridge. The layer starts detached; it
+    /// renders once attached under a view's layer tree.
+    pub fn alloc_guest_layer(&mut self, name: &str) -> u32 {
+        let id = 1_000_000 + self.wave2.next_layer_id;
+        self.wave2.next_layer_id += 1;
+        let layer = CALayer::new(
+            LayerId(id),
+            name,
+            coregraphics::CGRect::new(0.0, 0.0, 0.0, 0.0),
+        );
+        self.wave2.detached_layers.insert(id, layer);
+        id
+    }
+
+    /// Mutable access to a guest layer by id: the detached
+    /// pool first, then the tree under `root` (a view id;
+    /// the view's own layer id equals its view id).
+    pub fn guest_layer_mut(&mut self, root: Option<ViewId>, id: u32) -> Option<&mut CALayer> {
+        if let Some(layer) = self.wave2.detached_layers.get_mut(&id) {
+            return Some(layer);
+        }
+        let root = root?;
+        let view = self.views.get_mut(&root)?;
+        find_layer_mut(&mut view.layer, id)
+    }
+
+    /// Attach `child` under `parent` in the tree rooted at
+    /// `root` (the parent may be the root view's own
+    /// layer). The child leaves wherever it was (detached
+    /// pool or another spot in the same tree). `index` -1
+    /// appends. Returns false when parent or child is
+    /// missing.
+    pub fn guest_layer_attach(
+        &mut self,
+        root: ViewId,
+        parent_id: u32,
+        child_id: u32,
+        index: i64,
+    ) -> bool {
+        let child = match self.guest_layer_take(Some(root), child_id) {
+            Some(child) => child,
+            None => return false,
+        };
+        let Some(parent) = self.guest_layer_mut(Some(root), parent_id) else {
+            self.wave2.detached_layers.insert(child_id, child);
+            return false;
+        };
+        let at = if index < 0 {
+            parent.sublayers.len()
+        } else {
+            (index as usize).min(parent.sublayers.len())
+        };
+        parent.sublayers.insert(at, child);
+        true
+    }
+
+    /// Detach a layer from the tree under `root` back into
+    /// the detached pool.
+    pub fn guest_layer_detach(&mut self, root: Option<ViewId>, id: u32) {
+        if let Some(layer) = self.guest_layer_take(root, id) {
+            self.wave2.detached_layers.insert(id, layer);
+        }
+    }
+
+    /// Remove and return a layer from the detached pool or
+    /// the tree under `root`. A view's own layer (id ==
+    /// root view id) never leaves its view.
+    fn guest_layer_take(&mut self, root: Option<ViewId>, id: u32) -> Option<CALayer> {
+        if let Some(layer) = self.wave2.detached_layers.remove(&id) {
+            return Some(layer);
+        }
+        let root = root?;
+        if id == root.0 {
+            return None;
+        }
+        let view = self.views.get_mut(&root)?;
+        remove_layer(&mut view.layer, id)
+    }
+
+    /// Where a guest layer lives: `Some(None)` detached,
+    /// `Some(Some(view))` under that view's tree, `None`
+    /// unknown.
+    pub fn guest_layer_root_of(&self, id: u32) -> Option<Option<ViewId>> {
+        if self.wave2.detached_layers.contains_key(&id) {
+            return Some(None);
+        }
+        for (view_id, view) in &self.views {
+            if find_layer(&view.layer, id).is_some() {
+                return Some(Some(*view_id));
+            }
+        }
+        None
+    }
+
+    /// A clone of a guest layer (mask snapshots).
+    pub fn guest_layer_clone(&self, id: u32) -> Option<CALayer> {
+        if let Some(layer) = self.wave2.detached_layers.get(&id) {
+            return Some(layer.clone());
+        }
+        for view in self.views.values() {
+            if let Some(layer) = find_layer(&view.layer, id) {
+                return Some(layer.clone());
+            }
+        }
+        None
+    }
+
+    /// Attach `child` under a detached `parent` (both in
+    /// the detached pool, or the child pulled out of a
+    /// view tree first).
+    pub fn guest_layer_attach_detached(&mut self, parent_id: u32, child_id: u32, index: i64) -> bool {
+        let child = match self.guest_layer_root_of(child_id) {
+            Some(root) => match self.guest_layer_take(root, child_id) {
+                Some(child) => child,
+                None => return false,
+            },
+            None => return false,
+        };
+        let Some(parent) = self.wave2.detached_layers.get_mut(&parent_id) else {
+            self.wave2.detached_layers.insert(child_id, child);
+            return false;
+        };
+        let at = if index < 0 {
+            parent.sublayers.len()
+        } else {
+            (index as usize).min(parent.sublayers.len())
+        };
+        parent.sublayers.insert(at, child);
+        true
     }
 
     /// Attach a controller's view as the window backing

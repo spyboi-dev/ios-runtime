@@ -472,6 +472,7 @@ struct GraphicsState {
     blend_mode: CGBlendMode,
     ctm: CGAffineTransform,
     clip: Option<CGRect>,
+    clip_rounded: Option<(CGRect, f32, u32)>,
 }
 
 /// A drawing context: an in-memory RGBA buffer plus the current
@@ -488,6 +489,10 @@ pub struct CGContext {
     path: Vec<PathOp>,
     ctm: CGAffineTransform,
     clip: Option<CGRect>,
+    /// Rounded-rect clip in device space: rect, corner
+    /// radius, and a corner mask (bit 0 minX/minY, 1
+    /// maxX/minY, 2 minX/maxY, 3 maxX/maxY; 0xF rounds all).
+    clip_rounded: Option<(CGRect, f32, u32)>,
     state_stack: Vec<GraphicsState>,
 }
 
@@ -507,6 +512,7 @@ impl CGContext {
             path: Vec::new(),
             ctm: CGAffineTransform::identity(),
             clip: None,
+            clip_rounded: None,
             state_stack: Vec::new(),
         })
     }
@@ -525,6 +531,7 @@ impl CGContext {
             blend_mode: self.blend_mode,
             ctm: self.ctm,
             clip: self.clip,
+            clip_rounded: self.clip_rounded,
         });
     }
 
@@ -538,6 +545,7 @@ impl CGContext {
             self.blend_mode = state.blend_mode;
             self.ctm = state.ctm;
             self.clip = state.clip;
+            self.clip_rounded = state.clip_rounded;
         }
     }
 
@@ -600,6 +608,52 @@ impl CGContext {
         self.clip_to_rect(device);
     }
 
+    /// Intersect the current clip with a rounded rect in
+    /// device space. `corners` selects which corners round
+    /// (bit 0 minX/minY, 1 maxX/minY, 2 minX/maxY, 3
+    /// maxX/maxY). A second rounded clip keeps the tighter
+    /// rect; when the rects differ the new radius wins,
+    /// which matches nested same-rect layer clipping.
+    pub fn clip_to_rounded_rect(&mut self, rect: CGRect, radius: f32, corners: u32) {
+        self.clip_to_rect(rect);
+        let radius = radius.max(0.0);
+        self.clip_rounded = Some(match self.clip_rounded {
+            None => (rect, radius, corners),
+            Some((current, current_radius, current_corners)) => {
+                let x = current.x().max(rect.x());
+                let y = current.y().max(rect.y());
+                let max_x = current.max_x().min(rect.max_x());
+                let max_y = current.max_y().min(rect.max_y());
+                let inter = CGRect::new(x, y, (max_x - x).max(0.0), (max_y - y).max(0.0));
+                if (inter.x() - rect.x()).abs() < 0.01
+                    && (inter.y() - rect.y()).abs() < 0.01
+                    && (inter.width() - rect.width()).abs() < 0.01
+                    && (inter.height() - rect.height()).abs() < 0.01
+                {
+                    (inter, radius, corners)
+                } else if (inter.x() - current.x()).abs() < 0.01
+                    && (inter.y() - current.y()).abs() < 0.01
+                    && (inter.width() - current.width()).abs() < 0.01
+                    && (inter.height() - current.height()).abs() < 0.01
+                {
+                    (inter, current_radius, current_corners)
+                } else {
+                    (inter, radius, corners)
+                }
+            }
+        });
+    }
+
+    /// Rounded-rect clip from user space: the rect maps
+    /// through the current transform and the radius scales
+    /// by the transform's x scale.
+    pub fn clip_to_user_rounded_rect(&mut self, rect: CGRect, radius: f32, corners: u32) {
+        let device = self.transform_rect(rect);
+        let scale = (self.ctm.a * self.ctm.a + self.ctm.b * self.ctm.b).sqrt();
+        let scale = if scale > 0.0 && scale.is_finite() { scale } else { 1.0 };
+        self.clip_to_rounded_rect(device, radius * scale, corners);
+    }
+
     /// The current clip rect, if one is set.
     pub fn clip_rect(&self) -> Option<CGRect> {
         self.clip
@@ -608,6 +662,7 @@ impl CGContext {
     /// Clear the clip, so drawing covers the whole context again.
     pub fn reset_clip(&mut self) {
         self.clip = None;
+        self.clip_rounded = None;
     }
 
     /// The axis-aligned bounding box of `rect` under the current
@@ -682,6 +737,19 @@ impl CGContext {
         // A clip rect rejects every pixel outside it.
         if let Some(clip) = self.clip {
             if !clip.contains(CGPoint::new(x as f32 + 0.5, y as f32 + 0.5)) {
+                return;
+            }
+        }
+        // A rounded clip also rejects pixels in the cut
+        // corners.
+        if let Some((rect, radius, corners)) = self.clip_rounded {
+            if !Self::in_rounded_rect_corners(
+                rect,
+                radius,
+                corners,
+                x as f32 + 0.5,
+                y as f32 + 0.5,
+            ) {
                 return;
             }
         }
@@ -1044,6 +1112,14 @@ impl CGContext {
     /// Point-in-rounded-rect test: inside the rect and within the
     /// corner radius of the nearest corner center.
     fn in_rounded_rect(rect: CGRect, radius: f32, x: f32, y: f32) -> bool {
+        Self::in_rounded_rect_corners(rect, radius, 0xF, x, y)
+    }
+
+    /// Point-in-rounded-rect test with a corner mask: only
+    /// masked corners round (bit 0 minX/minY, 1 maxX/minY,
+    /// 2 minX/maxY, 3 maxX/maxY); unmasked corners stay
+    /// square.
+    fn in_rounded_rect_corners(rect: CGRect, radius: f32, corners: u32, x: f32, y: f32) -> bool {
         if x < rect.x() || x >= rect.max_x() || y < rect.y() || y >= rect.max_y() {
             return false;
         }
@@ -1051,23 +1127,47 @@ impl CGContext {
         if r <= 0.0 {
             return true;
         }
-        let cx = x.clamp(rect.x() + r, rect.max_x() - r);
-        let cy = y.clamp(rect.y() + r, rect.max_y() - r);
+        let left = x < rect.x() + r;
+        let right = x >= rect.max_x() - r;
+        let top = y < rect.y() + r;
+        let bottom = y >= rect.max_y() - r;
+        let (cx, cy, rounded) = if left && top {
+            (rect.x() + r, rect.y() + r, corners & 1 != 0)
+        } else if right && top {
+            (rect.max_x() - r, rect.y() + r, corners & 2 != 0)
+        } else if left && bottom {
+            (rect.x() + r, rect.max_y() - r, corners & 4 != 0)
+        } else if right && bottom {
+            (rect.max_x() - r, rect.max_y() - r, corners & 8 != 0)
+        } else {
+            return true;
+        };
+        if !rounded {
+            return true;
+        }
         let dx = x - cx;
         let dy = y - cy;
         dx * dx + dy * dy <= r * r
     }
 
     pub fn fill_rounded_rect(&mut self, rect: CGRect, radius: f32) {
+        self.fill_rounded_rect_corners(rect, radius, 0xF);
+    }
+
+    /// Fill a rounded rect rounding only the masked corners.
+    pub fn fill_rounded_rect_corners(&mut self, rect: CGRect, radius: f32, corners: u32) {
         let color = self.fill_color;
         let rect = self.transform_rect(rect);
+        let scale = (self.ctm.a * self.ctm.a + self.ctm.b * self.ctm.b).sqrt();
+        let scale = if scale > 0.0 && scale.is_finite() { scale } else { 1.0 };
+        let radius = radius * scale;
         let x0 = rect.x().floor().max(0.0) as usize;
         let y0 = rect.y().floor().max(0.0) as usize;
         let x1 = (rect.max_x().ceil() as usize).min(self.width);
         let y1 = (rect.max_y().ceil() as usize).min(self.height);
         for y in y0..y1 {
             for x in x0..x1 {
-                if Self::in_rounded_rect(rect, radius, x as f32 + 0.5, y as f32 + 0.5) {
+                if Self::in_rounded_rect_corners(rect, radius, corners, x as f32 + 0.5, y as f32 + 0.5) {
                     self.set_pixel(x, y, color);
                 }
             }
@@ -1076,8 +1176,17 @@ impl CGContext {
 
     /// Stroke a rounded rect with the stroke color and line width.
     pub fn stroke_rounded_rect(&mut self, rect: CGRect, radius: f32) {
+        self.stroke_rounded_rect_corners(rect, radius, 0xF);
+    }
+
+    /// Stroke a rounded rect rounding only the masked corners.
+    pub fn stroke_rounded_rect_corners(&mut self, rect: CGRect, radius: f32, corners: u32) {
         let color = self.stroke_color;
-        let lw = self.line_width;
+        let rect = self.transform_rect(rect);
+        let scale = (self.ctm.a * self.ctm.a + self.ctm.b * self.ctm.b).sqrt();
+        let scale = if scale > 0.0 && scale.is_finite() { scale } else { 1.0 };
+        let radius = radius * scale;
+        let lw = self.line_width * scale;
         let inner = CGRect::new(
             rect.x() + lw,
             rect.y() + lw,
@@ -1092,8 +1201,8 @@ impl CGContext {
             for x in x0..x1 {
                 let px = x as f32 + 0.5;
                 let py = y as f32 + 0.5;
-                if Self::in_rounded_rect(rect, radius, px, py)
-                    && !Self::in_rounded_rect(inner, radius, px, py)
+                if Self::in_rounded_rect_corners(rect, radius, corners, px, py)
+                    && !Self::in_rounded_rect_corners(inner, (radius - lw).max(0.0), corners, px, py)
                 {
                     self.set_pixel(x, y, color);
                 }
@@ -1166,6 +1275,42 @@ impl CGContext {
             }
         }
     }
+
+    /// Fill `rect` with a linear gradient running from
+    /// `start` to `end` in unit coordinates of the rect
+    /// (the CAGradientLayer axial model). Pixels project
+    /// onto the start-to-end axis; t clamps to 0..=1.
+    pub fn fill_linear_gradient_points(
+        &mut self,
+        rect: CGRect,
+        gradient: &CGGradient,
+        start: CGPoint,
+        end: CGPoint,
+    ) {
+        let device_rect = self.transform_rect(rect);
+        let x0 = device_rect.x().floor().max(0.0) as usize;
+        let y0 = device_rect.y().floor().max(0.0) as usize;
+        let x1 = (device_rect.max_x().ceil() as usize).min(self.width);
+        let y1 = (device_rect.max_y().ceil() as usize).min(self.height);
+        let ax = rect.x() + start.x * rect.width();
+        let ay = rect.y() + start.y * rect.height();
+        let bx = rect.x() + end.x * rect.width();
+        let by = rect.y() + end.y * rect.height();
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len2 = dx * dx + dy * dy;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = self.inverse_point(CGPoint::new(x as f32 + 0.5, y as f32 + 0.5));
+                let t = if len2 <= f32::EPSILON {
+                    0.0
+                } else {
+                    ((p.x - ax) * dx + (p.y - ay) * dy) / len2
+                };
+                self.set_pixel(x, y, gradient.color_at(t));
+            }
+        }
+    }
 }
 
 /// An in-memory RGBA image.
@@ -1208,6 +1353,39 @@ impl CGImage {
         Self {
             width: ctx.width,
             height: ctx.height,
+            pixels,
+        }
+    }
+
+    /// The sub-image inside a unit-coordinate rect (the
+    /// CALayer contentsRect model). The rect clamps to the
+    /// image; an empty intersection returns a clone.
+    pub fn cropped_unit(&self, rect: CGRect) -> CGImage {
+        if self.width == 0 || self.height == 0 {
+            return self.clone();
+        }
+        let x0 = (rect.x() * self.width as f32).floor().max(0.0) as usize;
+        let y0 = (rect.y() * self.height as f32).floor().max(0.0) as usize;
+        let x1 = ((rect.x() + rect.width()) * self.width as f32)
+            .ceil()
+            .max(0.0) as usize;
+        let y1 = ((rect.y() + rect.height()) * self.height as f32)
+            .ceil()
+            .max(0.0) as usize;
+        let x1 = x1.min(self.width);
+        let y1 = y1.min(self.height);
+        if x1 <= x0 || y1 <= y0 {
+            return self.clone();
+        }
+        let mut pixels = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                pixels.extend_from_slice(&self.pixel(x, y).unwrap_or([0, 0, 0, 0]));
+            }
+        }
+        CGImage {
+            width: x1 - x0,
+            height: y1 - y0,
             pixels,
         }
     }
@@ -2086,5 +2264,58 @@ mod tests {
         let font = CGFont::from_bytes("DejaVu", 16.0, DEJAVU_SANS).unwrap();
         assert!(font.face.is_some());
         assert!(font.measure_text("Hello") > 30.0);
+    }
+
+    #[test]
+    fn rounded_clip_cuts_corners() {
+        let mut ctx = CGContext::new(40, 40).unwrap();
+        ctx.set_fill_color(CGColor::from_rgba_u8(255, 255, 255, 255));
+        ctx.fill_rect(CGRect::new(0.0, 0.0, 40.0, 40.0));
+        ctx.save_state();
+        ctx.clip_to_rounded_rect(CGRect::new(0.0, 0.0, 40.0, 40.0), 12.0, 0xF);
+        ctx.set_fill_color(CGColor::from_rgba_u8(0, 200, 0, 255));
+        ctx.fill_rect(CGRect::new(0.0, 0.0, 40.0, 40.0));
+        ctx.restore_state();
+        // Corner pixel stays white; center and edge-center
+        // pixels take the clipped fill.
+        assert_eq!(ctx.pixel(1, 1), Some([255, 255, 255, 255]));
+        assert_eq!(ctx.pixel(20, 20), Some([0, 200, 0, 255]));
+        assert_eq!(ctx.pixel(20, 1), Some([0, 200, 0, 255]));
+        // Restore brings the plain rect clip back.
+        ctx.set_fill_color(CGColor::from_rgba_u8(0, 0, 200, 255));
+        ctx.fill_rect(CGRect::new(0.0, 0.0, 4.0, 4.0));
+        assert_eq!(ctx.pixel(1, 1), Some([0, 0, 200, 255]));
+    }
+
+    #[test]
+    fn masked_corners_round_only_selected() {
+        let mut ctx = CGContext::new(40, 40).unwrap();
+        ctx.set_fill_color(CGColor::from_rgba_u8(255, 0, 0, 255));
+        // Only the top-left corner (bit 0) rounds.
+        ctx.fill_rounded_rect_corners(CGRect::new(0.0, 0.0, 40.0, 40.0), 12.0, 1);
+        assert_eq!(ctx.pixel(1, 1), Some([0, 0, 0, 0]));
+        assert_eq!(ctx.pixel(38, 1), Some([255, 0, 0, 255]));
+        assert_eq!(ctx.pixel(1, 38), Some([255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn gradient_points_project_onto_axis() {
+        let mut ctx = CGContext::new(100, 10).unwrap();
+        let gradient = CGGradient::new(vec![
+            (0.0, CGColor::from_rgba_u8(0, 0, 255, 255)),
+            (1.0, CGColor::from_rgba_u8(255, 255, 0, 255)),
+        ])
+        .unwrap();
+        ctx.fill_linear_gradient_points(
+            CGRect::new(0.0, 0.0, 100.0, 10.0),
+            &gradient,
+            CGPoint::new(0.0, 0.5),
+            CGPoint::new(1.0, 0.5),
+        );
+        let mid = ctx.pixel(50, 5).unwrap();
+        assert!(mid[0] > 100 && mid[0] < 160, "mid red {mid:?}");
+        assert!(mid[2] > 100 && mid[2] < 160, "mid blue {mid:?}");
+        let left = ctx.pixel(1, 5).unwrap();
+        assert!(left[2] > 240, "left blue {left:?}");
     }
 }

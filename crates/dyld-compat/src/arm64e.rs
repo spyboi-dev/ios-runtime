@@ -2,8 +2,10 @@
 //!
 //! Milestone 30. Layouts follow Apple's `mach-o/fixup-chains.h`
 //! as mirrored by LLVM's `MachO.h` and the `object` crate's
-//! `DyldChainedPtrArm64e` decode: `DYLD_CHAINED_PTR_ARM64E` (1)
-//! and `DYLD_CHAINED_PTR_ARM64E_OFFSET` (7), 8-byte chain stride.
+//! `DyldChainedPtrArm64e` decode: `DYLD_CHAINED_PTR_ARM64E` (1),
+//! 8-byte chain stride. `DYLD_CHAINED_PTR_ARM64E_OFFSET` (6)
+//! shares the 64 entry layout instead (bind at bit 63) and is
+//! decoded with the 64 formats in the crate root.
 //!
 //! Bit layout, LSB first, for both formats:
 //!
@@ -33,7 +35,7 @@ use crate::DyldError;
 pub const DYLD_CHAINED_PTR_ARM64E: u16 = 1;
 /// `DYLD_CHAINED_PTR_ARM64E_OFFSET`: rebase targets are offsets
 /// from the image base.
-pub const DYLD_CHAINED_PTR_ARM64E_OFFSET: u16 = 7;
+pub const DYLD_CHAINED_PTR_ARM64E_OFFSET: u16 = 6;
 /// Chain stride for arm64e formats: `next` is in 8-byte units.
 pub const ARM64E_CHAIN_STRIDE: u64 = 8;
 

@@ -423,6 +423,11 @@ void IOSGuestViewSetTintColor(id view, double r, double g, double b,
                               double a, NSInteger has);
 void IOSGuestViewSetTransform(id view, double a, double b, double c,
                               double d, double tx, double ty);
+// QuartzCore slice: the view's layer bounds origin syncs
+// through the layer bridge (host layer bounds origin
+// offsets sublayer rendering).
+void IOSGuestLayerSetBounds(id layer, double x, double y, double width,
+                            double height);
 UIEdgeInsets IOSGuestViewSafeAreaInsets(id view);
 void IOSGuestLabelSetText(id view, const char *utf8);
 void IOSGuestLabelSetFont(id view, double size, double weight,
@@ -662,6 +667,8 @@ int UIApplicationMain(int argc, char **argv, NSString *principalClassName,
 
 // --- UIView ---------------------------------------------------
 
+@class CALayer;
+
 @interface UIView : UIResponder {
 @public
     CGRect _frame;
@@ -703,6 +710,7 @@ int UIApplicationMain(int argc, char **argv, NSString *principalClassName,
     BOOL _accessibilityElementsHidden;
     NSInteger _restorationIdentifierSet;
     NSString *_restorationIdentifier;
+    CALayer *_layer;
 }
 - (id)initWithFrame:(CGRect)frame;
 - (CGRect)frame;
@@ -818,7 +826,8 @@ int UIApplicationMain(int argc, char **argv, NSString *principalClassName,
 - (void)setRestorationIdentifier:(NSString *)identifier;
 - (NSInteger)semanticContentAttribute;
 - (void)setSemanticContentAttribute:(NSInteger)attribute;
-- (id)layer;
+- (CALayer *)layer;
++ (Class)layerClass;
 @end
 
 // --- UILabel --------------------------------------------------

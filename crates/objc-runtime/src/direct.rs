@@ -108,7 +108,53 @@ pub mod runtime_fn {
     pub const OPT_RESPONDS_TO_SELECTOR: u64 = 39;
     pub const OPT_SELF: u64 = 40;
     pub const ALLOC_WITH_ZONE: u64 = 41;
-    pub const COUNT: u64 = 42;
+    pub const ALLOCATE_CLASS_PAIR: u64 = 42;
+    pub const REGISTER_CLASS_PAIR: u64 = 43;
+    pub const DISPOSE_CLASS_PAIR: u64 = 44;
+    pub const CLASS_ADD_METHOD: u64 = 45;
+    pub const CLASS_ADD_IVAR: u64 = 46;
+    pub const CLASS_ADD_PROTOCOL: u64 = 47;
+    pub const CLASS_GET_INSTANCE_METHOD: u64 = 48;
+    pub const CLASS_GET_CLASS_METHOD: u64 = 49;
+    pub const METHOD_EXCHANGE_IMPLEMENTATIONS: u64 = 50;
+    pub const METHOD_GET_IMPLEMENTATION: u64 = 51;
+    pub const METHOD_SET_IMPLEMENTATION: u64 = 52;
+    pub const METHOD_GET_NAME: u64 = 53;
+    pub const METHOD_GET_TYPE_ENCODING: u64 = 54;
+    pub const SEL_IS_EQUAL: u64 = 55;
+    pub const GET_PROTOCOL: u64 = 56;
+    pub const ALLOCATE_PROTOCOL: u64 = 57;
+    pub const REGISTER_PROTOCOL: u64 = 58;
+    pub const PROTOCOL_ADD_METHOD_DESC: u64 = 59;
+    pub const PROTOCOL_ADD_PROTOCOL: u64 = 60;
+    pub const CLASS_CONFORMS_TO_PROTOCOL: u64 = 61;
+    pub const CLASS_GET_INSTANCE_VARIABLE: u64 = 62;
+    pub const IVAR_GET_OFFSET: u64 = 63;
+    pub const IVAR_GET_NAME: u64 = 64;
+    pub const IVAR_GET_TYPE_ENCODING: u64 = 65;
+    pub const READ_CLASS_PAIR: u64 = 66;
+    pub const REALIZE_CLASS_FROM_SWIFT: u64 = 67;
+    pub const ADD_LOAD_IMAGE_FUNC: u64 = 68;
+    pub const CONSTRUCT_INSTANCE: u64 = 69;
+    pub const DESTRUCT_INSTANCE: u64 = 70;
+    pub const SET_HOOK: u64 = 71;
+    pub const CLASS_RESPONDS_TO_SELECTOR: u64 = 72;
+    pub const OBJECT_GET_CLASS_NAME: u64 = 73;
+    pub const CREATE_INSTANCE: u64 = 74;
+    pub const COPY_IVAR_LIST: u64 = 75;
+    pub const GET_METHOD_IMPLEMENTATION: u64 = 76;
+    pub const SET_SUPERCLASS: u64 = 77;
+    pub const OBJECT_SET_CLASS: u64 = 78;
+    pub const OBJECT_DISPOSE: u64 = 79;
+    pub const STORE_WEAK: u64 = 80;
+    pub const PROTOCOL_CONFORMS: u64 = 81;
+    pub const PROTOCOL_GET_NAME: u64 = 82;
+    pub const RELEASE_X19: u64 = 83;
+    pub const RELEASE_X20: u64 = 84;
+    pub const RELEASE_X21: u64 = 85;
+    pub const RELEASE_X28: u64 = 86;
+    pub const COPY_METHOD_LIST: u64 = 87;
+    pub const COUNT: u64 = 88;
 }
 
 /// Map an imported symbol to its direct stub, for the msgSend
@@ -178,6 +224,55 @@ pub fn stub_for_symbol(name: &str) -> Option<(u64, u64)> {
         "_class_getSuperclass" => (kind::RUNTIME_FN, rf::CLASS_GET_SUPERCLASS),
         "_class_isMetaClass" => (kind::RUNTIME_FN, rf::CLASS_IS_META_CLASS),
         "_class_getInstanceSize" => (kind::RUNTIME_FN, rf::CLASS_GET_INSTANCE_SIZE),
+        "_objc_allocateClassPair" => (kind::RUNTIME_FN, rf::ALLOCATE_CLASS_PAIR),
+        "_objc_registerClassPair" => (kind::RUNTIME_FN, rf::REGISTER_CLASS_PAIR),
+        "_objc_disposeClassPair" => (kind::RUNTIME_FN, rf::DISPOSE_CLASS_PAIR),
+        "_class_addMethod" => (kind::RUNTIME_FN, rf::CLASS_ADD_METHOD),
+        "_class_addIvar" => (kind::RUNTIME_FN, rf::CLASS_ADD_IVAR),
+        "_class_addProtocol" => (kind::RUNTIME_FN, rf::CLASS_ADD_PROTOCOL),
+        "_class_getInstanceMethod" => (kind::RUNTIME_FN, rf::CLASS_GET_INSTANCE_METHOD),
+        "_class_getClassMethod" => (kind::RUNTIME_FN, rf::CLASS_GET_CLASS_METHOD),
+        "_method_exchangeImplementations" => {
+            (kind::RUNTIME_FN, rf::METHOD_EXCHANGE_IMPLEMENTATIONS)
+        }
+        "_method_getImplementation" => (kind::RUNTIME_FN, rf::METHOD_GET_IMPLEMENTATION),
+        "_method_setImplementation" => (kind::RUNTIME_FN, rf::METHOD_SET_IMPLEMENTATION),
+        "_method_getName" => (kind::RUNTIME_FN, rf::METHOD_GET_NAME),
+        "_method_getTypeEncoding" => (kind::RUNTIME_FN, rf::METHOD_GET_TYPE_ENCODING),
+        "_sel_isEqual" => (kind::RUNTIME_FN, rf::SEL_IS_EQUAL),
+        "_objc_getProtocol" => (kind::RUNTIME_FN, rf::GET_PROTOCOL),
+        "_objc_allocateProtocol" => (kind::RUNTIME_FN, rf::ALLOCATE_PROTOCOL),
+        "_objc_registerProtocol" => (kind::RUNTIME_FN, rf::REGISTER_PROTOCOL),
+        "_protocol_addMethodDescription" => (kind::RUNTIME_FN, rf::PROTOCOL_ADD_METHOD_DESC),
+        "_protocol_addProtocol" => (kind::RUNTIME_FN, rf::PROTOCOL_ADD_PROTOCOL),
+        "_class_conformsToProtocol" => (kind::RUNTIME_FN, rf::CLASS_CONFORMS_TO_PROTOCOL),
+        "_class_getInstanceVariable" => (kind::RUNTIME_FN, rf::CLASS_GET_INSTANCE_VARIABLE),
+        "_ivar_getOffset" => (kind::RUNTIME_FN, rf::IVAR_GET_OFFSET),
+        "_ivar_getName" => (kind::RUNTIME_FN, rf::IVAR_GET_NAME),
+        "_ivar_getTypeEncoding" => (kind::RUNTIME_FN, rf::IVAR_GET_TYPE_ENCODING),
+        "_objc_readClassPair" => (kind::RUNTIME_FN, rf::READ_CLASS_PAIR),
+        "__objc_realizeClassFromSwift" => (kind::RUNTIME_FN, rf::REALIZE_CLASS_FROM_SWIFT),
+        "_objc_addLoadImageFunc" => (kind::RUNTIME_FN, rf::ADD_LOAD_IMAGE_FUNC),
+        "_objc_constructInstance" => (kind::RUNTIME_FN, rf::CONSTRUCT_INSTANCE),
+        "_objc_destructInstance" => (kind::RUNTIME_FN, rf::DESTRUCT_INSTANCE),
+        "_objc_setHook_getClass" | "_objc_setHook_getImageName"
+        | "_objc_setHook_lazyClassNamer" => (kind::RUNTIME_FN, rf::SET_HOOK),
+        "_class_respondsToSelector" => (kind::RUNTIME_FN, rf::CLASS_RESPONDS_TO_SELECTOR),
+        "_object_getClassName" => (kind::RUNTIME_FN, rf::OBJECT_GET_CLASS_NAME),
+        "_class_createInstance" => (kind::RUNTIME_FN, rf::CREATE_INSTANCE),
+        "_class_copyIvarList" => (kind::RUNTIME_FN, rf::COPY_IVAR_LIST),
+        "_class_getMethodImplementation" => (kind::RUNTIME_FN, rf::GET_METHOD_IMPLEMENTATION),
+        "_class_setSuperclass" => (kind::RUNTIME_FN, rf::SET_SUPERCLASS),
+        "_object_setClass" => (kind::RUNTIME_FN, rf::OBJECT_SET_CLASS),
+        "_object_dispose" => (kind::RUNTIME_FN, rf::OBJECT_DISPOSE),
+        "_objc_storeWeak" => (kind::RUNTIME_FN, rf::STORE_WEAK),
+        "_protocol_conformsToProtocol" => (kind::RUNTIME_FN, rf::PROTOCOL_CONFORMS),
+        "_protocol_getName" => (kind::RUNTIME_FN, rf::PROTOCOL_GET_NAME),
+        "_objc_release_x19" => (kind::RUNTIME_FN, rf::RELEASE_X19),
+        "_objc_release_x20" => (kind::RUNTIME_FN, rf::RELEASE_X20),
+        "_objc_release_x21" => (kind::RUNTIME_FN, rf::RELEASE_X21),
+        "_objc_release_x28" => (kind::RUNTIME_FN, rf::RELEASE_X28),
+        "_class_copyMethodList" => (kind::RUNTIME_FN, rf::COPY_METHOD_LIST),
         _ => return None,
     };
     Some(mapped)
@@ -244,7 +339,7 @@ const STUB_FRAME: u32 = 336;
 /// rounded up to a 16-byte slot.
 const STUB_SLOT: usize = 240;
 /// C-function stub slots pre-emitted for the caller's table.
-pub const C_FN_SLOTS: u64 = 512;
+pub const C_FN_SLOTS: u64 = 1024;
 /// Bulk-trap stub slots pre-emitted for unimplemented imports.
 /// Each slot is assigned to one symbol name at bind time.
 pub const BULK_SLOTS: u64 = 512;
@@ -393,6 +488,10 @@ pub struct BridgeCore {
     /// Resolver ranges (guest, host, len) for image memory the
     /// launch code materialized; core regions are added at setup.
     ranges: Vec<(u64, u64, u64)>,
+    /// Guest spans the host may write (image segments mapped
+    /// writable plus the host regions). Writes outside these
+    /// spans fail instead of faulting on a read-only mapping.
+    writable_ranges: Vec<(u64, u64)>,
     classes: HashMap<String, ClassInfo>,
     class_by_addr: HashMap<u64, String>,
     metaclass_addrs: HashSet<u64>,
@@ -458,9 +557,57 @@ pub struct BridgeCore {
     /// symbol name. A data import must read as zeros, never
     /// as stub code bytes.
     bulk_data_slots: HashMap<String, u64>,
+    /// Guest heap region backing the libSystem malloc bridge.
+    #[allow(dead_code)]
+    heap: RealMapping,
+    /// Base address of the guest heap region.
+    pub heap_base: u64,
+    /// Registered protocols by name: name to protocol struct
+    /// address (guest image structs and fabricated ones).
+    protocols: HashMap<String, u64>,
+    /// Protocol struct address to name (reverse of
+    /// `protocols`, plus unregistered fabricated protocols).
+    protocol_names: HashMap<u64, String>,
+    /// Protocols each class adopts, by class name (from ro
+    /// baseProtocols and class_addProtocol).
+    class_protocols: HashMap<String, HashSet<String>>,
+    /// Protocol inheritance: protocol name to adopted
+    /// protocol names.
+    protocol_parents: HashMap<String, Vec<String>>,
+    /// Method-description records for fabricated protocols:
+    /// protocol name to (selector, types, required, instance).
+    protocol_method_descs: HashMap<String, Vec<(String, String, bool, bool)>>,
+    /// Method handles handed out by class_getInstanceMethod:
+    /// slot address to (class, selector, is class method).
+    method_slots: HashMap<u64, (String, String, bool)>,
+    /// Classes created through objc_allocateClassPair.
+    dynamic_classes: HashSet<String>,
+    /// Ivars added through class_addIvar: class name to
+    /// (ivar name, offset, size, type encoding).
+    dynamic_ivars: HashMap<String, Vec<(String, u64, u64, String)>>,
+    /// Ivar handles handed out by class_getInstanceVariable:
+    /// slot address to (class, ivar name).
+    ivar_slots: HashMap<u64, (String, String)>,
+    /// Loaded images for the dyld image APIs, in dyld order
+    /// (main executable first), populated by the launch code.
+    pub dyld_images: Vec<DyldImageInfo>,
+    /// Callbacks registered through objc_addLoadImageFunc.
+    load_image_funcs: Vec<u64>,
 }
 
-const STUB_REGION_BYTES: usize = 512 * 1024;
+/// One loaded image as the dyld image APIs report it.
+#[derive(Debug, Clone)]
+pub struct DyldImageInfo {
+    pub name: String,
+    pub name_addr: u64,
+    pub header: u64,
+    pub slide: u64,
+    /// End of the mapped span (header + image span), for
+    /// dladdr / image-path-containing-address lookups.
+    pub end: u64,
+}
+
+const STUB_REGION_BYTES: usize = 768 * 1024;
 const DATA_REGION_BYTES: usize = 4 * 1024 * 1024;
 const OBJECT_REGION_BYTES: usize = 8 * 1024 * 1024;
 /// Bridge object slot stride. Guest code writes ivars
@@ -469,9 +616,12 @@ const OBJECT_REGION_BYTES: usize = 8 * 1024 * 1024;
 /// zeroed padding beyond isa+handle: ivar writes land in
 /// the slot instead of corrupting the next object's isa.
 const OBJECT_SLOT_BYTES: usize = 1024;
-const GUEST_OBJECT_REGION_BYTES: usize = 1024 * 1024;
-const CALLBACK_STACK_BYTES: usize = 4 * 1024 * 1024;
-const CALLBACK_SLICE: u64 = 256 * 1024;
+const GUEST_OBJECT_REGION_BYTES: usize = 32 * 1024 * 1024;
+const CALLBACK_STACK_BYTES: usize = 16 * 1024 * 1024;
+const CALLBACK_SLICE: u64 = 1024 * 1024;
+/// Guest heap backing the libSystem malloc bridge. Swift
+/// runtime and Foundation allocate heavily here.
+const HEAP_REGION_BYTES: usize = 256 * 1024 * 1024;
 
 impl BridgeCore {
     pub fn new() -> Result<Self, BridgeError> {
@@ -544,6 +694,11 @@ impl BridgeCore {
         let guest_object_base = guest_objects.as_ptr() as u64;
         let callback_stack = RealMapping::new_stack(CALLBACK_STACK_BYTES)?;
         let callback_top = callback_stack.as_ptr() as u64 + CALLBACK_STACK_BYTES as u64;
+        let heap = RealMapping::new_with_prot(
+            &vec![0u8; HEAP_REGION_BYTES],
+            guest_memory::PROT_READ | guest_memory::PROT_WRITE,
+        )?;
+        let heap_base = heap.as_ptr() as u64;
 
         let mut core = Self {
             stubs,
@@ -563,6 +718,7 @@ impl BridgeCore {
             shim_addr,
             shim_slot,
             ranges: Vec::new(),
+            writable_ranges: Vec::new(),
             classes: HashMap::new(),
             class_by_addr: HashMap::new(),
             metaclass_addrs: HashSet::new(),
@@ -600,6 +756,19 @@ impl BridgeCore {
             next_host_block: 0,
             bulk_trap_hits: HashMap::new(),
             bulk_data_slots: HashMap::new(),
+            heap,
+            heap_base,
+            protocols: HashMap::new(),
+            protocol_names: HashMap::new(),
+            class_protocols: HashMap::new(),
+            protocol_parents: HashMap::new(),
+            protocol_method_descs: HashMap::new(),
+            method_slots: HashMap::new(),
+            dynamic_classes: HashSet::new(),
+            dynamic_ivars: HashMap::new(),
+            ivar_slots: HashMap::new(),
+            dyld_images: Vec::new(),
+            load_image_funcs: Vec::new(),
         };
         core.add_range(stub_base, stub_base, STUB_REGION_BYTES as u64);
         core.add_range(data_base, data_base, DATA_REGION_BYTES as u64);
@@ -614,6 +783,15 @@ impl BridgeCore {
             callback_top - CALLBACK_STACK_BYTES as u64,
             CALLBACK_STACK_BYTES as u64,
         );
+        core.add_range(heap_base, heap_base, HEAP_REGION_BYTES as u64);
+        core.add_writable_range(data_base, DATA_REGION_BYTES as u64);
+        core.add_writable_range(object_base, OBJECT_REGION_BYTES as u64);
+        core.add_writable_range(guest_object_base, GUEST_OBJECT_REGION_BYTES as u64);
+        core.add_writable_range(
+            callback_top - CALLBACK_STACK_BYTES as u64,
+            CALLBACK_STACK_BYTES as u64,
+        );
+        core.add_writable_range(heap_base, HEAP_REGION_BYTES as u64);
 
         core.empty_cache = core.data_alloc(64, 8);
         core.stack_guard = core.data_alloc(8, 8);
@@ -639,6 +817,44 @@ impl BridgeCore {
         self.ranges.push((guest, host, len));
     }
 
+    /// Mark a guest span writable for host writes.
+    pub fn add_writable_range(&mut self, guest: u64, len: u64) {
+        self.writable_ranges.push((guest, len));
+    }
+
+    /// Whether `guest` can be a struct-return buffer: writable
+    /// and outside every loaded image (stret buffers live on
+    /// the stack or in heap objects, never in image globals;
+    /// for non-stret calls x8 holds an arbitrary leftover
+    /// value that must not be written through). A live object
+    /// or class address is never a struct-return buffer:
+    /// callers allocate raw storage for sret, so an x8 that
+    /// happens to hold an object pointer (a bulk-trapped call
+    /// made with self in x8, say) must not be zeroed through.
+    pub fn is_stret_buffer(&self, guest: u64) -> bool {
+        if guest == 0 || self.writable_room(guest) == 0 {
+            return false;
+        }
+        if self.is_live(guest) {
+            return false;
+        }
+        !self
+            .dyld_images
+            .iter()
+            .any(|img| guest >= img.header && guest < img.end.max(img.header + 1))
+    }
+
+    /// Bytes writable at `guest` before the writable span ends
+    /// (0 when the address is not writable).
+    pub fn writable_room(&self, guest: u64) -> usize {
+        for &(g, len) in &self.writable_ranges {
+            if guest >= g && guest < g + len {
+                return (g + len - guest) as usize;
+            }
+        }
+        0
+    }
+
     fn resolve(&self, guest: u64) -> Option<u64> {
         for &(g, h, len) in &self.ranges {
             if guest >= g && guest < g + len {
@@ -648,29 +864,72 @@ impl BridgeCore {
         None
     }
 
-    /// Read `len` bytes of guest memory.
+    /// Read `len` bytes of guest memory. Copies range by
+    /// range: guest-adjacent ranges can sit in separate host
+    /// mappings, so one contiguous copy could run off the
+    /// end of a mapping (the Swift runtime dylibs segfaulted
+    /// class registration exactly this way).
     pub fn read_bytes(&self, guest: u64, len: usize) -> Result<Vec<u8>, BridgeError> {
-        let host = self
-            .resolve(guest)
-            .filter(|_| self.resolve(guest + len as u64 - 1).is_some())
-            .ok_or(BridgeError::UnknownReceiver(guest))?;
         let mut out = vec![0u8; len];
-        unsafe {
-            std::ptr::copy_nonoverlapping(host as *const u8, out.as_mut_ptr(), len);
+        let mut done = 0usize;
+        while done < len {
+            let at = guest + done as u64;
+            let (host, room) = self
+                .resolve_span(at)
+                .ok_or(BridgeError::UnknownReceiver(guest))?;
+            let take = room.min(len - done);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    host as *const u8,
+                    out.as_mut_ptr().add(done),
+                    take,
+                );
+            }
+            done += take;
         }
         Ok(out)
     }
 
-    /// Write bytes into guest memory.
+    /// Write bytes into guest memory, range by range (see
+    /// `read_bytes`).
     pub fn write_bytes(&self, guest: u64, bytes: &[u8]) -> Result<(), BridgeError> {
-        let host = self
-            .resolve(guest)
-            .filter(|_| self.resolve(guest + bytes.len() as u64 - 1).is_some())
-            .ok_or(BridgeError::UnknownReceiver(guest))?;
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), host as *mut u8, bytes.len());
+        if bytes.len() >= 40 && std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+            eprintln!("trace: write_bytes {guest:#x} len {}", bytes.len());
+        }
+        let mut done = 0usize;
+        while done < bytes.len() {
+            let at = guest + done as u64;
+            let (host, room) = self
+                .resolve_span(at)
+                .ok_or(BridgeError::UnknownReceiver(guest))?;
+            let writable = self.writable_room(at);
+            if writable == 0 {
+                return Err(BridgeError::InvalidState(format!(
+                    "write to read-only guest memory at {at:#x}"
+                )));
+            }
+            let take = room.min(writable).min(bytes.len() - done);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr().add(done),
+                    host as *mut u8,
+                    take,
+                );
+            }
+            done += take;
         }
         Ok(())
+    }
+
+    /// Host address for `guest` plus the bytes remaining in
+    /// its range.
+    fn resolve_span(&self, guest: u64) -> Option<(u64, usize)> {
+        for &(g, h, len) in &self.ranges {
+            if guest >= g && guest < g + len {
+                return Some((h + (guest - g), (g + len - guest) as usize));
+            }
+        }
+        None
     }
 
     pub fn read_u64(&self, guest: u64) -> Result<u64, BridgeError> {
@@ -985,7 +1244,33 @@ impl BridgeCore {
         let data = self.read_u64(class_addr + 32)?;
         let ro = data & !7;
         let name_ptr = self.read_u64(ro + 24)?;
-        self.read_cstr(name_ptr)
+        if name_ptr != 0 {
+            if let Ok(name) = self.read_cstr(name_ptr) {
+                if !name.is_empty() {
+                    return Ok(name);
+                }
+            }
+        }
+        // Runtime-created Swift classes (generic
+        // instantiations) carry a null ro name; the name
+        // lives in the nominal type descriptor the class
+        // metadata points at (+0x48), as a relative pointer
+        // at descriptor+8.
+        self.swift_nominal_name(class_addr)
+    }
+
+    /// Name from a Swift class metadata's nominal type
+    /// descriptor.
+    pub fn swift_nominal_name(&self, class_addr: u64) -> Result<String, BridgeError> {
+        // Class metadata layout: description at +0x40,
+        // ivarDestroyer at +0x48.
+        let description = self.read_u64(class_addr + 0x40)?;
+        if description == 0 {
+            return Err(BridgeError::UnknownReceiver(class_addr));
+        }
+        let offset = self.read_u64(description + 8)? as u32 as i32 as i64;
+        let name_addr = (description + 8).wrapping_add(offset as u64);
+        self.read_cstr(name_addr)
     }
 
     // --- guest class registration ---
@@ -1021,6 +1306,9 @@ impl BridgeCore {
             let ro = data & !7;
             let instance_size = self.read_u64(ro + 8)? & 0xffff_ffff;
             let name = self.name_from_class_struct(class_addr)?;
+            if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+                eprintln!("trace: class {name} @{class_addr:#x}");
+            }
             self.class_by_addr.insert(class_addr, name.clone());
             self.class_by_addr.insert(metaclass_addr, name.clone());
             self.metaclass_addrs.insert(metaclass_addr);
@@ -1066,8 +1354,14 @@ impl BridgeCore {
                     ));
                     continue;
                 }
+                if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+                    eprintln!("trace: realize {name}");
+                }
                 let instance_size =
                     self.realize_ivars(class_addr, superclass_name.as_deref())?;
+                if let Ok(data) = self.read_u64(class_addr + 32) {
+                    self.record_ro_protocols(&name, data & !7);
+                }
                 let instance_methods = self.parse_method_list(class_addr)?;
                 let class_methods = self.parse_method_list(metaclass_addr)?;
                 self.classes.insert(
@@ -1110,6 +1404,9 @@ impl BridgeCore {
                     };
                     let instance_size =
                         self.realize_ivars(class_addr, superclass_name.as_deref())?;
+                    if let Ok(data) = self.read_u64(class_addr + 32) {
+                        self.record_ro_protocols(&name, data & !7);
+                    }
                     let instance_methods = self.parse_method_list(class_addr)?;
                     let class_methods = self.parse_method_list(metaclass_addr)?;
                     self.classes.insert(
@@ -1164,12 +1461,27 @@ impl BridgeCore {
         };
         let data = self.read_u64(class_addr + 32)?;
         let ro = data & !7;
+        // Swift classes (RO_IS_SWIFT, ro flags bit 7) carry
+        // compile-time ivar offsets: their offset variables
+        // are constants in read-only __TEXT,__const, and the
+        // Swift runtime realizes field offsets itself.
+        // Writing them (the ObjC path below) faults on the
+        // read-only mapping, so take the compiled instance
+        // size as realized.
+        let ro_flags = (self.read_u64(ro)? & 0xffff_ffff) as u32;
+        if ro_flags & 0x80 != 0 {
+            let compiled = self.read_u64(ro + 8)? & 0xffff_ffff;
+            return Ok(compiled.max(superclass_size).max(8));
+        }
         // instanceStart: the superclass size clang assumed at
         // compile time. Emitted ivar offsets are relative to
         // it; realization shifts by the delta to the actual
         // superclass size.
         let instance_start = (self.read_u64(ro)? >> 32) as u32 as u64;
         let ivars = self.read_u64(ro + 48)?;
+        if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+            eprintln!("trace: ivars @{ivars:#x} ro @{ro:#x}");
+        }
         if ivars == 0 {
             return Ok(superclass_size);
         }
@@ -1195,6 +1507,121 @@ impl BridgeCore {
             span = span.max(relative + size.max(8));
         }
         Ok((superclass_size + span).max(8))
+    }
+
+    /// Realize one guest class from its class struct, the
+    /// `_objc_realizeClassFromSwift` path: Swift classes that
+    /// never appear in `__objc_classlist` are realized by the
+    /// Swift runtime at first use, and the ObjC runtime is
+    /// asked to register the pair. Registers the class and
+    /// its metaclass (recursing into an unrealized guest
+    /// superclass) and returns the class name.
+    pub fn realize_swift_class(&mut self, class_addr: u64) -> Result<String, BridgeError> {
+        self.realize_swift_class_depth(class_addr, 0)
+    }
+
+    fn realize_swift_class_depth(
+        &mut self,
+        class_addr: u64,
+        depth: usize,
+    ) -> Result<String, BridgeError> {
+        if let Some(name) = self.class_by_addr.get(&class_addr) {
+            return Ok(name.clone());
+        }
+        if depth > 32 || class_addr == 0 {
+            return Err(BridgeError::UnknownReceiver(class_addr));
+        }
+        let metaclass_addr = self.read_u64(class_addr)?;
+        let superclass_addr = self.read_u64(class_addr + 8)?;
+        let name = match self.name_from_class_struct(class_addr) {
+            Ok(name) => name,
+            Err(e) => {
+                if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+                    let data = self.read_u64(class_addr + 32).unwrap_or(0);
+                    let ro = data & !7;
+                    let name_ptr = self.read_u64(ro + 24).unwrap_or(0);
+                    let words: Vec<String> = (0..14)
+                        .map(|i| format!("{:#x}", self.read_u64(class_addr + i * 8).unwrap_or(0)))
+                        .collect();
+                    eprintln!(
+                        "trace: realize swift class @{class_addr:#x} failed: {e:?} metaclass {metaclass_addr:#x} super {superclass_addr:#x} data {data:#x} ro {ro:#x} name_ptr {name_ptr:#x} words [{}]",
+                        words.join(", ")
+                    );
+                }
+                return Err(e);
+            }
+        };
+        if name.is_empty()
+            || name.len() > 512
+            || !name.bytes().all(|b| (0x20..0x7f).contains(&b))
+        {
+            if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+                eprintln!(
+                    "trace: realize swift class @{class_addr:#x} rejected name {name:?}"
+                );
+            }
+            return Err(BridgeError::UnknownReceiver(class_addr));
+        }
+        // Register the pair before recursing so a superclass
+        // cycle terminates.
+        self.class_by_addr.insert(class_addr, name.clone());
+        if metaclass_addr != 0 {
+            self.class_by_addr.insert(metaclass_addr, name.clone());
+            self.metaclass_addrs.insert(metaclass_addr);
+        }
+        let superclass_name = if superclass_addr == 0 {
+            None
+        } else if let Some(super_name) = self.class_by_addr.get(&superclass_addr) {
+            Some(super_name.clone())
+        } else {
+            self.realize_swift_class_depth(superclass_addr, depth + 1).ok()
+        };
+        if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+            eprintln!("trace: realize swift class {name} @{class_addr:#x}");
+        }
+        let instance_size = match self.realize_ivars(class_addr, superclass_name.as_deref()) {
+            Ok(size) => size,
+            Err(e) => {
+                if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+                    eprintln!(
+                        "trace: realize swift class {name} @{class_addr:#x} ivars failed: {e:?}"
+                    );
+                }
+                return Err(e);
+            }
+        };
+        if let Ok(data) = self.read_u64(class_addr + 32) {
+            self.record_ro_protocols(&name, data & !7);
+        }
+        let instance_methods = self.parse_method_list(class_addr).unwrap_or_default();
+        let class_methods = if metaclass_addr != 0 {
+            self.parse_method_list(metaclass_addr).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        self.classes.insert(
+            name.clone(),
+            ClassInfo {
+                addr: class_addr,
+                metaclass_addr,
+                superclass: superclass_name.clone(),
+                is_guest: true,
+                instance_size,
+            },
+        );
+        self.guest_classes.insert(
+            name.clone(),
+            GuestClass {
+                name: name.clone(),
+                class_addr,
+                metaclass_addr,
+                superclass_name,
+                instance_size,
+                instance_methods,
+                class_methods,
+            },
+        );
+        Ok(name)
     }
 
     /// Parse `__objc_catlist` from a materialized image and
@@ -1330,10 +1757,17 @@ impl BridgeCore {
         let header = self.read_u64(methods)?;
         let entsize_and_flags = (header & 0xffff_ffff) as u32;
         let count = (header >> 32) as u32;
-        let relative = entsize_and_flags & 1 == 1;
-        // Entry size is entsizeAndFlags with the flag bits
-        // masked out: 24 for classic lists, 12 for relative.
-        let entsize = u64::from(entsize_and_flags & !3);
+        if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+            eprintln!(
+                "trace: methods @{methods:#x} entsize {entsize_and_flags:#x} count {count}"
+            );
+        }
+        // Relative lists carry 12-byte entries and the
+        // 0x8000_0000 flag (the Swift runtime dylibs emit
+        // entsizeAndFlags 0x8000000c); classic lists carry
+        // 24-byte entries.
+        let entsize = u64::from(entsize_and_flags & 0x7fff_ffff & !3);
+        let relative = entsize_and_flags & 0x8000_0000 != 0 || entsize == 12;
         let entsize = if entsize == 0 { 24 } else { entsize };
         let mut out = Vec::new();
         for i in 0..count as u64 {
@@ -1370,6 +1804,734 @@ impl BridgeCore {
         Ok(out)
     }
 
+    // --- dynamic classes, protocols, methods, ivars ---
+
+    /// Class name for a class or metaclass address.
+    pub fn class_name_of_addr(&self, addr: u64) -> Option<String> {
+        if let Some(name) = self.class_by_addr.get(&addr) {
+            return Some(name.clone());
+        }
+        self.classes
+            .iter()
+            .find(|(_, info)| info.addr == addr || info.metaclass_addr == addr)
+            .map(|(name, _)| name.clone())
+    }
+
+    /// Selector name for a selector value (cstr address or
+    /// selref slot).
+    pub fn selector_name_of(&self, sel: u64) -> Option<String> {
+        if sel == 0 {
+            return None;
+        }
+        self.read_selector_name(sel).ok()
+    }
+
+    fn fabricate_ro(&mut self, name: &str, instance_start: u64, instance_size: u64) -> u64 {
+        let name_addr = self.data_slot(name.as_bytes());
+        // data_slot does not NUL-terminate; append the NUL.
+        let _ = name_addr;
+        let name_cstr = self.data_alloc(name.len() + 1, 1);
+        let mut bytes = name.as_bytes().to_vec();
+        bytes.push(0);
+        self.write_bytes(name_cstr, &bytes).ok();
+        let ro = self.data_alloc(72, 8);
+        let head = (instance_start << 32) | 0;
+        self.write_u64(ro, head);
+        self.write_u64(ro + 8, instance_size);
+        self.write_u64(ro + 24, name_cstr);
+        ro
+    }
+
+    fn fabricate_class_struct(&mut self, isa: u64, superclass: u64, ro: u64) -> u64 {
+        let addr = self.data_alloc(40, 8);
+        self.write_u64(addr, isa);
+        self.write_u64(addr + 8, superclass);
+        self.write_u64(addr + 16, self.empty_cache);
+        self.write_u64(addr + 24, 0);
+        self.write_u64(addr + 32, ro);
+        addr
+    }
+
+    /// objc_allocateClassPair: create a dynamic class pair
+    /// with fabricated class/metaclass structs so guest code
+    /// reading the structs sees a coherent pair. Returns 0
+    /// when the name is taken.
+    pub fn allocate_class_pair(&mut self, super_addr: u64, name: &str, extra: u64) -> u64 {
+        if name.is_empty() || self.classes.contains_key(name) {
+            return 0;
+        }
+        let superclass_name = if super_addr == 0 {
+            None
+        } else {
+            self.class_name_of_addr(super_addr)
+        };
+        let super_size = superclass_name
+            .as_deref()
+            .and_then(|n| self.classes.get(n))
+            .map(|info| info.instance_size)
+            .unwrap_or(8);
+        let instance_size = super_size + extra;
+        let super_meta = superclass_name
+            .as_deref()
+            .and_then(|n| self.classes.get(n))
+            .map(|info| info.metaclass_addr)
+            .unwrap_or(0);
+        let meta_ro = self.fabricate_ro(name, 40, 40);
+        let root_meta = self
+            .classes
+            .get("NSObject")
+            .map(|info| info.metaclass_addr)
+            .unwrap_or(0);
+        let metaclass_addr = self.fabricate_class_struct(
+            if root_meta != 0 { root_meta } else { 0 },
+            super_meta,
+            meta_ro,
+        );
+        if root_meta == 0 {
+            self.write_u64(metaclass_addr, metaclass_addr);
+        }
+        let ro = self.fabricate_ro(name, super_size, instance_size);
+        let class_addr = self.fabricate_class_struct(metaclass_addr, super_addr, ro);
+        self.classes.insert(
+            name.to_string(),
+            ClassInfo {
+                addr: class_addr,
+                metaclass_addr,
+                superclass: superclass_name.clone(),
+                is_guest: true,
+                instance_size,
+            },
+        );
+        self.guest_classes.insert(
+            name.to_string(),
+            GuestClass {
+                name: name.to_string(),
+                class_addr,
+                metaclass_addr,
+                superclass_name,
+                instance_size,
+                instance_methods: Vec::new(),
+                class_methods: Vec::new(),
+            },
+        );
+        self.class_by_addr.insert(class_addr, name.to_string());
+        self.class_by_addr.insert(metaclass_addr, name.to_string());
+        self.metaclass_addrs.insert(metaclass_addr);
+        self.dynamic_classes.insert(name.to_string());
+        class_addr
+    }
+
+    /// objc_registerClassPair: the pair is already live in
+    /// the tables; registration is bookkeeping only.
+    pub fn register_class_pair(&mut self, _addr: u64) {}
+
+    /// objc_disposeClassPair: drop a dynamic pair that was
+    /// never registered with instances.
+    pub fn dispose_class_pair(&mut self, addr: u64) {
+        if let Some(name) = self.class_name_of_addr(addr) {
+            if self.dynamic_classes.remove(&name) {
+                self.classes.remove(&name);
+                self.guest_classes.remove(&name);
+            }
+        }
+    }
+
+    /// class_addMethod: add a method to a guest class (or
+    /// the category table for an HLE class). Returns false
+    /// when the class already defines the selector.
+    pub fn class_add_method(&mut self, addr: u64, sel: u64, imp: u64, types: &str) -> bool {
+        let Some(name) = self.class_name_of_addr(addr) else {
+            return false;
+        };
+        let Some(selector) = self.selector_name_of(sel) else {
+            return false;
+        };
+        let is_class = self.metaclass_addrs.contains(&addr);
+        let method = GuestMethod {
+            name: selector.clone(),
+            types: types.to_string(),
+            imp,
+        };
+        if let Some(guest) = self.guest_classes.get_mut(&name) {
+            let list = if is_class {
+                &mut guest.class_methods
+            } else {
+                &mut guest.instance_methods
+            };
+            if list.iter().any(|m| m.name == selector) {
+                return false;
+            }
+            list.push(method);
+            return true;
+        }
+        let entry = self.category_methods.entry(name).or_default();
+        let list = if is_class { &mut entry.1 } else { &mut entry.0 };
+        if list.iter().any(|m| m.name == selector) {
+            return false;
+        }
+        list.push(method);
+        true
+    }
+
+    /// class_addIvar: grow a dynamic class by one ivar.
+    pub fn class_add_ivar(
+        &mut self,
+        addr: u64,
+        name: &str,
+        size: u64,
+        align_log2: u64,
+        types: &str,
+    ) -> bool {
+        let Some(class) = self.class_name_of_addr(addr) else {
+            return false;
+        };
+        if !self.dynamic_classes.contains(&class) {
+            return false;
+        }
+        let align = 1u64 << align_log2.min(12);
+        let current = self
+            .classes
+            .get(&class)
+            .map(|info| info.instance_size)
+            .unwrap_or(8);
+        let offset = current.div_ceil(align) * align;
+        let new_size = offset + size;
+        if let Some(info) = self.classes.get_mut(&class) {
+            info.instance_size = new_size;
+        }
+        if let Some(guest) = self.guest_classes.get_mut(&class) {
+            guest.instance_size = new_size;
+        }
+        self.dynamic_ivars
+            .entry(class)
+            .or_default()
+            .push((name.to_string(), offset, size, types.to_string()));
+        true
+    }
+
+    /// class_getInstanceVariable: an ivar handle slot, or 0.
+    pub fn get_instance_variable(&mut self, addr: u64, name: &str) -> u64 {
+        let Some(class) = self.class_name_of_addr(addr) else {
+            return 0;
+        };
+        let mut current = Some(class.clone());
+        while let Some(cls) = current {
+            if let Some(ivars) = self.dynamic_ivars.get(&cls) {
+                if let Some((_, offset, size, types)) =
+                    ivars.iter().find(|(n, _, _, _)| n == name)
+                {
+                    let (offset, size, types) = (*offset, *size, types.clone());
+                    let offset_var = self.data_alloc(8, 8);
+                    self.write_u64(offset_var, offset);
+                    let name_cstr = self.data_alloc(name.len() + 1, 1);
+                    let mut nb = name.as_bytes().to_vec();
+                    nb.push(0);
+                    self.write_bytes(name_cstr, &nb).ok();
+                    let types_cstr = self.data_alloc(types.len() + 1, 1);
+                    let mut tb = types.as_bytes().to_vec();
+                    tb.push(0);
+                    self.write_bytes(types_cstr, &tb).ok();
+                    let slot = self.data_alloc(32, 8);
+                    self.write_u64(slot, offset_var);
+                    self.write_u64(slot + 8, name_cstr);
+                    self.write_u64(slot + 16, types_cstr);
+                    self.write_u64(slot + 24, size << 32);
+                    self.ivar_slots.insert(slot, (cls, name.to_string()));
+                    return slot;
+                }
+            }
+            current = self
+                .classes
+                .get(&cls)
+                .and_then(|info| info.superclass.clone());
+        }
+        0
+    }
+
+    /// ivar_getOffset / ivar_getName / ivar_getTypeEncoding
+    /// for handles from `get_instance_variable`.
+    pub fn ivar_offset(&self, slot: u64) -> u64 {
+        self.read_u64(slot)
+            .ok()
+            .and_then(|var| self.read_u64(var).ok())
+            .unwrap_or(0)
+    }
+
+    pub fn ivar_name_addr(&self, slot: u64) -> u64 {
+        self.read_u64(slot + 8).unwrap_or(0)
+    }
+
+    pub fn ivar_types_addr(&self, slot: u64) -> u64 {
+        self.read_u64(slot + 16).unwrap_or(0)
+    }
+
+    fn find_method(&self, class: &str, selector: &str, class_method: bool) -> Option<GuestMethod> {
+        let mut current = Some(class.to_string());
+        while let Some(cls) = current {
+            if let Some(guest) = self.guest_classes.get(&cls) {
+                let list = if class_method {
+                    &guest.class_methods
+                } else {
+                    &guest.instance_methods
+                };
+                if let Some(m) = list.iter().find(|m| m.name == selector) {
+                    return Some(m.clone());
+                }
+            }
+            if let Some((inst, cls_m)) = self.category_methods.get(&cls) {
+                let list = if class_method { cls_m } else { inst };
+                if let Some(m) = list.iter().find(|m| m.name == selector) {
+                    return Some(m.clone());
+                }
+            }
+            current = self
+                .classes
+                .get(&cls)
+                .and_then(|info| info.superclass.clone());
+        }
+        None
+    }
+
+    /// Whether a class responds to a selector through guest
+    /// methods or merged categories.
+    pub fn class_responds(&self, addr: u64, sel: u64) -> bool {
+        let Some(class) = self.class_name_of_addr(addr) else {
+            return false;
+        };
+        let Some(selector) = self.selector_name_of(sel) else {
+            return false;
+        };
+        let is_class = self.metaclass_addrs.contains(&addr);
+        self.find_method(&class, &selector, is_class).is_some()
+    }
+
+    /// class_getInstanceMethod / class_getClassMethod: a
+    /// method handle slot {sel, types, imp}, or 0.
+    pub fn get_method(&mut self, addr: u64, sel: u64, class_method: bool) -> u64 {
+        let Some(class) = self.class_name_of_addr(addr) else {
+            return 0;
+        };
+        let Some(selector) = self.selector_name_of(sel) else {
+            return 0;
+        };
+        let Some(method) = self.find_method(&class, &selector, class_method) else {
+            return 0;
+        };
+        let types_cstr = self.data_alloc(method.types.len() + 1, 1);
+        let mut tb = method.types.as_bytes().to_vec();
+        tb.push(0);
+        self.write_bytes(types_cstr, &tb).ok();
+        let slot = self.data_alloc(24, 8);
+        self.write_u64(slot, sel);
+        self.write_u64(slot + 8, types_cstr);
+        self.write_u64(slot + 16, method.imp);
+        self.method_slots
+            .insert(slot, (class, selector, class_method));
+        slot
+    }
+
+    /// class_copyIvarList: a malloc-style array of ivar
+    /// handles for the class's own ivars (dynamic pairs and
+    /// guest classes parsed from their ivar lists).
+    pub fn copy_ivar_list(&mut self, addr: u64, out_count: u64) -> u64 {
+        let Some(class) = self.class_name_of_addr(addr) else {
+            if out_count != 0 {
+                self.write_u64(out_count, 0);
+            }
+            return 0;
+        };
+        let mut names: Vec<String> = Vec::new();
+        if let Some(ivars) = self.dynamic_ivars.get(&class) {
+            names.extend(ivars.iter().map(|(n, _, _, _)| n.clone()));
+        }
+        if let Some(guest) = self.guest_classes.get(&class) {
+            let class_addr = guest.class_addr;
+            if let Ok(data) = self.read_u64(class_addr + 32) {
+                let ro = data & !7;
+                if let Ok(ivars) = self.read_u64(ro + 48) {
+                    if ivars != 0 {
+                        if let Ok(header) = self.read_u64(ivars) {
+                            let entsize = u64::from((header as u32) & !3);
+                            let entsize = if entsize == 0 { 32 } else { entsize };
+                            let count = (header >> 32) as u32;
+                            for i in 0..count as u64 {
+                                let entry = ivars + 8 + i * entsize;
+                                if let Ok(name_ptr) = self.read_u64(entry + 8) {
+                                    if let Ok(name) = self.read_cstr(name_ptr) {
+                                        if !names.contains(&name) {
+                                            names.push(name);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if out_count != 0 {
+            self.write_u64(out_count, names.len() as u64);
+        }
+        if names.is_empty() {
+            return 0;
+        }
+        let array = self.data_alloc(names.len() * 8, 8);
+        for (i, name) in names.iter().enumerate() {
+            let slot = self.get_instance_variable(addr, name);
+            self.write_u64(array + (i as u64) * 8, slot);
+        }
+        array
+    }
+
+    /// class_copyMethodList: method handles for the class's
+    /// own instance methods (guest lists + categories).
+    pub fn copy_method_list(&mut self, addr: u64, out_count: u64) -> u64 {
+        let Some(class) = self.class_name_of_addr(addr) else {
+            if out_count != 0 {
+                self.write_u64(out_count, 0);
+            }
+            return 0;
+        };
+        let mut selectors: Vec<String> = Vec::new();
+        if let Some(guest) = self.guest_classes.get(&class) {
+            selectors.extend(guest.instance_methods.iter().map(|m| m.name.clone()));
+        }
+        if let Some((inst, _)) = self.category_methods.get(&class) {
+            for m in inst {
+                if !selectors.contains(&m.name) {
+                    selectors.push(m.name.clone());
+                }
+            }
+        }
+        if out_count != 0 {
+            self.write_u64(out_count, selectors.len() as u64);
+        }
+        if selectors.is_empty() {
+            return 0;
+        }
+        let array = self.data_alloc(selectors.len() * 8, 8);
+        for (i, selector) in selectors.iter().enumerate() {
+            let sel = self.intern_selector(selector);
+            let slot = self.get_method(addr, sel, false);
+            self.write_u64(array + (i as u64) * 8, slot);
+        }
+        array
+    }
+
+    /// Protocol name cstr for protocol_getName.
+    pub fn protocol_name_addr(&self, proto: u64) -> u64 {
+        if proto == 0 {
+            return 0;
+        }
+        if let Some(name) = self
+            .protocols
+            .iter()
+            .find(|(_, &addr)| addr == proto)
+            .map(|(name, _)| name.clone())
+        {
+            let _ = name;
+        }
+        // Guest and fabricated protocols carry the name
+        // pointer at +8.
+        self.read_u64(proto + 8).unwrap_or(0)
+    }
+
+    /// protocol_conformsToProtocol by protocol addresses.
+    pub fn protocol_conforms_by_addr(&self, proto: u64, target: u64) -> bool {
+        let name_of = |addr: u64| -> Option<String> {
+            self.protocol_names
+                .get(&addr)
+                .cloned()
+                .or_else(|| {
+                    self.read_u64(addr + 8)
+                        .ok()
+                        .and_then(|ptr| self.read_cstr(ptr).ok())
+                })
+        };
+        match (name_of(proto), name_of(target)) {
+            (Some(p), Some(t)) => p == t || self.protocol_inherits(&p, &t, 0),
+            _ => proto == target && proto != 0,
+        }
+    }
+
+    fn set_method_imp(&mut self, class: &str, selector: &str, class_method: bool, imp: u64) {
+        let mut current = Some(class.to_string());
+        while let Some(cls) = current {
+            if let Some(guest) = self.guest_classes.get_mut(&cls) {
+                let list = if class_method {
+                    &mut guest.class_methods
+                } else {
+                    &mut guest.instance_methods
+                };
+                if let Some(m) = list.iter_mut().find(|m| m.name == selector) {
+                    m.imp = imp;
+                    return;
+                }
+            }
+            if let Some((inst, cls_m)) = self.category_methods.get_mut(&cls) {
+                let list = if class_method { cls_m } else { inst };
+                if let Some(m) = list.iter_mut().find(|m| m.name == selector) {
+                    m.imp = imp;
+                    return;
+                }
+            }
+            current = self
+                .classes
+                .get(&cls)
+                .and_then(|info| info.superclass.clone());
+        }
+    }
+
+    /// method_setImplementation: swap the IMP behind a
+    /// method handle; returns the previous IMP.
+    pub fn method_set_imp(&mut self, slot: u64, imp: u64) -> u64 {
+        let old = self.read_u64(slot + 16).unwrap_or(0);
+        if let Some((class, selector, class_method)) = self.method_slots.get(&slot).cloned() {
+            self.set_method_imp(&class, &selector, class_method, imp);
+        }
+        self.write_u64(slot + 16, imp);
+        old
+    }
+
+    /// method_exchangeImplementations.
+    pub fn method_exchange(&mut self, a: u64, b: u64) {
+        let imp_a = self.read_u64(a + 16).unwrap_or(0);
+        let imp_b = self.read_u64(b + 16).unwrap_or(0);
+        self.method_set_imp(a, imp_b);
+        self.method_set_imp(b, imp_a);
+    }
+
+    fn fabricate_protocol(&mut self, name: &str) -> u64 {
+        let name_cstr = self.data_alloc(name.len() + 1, 1);
+        let mut nb = name.as_bytes().to_vec();
+        nb.push(0);
+        self.write_bytes(name_cstr, &nb).ok();
+        let addr = self.data_alloc(80, 8);
+        self.write_u64(addr + 8, name_cstr);
+        self.protocol_names.insert(addr, name.to_string());
+        addr
+    }
+
+    /// objc_getProtocol: a registered protocol, or 0.
+    pub fn get_protocol(&mut self, name: &str) -> u64 {
+        self.protocols.get(name).copied().unwrap_or(0)
+    }
+
+    /// objc_allocateProtocol.
+    pub fn allocate_protocol(&mut self, name: &str) -> u64 {
+        if self.protocols.contains_key(name) {
+            return 0;
+        }
+        self.fabricate_protocol(name)
+    }
+
+    /// objc_registerProtocol.
+    pub fn register_protocol(&mut self, addr: u64) {
+        if let Some(name) = self.protocol_names.get(&addr).cloned() {
+            self.protocols.insert(name, addr);
+        }
+    }
+
+    /// protocol_addMethodDescription.
+    pub fn protocol_add_method_desc(
+        &mut self,
+        addr: u64,
+        sel: u64,
+        types: &str,
+        required: bool,
+        instance: bool,
+    ) {
+        let Some(name) = self.protocol_names.get(&addr).cloned() else {
+            return;
+        };
+        let Some(selector) = self.selector_name_of(sel) else {
+            return;
+        };
+        self.protocol_method_descs
+            .entry(name)
+            .or_default()
+            .push((selector, types.to_string(), required, instance));
+    }
+
+    /// protocol_addProtocol.
+    pub fn protocol_add_protocol(&mut self, addr: u64, other: u64) {
+        let (Some(name), Some(parent)) = (
+            self.protocol_names.get(&addr).cloned(),
+            self.protocol_names.get(&other).cloned(),
+        ) else {
+            return;
+        };
+        self.protocol_parents.entry(name).or_default().push(parent);
+    }
+
+    /// class_addProtocol.
+    pub fn class_add_protocol(&mut self, addr: u64, proto: u64) -> bool {
+        let (Some(class), Some(name)) = (
+            self.class_name_of_addr(addr),
+            self.protocol_names.get(&proto).cloned(),
+        ) else {
+            return false;
+        };
+        self.class_protocols.entry(class).or_default().insert(name);
+        true
+    }
+
+    fn protocol_inherits(&self, proto: &str, target: &str, depth: usize) -> bool {
+        if proto == target {
+            return true;
+        }
+        if depth > 16 {
+            return false;
+        }
+        self.protocol_parents
+            .get(proto)
+            .map(|parents| {
+                parents
+                    .iter()
+                    .any(|p| self.protocol_inherits(p, target, depth + 1))
+            })
+            .unwrap_or(false)
+    }
+
+    /// class_conformsToProtocol.
+    pub fn class_conforms(&self, addr: u64, proto: u64) -> bool {
+        let (Some(class), Some(target)) = (
+            self.class_name_of_addr(addr),
+            self.protocol_names.get(&proto).cloned(),
+        ) else {
+            return false;
+        };
+        let mut current = Some(class);
+        while let Some(cls) = current {
+            if let Some(adopted) = self.class_protocols.get(&cls) {
+                if adopted
+                    .iter()
+                    .any(|p| self.protocol_inherits(p, &target, 0))
+                {
+                    return true;
+                }
+            }
+            current = self
+                .classes
+                .get(&cls)
+                .and_then(|info| info.superclass.clone());
+        }
+        false
+    }
+
+    /// objc_readClassPair: for dynamic pairs, report the
+    /// name and the superclass slot so the Swift runtime can
+    /// finish realization. Static classes return false.
+    pub fn read_class_pair(&mut self, addr: u64, out: u64) -> bool {
+        // The Swift runtime reads the pair info for classes
+        // it realizes from metadata, so any class struct
+        // with a readable ro name answers, not only dynamic
+        // pairs. The superclass slot is the class struct's
+        // superclass field, which the caller may patch.
+        let name = match self.class_name_of_addr(addr) {
+            Some(name) => name,
+            None => match self.name_from_class_struct(addr) {
+                Ok(name) if !name.is_empty() => name,
+                _ => return false,
+            },
+        };
+        let name_cstr = self.data_alloc(name.len() + 1, 1);
+        let mut nb = name.as_bytes().to_vec();
+        nb.push(0);
+        self.write_bytes(name_cstr, &nb).ok();
+        self.write_u64(out, name_cstr);
+        self.write_u64(out + 8, addr + 8);
+        true
+    }
+
+    /// Parse `__objc_protolist` from a materialized image
+    /// and register every protocol by name, with its adopted
+    /// protocols. Returns the number registered.
+    pub fn register_guest_protocols(
+        &mut self,
+        image: &MachOImage,
+        slide: u64,
+    ) -> Result<usize, BridgeError> {
+        let mut addrs: Vec<u64> = Vec::new();
+        for segment in &image.segments {
+            for section in &segment.sections {
+                if section.name == "__objc_protolist" {
+                    for i in 0..section.size / 8 {
+                        addrs.push(self.read_u64(section.addr + slide + i * 8)?);
+                    }
+                }
+            }
+        }
+        let mut registered = 0;
+        for addr in addrs {
+            if addr == 0 {
+                continue;
+            }
+            let Ok(name_ptr) = self.read_u64(addr + 8) else {
+                continue;
+            };
+            let Ok(name) = self.read_cstr(name_ptr) else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            self.protocols.insert(name.clone(), addr);
+            self.protocol_names.insert(addr, name.clone());
+            if let Ok(list) = self.read_u64(addr + 16) {
+                if list != 0 {
+                    if let Ok(count) = self.read_u64(list) {
+                        let mut parents = Vec::new();
+                        for i in 0..count.min(64) {
+                            if let Ok(parent) = self.read_u64(list + 8 + i * 8) {
+                                if let Ok(parent_name_ptr) = self.read_u64(parent + 8) {
+                                    if let Ok(parent_name) = self.read_cstr(parent_name_ptr) {
+                                        parents.push(parent_name);
+                                    }
+                                }
+                            }
+                        }
+                        if !parents.is_empty() {
+                            self.protocol_parents.insert(name, parents);
+                        }
+                    }
+                }
+            }
+            registered += 1;
+        }
+        Ok(registered)
+    }
+
+    /// Record the protocols a guest class adopts from its ro
+    /// baseProtocols list. Called during class registration.
+    fn record_ro_protocols(&mut self, class: &str, ro: u64) {
+        let Ok(list) = self.read_u64(ro + 40) else {
+            return;
+        };
+        if list == 0 {
+            return;
+        }
+        let Ok(count) = self.read_u64(list) else {
+            return;
+        };
+        let mut names = Vec::new();
+        for i in 0..count.min(128) {
+            if let Ok(proto) = self.read_u64(list + 8 + i * 8) {
+                if let Ok(name_ptr) = self.read_u64(proto + 8) {
+                    if let Ok(name) = self.read_cstr(name_ptr) {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+        if !names.is_empty() {
+            let entry = self.class_protocols.entry(class.to_string()).or_default();
+            for name in names {
+                entry.insert(name);
+            }
+        }
+    }
+
     // --- objects ---
 
     /// Guest address of the bridge object for (class, handle),
@@ -1400,6 +2562,29 @@ impl BridgeCore {
     /// 16-aligned) in the guest-object region, zeroed, with the
     /// guest class struct address as its isa. Guest code accesses
     /// ivars at direct offsets from this base.
+    /// alloc_guest_object with `extra` bytes past the
+    /// instance size (class_createInstance).
+    pub fn alloc_guest_object_sized(
+        &mut self,
+        class: &str,
+        extra: usize,
+    ) -> Result<u64, BridgeError> {
+        let guest = self
+            .guest_classes
+            .get(class)
+            .ok_or_else(|| BridgeError::UnknownClass(class.to_string()))?;
+        let class_addr = guest.class_addr;
+        let size = ((guest.instance_size.max(16) as usize + extra) + 15) & !15;
+        let aligned = (self.guest_object_next + 15) & !15;
+        self.guest_object_next = aligned + size;
+        let addr = self.guest_object_base + aligned as u64;
+        self.write_bytes(addr, &vec![0u8; size])?;
+        self.write_u64(addr, class_addr);
+        self.guest_object_addrs.insert(addr);
+        self.refcounts.insert(addr, 1);
+        Ok(addr)
+    }
+
     pub fn alloc_guest_object(&mut self, class: &str) -> Result<u64, BridgeError> {
         let guest = self
             .guest_classes
@@ -1448,7 +2633,7 @@ impl BridgeCore {
     }
 
     /// Resolve a message receiver to its class and identity.
-    pub fn resolve_receiver(&self, addr: u64) -> Result<ResolvedReceiver, BridgeError> {
+    pub fn resolve_receiver(&mut self, addr: u64) -> Result<ResolvedReceiver, BridgeError> {
         if let Some(name) = self.class_by_addr.get(&addr) {
             return Ok(ResolvedReceiver::Class {
                 name: name.clone(),
@@ -1458,6 +2643,43 @@ impl BridgeCore {
         let isa = self.read_u64(addr)?;
         if isa == self.cfstring_isa {
             return Ok(ResolvedReceiver::CFString { addr });
+        }
+        // Lazy realization: a Swift class the runtime
+        // realized without a classlist entry registers on
+        // first dispatch, as in objc4. The receiver may be
+        // the class object itself (its isa is the
+        // metaclass, whose ro carries no name), so realize
+        // the receiver first, then its isa.
+        if !self.class_by_addr.contains_key(&isa) {
+            if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+                let words: Vec<String> = (0..6)
+                    .map(|i| {
+                        format!(
+                            "{:#x}",
+                            self.read_u64(addr + i * 8).unwrap_or(0)
+                        )
+                    })
+                    .collect();
+                eprintln!(
+                    "trace: lazy realize receiver {addr:#x} isa {isa:#x} words [{}]",
+                    words.join(", ")
+                );
+            }
+            let _ = self.realize_swift_class(addr);
+            if !self.class_by_addr.contains_key(&isa) {
+                let _ = self.realize_swift_class(isa);
+            }
+        }
+        // Realizing the receiver may have registered the
+        // receiver itself as a class object. Re-check before
+        // treating it as an instance of its isa: otherwise a
+        // class receiver dispatches through instance methods
+        // (ManagedBuffer's -class returned its metaclass).
+        if let Some(name) = self.class_by_addr.get(&addr) {
+            return Ok(ResolvedReceiver::Class {
+                name: name.clone(),
+                addr,
+            });
         }
         let class = self
             .class_by_addr
@@ -1736,6 +2958,12 @@ impl BridgeCore {
         }
         state.set_x(8, stret_dest);
         state.vregs = args.floats;
+        if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+            eprintln!(
+                "trace: guest IMP {imp:#x} self {self_addr:#x} sel {}",
+                self.selector_name_of(sel_addr).unwrap_or_default()
+            );
+        }
         let result = enter_guest(&mut state);
         self.callback_release();
         result.map_err(BridgeError::from)?;
@@ -1793,6 +3021,41 @@ impl BridgeCore {
             }
         }
         Ok(dst)
+    }
+
+    /// Release a block (__Block_release semantics): global
+    /// blocks are immortal; malloc blocks drop a reference
+    /// and run their dispose helper at zero.
+    pub fn release_block(&mut self, block: u64) -> Result<(), BridgeError> {
+        if block == 0 {
+            return Ok(());
+        }
+        let isa = self.read_u64(block)?;
+        if isa == self.global_block_isa {
+            return Ok(());
+        }
+        if isa != self.malloc_block_isa {
+            // Stack block release is a no-op in practice
+            // (the copy helper owns heap copies).
+            return Ok(());
+        }
+        let count = self.refcounts.get(&block).copied().unwrap_or(1) - 1;
+        if count > 0 {
+            self.refcounts.insert(block, count);
+            return Ok(());
+        }
+        self.refcounts.remove(&block);
+        self.guest_object_addrs.remove(&block);
+        let flags = self.read_u64(block + 8)? as u32;
+        const BLOCK_HAS_COPY_DISPOSE: u32 = 1 << 25;
+        if flags & BLOCK_HAS_COPY_DISPOSE != 0 {
+            let descriptor = self.read_u64(block + 24)?;
+            let dispose_helper = self.read_u64(descriptor + 24)?;
+            if dispose_helper != 0 {
+                self.call_guest_fn(dispose_helper, &[block], &[])?;
+            }
+        }
+        Ok(())
     }
 
     /// A host block guest code can call: its invoke pointer is
@@ -1984,14 +3247,22 @@ impl DirectBridge {
                     .to_string();
                 let hits = self.core.bulk_trap_hits.entry(name.clone()).or_insert(0);
                 *hits += 1;
-                if *hits == 1 || *hits % 10000 == 0 {
+                if *hits == 1 && std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+                    eprintln!("trace: bulk trap {name}");
                 }
                 let dest = gate.x[8];
                 gate.x[0] = 0;
                 gate.x[1] = 0;
                 gate.v = [0; 8];
-                if dest != 0 {
-                    let _ = self.core.write_bytes(dest, &[0u8; 48]);
+                if dest != 0 && self.core.is_stret_buffer(dest) {
+                    // x8 is a struct-return buffer only for
+                    // stret calls; for other calls it holds
+                    // whatever the caller left there. Zero
+                    // only a plausible buffer.
+                    let room = self.core.writable_room(dest).min(48);
+                    if room > 0 {
+                        let _ = self.core.write_bytes(dest, &vec![0u8; room]);
+                    }
                 }
             }
             other => {
@@ -2007,7 +3278,12 @@ impl DirectBridge {
         if stret {
             let dest = gate.x[8];
             if dest != 0 {
-                let _ = self.core.write_bytes(dest, &[0u8; 48]);
+                if self.core.is_stret_buffer(dest) {
+                    let room = self.core.writable_room(dest).min(48);
+                    if room > 0 {
+                        let _ = self.core.write_bytes(dest, &vec![0u8; room]);
+                    }
+                }
                 gate.x[0] = dest;
             }
         }
@@ -2598,6 +3874,262 @@ impl DirectBridge {
             rf::OPT_RESPONDS_TO_SELECTOR => {
                 gate.x[0] = u64::from(self.opt_responds_to_selector(x0, x1));
             }
+            rf::ALLOCATE_CLASS_PAIR => {
+                let name = self.core.read_cstr(x1).unwrap_or_default();
+                gate.x[0] = self.core.allocate_class_pair(x0, &name, x2);
+            }
+            rf::REGISTER_CLASS_PAIR => {
+                self.core.register_class_pair(x0);
+                gate.x[0] = 0;
+            }
+            rf::DISPOSE_CLASS_PAIR => {
+                self.core.dispose_class_pair(x0);
+                gate.x[0] = 0;
+            }
+            rf::CLASS_ADD_METHOD => {
+                let types = self.core.read_cstr(x3).unwrap_or_default();
+                gate.x[0] = u64::from(self.core.class_add_method(x0, x1, x2, &types));
+            }
+            rf::CLASS_ADD_IVAR => {
+                let name = self.core.read_cstr(x1).unwrap_or_default();
+                let types = self.core.read_cstr(gate.x[4]).unwrap_or_default();
+                gate.x[0] = u64::from(self.core.class_add_ivar(x0, &name, x2, x3, &types));
+            }
+            rf::CLASS_ADD_PROTOCOL => {
+                gate.x[0] = u64::from(self.core.class_add_protocol(x0, x1));
+            }
+            rf::CLASS_GET_INSTANCE_METHOD => {
+                gate.x[0] = self.core.get_method(x0, x1, false);
+            }
+            rf::CLASS_GET_CLASS_METHOD => {
+                gate.x[0] = self.core.get_method(x0, x1, true);
+            }
+            rf::METHOD_EXCHANGE_IMPLEMENTATIONS => {
+                self.core.method_exchange(x0, x1);
+                gate.x[0] = 0;
+            }
+            rf::METHOD_GET_IMPLEMENTATION => {
+                gate.x[0] = self.core.read_u64(x0 + 16).unwrap_or(0);
+            }
+            rf::METHOD_SET_IMPLEMENTATION => {
+                gate.x[0] = self.core.method_set_imp(x0, x1);
+            }
+            rf::METHOD_GET_NAME => {
+                gate.x[0] = self.core.read_u64(x0).unwrap_or(0);
+            }
+            rf::METHOD_GET_TYPE_ENCODING => {
+                gate.x[0] = self.core.read_u64(x0 + 8).unwrap_or(0);
+            }
+            rf::SEL_IS_EQUAL => {
+                let a = self.core.selector_name_of(x0);
+                let b = self.core.selector_name_of(x1);
+                gate.x[0] = u64::from(a.is_some() && a == b);
+            }
+            rf::GET_PROTOCOL => {
+                let name = self.core.read_cstr(x0).unwrap_or_default();
+                gate.x[0] = self.core.get_protocol(&name);
+            }
+            rf::ALLOCATE_PROTOCOL => {
+                let name = self.core.read_cstr(x0).unwrap_or_default();
+                gate.x[0] = self.core.allocate_protocol(&name);
+            }
+            rf::REGISTER_PROTOCOL => {
+                self.core.register_protocol(x0);
+                gate.x[0] = 0;
+            }
+            rf::PROTOCOL_ADD_METHOD_DESC => {
+                let types = self.core.read_cstr(x2).unwrap_or_default();
+                self.core
+                    .protocol_add_method_desc(x0, x1, &types, x3 != 0, gate.x[4] != 0);
+                gate.x[0] = 0;
+            }
+            rf::PROTOCOL_ADD_PROTOCOL => {
+                self.core.protocol_add_protocol(x0, x1);
+                gate.x[0] = 0;
+            }
+            rf::CLASS_CONFORMS_TO_PROTOCOL => {
+                gate.x[0] = u64::from(self.core.class_conforms(x0, x1));
+            }
+            rf::CLASS_GET_INSTANCE_VARIABLE => {
+                let name = self.core.read_cstr(x1).unwrap_or_default();
+                gate.x[0] = self.core.get_instance_variable(x0, &name);
+            }
+            rf::IVAR_GET_OFFSET => {
+                gate.x[0] = self.core.ivar_offset(x0);
+            }
+            rf::IVAR_GET_NAME => {
+                gate.x[0] = self.core.ivar_name_addr(x0);
+            }
+            rf::IVAR_GET_TYPE_ENCODING => {
+                gate.x[0] = self.core.ivar_types_addr(x0);
+            }
+            rf::READ_CLASS_PAIR => {
+                gate.x[0] = u64::from(self.core.read_class_pair(x0, x1));
+            }
+            rf::REALIZE_CLASS_FROM_SWIFT => {
+                // Register the Swift class pair (classes from
+                // __objc_classlist are already realized; this
+                // covers metadata-only Swift classes).
+                let _ = self.core.realize_swift_class(x0);
+                gate.x[0] = x0;
+            }
+            rf::ADD_LOAD_IMAGE_FUNC => {
+                let images = self.core.dyld_images.clone();
+                if x0 != 0 {
+                    self.core.load_image_funcs.push(x0);
+                    for image in &images {
+                        let _ = self.core.call_guest_fn(x0, &[image.header, image.slide], &[]);
+                    }
+                }
+                gate.x[0] = 0;
+            }
+            rf::CONSTRUCT_INSTANCE => {
+                // Placement-construct: zero the instance and
+                // stamp its isa. The storage is guest-owned.
+                if x0 != 0 && x1 != 0 {
+                    let size = self
+                        .core
+                        .class_name_of_addr(x0)
+                        .and_then(|name| {
+                            self.core
+                                .guest_class(&name)
+                                .map(|g| g.instance_size)
+                        })
+                        .unwrap_or(16);
+                    if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+                        eprintln!(
+                            "trace: constructInstance cls {x0:#x} ({:?}) bytes {x1:#x} size {size}",
+                            self.core.class_name_of_addr(x0)
+                        );
+                    }
+                    let zeros = vec![0u8; size as usize];
+                    self.core.write_bytes(x1, &zeros).ok();
+                    self.core.write_u64(x1, x0);
+                    gate.x[0] = x1;
+                } else {
+                    gate.x[0] = 0;
+                }
+            }
+            rf::DESTRUCT_INSTANCE => {
+                gate.x[0] = x0;
+            }
+            rf::SET_HOOK => {
+                gate.x[0] = 0;
+            }
+            rf::CLASS_RESPONDS_TO_SELECTOR => {
+                gate.x[0] = u64::from(self.core.class_responds(x0, x1));
+            }
+            rf::OBJECT_GET_CLASS_NAME => {
+                let name = match self.core.resolve_receiver(x0) {
+                    Ok(ResolvedReceiver::GuestObject { class, .. }) => class,
+                    Ok(ResolvedReceiver::Object { class, .. }) => class,
+                    Ok(ResolvedReceiver::Class { name, .. }) => name,
+                    _ => String::new(),
+                };
+                let addr = self.core.data_alloc(name.len() + 1, 1);
+                let mut bytes = name.as_bytes().to_vec();
+                bytes.push(0);
+                self.core.write_bytes(addr, &bytes).ok();
+                gate.x[0] = addr;
+            }
+            rf::CREATE_INSTANCE => {
+                // class_createInstance: zeroed instance of the
+                // class (plus extra bytes), isa stamped.
+                match self.core.class_name_of_addr(x0) {
+                    Some(name) => {
+                        let extra = x1 as usize;
+                        match self.core.alloc_guest_object_sized(&name, extra) {
+                            Ok(addr) => gate.x[0] = addr,
+                            Err(e) => self.fatal(gate, format!("class_createInstance: {e}")),
+                        }
+                    }
+                    None => gate.x[0] = 0,
+                }
+            }
+            rf::COPY_IVAR_LIST => {
+                gate.x[0] = self.core.copy_ivar_list(x0, x1);
+            }
+            rf::COPY_METHOD_LIST => {
+                gate.x[0] = self.core.copy_method_list(x0, x1);
+            }
+            rf::GET_METHOD_IMPLEMENTATION => {
+                let imp = self
+                    .core
+                    .class_name_of_addr(x0)
+                    .and_then(|class| {
+                        let selector = self.core.selector_name_of(x1)?;
+                        let is_class = self.core.metaclass_addrs.contains(&x0);
+                        self.core
+                            .find_method(&class, &selector, is_class)
+                            .map(|m| m.imp)
+                    })
+                    .unwrap_or(0);
+                gate.x[0] = imp;
+            }
+            rf::SET_SUPERCLASS => {
+                let old = self.core.read_u64(x0 + 8).unwrap_or(0);
+                if let Some(name) = self.core.class_name_of_addr(x0) {
+                    let super_name = self.core.class_name_of_addr(x1);
+                    if let Some(info) = self.core.classes.get_mut(&name) {
+                        info.superclass = super_name.clone();
+                    }
+                    if let Some(guest) = self.core.guest_classes.get_mut(&name) {
+                        guest.superclass_name = super_name;
+                    }
+                }
+                self.core.write_u64(x0 + 8, x1);
+                gate.x[0] = old;
+            }
+            rf::OBJECT_SET_CLASS => {
+                let old = self.core.read_u64(x0).unwrap_or(0);
+                if x0 != 0 {
+                    self.core.write_u64(x0, x1);
+                }
+                gate.x[0] = old;
+            }
+            rf::OBJECT_DISPOSE => {
+                self.release_and_teardown(x0);
+                gate.x[0] = x0;
+            }
+            rf::STORE_WEAK => {
+                // objc_storeWeak(location, obj): register the
+                // weak slot so dealloc zeroes it.
+                if x0 != 0 {
+                    self.core.write_u64(x0, x1);
+                    if x1 != 0 {
+                        self.core.weak_slots.insert(x0, x1);
+                    } else {
+                        self.core.weak_slots.remove(&x0);
+                    }
+                }
+                gate.x[0] = x1;
+            }
+            rf::PROTOCOL_CONFORMS => {
+                gate.x[0] = u64::from(self.core.protocol_conforms_by_addr(x0, x1));
+            }
+            rf::PROTOCOL_GET_NAME => {
+                gate.x[0] = self.core.protocol_name_addr(x0);
+            }
+            rf::RELEASE_X19 | rf::RELEASE_X20 | rf::RELEASE_X21 | rf::RELEASE_X28 => {
+                // The stub saved x19-x28 in its frame after
+                // the 240-byte gate record (stp pairs at
+                // 240, 256, 272, 288, 304).
+                let slot_offset = match gate.index {
+                    rf::RELEASE_X19 => 240usize,
+                    rf::RELEASE_X20 => 248,
+                    rf::RELEASE_X21 => 256,
+                    _ => 312,
+                };
+                let gate_ptr = gate as *mut DirectGate as *mut u8;
+                let saved = unsafe {
+                    std::ptr::read_unaligned(gate_ptr.add(slot_offset) as *const u64)
+                };
+                self.release_and_teardown(saved);
+                unsafe {
+                    std::ptr::write_unaligned(gate_ptr.add(slot_offset) as *mut u64, 0);
+                }
+                gate.x[0] = 0;
+            }
             other => {
                 self.fatal(gate, format!("unknown runtime function index {other}"));
             }
@@ -2619,8 +4151,13 @@ extern "C" fn hle_direct_entry(gate: *mut DirectGate) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         bridge.handle(gate);
     }));
-    if result.is_err() {
-        bridge.fatal(gate, "host panic in HLE dispatch".into());
+    if let Err(payload) = result {
+        let detail = payload
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown payload".to_string());
+        bridge.fatal(gate, format!("host panic in HLE dispatch: {detail}"));
     }
 }
 
@@ -2728,6 +4265,27 @@ mod tests {
         core.write_u64(cf + 16, cstr);
         core.write_u64(cf + 24, 4);
         assert_eq!(core.cf_string_value(cf).as_deref(), Some(text));
+    }
+
+    #[test]
+    fn lazy_realized_class_receiver_stays_a_class() {
+        let mut core = BridgeCore::new().unwrap();
+        let root = core.register_hle_class("NSObject", None);
+        let class = core.allocate_class_pair(root, "LazySwiftClass", 0);
+        let metaclass = core.read_u64(class).unwrap();
+        // Simulate a Swift class realized by the guest runtime
+        // without a classlist registration: the first message
+        // arrives before the pair is in the address tables.
+        core.class_by_addr.remove(&class);
+        core.class_by_addr.remove(&metaclass);
+        core.metaclass_addrs.remove(&metaclass);
+        match core.resolve_receiver(class).unwrap() {
+            ResolvedReceiver::Class { name, addr } => {
+                assert_eq!(name, "LazySwiftClass");
+                assert_eq!(addr, class);
+            }
+            other => panic!("expected Class, got {other:?}"),
+        }
     }
 
     #[test]

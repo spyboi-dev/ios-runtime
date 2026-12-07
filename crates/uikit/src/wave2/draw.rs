@@ -91,7 +91,17 @@ fn draw_view(
         || rt.text_views.contains_key(&view);
     if clip {
         ctx.save_state();
-        ctx.clip_to_user_rect(abs);
+        if state.layer.corner_radius > 0.5
+            && (state.layer.masks_to_bounds || ext.clips_to_bounds)
+        {
+            ctx.clip_to_user_rounded_rect(
+                abs,
+                state.layer.corner_radius,
+                state.layer.masked_corners,
+            );
+        } else {
+            ctx.clip_to_user_rect(abs);
+        }
     }
     // Guest drawRect: hook first; host content only when the
     // guest did not draw.
@@ -146,15 +156,34 @@ fn with_alpha(color: CGColor, alpha: f32) -> CGColor {
 }
 
 fn fill_rect(ctx: &mut CGContext, rect: CGRect, color: CGColor, radius: f32) {
+    fill_rect_corners(ctx, rect, color, radius, 0xF);
+}
+
+fn fill_rect_corners(ctx: &mut CGContext, rect: CGRect, color: CGColor, radius: f32, corners: u32) {
     ctx.set_fill_color(color);
     if radius > 0.5 {
-        ctx.fill_rounded_rect(rect, radius.min(rect.width() / 2.0).min(rect.height() / 2.0));
+        ctx.fill_rounded_rect_corners(
+            rect,
+            radius.min(rect.width() / 2.0).min(rect.height() / 2.0),
+            corners,
+        );
     } else {
         ctx.fill_rect(rect);
     }
 }
 
 fn stroke_rect(ctx: &mut CGContext, rect: CGRect, color: CGColor, width: f32, radius: f32) {
+    stroke_rect_corners(ctx, rect, color, width, radius, 0xF);
+}
+
+fn stroke_rect_corners(
+    ctx: &mut CGContext,
+    rect: CGRect,
+    color: CGColor,
+    width: f32,
+    radius: f32,
+    corners: u32,
+) {
     if width <= 0.0 {
         return;
     }
@@ -162,7 +191,11 @@ fn stroke_rect(ctx: &mut CGContext, rect: CGRect, color: CGColor, width: f32, ra
     ctx.set_line_width(width);
     // CGContext strokes inside the given rect.
     if radius > 0.5 {
-        ctx.stroke_rounded_rect(rect, radius.min(rect.width() / 2.0).min(rect.height() / 2.0));
+        ctx.stroke_rounded_rect_corners(
+            rect,
+            radius.min(rect.width() / 2.0).min(rect.height() / 2.0),
+            corners,
+        );
     } else {
         ctx.stroke_rect(rect);
     }
@@ -172,46 +205,400 @@ fn draw_sublayers(rt: &UIKitRuntime, view: ViewId, ctx: &mut CGContext, abs: CGR
     let Some(state) = rt.views.get(&view) else {
         return;
     };
-    for layer in &state.layer.sublayers {
-        draw_layer(ctx, layer, abs, alpha);
+    let origin = coregraphics::CGPoint::new(
+        abs.x() - state.layer.bounds_origin.x,
+        abs.y() - state.layer.bounds_origin.y,
+    );
+    draw_layer_children(ctx, &state.layer.sublayers, origin, alpha);
+}
+
+/// Sublayers in stacking order: stable sort by zPosition,
+/// ties keep insertion order.
+fn draw_layer_children(
+    ctx: &mut CGContext,
+    sublayers: &[CALayer],
+    origin: coregraphics::CGPoint,
+    alpha: f32,
+) {
+    let mut order: Vec<usize> = (0..sublayers.len()).collect();
+    order.sort_by(|a, b| {
+        sublayers[*a]
+            .z_position
+            .partial_cmp(&sublayers[*b].z_position)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for index in order {
+        draw_layer(ctx, &sublayers[index], origin, alpha);
     }
 }
 
-fn draw_layer(ctx: &mut CGContext, layer: &CALayer, parent_abs: CGRect, alpha: f32) {
+fn draw_layer(
+    ctx: &mut CGContext,
+    layer: &CALayer,
+    parent_origin: coregraphics::CGPoint,
+    alpha: f32,
+) {
     if layer.hidden || layer.opacity <= 0.0 {
         return;
     }
     let alpha = alpha * layer.opacity;
     let rect = CGRect::new(
-        parent_abs.x() + layer.frame.x(),
-        parent_abs.y() + layer.frame.y(),
+        parent_origin.x + layer.frame.x(),
+        parent_origin.y + layer.frame.y(),
         layer.frame.width(),
         layer.frame.height(),
     );
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    // Transform: 2D projection of the CATransform3D about
+    // the anchor point (host parity; the z terms flatten).
+    let transformed = layer.transform != coreanimation::identity_transform();
+    if transformed {
+        ctx.save_state();
+        let anchor = coregraphics::CGPoint::new(
+            rect.x() + layer.anchor_point.x * rect.width(),
+            rect.y() + layer.anchor_point.y * rect.height(),
+        );
+        ctx.translate_ctm(anchor.x, anchor.y);
+        ctx.concat_ctm(coregraphics::CGAffineTransform {
+            a: layer.transform[0],
+            b: layer.transform[1],
+            c: layer.transform[4],
+            d: layer.transform[5],
+            tx: layer.transform[12],
+            ty: layer.transform[13],
+        });
+        ctx.translate_ctm(-anchor.x, -anchor.y);
+    }
+    // Shadow under the layer's own paint. The shadow
+    // follows the shadow path when set, else the layer
+    // rect; the radius blur is not modeled (hard edge,
+    // host view-shadow parity).
+    if layer.shadow_opacity > 0.0 {
+        let shadow_color = layer.shadow_color.unwrap_or(CGColor::black());
+        let shadow = with_alpha(shadow_color, alpha * layer.shadow_opacity);
+        if let Some(path) = &layer.shadow_path {
+            ctx.save_state();
+            ctx.translate_ctm(
+                rect.x() + layer.shadow_offset.width,
+                rect.y() + layer.shadow_offset.height,
+            );
+            ctx.set_fill_color(shadow);
+            fill_cgpath(ctx, path);
+            ctx.restore_state();
+        } else if layer.background_color.is_some()
+            || layer.contents.is_some()
+            || layer.gradient.is_some()
+            || layer.shape.is_some()
+            || layer.text.is_some()
+        {
+            let shadow_rect = CGRect::new(
+                rect.x() + layer.shadow_offset.width,
+                rect.y() + layer.shadow_offset.height,
+                rect.width(),
+                rect.height(),
+            );
+            fill_rect_corners(ctx, shadow_rect, shadow, layer.corner_radius, layer.masked_corners);
+        }
+    }
     if let Some(bg) = layer.background_color {
-        fill_rect(ctx, rect, with_alpha(bg, alpha), layer.corner_radius);
+        fill_rect_corners(ctx, rect, with_alpha(bg, alpha), layer.corner_radius, layer.masked_corners);
+    }
+    // Contents, gradient, shape, text, and sublayers clip
+    // to the rounded bounds when masksToBounds is set; a
+    // mask layer clips to its rounded frame.
+    let masked = layer.masks_to_bounds || layer.mask.is_some();
+    if masked {
+        ctx.save_state();
+        if layer.masks_to_bounds {
+            if layer.corner_radius > 0.5 {
+                ctx.clip_to_user_rounded_rect(rect, layer.corner_radius, layer.masked_corners);
+            } else {
+                ctx.clip_to_user_rect(rect);
+            }
+        }
+        if let Some(mask) = &layer.mask {
+            let mask_rect = CGRect::new(
+                rect.x() + mask.frame.x(),
+                rect.y() + mask.frame.y(),
+                mask.frame.width(),
+                mask.frame.height(),
+            );
+            if mask.corner_radius > 0.5 {
+                ctx.clip_to_user_rounded_rect(mask_rect, mask.corner_radius, mask.masked_corners);
+            } else {
+                ctx.clip_to_user_rect(mask_rect);
+            }
+        }
+    }
+    if let Some(gradient) = &layer.gradient {
+        draw_layer_gradient(ctx, gradient, rect, alpha);
     }
     if let Some(contents) = &layer.contents {
-        let image_rect = match layer.contents_gravity.as_str() {
-            "resizeAspect" => text::content_mode_rect(1, rect, CGSize::new(contents.width as f32, contents.height as f32)),
-            "resizeAspectFill" => text::content_mode_rect(2, rect, CGSize::new(contents.width as f32, contents.height as f32)),
-            "center" => text::content_mode_rect(4, rect, CGSize::new(contents.width as f32, contents.height as f32)),
-            _ => rect,
-        };
-        if alpha < 1.0 {
-            ctx.draw_image(&alpha_scaled(contents, alpha), image_rect);
-        } else {
-            ctx.draw_image(contents, image_rect);
-        }
+        draw_layer_contents(ctx, layer, contents, rect, alpha);
+    }
+    if let Some(shape) = &layer.shape {
+        draw_layer_shape(ctx, shape, rect, alpha);
+    }
+    if let Some(text) = &layer.text {
+        draw_layer_text(ctx, text, rect, alpha);
+    }
+    let child_origin = coregraphics::CGPoint::new(
+        rect.x() - layer.bounds_origin.x,
+        rect.y() - layer.bounds_origin.y,
+    );
+    draw_layer_children(ctx, &layer.sublayers, child_origin, alpha);
+    if masked {
+        ctx.restore_state();
     }
     if layer.border_width > 0.0 {
         if let Some(border) = layer.border_color {
-            stroke_rect(ctx, rect, with_alpha(border, alpha), layer.border_width, layer.corner_radius);
+            stroke_rect_corners(
+                ctx,
+                rect,
+                with_alpha(border, alpha),
+                layer.border_width,
+                layer.corner_radius,
+                layer.masked_corners,
+            );
         }
     }
-    for sub in &layer.sublayers {
-        draw_layer(ctx, sub, rect, alpha);
+    if transformed {
+        ctx.restore_state();
     }
+}
+
+fn draw_layer_gradient(
+    ctx: &mut CGContext,
+    gradient: &coreanimation::CAGradientLayer,
+    rect: CGRect,
+    alpha: f32,
+) {
+    if gradient.colors.is_empty() {
+        return;
+    }
+    let stops: Vec<(f32, CGColor)> = gradient
+        .colors
+        .iter()
+        .enumerate()
+        .map(|(index, color)| {
+            let location = gradient
+                .locations
+                .get(index)
+                .copied()
+                .unwrap_or_else(|| {
+                    if gradient.colors.len() > 1 {
+                        index as f32 / (gradient.colors.len() - 1) as f32
+                    } else {
+                        0.0
+                    }
+                });
+            (location, with_alpha(*color, alpha))
+        })
+        .collect();
+    let Ok(cg_gradient) = coregraphics::CGGradient::new(stops) else {
+        return;
+    };
+    let start = coregraphics::CGPoint::new(gradient.start_point.0, gradient.start_point.1);
+    let end = coregraphics::CGPoint::new(gradient.end_point.0, gradient.end_point.1);
+    match gradient.gradient_type {
+        coreanimation::GradientType::Radial => {
+            let center = coregraphics::CGPoint::new(
+                rect.x() + start.x * rect.width(),
+                rect.y() + start.y * rect.height(),
+            );
+            let dx = (end.x - start.x) * rect.width();
+            let dy = (end.y - start.y) * rect.height();
+            let radius = (dx * dx + dy * dy).sqrt().max(1.0);
+            ctx.fill_radial_gradient(rect, &cg_gradient, center, 0.0, radius);
+        }
+        // Conic renders axial until the rasterizer grows an
+        // angular sampler.
+        _ => ctx.fill_linear_gradient_points(rect, &cg_gradient, start, end),
+    }
+}
+
+fn draw_layer_contents(
+    ctx: &mut CGContext,
+    layer: &CALayer,
+    contents: &coregraphics::CGImage,
+    rect: CGRect,
+    alpha: f32,
+) {
+    let cropped;
+    let image = if (layer.contents_rect.width() - 1.0).abs() > f32::EPSILON
+        || (layer.contents_rect.height() - 1.0).abs() > f32::EPSILON
+        || layer.contents_rect.x().abs() > f32::EPSILON
+        || layer.contents_rect.y().abs() > f32::EPSILON
+    {
+        cropped = contents.cropped_unit(layer.contents_rect);
+        &cropped
+    } else {
+        contents
+    };
+    let scale = if layer.contents_scale > 0.0 {
+        layer.contents_scale
+    } else {
+        1.0
+    };
+    let point_size = CGSize::new(image.width as f32 / scale, image.height as f32 / scale);
+    let image_rect = match layer.contents_gravity.as_str() {
+        "resizeAspect" => text::content_mode_rect(1, rect, point_size),
+        "resizeAspectFill" => text::content_mode_rect(2, rect, point_size),
+        "center" => text::content_mode_rect(4, rect, point_size),
+        "top" => CGRect::new(
+            rect.x() + (rect.width() - point_size.width) / 2.0,
+            rect.y(),
+            point_size.width,
+            point_size.height,
+        ),
+        "bottom" => CGRect::new(
+            rect.x() + (rect.width() - point_size.width) / 2.0,
+            rect.max_y() - point_size.height,
+            point_size.width,
+            point_size.height,
+        ),
+        "left" => CGRect::new(
+            rect.x(),
+            rect.y() + (rect.height() - point_size.height) / 2.0,
+            point_size.width,
+            point_size.height,
+        ),
+        "right" => CGRect::new(
+            rect.max_x() - point_size.width,
+            rect.y() + (rect.height() - point_size.height) / 2.0,
+            point_size.width,
+            point_size.height,
+        ),
+        "topLeft" => CGRect::new(rect.x(), rect.y(), point_size.width, point_size.height),
+        "topRight" => CGRect::new(
+            rect.max_x() - point_size.width,
+            rect.y(),
+            point_size.width,
+            point_size.height,
+        ),
+        "bottomLeft" => CGRect::new(
+            rect.x(),
+            rect.max_y() - point_size.height,
+            point_size.width,
+            point_size.height,
+        ),
+        "bottomRight" => CGRect::new(
+            rect.max_x() - point_size.width,
+            rect.max_y() - point_size.height,
+            point_size.width,
+            point_size.height,
+        ),
+        _ => rect,
+    };
+    if alpha < 1.0 {
+        ctx.draw_image(&alpha_scaled(image, alpha), image_rect);
+    } else {
+        ctx.draw_image(image, image_rect);
+    }
+}
+
+/// Fill a CGPath with the current fill color: subpaths
+/// flatten to polygons (even-odd pairing per subpath).
+fn fill_cgpath(ctx: &mut CGContext, path: &coregraphics::CGPath) {
+    ctx.begin_path();
+    for subpath in path.flattened_subpaths() {
+        for (index, point) in subpath.iter().enumerate() {
+            if index == 0 {
+                ctx.move_to(*point);
+            } else {
+                ctx.line_to(*point);
+            }
+        }
+        ctx.close_path();
+    }
+    ctx.fill_path();
+}
+
+fn draw_layer_shape(ctx: &mut CGContext, shape: &coreanimation::LayerShape, rect: CGRect, alpha: f32) {
+    let Some(path) = &shape.path else {
+        return;
+    };
+    ctx.save_state();
+    ctx.translate_ctm(rect.x(), rect.y());
+    if let Some(fill) = shape.fill_color {
+        ctx.set_fill_color(with_alpha(fill, alpha));
+        fill_cgpath(ctx, path);
+    }
+    if let Some(stroke) = shape.stroke_color {
+        if shape.line_width > 0.0 {
+            ctx.set_stroke_color(with_alpha(stroke, alpha));
+            ctx.set_line_width(shape.line_width);
+            ctx.begin_path();
+            for subpath in path.flattened_subpaths() {
+                for (index, point) in subpath.iter().enumerate() {
+                    if index == 0 {
+                        ctx.move_to(*point);
+                    } else {
+                        ctx.line_to(*point);
+                    }
+                }
+                ctx.close_path();
+            }
+            ctx.stroke_path();
+        }
+    }
+    ctx.restore_state();
+}
+
+fn draw_layer_text(ctx: &mut CGContext, text: &coreanimation::LayerText, rect: CGRect, alpha: f32) {
+    if text.string.is_empty() {
+        return;
+    }
+    let font = CGFont::styled(&text.font_name, text.font_size, 0.0, false, false, false);
+    let color = with_alpha(text.color, alpha);
+    let line_height = font.line_height();
+    let mut y = rect.y();
+    for paragraph in text.string.split('\n') {
+        let lines: Vec<String> = if text.wrapped {
+            wrap_text_lines(paragraph, &font, rect.width())
+        } else {
+            vec![paragraph.to_string()]
+        };
+        for line in lines {
+            if y + line_height > rect.max_y() + line_height {
+                return;
+            }
+            let width = font.measure_text(&line);
+            let x = match text.alignment {
+                coreanimation::TextAlignment::Center => rect.x() + (rect.width() - width) / 2.0,
+                coreanimation::TextAlignment::Right => rect.max_x() - width,
+                _ => rect.x(),
+            };
+            ctx.draw_text(&line, coregraphics::CGPoint::new(x, y), &font, color);
+            y += line_height;
+        }
+    }
+}
+
+/// Greedy word wrap to a maximum line width.
+fn wrap_text_lines(paragraph: &str, font: &CGFont, max_width: f32) -> Vec<String> {
+    if max_width <= 0.0 {
+        return vec![paragraph.to_string()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in paragraph.split(' ') {
+        let candidate = if current.is_empty() {
+            word.to_string()
+        } else {
+            format!("{current} {word}")
+        };
+        if font.measure_text(&candidate) <= max_width || current.is_empty() {
+            current = candidate;
+        } else {
+            lines.push(current);
+            current = word.to_string();
+        }
+    }
+    lines.push(current);
+    lines
 }
 
 fn alpha_scaled(image: &coregraphics::CGImage, alpha: f32) -> coregraphics::CGImage {
@@ -239,17 +626,23 @@ fn draw_view_content(
     if layer.shadow_opacity > 0.0 {
         let shadow_color = layer.shadow_color.unwrap_or(CGColor::black());
         let shadow = with_alpha(shadow_color, alpha * layer.shadow_opacity);
-        let shadow_rect = CGRect::new(
-            abs.x() + layer.shadow_offset.width,
-            abs.y() + layer.shadow_offset.height,
-            abs.width(),
-            abs.height(),
-        );
-        ctx.set_fill_color(shadow);
-        if layer.corner_radius > 0.5 {
-            ctx.fill_rounded_rect(shadow_rect, layer.corner_radius);
+        if let Some(path) = &layer.shadow_path {
+            ctx.save_state();
+            ctx.translate_ctm(
+                abs.x() + layer.shadow_offset.width,
+                abs.y() + layer.shadow_offset.height,
+            );
+            ctx.set_fill_color(shadow);
+            fill_cgpath(ctx, path);
+            ctx.restore_state();
         } else {
-            ctx.fill_rect(shadow_rect);
+            let shadow_rect = CGRect::new(
+                abs.x() + layer.shadow_offset.width,
+                abs.y() + layer.shadow_offset.height,
+                abs.width(),
+                abs.height(),
+            );
+            fill_rect_corners(ctx, shadow_rect, shadow, layer.corner_radius, layer.masked_corners);
         }
     }
     // Background: view color, pattern, or layer color.
@@ -259,21 +652,20 @@ fn draw_view_content(
             draw_pattern(ctx, &pattern.image, abs, alpha);
         }
     } else if let Some(bg) = state.background_color.or(layer.background_color) {
-        fill_rect(ctx, abs, with_alpha(bg, alpha), radius);
+        fill_rect_corners(ctx, abs, with_alpha(bg, alpha), radius, layer.masked_corners);
     }
-    // Layer contents.
+    // Layer paint: gradient, contents, shape, text.
+    if let Some(gradient) = &layer.gradient {
+        draw_layer_gradient(ctx, gradient, abs, alpha);
+    }
     if let Some(contents) = &layer.contents {
-        let image_rect = match layer.contents_gravity.as_str() {
-            "resizeAspect" => text::content_mode_rect(1, abs, CGSize::new(contents.width as f32, contents.height as f32)),
-            "resizeAspectFill" => text::content_mode_rect(2, abs, CGSize::new(contents.width as f32, contents.height as f32)),
-            "center" => text::content_mode_rect(4, abs, CGSize::new(contents.width as f32, contents.height as f32)),
-            _ => abs,
-        };
-        if alpha < 1.0 {
-            ctx.draw_image(&alpha_scaled(contents, alpha), image_rect);
-        } else {
-            ctx.draw_image(contents, image_rect);
-        }
+        draw_layer_contents(ctx, layer, contents, abs, alpha);
+    }
+    if let Some(shape) = &layer.shape {
+        draw_layer_shape(ctx, shape, abs, alpha);
+    }
+    if let Some(text) = &layer.text {
+        draw_layer_text(ctx, text, abs, alpha);
     }
     // Guest draw cache (pixels a guest drawRect: produced)
     // draws over the background and replaces class content.
@@ -335,7 +727,7 @@ fn draw_view_content(
     let border_color = state.border_color.or(layer.border_color);
     if border_width > 0.0 {
         if let Some(color) = border_color {
-            stroke_rect(ctx, abs, with_alpha(color, alpha), border_width, radius);
+            stroke_rect_corners(ctx, abs, with_alpha(color, alpha), border_width, radius, layer.masked_corners);
         }
     }
 }

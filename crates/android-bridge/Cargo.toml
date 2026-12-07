@@ -24,6 +24,7 @@ macho-loader = { path = "../macho-loader" }
 macho-parser = { path = "../macho-parser" }
 native-executor = { path = "../native-executor" }
 guest-memory = { path = "../guest-memory" }
+coreanimation = { path = "../coreanimation" }
 libc = "0.2"
 jni = "0.21"
 

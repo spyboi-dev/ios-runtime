@@ -244,6 +244,13 @@ pub struct Wave2State {
     pub trait_objects: HashMap<u64, TraitState>,
     pub pasteboards: HashMap<u64, PasteboardState>,
     pub paths: HashMap<u64, PathState>,
+    /// Standalone guest layers not attached under a view
+    /// (guest QuartzCore slice). Attached layers live in
+    /// the owning view's layer tree.
+    pub detached_layers: HashMap<u32, CALayer>,
+    /// Next standalone layer id offset (ids start at
+    /// 1_000_000 so they never collide with view ids).
+    pub next_layer_id: u32,
     pub touches: HashMap<u64, TouchState>,
     pub events: HashMap<u64, EventState>,
     pub print_infos: HashMap<u64, PrintInfoState>,

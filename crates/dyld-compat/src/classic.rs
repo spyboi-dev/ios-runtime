@@ -161,7 +161,7 @@ pub fn apply_dyld_info_fixups(
     image: &MachOImage,
     file: &[u8],
     slide: u64,
-    resolver: &dyn Fn(&str, i64) -> Option<u64>,
+    resolver: &dyn Fn(&str, i64, bool) -> Option<u64>,
 ) -> Result<(Vec<u8>, ClassicBindReport), DyldError> {
     let mut patcher = Patcher {
         image,
@@ -320,7 +320,7 @@ fn run_bind_stream(
     stream: &[u8],
     weak_stream: bool,
     lazy_stream: bool,
-    resolver: &dyn Fn(&str, i64) -> Option<u64>,
+    resolver: &dyn Fn(&str, i64, bool) -> Option<u64>,
     patcher: &mut Patcher,
     report: &mut ClassicBindReport,
 ) -> Result<(), DyldError> {
@@ -361,7 +361,7 @@ fn run_bind_stream(
             || symbol_flags & BIND_SYMBOL_FLAGS_WEAK_IMPORT != 0
             || lib_ordinal == SPECIAL_WEAK_LOOKUP;
         let file_offset = patcher.slot_file_offset(seg_index, seg_offset)?;
-        let resolved = resolver(symbol, lib_ordinal);
+        let resolved = resolver(symbol, lib_ordinal, weak);
         let value = match resolved {
             Some(target) => {
                 if !report.bound_symbols.iter().any(|s| s == symbol) {
@@ -613,7 +613,7 @@ mod tests {
         let rebase = [0x11, 0x21, 0x00, 0x52, 0x41, 0x70, 0x00, 0x00];
         let (image, file) = test_image(&rebase, &[], &[], &[]);
         let (patched, report) =
-            apply_dyld_info_fixups(&image, &file, 0x4000, &|_, _| None).unwrap();
+            apply_dyld_info_fixups(&image, &file, 0x4000, &|_, _, _| None).unwrap();
         assert_eq!(slot(&patched, 0), 0x1000_4000);
         assert_eq!(slot(&patched, 1), 0x1000_4008);
         assert_eq!(slot(&patched, 2), 0x1000_0010, "skipped slot keeps its bytes");
@@ -627,7 +627,7 @@ mod tests {
         // SET_SEGMENT seg=1 off=0; DO_REBASE_ULEB_TIMES_SKIPPING count=3 skip=8; DONE
         let rebase = [0x21, 0x00, 0x80, 0x03, 0x08, 0x00];
         let (image, file) = test_image(&rebase, &[], &[], &[]);
-        let (patched, _) = apply_dyld_info_fixups(&image, &file, 0x100, &|_, _| None).unwrap();
+        let (patched, _) = apply_dyld_info_fixups(&image, &file, 0x100, &|_, _, _| None).unwrap();
         assert_eq!(slot(&patched, 0), 0x1000_0100);
         assert_eq!(slot(&patched, 1), 0x1000_0008);
         assert_eq!(slot(&patched, 2), 0x1000_0110);
@@ -642,7 +642,7 @@ mod tests {
         bind.extend_from_slice(b"_foo\0");
         bind.extend_from_slice(&[0x51, 0x12, 0x71, 0x10, 0x90, 0x00]);
         let (image, file) = test_image(&[], &bind, &[], &[]);
-        let resolver = |name: &str, ordinal: i64| {
+        let resolver = |name: &str, ordinal: i64, _weak: bool| {
             assert_eq!(ordinal, 2);
             (name == "_foo").then_some(0xdead_0000)
         };
@@ -663,7 +663,7 @@ mod tests {
         bind.extend_from_slice(&[0x60, 0x78, 0x71, 0x00, 0xb1, 0x90, 0x00]);
         let (image, file) = test_image(&[], &bind, &[], &[]);
         let (patched, report) =
-            apply_dyld_info_fixups(&image, &file, 0, &|_, _| Some(0x1000)).unwrap();
+            apply_dyld_info_fixups(&image, &file, 0, &|_, _, _| Some(0x1000)).unwrap();
         assert_eq!(slot(&patched, 0), 0x0ff8);
         assert_eq!(slot(&patched, 1), 0x1000_0008, "scaled skip leaves slot 1");
         assert_eq!(slot(&patched, 2), 0x0ff8);
@@ -677,7 +677,7 @@ mod tests {
         bind.extend_from_slice(&[0x71, 0x00, 0x90, 0x00]);
         let (image, file) = test_image(&[], &bind, &[], &[]);
         let (patched, report) =
-            apply_dyld_info_fixups(&image, &file, 0, &|_, _| None).unwrap();
+            apply_dyld_info_fixups(&image, &file, 0, &|_, _, _| None).unwrap();
         assert_eq!(report.unresolved, vec!["_missing".to_string()]);
         assert_eq!(slot(&patched, 0), 0x1000_0000, "slot keeps its file bytes");
         assert!(report.applied.is_empty());
@@ -691,7 +691,7 @@ mod tests {
         weak.extend_from_slice(&[0x71, 0x08, 0x90, 0x00]);
         let (image, file) = test_image(&[], &[], &weak, &[]);
         let (patched, report) =
-            apply_dyld_info_fixups(&image, &file, 0, &|_, _| None).unwrap();
+            apply_dyld_info_fixups(&image, &file, 0, &|_, _, _| None).unwrap();
         assert_eq!(slot(&patched, 1), 0);
         assert_eq!(report.weak_unresolved, vec!["_maybe".to_string()]);
         assert!(report.unresolved.is_empty());
@@ -705,7 +705,7 @@ mod tests {
         bind.extend_from_slice(&[0x71, 0x00, 0x90, 0x00]);
         let (image, file) = test_image(&[], &bind, &[], &[]);
         let (patched, report) =
-            apply_dyld_info_fixups(&image, &file, 0, &|_, _| None).unwrap();
+            apply_dyld_info_fixups(&image, &file, 0, &|_, _, _| None).unwrap();
         assert_eq!(slot(&patched, 0), 0);
         assert_eq!(report.weak_unresolved, vec!["_maybe".to_string()]);
     }
@@ -721,7 +721,7 @@ mod tests {
         lazy.extend_from_slice(b"_b\0");
         lazy.extend_from_slice(&[0x90, 0x00]);
         let (image, file) = test_image(&[], &[], &[], &lazy);
-        let resolver = |name: &str, ordinal: i64| match (name, ordinal) {
+        let resolver = |name: &str, ordinal: i64, _weak: bool| match (name, ordinal) {
             ("_a", 4) => Some(0xa000),
             ("_b", 1) => Some(0xb000),
             _ => None,
@@ -741,7 +741,7 @@ mod tests {
         bind.extend_from_slice(&[0x71, 0x00, 0x90, 0x00]);
         let (image, file) = test_image(&[], &bind, &[], &[]);
         let (patched, report) =
-            apply_dyld_info_fixups(&image, &file, 0, &|_, _| None).unwrap();
+            apply_dyld_info_fixups(&image, &file, 0, &|_, _, _| None).unwrap();
         assert_eq!(slot(&patched, 0), 0);
         assert_eq!(report.weak_unresolved, vec!["_maybe".to_string()]);
     }
@@ -753,14 +753,14 @@ mod tests {
         // Segment 1 has 0x40 file bytes; offset 0x40 is past them.
         bind.extend_from_slice(&[0x71, 0x40, 0x90, 0x00]);
         let (image, file) = test_image(&[], &bind, &[], &[]);
-        let err = apply_dyld_info_fixups(&image, &file, 0, &|_, _| Some(1)).unwrap_err();
+        let err = apply_dyld_info_fixups(&image, &file, 0, &|_, _, _| Some(1)).unwrap_err();
         assert!(matches!(err, DyldError::InvalidFixups { .. }));
     }
 
     #[test]
     fn unknown_opcode_is_an_error() {
         let (image, file) = test_image(&[0x90], &[], &[], &[]);
-        let err = apply_dyld_info_fixups(&image, &file, 0, &|_, _| None).unwrap_err();
+        let err = apply_dyld_info_fixups(&image, &file, 0, &|_, _, _| None).unwrap_err();
         assert!(matches!(err, DyldError::InvalidFixups { .. }));
     }
 
@@ -769,7 +769,7 @@ mod tests {
         let (mut image, file) = test_image(&[], &[], &[], &[]);
         image.dyld_info = None;
         let (patched, report) =
-            apply_dyld_info_fixups(&image, &file, 0x4000, &|_, _| None).unwrap();
+            apply_dyld_info_fixups(&image, &file, 0x4000, &|_, _, _| None).unwrap();
         assert_eq!(patched, file);
         assert!(report.applied.is_empty());
     }

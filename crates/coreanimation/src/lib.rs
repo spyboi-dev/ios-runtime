@@ -2,7 +2,7 @@
 //! animations. Milestone 6. Values are computed in Rust; no GPU
 //! compositing happens here.
 
-use coregraphics::{CGColor, CGImage, CGRect, CGSize};
+use coregraphics::{CGColor, CGImage, CGPath, CGPoint, CGRect, CGSize};
 use std::collections::HashMap;
 use std::fmt;
 
@@ -102,19 +102,103 @@ pub enum LayerFilter {
     Trilinear,
 }
 
+/// Render spec for a shape layer (CAShapeLayer): a path
+/// plus fill and stroke paint, drawn inside the layer
+/// bounds.
+#[derive(Debug, Clone)]
+pub struct LayerShape {
+    pub path: Option<CGPath>,
+    pub fill_color: Option<CGColor>,
+    pub stroke_color: Option<CGColor>,
+    pub line_width: f32,
+    pub fill_rule: FillRule,
+    pub line_cap: LineCap,
+    pub line_join: LineJoin,
+    pub miter_limit: f32,
+    pub dash_pattern: Vec<f32>,
+    pub dash_phase: f32,
+    pub stroke_start: f32,
+    pub stroke_end: f32,
+}
+
+impl Default for LayerShape {
+    fn default() -> Self {
+        Self {
+            path: None,
+            fill_color: None,
+            stroke_color: None,
+            line_width: 1.0,
+            fill_rule: FillRule::NonZero,
+            line_cap: LineCap::Butt,
+            line_join: LineJoin::Miter,
+            miter_limit: 10.0,
+            dash_pattern: Vec::new(),
+            dash_phase: 0.0,
+            stroke_start: 0.0,
+            stroke_end: 1.0,
+        }
+    }
+}
+
+/// Render spec for a text layer (CATextLayer).
+#[derive(Debug, Clone)]
+pub struct LayerText {
+    pub string: String,
+    pub font_name: String,
+    pub font_size: f32,
+    pub color: CGColor,
+    pub alignment: TextAlignment,
+    pub wrapped: bool,
+}
+
+impl Default for LayerText {
+    fn default() -> Self {
+        Self {
+            string: String::new(),
+            font_name: String::new(),
+            font_size: 36.0,
+            color: CGColor::black(),
+            alignment: TextAlignment::Natural,
+            wrapped: false,
+        }
+    }
+}
+
 /// A layer in the layer tree. Sublayers are owned children.
 #[derive(Debug, Clone)]
 pub struct CALayer {
     pub id: LayerId,
     pub name: String,
     pub frame: CGRect,
+    /// The bounds origin: sublayer coordinates are offset
+    /// by this point (bounds size equals frame size).
+    pub bounds_origin: CGPoint,
+    /// The anchor point's position in superlayer space.
+    pub position: CGPoint,
+    /// The point inside the layer that `position` pins, in
+    /// unit coordinates. Default (0.5, 0.5).
+    pub anchor_point: CGPoint,
+    /// Stacking order among siblings; higher draws later.
+    pub z_position: f32,
     pub background_color: Option<CGColor>,
     pub corner_radius: f32,
+    /// Which corners `corner_radius` rounds: bit 0
+    /// minX/minY, 1 maxX/minY, 2 minX/maxY, 3 maxX/maxY.
+    pub masked_corners: u32,
     pub opacity: f32,
     pub hidden: bool,
     pub sublayers: Vec<CALayer>,
     pub transform: [f32; 16],
     pub contents: Option<CGImage>,
+    /// Gradient paint for CAGradientLayer layers.
+    pub gradient: Option<CAGradientLayer>,
+    /// Shape paint for CAShapeLayer layers.
+    pub shape: Option<LayerShape>,
+    /// Text paint for CATextLayer layers.
+    pub text: Option<LayerText>,
+    /// An explicit shadow outline; when set the shadow
+    /// follows this path instead of the layer rect.
+    pub shadow_path: Option<CGPath>,
     /// The id of the layer this one is a sublayer of, if any.
     pub parent_id: Option<LayerId>,
     pub border_width: f32,
@@ -141,6 +225,7 @@ pub struct CALayer {
     pub should_rasterize: bool,
     pub rasterization_scale: f32,
     pub draws_asynchronously: bool,
+    pub needs_display_on_bounds_change: bool,
     /// Which edges get antialiasing: bit 0 left, 1 right, 2
     /// bottom, 3 top.
     pub edge_antialiasing_mask: u32,
@@ -164,13 +249,25 @@ impl CALayer {
             id,
             name: name.to_string(),
             frame,
+            bounds_origin: CGPoint::new(0.0, 0.0),
+            position: CGPoint::new(
+                frame.x() + frame.width() / 2.0,
+                frame.y() + frame.height() / 2.0,
+            ),
+            anchor_point: CGPoint::new(0.5, 0.5),
+            z_position: 0.0,
             background_color: None,
             corner_radius: 0.0,
+            masked_corners: 0xF,
             opacity: 1.0,
             hidden: false,
             sublayers: Vec::new(),
             transform: identity_transform(),
             contents: None,
+            gradient: None,
+            shape: None,
+            text: None,
+            shadow_path: None,
             parent_id: None,
             border_width: 0.0,
             border_color: None,
@@ -189,6 +286,7 @@ impl CALayer {
             should_rasterize: false,
             rasterization_scale: 1.0,
             draws_asynchronously: false,
+            needs_display_on_bounds_change: false,
             edge_antialiasing_mask: 0,
             allows_edge_antialiasing: false,
             allows_group_opacity: true,
@@ -198,6 +296,42 @@ impl CALayer {
             actions: HashMap::new(),
             mask: None,
         }
+    }
+
+    /// Set the frame, keeping `position` at the anchor
+    /// point of the new frame.
+    pub fn set_frame_geometry(&mut self, frame: CGRect) {
+        self.frame = frame;
+        self.position = CGPoint::new(
+            frame.x() + self.anchor_point.x * frame.width(),
+            frame.y() + self.anchor_point.y * frame.height(),
+        );
+    }
+
+    /// Set the bounds: the origin shifts sublayer
+    /// coordinates, the size resizes the frame about the
+    /// anchor point.
+    pub fn set_bounds(&mut self, bounds: CGRect) {
+        self.bounds_origin = bounds.origin;
+        self.frame = CGRect::new(
+            self.position.x - self.anchor_point.x * bounds.width(),
+            self.position.y - self.anchor_point.y * bounds.height(),
+            bounds.width(),
+            bounds.height(),
+        );
+    }
+
+    /// Set position and anchor point together, moving the
+    /// frame origin so the anchor lands on the position.
+    pub fn set_position_anchor(&mut self, position: CGPoint, anchor: CGPoint) {
+        self.position = position;
+        self.anchor_point = anchor;
+        self.frame = CGRect::new(
+            position.x - anchor.x * self.frame.width(),
+            position.y - anchor.y * self.frame.height(),
+            self.frame.width(),
+            self.frame.height(),
+        );
     }
 
     /// The border width and color. Width clamps to zero or above.

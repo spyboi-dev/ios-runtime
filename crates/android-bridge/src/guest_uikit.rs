@@ -311,7 +311,7 @@ fn kind_class(kind: u64) -> &'static str {
     }
 }
 
-fn double_at(gate: &DirectGate, index: usize) -> f64 {
+pub(crate) fn double_at(gate: &DirectGate, index: usize) -> f64 {
     f64::from_bits(gate.v[index] as u64)
 }
 
@@ -327,7 +327,7 @@ fn rect_arg(gate: &DirectGate) -> DispatchArg {
 /// The mirror handle and class for a guest view address,
 /// creating the mirror when the guest view has none yet
 /// (a view the dylib initialized before this bridge ran).
-fn mirror(state: &mut HleState, core: &BridgeCore, addr: u64) -> Option<(u64, &'static str)> {
+fn mirror(state: &mut HleState, core: &mut BridgeCore, addr: u64) -> Option<(u64, &'static str)> {
     if addr == 0 {
         return None;
     }
@@ -445,7 +445,7 @@ fn font_handle(state: &mut HleState, gate: &DirectGate) -> u64 {
 
 /// Image kinds the guest dylib reports: 0 none, 1 symbol,
 /// 2 named bundle image, 3 data image (host token).
-fn image_handle(
+pub(crate) fn image_handle(
     state: &mut HleState,
     kind: u64,
     name: &str,
@@ -509,7 +509,7 @@ fn image_handle(
     }
 }
 
-fn cstr(core: &BridgeCore, addr: u64) -> String {
+pub(crate) fn cstr(core: &BridgeCore, addr: u64) -> String {
     if addr == 0 {
         return String::new();
     }
@@ -517,7 +517,7 @@ fn cstr(core: &BridgeCore, addr: u64) -> String {
 }
 
 /// Guest controller addresses from a guest id array.
-fn guest_addr_array(core: &BridgeCore, addr: u64, count: u64) -> Vec<u64> {
+pub(crate) fn guest_addr_array(core: &BridgeCore, addr: u64, count: u64) -> Vec<u64> {
     let mut addrs = Vec::new();
     for i in 0..count.min(1024) {
         match core.read_u64(addr + i * 8) {

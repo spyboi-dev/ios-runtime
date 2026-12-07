@@ -134,11 +134,15 @@ pub struct RealLaunchReport {
     /// selector, count), most-used first. Computed as the
     /// successful dispatch log minus guest IMP dispatches.
     pub host_dispatches: Vec<(String, String, u64)>,
+    /// Guest paths the libSystem bridge opened during the
+    /// launch, in first-open order. The file-access census
+    /// for guest code (ICU data, bundles, caches).
+    pub guest_open_paths: Vec<String>,
 }
 
-struct GroupState {
-    count: i64,
-    pending_blocks: Vec<u64>,
+pub(crate) struct GroupState {
+    pub(crate) count: i64,
+    pub(crate) pending_blocks: Vec<u64>,
 }
 
 /// Shared runtime state behind the dispatcher and the C-function
@@ -158,6 +162,13 @@ pub struct HleState {
     /// Guest view kind per guest view address (guest UIKit
     /// mirror dispatch needs the mirror's class).
     pub(crate) guest_view_kinds: HashMap<u64, u64>,
+    /// Guest layer address to its host layer id (guest
+    /// QuartzCore bridge). View layers use the view id.
+    pub(crate) guest_layers: HashMap<u64, u32>,
+    /// Registered guest display links: address to paused.
+    pub(crate) display_links: HashMap<u64, bool>,
+    /// Session start for CACurrentMediaTime.
+    pub(crate) media_epoch: std::time::Instant,
     /// Guest view controller address to its UIKit controller
     /// handle: the HLE half of a guest controller.
     guest_controllers: HashMap<u64, u64>,
@@ -317,6 +328,9 @@ impl HleState {
             guest_window_addr: 0,
             guest_window_handle: 0,
             guest_view_kinds: HashMap::new(),
+            guest_layers: HashMap::new(),
+            display_links: HashMap::new(),
+            media_epoch: std::time::Instant::now(),
             guest_controllers: HashMap::new(),
             guest_cells: HashMap::new(),
             stub_classes: HashSet::new(),
@@ -486,7 +500,7 @@ impl HleState {
     }
 
     /// String contents of a guest NSString/CF-string address.
-    fn nsstring_value_of(&mut self, core: &mut BridgeCore, addr: u64) -> Option<String> {
+    pub(crate) fn nsstring_value_of(&mut self, core: &mut BridgeCore, addr: u64) -> Option<String> {
         if addr == 0 {
             return None;
         }
@@ -1227,7 +1241,7 @@ pub(crate) fn guest_controller_addr(state: &HleState, handle: u64) -> Option<u64
 /// controller, created on first use.
 pub(crate) fn guest_controller_handle(
     cell: &Rc<RefCell<HleState>>,
-    core: &BridgeCore,
+    core: &mut BridgeCore,
     addr: u64,
 ) -> u64 {
     {
@@ -1847,7 +1861,7 @@ fn is_init_selector(selector: &str) -> bool {
 /// The UIKit handle for a message receiver: the hosting
 /// controller handle for a guest view controller (created on
 /// first use), else the bridge object handle.
-fn resolve_uikit_handle(state: &mut HleState, core: &BridgeCore, call: &MsgCall) -> u64 {
+fn resolve_uikit_handle(state: &mut HleState, core: &mut BridgeCore, call: &MsgCall) -> u64 {
     if let Some(handle) = state.guest_controllers.get(&call.object_addr) {
         return *handle;
     }
@@ -1919,7 +1933,7 @@ fn guest_class_inherits(core: &BridgeCore, guest_class: &str, root: &str) -> boo
 
 /// The UIKit view handle hosting a guest view, created on
 /// first use with the nearest registered UIView subclass.
-pub(crate) fn guest_view_handle(state: &mut HleState, core: &BridgeCore, addr: u64) -> u64 {
+pub(crate) fn guest_view_handle(state: &mut HleState, core: &mut BridgeCore, addr: u64) -> u64 {
     if let Some(handle) = state.guest_views.get(&addr) {
         return *handle;
     }
@@ -10302,6 +10316,9 @@ fn c_fn_for_symbol(name: &str) -> Option<u32> {
     if let Some(index) = crate::guest_uikit::guest_fn_for_symbol(name) {
         return Some(index);
     }
+    if let Some(index) = crate::guest_quartzcore::layer_fn_for_symbol(name) {
+        return Some(index);
+    }
     Some(match name {
         "_UIApplicationMain" => c_fn::UI_APPLICATION_MAIN,
         "_NSStringFromClass" => c_fn::NS_STRING_FROM_CLASS,
@@ -10831,6 +10848,23 @@ fn call_c_fn(
     gate: &mut DirectGate,
 ) -> Result<(), BridgeError> {
     let x = gate.x;
+    // Guest bridge ranges dispatch first. APPLICATION_MAIN
+    // (300) sits inside the UIKit range but is served here,
+    // not by call_guest_fn.
+    if index == crate::guest_uikit::guest_fn::APPLICATION_MAIN {
+        return ui_application_main(cell, core, gate);
+    }
+    if (crate::guest_uikit::guest_fn::VIEW_CREATED
+        ..=crate::guest_uikit::guest_fn::PICKER_SET_SHOWS)
+        .contains(&index)
+    {
+        return crate::guest_uikit::call_guest_fn(cell, core, index, gate);
+    }
+    if (crate::guest_quartzcore::layer_fn::FIRST..=crate::guest_quartzcore::layer_fn::LAST)
+        .contains(&index)
+    {
+        return crate::guest_quartzcore::call_layer_fn(cell, core, index, gate);
+    }
     // Arms that run guest code take the state borrow only in
     // short scopes, never across guest entry.
     match index {
@@ -14743,6 +14777,13 @@ fn nsstring_constant(name: &str) -> Option<String> {
     if stripped.starts_with("UIKeyInput") {
         return Some(stripped.to_string());
     }
+    // Error domains and userInfo keys are their own values.
+    if stripped.ends_with("ErrorDomain")
+        || stripped.ends_with("ErrorKey")
+        || stripped.starts_with("kCLError")
+    {
+        return Some(stripped.to_string());
+    }
     Some(match name {
         "_UIApplicationOpenSettingsURLString" => "app-settings:".to_string(),
         "_UIApplicationOpenNotificationSettingsURLString" => {
@@ -15266,7 +15307,17 @@ fn graph_resolve(
 ) -> Option<(u64, String)> {
     let resolution = if ordinal > 0 {
         let dep = deps.get((ordinal - 1) as usize)?;
-        graph.resolve_in(dep, name)
+        match graph.resolve_in(dep, name) {
+            GraphResolution::Unresolved { .. } => {
+                // Two-level miss: the named library may be a
+                // survey stub whose real counterpart reexports
+                // from a guest dylib. Fall back to flat lookup
+                // so those binds reach guest code instead of
+                // bulk traps.
+                graph.resolve_flat(name)
+            }
+            found => found,
+        }
     } else if ordinal == 0 {
         graph.resolve_in(self_name, name)
     } else if ordinal == -2 || ordinal == -3 {
@@ -15352,7 +15403,7 @@ fn apply_image_fixups(
     system_cell: &RefCell<&mut HashSet<String>>,
     system_names: &HashSet<String>,
 ) -> Result<(Vec<u8>, usize, Vec<String>), BridgeError> {
-    let resolver = |name: &str, ordinal: i64| -> Option<u64> {
+    let resolver = |name: &str, ordinal: i64, weak: bool| -> Option<u64> {
         let mut core = core_cell.borrow_mut();
         let mut state = state.borrow_mut();
         let mut bulk = bulk_cell.borrow_mut();
@@ -15370,12 +15421,11 @@ fn apply_image_fixups(
             system_names,
             name,
             ordinal,
-            false,
+            weak,
         )
     };
     if image.chained_fixups.is_some() {
-        let chained = |name: &str| resolver(name, -2);
-        let (patched, applied) = apply_fixups_to_file(image, file, slide, &chained).map_err(|e| {
+        let (patched, applied) = apply_fixups_to_file(image, file, slide, &resolver).map_err(|e| {
             BridgeError::Dispatch(format!("chained fixups in {self_name}: {e}"))
         })?;
         Ok((patched, applied.len(), Vec::new()))
@@ -17863,6 +17913,11 @@ pub fn launch_real_ipa_session_with_system(
             bridge
                 .core
                 .add_range(segment.guest_addr, segment.guest_addr, segment.len as u64);
+            if segment.prot & 2 != 0 {
+                bridge
+                    .core
+                    .add_writable_range(segment.guest_addr, segment.len as u64);
+            }
         }
         shipped_reals.push(real);
     }
@@ -17923,6 +17978,11 @@ pub fn launch_real_ipa_session_with_system(
         bridge
             .core
             .add_range(segment.guest_addr, segment.guest_addr, segment.len as u64);
+        if segment.prot & 2 != 0 {
+            bridge
+                .core
+                .add_writable_range(segment.guest_addr, segment.len as u64);
+        }
     }
     // Guest classes from every image, dependencies first,
     // so a framework superclass is realized before the main
@@ -17951,6 +18011,9 @@ pub fn launch_real_ipa_session_with_system(
         bridge
             .core
             .register_guest_classes(&shipped.image, shipped.slide)?;
+        bridge
+            .core
+            .register_guest_protocols(&shipped.image, shipped.slide)?;
         if is_stub_image {
             let mut state_ref = state.borrow_mut();
             for name in bridge.core.class_names() {
@@ -18019,6 +18082,7 @@ pub fn launch_real_ipa_session_with_system(
         }
     };
     for shipped in &all_images {
+        let before = initializers.len();
         collect_image_facts(
             &bridge.core,
             &shipped.image,
@@ -18026,6 +18090,14 @@ pub fn launch_real_ipa_session_with_system(
             &mut category_count,
             &mut initializers,
         );
+        if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+            for init in &initializers[before..] {
+                eprintln!(
+                    "trace: initializer {init:#x} from {} (slide {:#x})",
+                    shipped.install_name, shipped.slide
+                );
+            }
+        }
     }
     collect_image_facts(
         &bridge.core,
@@ -18041,6 +18113,9 @@ pub fn launch_real_ipa_session_with_system(
     bridge
         .core
         .add_range(stack_base, stack_base, stack.len() as u64);
+    bridge
+        .core
+        .add_writable_range(stack_base, stack.len() as u64);
     let entry = real.entry_host as u64;
     let (mut entry_state, stack_bytes) = build_entry_state(
         entry,
@@ -18177,6 +18252,7 @@ pub fn launch_real_ipa_session_with_system(
         selector_census,
         bulk_trap_hits,
         bundle_name: parsed.bundle_name.clone(),
+        guest_open_paths: Vec::new(),
         version: parsed.version.clone(),
         categories_merged,
         guest_imp_calls: bridge.core.guest_imp_calls,
@@ -18218,7 +18294,7 @@ pub fn launch_real_ipa_session_with_system(
 /// Call a guest or bridge-object method with integer and
 /// float arguments through the full dispatch chain. Missing
 /// optional delegate methods resolve to a zero result.
-fn guest_call_full(
+pub(crate) fn guest_call_full(
     cell: &Rc<RefCell<HleState>>,
     core: &mut BridgeCore,
     addr: u64,
@@ -18272,7 +18348,7 @@ fn guest_call_full(
 /// IMP, or a routed host class declaring it).
 fn object_implements(
     cell: &Rc<RefCell<HleState>>,
-    core: &BridgeCore,
+    core: &mut BridgeCore,
     addr: u64,
     selector: &str,
 ) -> bool {
@@ -19797,6 +19873,7 @@ impl RealAppSession {
         let render_w = ((win_w * scale).round() as u32).clamp(1, width);
         let render_h = ((win_h * scale).round() as u32).clamp(1, height);
         let _guard = self.bridge.activate();
+        crate::guest_quartzcore::tick_display_links(&self.state, &mut self.bridge.core);
         prepare_guest_draw(&self.state, &mut self.bridge.core, self.window_handle);
         drain_uikit_pending(&self.state, &mut self.bridge.core);
         let state = self.state.borrow();
@@ -19826,6 +19903,7 @@ impl RealAppSession {
     /// Render the guest window to a PNG at its native aspect.
     pub fn render_png(&mut self, width: u32, height: u32, path: &str) -> Result<(), String> {
         let _guard = self.bridge.activate();
+        crate::guest_quartzcore::tick_display_links(&self.state, &mut self.bridge.core);
         prepare_guest_draw(&self.state, &mut self.bridge.core, self.window_handle);
         drain_uikit_pending(&self.state, &mut self.bridge.core);
         let state = self.state.borrow();
