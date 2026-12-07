@@ -24,22 +24,14 @@ build_overlay() {
   [ -f "$orig" ] || { echo "FAIL: $orig not collected"; exit 1; }
   cp "$orig" "$stub"
   install_name_tool -id "@rpath/libswift${name}Stub.dylib" "$stub"
-  # Overlay modules merge with the clang module of the same name.
-  # For os, the SDK modulemap does not surface OSLog to the overlay,
-  # so generate a modulemap over the os headers directly. For
-  # QuartzCore, use the framework modulemap.
-  local mm_args=()
-  if [ "$module" = "os" ]; then
-    mm_args=(-Xcc "-fmodule-map-file=$SDK/usr/include/os.modulemap")
-  else
-    local mm="$SDK/System/Library/Frameworks/$module.framework/Modules/module.modulemap"
-    [ -f "$mm" ] && mm_args=(-Xcc "-fmodule-map-file=$mm")
-  fi
-  echo "overlay $module modulemap: ${mm_args[*]:-none found}"
+  # The clang types (OSLog, CAFrameRateRange) enter the overlay
+  # module through a bridging header, so they mangle as clang types
+  # of this module exactly as in Apple's overlays.
+  local bridge="$GC_DIR/overlays/${name}Overlay-Bridging.h"
+  [ "$name" = "os" ] && bridge="$GC_DIR/overlays/OSOverlay-Bridging.h"
   swiftc -O -emit-library -parse-as-library \
     -module-name "$module" \
-    -Xfrontend -import-underlying-module \
-    ${mm_args[@]+"${mm_args[@]}"} \
+    -import-objc-header "$bridge" \
     -target arm64-apple-ios18.0 \
     -sdk "$SDK" \
     -Xlinker -install_name -Xlinker "/usr/lib/swift/libswift${name}.dylib" \
