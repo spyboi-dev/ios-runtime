@@ -33,7 +33,7 @@ public struct Logger {
     var _logObject: OSLogShim
 
     public var logObject: OSLogShim {
-        @_silgen_name("_$s2os6LoggerV9logObjectSo03OS_a1_C0Cvg")
+        @_silgen_name("$s2os6LoggerV9logObjectSo03OS_a1_C0Cvg")
         get { _logObject }
         set { _logObject = newValue }
     }

@@ -45,8 +45,8 @@ for sym in '_$s2os6LoggerVMa' '_$s2os12OSSignposterVMa' \
            '_$s2os6LoggerV9subsystem8categoryACSS_SStcfC' \
            '_$s2os12OSSignposterV6loggerAcA6LoggerV_tcfC' \
            '_$s2os6LoggerV9logObjectSo03OS_a1_C0Cvg'; do
-  nm -gU "$RT/libswiftos.dylib" | grep -qF "$sym" || { echo "FAIL: libswiftos missing $sym"; exit 1; }
+  nm -gU "$RT/libswiftos.dylib" | grep -qE " T ${sym//\$/\\\$}\$" || { echo "FAIL: libswiftos missing $sym"; exit 1; }
 done
-nm -gU "$RT/libswiftQuartzCore.dylib" | grep -qF '_$sSo16CAFrameRateRangeV10QuartzCoreE7minimum7maximum9preferredABSf_S2fSgtcfC' \
+nm -gU "$RT/libswiftQuartzCore.dylib" | grep -qE ' T _\$sSo16CAFrameRateRangeV10QuartzCoreE7minimum7maximum9preferredABSf_S2fSgtcfC$' \
   || { echo "FAIL: libswiftQuartzCore missing CAFrameRateRange init"; exit 1; }
 echo "overlay symbols verified"

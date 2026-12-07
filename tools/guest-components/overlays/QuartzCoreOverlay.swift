@@ -13,7 +13,7 @@ public struct CAFrameRateRange {
     public var maximum: Float
     public var preferred: Float
 
-    @_silgen_name("_$sSo16CAFrameRateRangeV10QuartzCoreE7minimum7maximum9preferredABSf_S2fSgtcfC")
+    @_silgen_name("$sSo16CAFrameRateRangeV10QuartzCoreE7minimum7maximum9preferredABSf_S2fSgtcfC")
     public init(minimum: Float, maximum: Float, preferred: Float) {
         self.minimum = minimum
         self.maximum = maximum
