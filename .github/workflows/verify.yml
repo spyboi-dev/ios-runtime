@@ -71,7 +71,9 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
           CARGO_TARGET_AARCH64_LINUX_ANDROID_RUNNER: ${{ env.QEMU_BIN }}
         run: |
-          NDK=$(ls -d /usr/local/lib/android/sdk/ndk/* | sort -V | tail -1)
+          NDK=$(ls -d /usr/local/lib/android/sdk/ndk/27.* 2>/dev/null | sort -V | tail -1)
+          if [ -z "$NDK" ]; then NDK=$(ls -d /usr/local/lib/android/sdk/ndk/* | sort -V | tail -1); fi
+          echo "NDK: $NDK"
           export CC_aarch64_linux_android=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
           export AR_aarch64_linux_android=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar
           mkdir -p .cargo
