@@ -60,11 +60,16 @@ jobs:
         with:
           shared-key: qemu-${{ matrix.probe }}
       - name: Install qemu
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user-static
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user-static || sudo apt-get install -y -qq qemu-user
+          QEMU=$(command -v qemu-aarch64-static || command -v qemu-aarch64)
+          echo "QEMU_BIN=$QEMU" >> "$GITHUB_ENV"
+          "$QEMU" --version
       - name: Run probe under qemu
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-          CARGO_TARGET_AARCH64_LINUX_ANDROID_RUNNER: qemu-aarch64-static
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_RUNNER: ${{ env.QEMU_BIN }}
         run: |
           NDK=$(ls -d /usr/local/lib/android/sdk/ndk/* | sort -V | tail -1)
           export CC_aarch64_linux_android=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
