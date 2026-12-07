@@ -60,19 +60,14 @@ jobs:
           shared-key: qemu-${{ matrix.probe }}
       - name: Install qemu
         run: |
-          . /etc/os-release
-          echo "deb http://archive.ubuntu.com/ubuntu $VERSION_CODENAME universe" | sudo tee /etc/apt/sources.list.d/universe.list
-          echo "deb http://archive.ubuntu.com/ubuntu $VERSION_CODENAME-updates universe" | sudo tee -a /etc/apt/sources.list.d/universe.list
-          for attempt in 1 2 3; do
-            sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user-static qemu-user && break
-            echo "qemu install attempt $attempt failed; retrying"
-            sleep 10
-          done
-          qemu-aarch64-static --version || qemu-aarch64 --version
+          curl -fsSL -o /tmp/qemu-aarch64.tar.gz https://github.com/multiarch/qemu-user-static/releases/download/v7.2.0-1/qemu-aarch64-static.tar.gz
+          tar -xzf /tmp/qemu-aarch64.tar.gz -C /tmp
+          sudo install -m 755 /tmp/qemu-aarch64-static /usr/local/bin/qemu-aarch64-static
+          qemu-aarch64-static --version
       - name: Run probe under qemu
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-          CARGO_TARGET_AARCH64_LINUX_ANDROID_RUNNER: qemu-aarch64
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_RUNNER: qemu-aarch64-static
         run: |
           NDK=$(ls -d /usr/local/lib/android/sdk/ndk/* | sort -V | tail -1)
           export CC_aarch64_linux_android=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
