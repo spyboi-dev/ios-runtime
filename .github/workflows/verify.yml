@@ -49,6 +49,8 @@ jobs:
           - guest_gestures_probe
           - uikit_fixture_probe
           - shipped_framework_probe
+          - nib_probe
+          - storyboard_probe
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

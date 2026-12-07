@@ -202,6 +202,8 @@ pub struct HleState {
     pub(crate) groups: HashMap<u64, GroupState>,
     /// libSystem bridge state (heap, fds, pthread, dyld).
     pub(crate) libsys: crate::guest_libsystem::LibSysState,
+    /// Nib/storyboard loading state.
+    pub(crate) nib: crate::guest_nib::NibState,
     next_generic_handle: u64,
     /// NSData bytes pointers handed to guest code, per object.
     data_ptrs: HashMap<ObjectId, (u64, Vec<u8>)>,
@@ -350,6 +352,7 @@ impl HleState {
             queues: HashMap::new(),
             groups: HashMap::new(),
             libsys: crate::guest_libsystem::LibSysState::new(),
+            nib: crate::guest_nib::NibState::default(),
             next_generic_handle: 1000,
             data_ptrs: HashMap::new(),
             mutation_slots: HashMap::new(),
@@ -908,7 +911,7 @@ impl DirectDispatcher for HleDispatcher {
 /// per class: guest IMP (the class's own methods and merged
 /// categories), then HLE routing; the NSObject basics run at
 /// the NSObject step so guest overrides win.
-fn dispatch_call(
+pub(crate) fn dispatch_call(
     cell: &Rc<RefCell<HleState>>,
     core: &mut BridgeCore,
     call: &MsgCall,
@@ -1083,7 +1086,7 @@ fn dispatch_call(
 }
 
 /// The guest address a dispatch result refers to.
-fn result_addr(core: &mut BridgeCore, result: &MsgSendResult) -> u64 {
+pub(crate) fn result_addr(core: &mut BridgeCore, result: &MsgSendResult) -> u64 {
     match result {
         MsgSendResult::Value(addr) => *addr,
         MsgSendResult::Object { class, handle } => core.object_addr_for(class, *handle),
@@ -10322,6 +10325,9 @@ fn c_fn_for_symbol(name: &str) -> Option<u32> {
     if let Some(index) = crate::guest_quartzcore::layer_fn_for_symbol(name) {
         return Some(index);
     }
+    if name == "_IOSGuestNibBridge" {
+        return Some(crate::guest_nib::NIB_BRIDGE);
+    }
     Some(match name {
         "_UIApplicationMain" => c_fn::UI_APPLICATION_MAIN,
         "_NSStringFromClass" => c_fn::NS_STRING_FROM_CLASS,
@@ -10789,6 +10795,7 @@ fn ui_application_main(
                 &[app_addr, options],
             )?;
             cell.borrow_mut().app.launch();
+            crate::guest_nib::storyboard_launch_if_needed(cell, core)?;
             call_delegate_method(
                 core,
                 name,
@@ -10827,6 +10834,7 @@ fn ui_application_main(
                     &[app_addr, options],
                 )?;
                 cell.borrow_mut().app.launch();
+                crate::guest_nib::storyboard_launch_if_needed(cell, core)?;
                 call_delegate_method(
                     core,
                     &class,
@@ -10839,6 +10847,7 @@ fn ui_application_main(
     }
     if !launched_guest {
         cell.borrow_mut().app.launch();
+        crate::guest_nib::storyboard_launch_if_needed(cell, core)?;
     }
     gate.x[0] = 0;
     Ok(())
@@ -10869,6 +10878,9 @@ fn call_c_fn(
         .contains(&index)
     {
         return crate::guest_quartzcore::call_layer_fn(cell, core, index, gate);
+    }
+    if index == crate::guest_nib::NIB_BRIDGE {
+        return crate::guest_nib::call_nib_fn(cell, core, gate);
     }
     if index >= crate::guest_libsystem::libsys_fn::FIRST
         && index <= crate::guest_libsystem::libsys_fn::LAST
@@ -17669,7 +17681,7 @@ fn prepare_guest_draw(
 
 /// URL schemes and the principal class from an Info.plist,
 /// read through Foundation's plist serialization.
-fn bundle_info_facts(state: &mut HleState, info: &[u8]) -> (Vec<String>, Option<String>) {
+fn bundle_info_facts(state: &mut HleState, info: &[u8]) -> (Vec<String>, Option<String>, Option<String>) {
     let data = state.foundation.nsdata(info);
     let root = match state.foundation.send_class_message(
         "NSPropertyListSerialization",
@@ -17682,14 +17694,18 @@ fn bundle_info_facts(state: &mut HleState, info: &[u8]) -> (Vec<String>, Option<
         ],
     ) {
         Ok(FoundationValue::Object(id)) => id,
-        _ => return (Vec::new(), None),
+        _ => return (Vec::new(), None, None),
     };
     let mut schemes = Vec::new();
     let mut principal = None;
+    let mut storyboard = None;
     for (key, value) in state.foundation.nsdictionary_entries(root).unwrap_or_default() {
         match state.foundation.nsstring_value(key).as_deref() {
             Some("NSPrincipalClass") => {
                 principal = state.foundation.nsstring_value(value);
+            }
+            Some("UIMainStoryboardFile") => {
+                storyboard = state.foundation.nsstring_value(value);
             }
             Some("CFBundleURLTypes") => {
                 let count = state.foundation.nsarray_count(value).unwrap_or(0);
@@ -17721,7 +17737,7 @@ fn bundle_info_facts(state: &mut HleState, info: &[u8]) -> (Vec<String>, Option<
             _ => {}
         }
     }
-    (schemes, principal)
+    (schemes, principal, storyboard)
 }
 
 /// A stable identifierForVendor for a bundle id: an FNV-1a
@@ -17802,9 +17818,10 @@ pub fn launch_real_ipa_session_with_system(
         }
         let mut state_ref = state.borrow_mut();
         if let Some(info) = files.get("Info.plist").cloned() {
-            let (schemes, principal) = bundle_info_facts(&mut state_ref, &info);
+            let (schemes, principal, storyboard) = bundle_info_facts(&mut state_ref, &info);
             state_ref.uikit.wave2.app.bundle_schemes = schemes;
             state_ref.principal_class_name = principal;
+            state_ref.nib.main_storyboard = storyboard;
         }
         state_ref.uikit.wave2.app.vendor_identifier = vendor_uuid(&parsed.bundle_id);
         state_ref
