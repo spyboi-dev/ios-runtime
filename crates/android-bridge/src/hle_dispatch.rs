@@ -197,9 +197,11 @@ pub struct HleState {
     data_constants: HashMap<String, u64>,
     placeholders: HashSet<String>,
     main_record: Option<MainRecord>,
-    log_lines: Vec<String>,
-    queues: HashMap<i64, u64>,
-    groups: HashMap<u64, GroupState>,
+    pub(crate) log_lines: Vec<String>,
+    pub(crate) queues: HashMap<i64, u64>,
+    pub(crate) groups: HashMap<u64, GroupState>,
+    /// libSystem bridge state (heap, fds, pthread, dyld).
+    pub(crate) libsys: crate::guest_libsystem::LibSysState,
     next_generic_handle: u64,
     /// NSData bytes pointers handed to guest code, per object.
     data_ptrs: HashMap<ObjectId, (u64, Vec<u8>)>,
@@ -347,6 +349,7 @@ impl HleState {
             log_lines: Vec::new(),
             queues: HashMap::new(),
             groups: HashMap::new(),
+            libsys: crate::guest_libsystem::LibSysState::new(),
             next_generic_handle: 1000,
             data_ptrs: HashMap::new(),
             mutation_slots: HashMap::new(),
@@ -10630,7 +10633,7 @@ fn c_fn_for_symbol(name: &str) -> Option<u32> {
         "_CGGradientRetain" => c_fn::CG_CONTEXT_RETAIN,
         "_CGDataProviderRetain" => c_fn::CG_CONTEXT_RETAIN,
         "_CGColorSpaceRetain" => c_fn::CG_CONTEXT_RETAIN,
-        _ => return None,
+        _ => return crate::guest_libsystem::libsys_fn_for_symbol(name),
     })
 }
 
@@ -10848,9 +10851,11 @@ fn call_c_fn(
     gate: &mut DirectGate,
 ) -> Result<(), BridgeError> {
     let x = gate.x;
-    // Guest bridge ranges dispatch first. APPLICATION_MAIN
-    // (300) sits inside the UIKit range but is served here,
-    // not by call_guest_fn.
+    // Guest bridge ranges dispatch before libSystem: the
+    // guest UIKit table (275..=395) predates the libSystem
+    // table, and the QuartzCore table sits after it.
+    // APPLICATION_MAIN (300) sits inside the UIKit range
+    // but is served here, not by call_guest_fn.
     if index == crate::guest_uikit::guest_fn::APPLICATION_MAIN {
         return ui_application_main(cell, core, gate);
     }
@@ -10864,6 +10869,11 @@ fn call_c_fn(
         .contains(&index)
     {
         return crate::guest_quartzcore::call_layer_fn(cell, core, index, gate);
+    }
+    if index >= crate::guest_libsystem::libsys_fn::FIRST
+        && index <= crate::guest_libsystem::libsys_fn::LAST
+    {
+        return crate::guest_libsystem::call_libsys_fn(cell, core, index, gate);
     }
     // Arms that run guest code take the state borrow only in
     // short scopes, never across guest entry.
@@ -14883,6 +14893,9 @@ fn resolve_hle_symbol(
     if let Some(index) = c_fn_for_symbol(name) {
         return Some(core.stub_addr(kind::C_FN, index as u64));
     }
+    if let Some(addr) = crate::guest_libsystem::data_symbol(core, state, name) {
+        return Some(addr);
+    }
     if let Some(class) = name.strip_prefix("_OBJC_CLASS_$_") {
         let addr = core.register_hle_class_chain(class, &|c| state.superclass_of(c));
         if !state.is_routed(class) {
@@ -15311,7 +15324,9 @@ fn graph_resolve(
             GraphResolution::Unresolved { .. } => {
                 // Two-level miss: the named library may be a
                 // survey stub whose real counterpart reexports
-                // from a guest dylib. Fall back to flat lookup
+                // from a guest dylib (Foundation.framework
+                // reexports libswiftFoundation's Swift symbols
+                // on a real system). Fall back to flat lookup
                 // so those binds reach guest code instead of
                 // bulk traps.
                 graph.resolve_flat(name)
@@ -18035,7 +18050,141 @@ pub fn launch_real_ipa_session_with_system(
         }
     }
     bridge.core.register_guest_classes(image, slide)?;
+    bridge.core.register_guest_protocols(image, slide)?;
     categories_merged += bridge.core.register_guest_categories(image, slide)?;
+
+    // libSystem bridge wiring: dyld image registry (main
+    // executable first, then load order), dlopen/dlsym export
+    // maps, and the launch facts the bridge reads (system
+    // root, progname, stack, argc/argv, mach header).
+    {
+        let text_vmaddr = |img: &macho_parser::MachOImage| {
+            img.segments
+                .iter()
+                .find(|s| s.name == "__TEXT")
+                .or_else(|| img.segments.first())
+                .map(|s| s.vmaddr)
+                .unwrap_or(0)
+        };
+        let mut dyld_images: Vec<objc_runtime::direct::DyldImageInfo> = Vec::new();
+        let main_header = text_vmaddr(image) + slide;
+        let (_, main_span) = image_span(image);
+        let main_name_addr = {
+            let name = parsed.executable_name.clone();
+            let addr = bridge.core.data_alloc(name.len() + 1, 1);
+            let mut bytes = name.as_bytes().to_vec();
+            bytes.push(0);
+            bridge.core.write_bytes(addr, &bytes).ok();
+            addr
+        };
+        dyld_images.push(objc_runtime::direct::DyldImageInfo {
+            name: parsed.executable_name.clone(),
+            name_addr: main_name_addr,
+            header: main_header,
+            slide,
+            end: main_header + main_span,
+        });
+        for shipped in &all_images {
+            let header = text_vmaddr(&shipped.image) + shipped.slide;
+            let (_, span) = image_span(&shipped.image);
+            let name_addr = {
+                let addr = bridge.core.data_alloc(shipped.install_name.len() + 1, 1);
+                let mut bytes = shipped.install_name.as_bytes().to_vec();
+                bytes.push(0);
+                bridge.core.write_bytes(addr, &bytes).ok();
+                addr
+            };
+            dyld_images.push(objc_runtime::direct::DyldImageInfo {
+                name: shipped.install_name.clone(),
+                name_addr,
+                header,
+                slide: shipped.slide,
+                end: header + span,
+            });
+        }
+        bridge.core.dyld_images = dyld_images;
+
+        let mut dl_flat: HashMap<String, u64> = HashMap::new();
+        let mut dl_by_image: HashMap<String, HashMap<String, u64>> = HashMap::new();
+        let mut add_exports = |name: &str,
+                               data: &[u8],
+                               img: &macho_parser::MachOImage,
+                               img_slide: u64,
+                               flat: &mut HashMap<String, u64>,
+                               by_image: &mut HashMap<String, HashMap<String, u64>>| {
+            if let Ok(exports) = ImageExports::from_image(data, img, img_slide) {
+                let mut map: HashMap<String, u64> = HashMap::new();
+                for entry in exports.entries() {
+                    if entry.is_reexport() {
+                        continue;
+                    }
+                    let addr = if entry.kind == macho_parser::ExportSymbolKind::Absolute {
+                        entry.address
+                    } else {
+                        img_slide + entry.address
+                    };
+                    map.insert(entry.name.clone(), addr);
+                    flat.entry(entry.name.clone()).or_insert(addr);
+                }
+                by_image.insert(name.to_string(), map);
+            }
+        };
+        add_exports(
+            &parsed.executable_name,
+            file,
+            image,
+            slide,
+            &mut dl_flat,
+            &mut dl_by_image,
+        );
+        for shipped in &all_images {
+            add_exports(
+                &shipped.install_name,
+                &shipped.file,
+                &shipped.image,
+                shipped.slide,
+                &mut dl_flat,
+                &mut dl_by_image,
+            );
+        }
+        let mut sections: HashMap<(u64, String, String), (u64, u64)> = HashMap::new();
+        let mut segments: HashMap<(u64, String), (u64, u64, u64, u32, u32)> = HashMap::new();
+        let mut add_layout = |header: u64,
+                              img: &macho_parser::MachOImage,
+                              img_slide: u64,
+                              sections: &mut HashMap<(u64, String, String), (u64, u64)>,
+                              segments: &mut HashMap<(u64, String), (u64, u64, u64, u32, u32)>| {
+            for segment in &img.segments {
+                segments.insert(
+                    (header, segment.name.clone()),
+                    (
+                        segment.vmaddr + img_slide,
+                        segment.vmsize,
+                        segment.fileoff,
+                        segment.initprot,
+                        segment.sections.len() as u32,
+                    ),
+                );
+                for section in &segment.sections {
+                    sections.insert(
+                        (header, segment.name.clone(), section.name.clone()),
+                        (section.addr + img_slide, section.size),
+                    );
+                }
+            }
+        };
+        add_layout(main_header, image, slide, &mut sections, &mut segments);
+        for shipped in &all_images {
+            let header = text_vmaddr(&shipped.image) + shipped.slide;
+            add_layout(header, &shipped.image, shipped.slide, &mut sections, &mut segments);
+        }
+        let mut state_ref = state.borrow_mut();
+        state_ref.libsys.set_image_layout(sections, segments);
+        state_ref.libsys.set_dl_maps(dl_flat, dl_by_image);
+        state_ref.libsys.system_root = system_root_owned.clone();
+        state_ref.libsys.progname = parsed.executable_name.clone();
+        state_ref.libsys.mach_header = main_header;
+    }
 
     let mut category_count = 0usize;
     let mut initializers: Vec<u64> = Vec::new();
@@ -18131,6 +18280,13 @@ pub fn launch_real_ipa_session_with_system(
         entry_state.x(2),
         entry_state.x(3),
     );
+    {
+        let mut state_ref = state.borrow_mut();
+        state_ref.libsys.stack_base = stack_base;
+        state_ref.libsys.stack_size = stack.len() as u64;
+        state_ref.libsys.argc = argc;
+        state_ref.libsys.argv = argv_ptr;
+    }
     let (shim, _ret) = bridge.core.entry_shim(entry);
     entry_state.pc = shim;
 
@@ -18169,6 +18325,34 @@ pub fn launch_real_ipa_session_with_system(
                 bridge.core.fatal = Some(format!("guest entry: {e}"));
             }
         }
+    }
+    // Guest exit(): the bridge redirected the return to the
+    // entry shim and recorded the code. Run atexit handlers
+    // (unless _exit), then report the exit code as main's
+    // return.
+    {
+        let exit = {
+            let state_ref = state.borrow();
+            state_ref
+                .libsys
+                .exit_code
+                .map(|code| (code, state_ref.libsys.exit_skip_atexit))
+        };
+        if let Some((code, skip_atexit)) = exit {
+            if executed && !skip_atexit {
+                let handlers = state.borrow_mut().libsys.take_atexit();
+                for (handler, arg) in handlers {
+                    if handler != 0 {
+                        let _ = bridge.core.call_guest_fn(handler, &[arg], &[]);
+                    }
+                }
+            }
+            main_return = Some(code);
+            bridge.core.fatal = None;
+        }
+        let mut state_ref = state.borrow_mut();
+        let HleState { libsys, log_lines, .. } = &mut *state_ref;
+        libsys.flush_partials(log_lines);
     }
 
     let state_ref = state.borrow();
@@ -18252,7 +18436,6 @@ pub fn launch_real_ipa_session_with_system(
         selector_census,
         bulk_trap_hits,
         bundle_name: parsed.bundle_name.clone(),
-        guest_open_paths: Vec::new(),
         version: parsed.version.clone(),
         categories_merged,
         guest_imp_calls: bridge.core.guest_imp_calls,
@@ -18274,6 +18457,7 @@ pub fn launch_real_ipa_session_with_system(
         system_skipped_images,
         guest_imp_dispatches: aggregate_dispatch_routes(&bridge.core).0,
         host_dispatches: aggregate_dispatch_routes(&bridge.core).1,
+        guest_open_paths: state_ref.libsys.open_paths.clone(),
     };
     drop(state_ref);
     Ok(RealAppSession {

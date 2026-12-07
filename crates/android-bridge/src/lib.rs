@@ -33,6 +33,7 @@ pub mod audit;
 pub mod frame;
 pub mod guest_image;
 pub mod guest_quartzcore;
+pub mod guest_libsystem;
 pub mod guest_uikit;
 pub mod hle_dispatch;
 pub mod round2;

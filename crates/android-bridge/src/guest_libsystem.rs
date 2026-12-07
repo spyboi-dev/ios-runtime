@@ -1,0 +1,8002 @@
+//! Guest libSystem bridge: the C surface the Swift runtime
+//! and guest Foundation bind against (malloc, pthread, file
+//! IO, stdio, time, dlopen, dyld image APIs, dispatch extras,
+//! math, CMTime). Indices continue the C_FN table after the
+//! guest UIKit bridge (275-395) and the QuartzCore bridge (990-1019); libSystem sits between them at 396-989.
+//!
+//! Honest limits: one guest thread (pthread_create returns
+//! EAGAIN; cond waits return immediately), file IO is real
+//! against the system image (read-only) and a per-launch
+//! sandbox directory, sockets return honest errors.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::cell::RefCell;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use objc_runtime::bridge::BridgeError;
+use objc_runtime::direct::{BridgeCore, DirectGate};
+
+use crate::hle_dispatch::HleState;
+
+pub mod libsys_fn {
+    pub const MALLOC: u32 = 396;
+    pub const CALLOC: u32 = 397;
+    pub const REALLOC: u32 = 398;
+    pub const FREE: u32 = 399;
+    pub const POSIX_MEMALIGN: u32 = 400;
+    pub const ALIGNED_ALLOC: u32 = 401;
+    pub const MALLOC_SIZE: u32 = 402;
+    pub const MALLOC_GOOD_SIZE: u32 = 403;
+    pub const VALLOC: u32 = 404;
+    pub const MALLOC_DEFAULT_ZONE: u32 = 405;
+    pub const MALLOC_ZONE_MALLOC: u32 = 406;
+    pub const MALLOC_ZONE_CALLOC: u32 = 407;
+    pub const MALLOC_ZONE_REALLOC: u32 = 408;
+    pub const MALLOC_ZONE_FREE: u32 = 409;
+    pub const ERROR_FN: u32 = 410;
+    pub const WRITE: u32 = 411;
+    pub const READ: u32 = 412;
+    pub const OPEN: u32 = 413;
+    pub const CLOSE: u32 = 414;
+    pub const LSEEK: u32 = 415;
+    pub const FSTAT: u32 = 416;
+    pub const STAT: u32 = 417;
+    pub const LSTAT: u32 = 418;
+    pub const ACCESS: u32 = 419;
+    pub const FTRUNCATE: u32 = 420;
+    pub const TRUNCATE: u32 = 421;
+    pub const UNLINK: u32 = 422;
+    pub const RENAME: u32 = 423;
+    pub const MKDIR: u32 = 424;
+    pub const RMDIR: u32 = 425;
+    pub const GETCWD: u32 = 426;
+    pub const CHDIR: u32 = 427;
+    pub const REALPATH: u32 = 428;
+    pub const PREAD: u32 = 429;
+    pub const PWRITE: u32 = 430;
+    pub const FCNTL: u32 = 431;
+    pub const IOCTL: u32 = 432;
+    pub const DUP: u32 = 433;
+    pub const DUP2: u32 = 434;
+    pub const PIPE: u32 = 435;
+    pub const ISATTY: u32 = 436;
+    pub const FSYNC: u32 = 437;
+    pub const OPENDIR: u32 = 438;
+    pub const READDIR: u32 = 439;
+    pub const CLOSEDIR: u32 = 440;
+    pub const READLINK: u32 = 441;
+    pub const SYMLINK: u32 = 442;
+    pub const LINK: u32 = 443;
+    pub const CHMOD: u32 = 444;
+    pub const FCHMOD: u32 = 445;
+    pub const FLOCK: u32 = 446;
+    pub const MMAP: u32 = 447;
+    pub const MUNMAP: u32 = 448;
+    pub const MPROTECT: u32 = 449;
+    pub const MSYNC: u32 = 450;
+    pub const GETENV: u32 = 451;
+    pub const SETENV: u32 = 452;
+    pub const UNSETENV: u32 = 453;
+    pub const NS_GET_ENVIRON: u32 = 454;
+    pub const GETPROGNAME: u32 = 455;
+    pub const SETPROGNAME: u32 = 456;
+    pub const ABORT: u32 = 457;
+    pub const EXIT: u32 = 458;
+    pub const _EXIT: u32 = 459;
+    pub const ATEXIT: u32 = 460;
+    pub const CXA_ATEXIT: u32 = 461;
+    pub const CXA_FINALIZE: u32 = 462;
+    pub const CXA_GUARD_ACQUIRE: u32 = 463;
+    pub const CXA_GUARD_RELEASE: u32 = 464;
+    pub const CXA_GUARD_ABORT: u32 = 465;
+    pub const CXA_THROW: u32 = 466;
+    pub const CLOCK_GETTIME: u32 = 467;
+    pub const CLOCK_GETRES: u32 = 468;
+    pub const GETTIMEOFDAY: u32 = 469;
+    pub const TIME: u32 = 470;
+    pub const MACH_ABSOLUTE_TIME: u32 = 471;
+    pub const MACH_TIMEBASE_INFO: u32 = 472;
+    pub const NANOSLEEP: u32 = 473;
+    pub const USLEEP: u32 = 474;
+    pub const SLEEP: u32 = 475;
+    pub const ARC4RANDOM: u32 = 476;
+    pub const ARC4RANDOM_BUF: u32 = 477;
+    pub const GETENTROPY: u32 = 478;
+    pub const SYSCONF: u32 = 479;
+    pub const GETPAGESIZE: u32 = 480;
+    pub const GETPID: u32 = 481;
+    pub const GETPPID: u32 = 482;
+    pub const GETUID: u32 = 483;
+    pub const GETEUID: u32 = 484;
+    pub const GETGID: u32 = 485;
+    pub const GETEGID: u32 = 486;
+    pub const GETHOSTNAME: u32 = 487;
+    pub const UNAME: u32 = 488;
+    pub const SYSCTL: u32 = 489;
+    pub const SYSCTLBYNAME: u32 = 490;
+    pub const ISSETUGID: u32 = 491;
+    pub const DLOPEN: u32 = 492;
+    pub const DLSYM: u32 = 493;
+    pub const DLCLOSE: u32 = 494;
+    pub const DLERROR: u32 = 495;
+    pub const DLADDR: u32 = 496;
+    pub const PTHREAD_SELF: u32 = 497;
+    pub const PTHREAD_EQUAL: u32 = 498;
+    pub const PTHREAD_KEY_CREATE: u32 = 499;
+    pub const PTHREAD_KEY_DELETE: u32 = 500;
+    pub const PTHREAD_GETSPECIFIC: u32 = 501;
+    pub const PTHREAD_SETSPECIFIC: u32 = 502;
+    pub const PTHREAD_KEY_INIT_NP: u32 = 503;
+    pub const PTHREAD_ONCE: u32 = 504;
+    pub const PTHREAD_MUTEX_INIT: u32 = 505;
+    pub const PTHREAD_MUTEX_LOCK: u32 = 506;
+    pub const PTHREAD_MUTEX_UNLOCK: u32 = 507;
+    pub const PTHREAD_MUTEX_TRYLOCK: u32 = 508;
+    pub const PTHREAD_MUTEX_DESTROY: u32 = 509;
+    pub const PTHREAD_RWLOCK_INIT: u32 = 510;
+    pub const PTHREAD_RWLOCK_RDLOCK: u32 = 511;
+    pub const PTHREAD_RWLOCK_WRLOCK: u32 = 512;
+    pub const PTHREAD_RWLOCK_UNLOCK: u32 = 513;
+    pub const PTHREAD_RWLOCK_DESTROY: u32 = 514;
+    pub const PTHREAD_COND_INIT: u32 = 515;
+    pub const PTHREAD_COND_WAIT: u32 = 516;
+    pub const PTHREAD_COND_TIMEDWAIT: u32 = 517;
+    pub const PTHREAD_COND_SIGNAL: u32 = 518;
+    pub const PTHREAD_COND_BROADCAST: u32 = 519;
+    pub const PTHREAD_COND_DESTROY: u32 = 520;
+    pub const PTHREAD_CREATE: u32 = 521;
+    pub const PTHREAD_JOIN: u32 = 522;
+    pub const PTHREAD_DETACH: u32 = 523;
+    pub const PTHREAD_EXIT: u32 = 524;
+    pub const PTHREAD_MAIN_NP: u32 = 525;
+    pub const PTHREAD_THREADID_NP: u32 = 526;
+    pub const PTHREAD_GET_STACKADDR_NP: u32 = 527;
+    pub const PTHREAD_GET_STACKSIZE_NP: u32 = 528;
+    pub const PTHREAD_SETNAME_NP: u32 = 529;
+    pub const PTHREAD_GETNAME_NP: u32 = 530;
+    pub const PTHREAD_ATTR: u32 = 531;
+    pub const SCHED_YIELD: u32 = 532;
+    pub const OS_UNFAIR_LOCK_LOCK: u32 = 533;
+    pub const OS_UNFAIR_LOCK_UNLOCK: u32 = 534;
+    pub const OS_UNFAIR_LOCK_TRYLOCK: u32 = 535;
+    pub const OS_UNFAIR_LOCK_ASSERT: u32 = 536;
+    pub const DYLD_IMAGE_COUNT: u32 = 537;
+    pub const DYLD_GET_IMAGE_NAME: u32 = 538;
+    pub const DYLD_GET_IMAGE_HEADER: u32 = 539;
+    pub const DYLD_GET_IMAGE_VMADDR_SLIDE: u32 = 540;
+    pub const DYLD_REGISTER_ADD_IMAGE: u32 = 541;
+    pub const DYLD_REGISTER_REMOVE_IMAGE: u32 = 542;
+    pub const DYLD_GET_IMAGE_UUID: u32 = 543;
+    pub const DYLD_GET_PROGRAM_SDK_VERSION: u32 = 544;
+    pub const DYLD_GET_SDK_VERSION: u32 = 545;
+    pub const DYLD_GET_MIN_OS_VERSION: u32 = 546;
+    pub const DYLD_IMAGE_PATH_CONTAINING_ADDRESS: u32 = 547;
+    pub const DYLD_FIND_UNWIND_SECTIONS: u32 = 548;
+    pub const DYLD_IS_OBJC_CONSTANT: u32 = 549;
+    pub const FWRITE: u32 = 550;
+    pub const FREAD: u32 = 551;
+    pub const FPUTS: u32 = 552;
+    pub const FPUTC: u32 = 553;
+    pub const PUTCHAR: u32 = 554;
+    pub const PUTS: u32 = 555;
+    pub const FFLUSH: u32 = 556;
+    pub const FOPEN: u32 = 557;
+    pub const FCLOSE: u32 = 558;
+    pub const FSEEK: u32 = 559;
+    pub const FTELL: u32 = 560;
+    pub const REWIND: u32 = 561;
+    pub const FGETS: u32 = 562;
+    pub const FGETC: u32 = 563;
+    pub const UNGETC: u32 = 564;
+    pub const FEOF: u32 = 565;
+    pub const FERROR: u32 = 566;
+    pub const CLEARERR: u32 = 567;
+    pub const FILENO: u32 = 568;
+    pub const PRINTF: u32 = 569;
+    pub const VPRINTF: u32 = 570;
+    pub const FPRINTF: u32 = 571;
+    pub const VFPRINTF: u32 = 572;
+    pub const SPRINTF: u32 = 573;
+    pub const VSPRINTF: u32 = 574;
+    pub const SNPRINTF: u32 = 575;
+    pub const VSNPRINTF: u32 = 576;
+    pub const ASPRINTF: u32 = 577;
+    pub const VASPRINTF: u32 = 578;
+    pub const DPRINTF: u32 = 579;
+    pub const VDPRINTF: u32 = 580;
+    pub const STRCMP: u32 = 581;
+    pub const STRNCMP: u32 = 582;
+    pub const STRCHR: u32 = 583;
+    pub const STRRCHR: u32 = 584;
+    pub const STRSTR: u32 = 585;
+    pub const STRCPY: u32 = 586;
+    pub const STRNCPY: u32 = 587;
+    pub const STRCAT: u32 = 588;
+    pub const STRNCAT: u32 = 589;
+    pub const STRDUP: u32 = 590;
+    pub const STRNDUP: u32 = 591;
+    pub const STRLEN: u32 = 592;
+    pub const MEMCHR: u32 = 593;
+    pub const MEMCPY: u32 = 594;
+    pub const MEMMOVE: u32 = 595;
+    pub const MEMSET: u32 = 596;
+    pub const MEMCMP: u32 = 597;
+    pub const BZERO: u32 = 598;
+    pub const STRERROR: u32 = 599;
+    pub const STRERROR_R: u32 = 600;
+    pub const STRTOL: u32 = 601;
+    pub const STRTOLL: u32 = 602;
+    pub const STRTOUL: u32 = 603;
+    pub const STRTOD: u32 = 604;
+    pub const ATOI: u32 = 605;
+    pub const QSORT: u32 = 606;
+    pub const BSEARCH: u32 = 607;
+    pub const BLOCK_COPY: u32 = 608;
+    pub const BLOCK_RELEASE: u32 = 609;
+    pub const DISPATCH_APPLY: u32 = 610;
+    pub const DISPATCH_BARRIER: u32 = 611;
+    pub const DISPATCH_DATA_CREATE: u32 = 612;
+    pub const DISPATCH_DATA_GET_SIZE: u32 = 613;
+    pub const DISPATCH_DATA_COPY_REGION: u32 = 614;
+    pub const DISPATCH_DATA_CREATE_CONCAT: u32 = 615;
+    pub const DISPATCH_DATA_CREATE_MAP: u32 = 616;
+    pub const DISPATCH_DATA_APPLY: u32 = 617;
+    pub const DISPATCH_DATA_CREATE_SUBRANGE: u32 = 618;
+    pub const DISPATCH_DATA_DESTRUCTOR_FREE: u32 = 619;
+    pub const DISPATCH_DATA_DESTRUCTOR_MUNMAP: u32 = 620;
+    pub const DISPATCH_IO_CREATE: u32 = 621;
+    pub const DISPATCH_IO_CREATE_WITH_PATH: u32 = 622;
+    pub const DISPATCH_IO_READ: u32 = 623;
+    pub const DISPATCH_IO_WRITE: u32 = 624;
+    pub const DISPATCH_IO_CLOSE: u32 = 625;
+    pub const DISPATCH_IO_SET: u32 = 626;
+    pub const DISPATCH_READ: u32 = 627;
+    pub const DISPATCH_WRITE: u32 = 628;
+    pub const DISPATCH_SOURCE_CREATE: u32 = 629;
+    pub const DISPATCH_SOURCE_SET_EVENT_HANDLER: u32 = 630;
+    pub const DISPATCH_SOURCE_SET_CANCEL_HANDLER: u32 = 631;
+    pub const DISPATCH_SOURCE_SET_REGISTRATION_HANDLER: u32 = 632;
+    pub const DISPATCH_SOURCE_SET_TIMER: u32 = 633;
+    pub const DISPATCH_SOURCE_CANCEL: u32 = 634;
+    pub const DISPATCH_SOURCE_GET_DATA: u32 = 635;
+    pub const DISPATCH_SOURCE_GET_HANDLE: u32 = 636;
+    pub const DISPATCH_SOURCE_GET_MASK: u32 = 637;
+    pub const DISPATCH_SOURCE_TESTCANCEL: u32 = 638;
+    pub const DISPATCH_RESUME: u32 = 639;
+    pub const DISPATCH_SUSPEND: u32 = 640;
+    pub const DISPATCH_SEMAPHORE_CREATE: u32 = 641;
+    pub const DISPATCH_SEMAPHORE_SIGNAL: u32 = 642;
+    pub const DISPATCH_SEMAPHORE_WAIT: u32 = 643;
+    pub const DISPATCH_GROUP_ASYNC: u32 = 644;
+    pub const DISPATCH_GROUP_WAIT: u32 = 645;
+    pub const DISPATCH_QUEUE_GET_LABEL: u32 = 646;
+    pub const DISPATCH_QUEUE_SET_SPECIFIC: u32 = 647;
+    pub const DISPATCH_QUEUE_GET_SPECIFIC: u32 = 648;
+    pub const DISPATCH_GET_SPECIFIC: u32 = 649;
+    pub const DISPATCH_SET_TARGET_QUEUE: u32 = 650;
+    pub const DISPATCH_WALLTIME: u32 = 651;
+    pub const DISPATCH_SET_FINALIZER: u32 = 652;
+    pub const CMTIME_MAKE: u32 = 653;
+    pub const CMTIME_MAKE_WITH_SECONDS: u32 = 654;
+    pub const CMTIME_GET_SECONDS: u32 = 655;
+    pub const CMTIME_ADD: u32 = 656;
+    pub const CMTIME_SUBTRACT: u32 = 657;
+    pub const CMTIME_COMPARE: u32 = 658;
+    pub const CMTIME_CONVERT_SCALE: u32 = 659;
+    pub const CMTIME_MAKE_FROM_DICTIONARY: u32 = 660;
+    pub const CMTIME_RANGE_CONTAINS_TIME: u32 = 661;
+    pub const CMTIME_RANGE_CONTAINS_RANGE: u32 = 662;
+    pub const CMTIME_RANGE_EQUAL: u32 = 663;
+    pub const CMTIME_RANGE_FROM_TIME_TO_TIME: u32 = 664;
+    pub const CMTIME_RANGE_GET_END: u32 = 665;
+    pub const CMTIME_RANGE_GET_INTERSECTION: u32 = 666;
+    pub const CMTIME_RANGE_GET_UNION: u32 = 667;
+    pub const MATH_BASE: u32 = 718;
+    pub const SINCOS_STRET: u32 = 672;
+    pub const SINCOSF_STRET: u32 = 673;
+    pub const INVERT_D2: u32 = 674;
+    pub const INVERT_D3: u32 = 675;
+    pub const INVERT_D4: u32 = 676;
+    pub const INVERT_F2: u32 = 677;
+    pub const INVERT_F3: u32 = 678;
+    pub const INVERT_F4: u32 = 679;
+    pub const CHKSTK: u32 = 680;
+    pub const MEMSET_PATTERN16: u32 = 681;
+    pub const GETADDRINFO: u32 = 682;
+    pub const FREEADDRINFO: u32 = 683;
+    pub const GETNAMEINFO: u32 = 684;
+    pub const SEM_OPEN: u32 = 685;
+    pub const SEM_CLOSE: u32 = 686;
+    pub const SEM_WAIT: u32 = 687;
+    pub const SEM_POST: u32 = 688;
+    pub const SIGNAL: u32 = 689;
+    pub const SIGACTION: u32 = 690;
+    pub const RAISE: u32 = 691;
+    pub const KILL: u32 = 692;
+    pub const MACH_TASK_SELF: u32 = 693;
+    pub const MACH_THREAD_SELF: u32 = 694;
+    pub const VM_ALLOCATE: u32 = 695;
+    pub const VM_DEALLOCATE: u32 = 696;
+    pub const VM_PROTECT: u32 = 697;
+    pub const OS_LOG: u32 = 698;
+    pub const OS_LOG_CREATE: u32 = 699;
+    pub const BACKTRACE: u32 = 700;
+    pub const NS_GET_ARGV: u32 = 701;
+    pub const NS_GET_ARGC: u32 = 702;
+    pub const NS_GET_MACH_EXECUTE_HEADER: u32 = 703;
+    pub const GETRUSAGE: u32 = 704;
+    pub const CF_RETAIN: u32 = 705;
+    pub const CF_RELEASE: u32 = 706;
+    pub const CF_AUTORELEASE: u32 = 707;
+    pub const ATOF: u32 = 708;
+    pub const DISPATCH_SOURCE_MERGE_DATA: u32 = 709;
+    pub const GETSECTIONDATA: u32 = 710;
+    pub const GETSECTDATA: u32 = 711;
+    pub const GETSECTIONBYNAME: u32 = 712;
+    pub const GETSEGMENTDATA: u32 = 713;
+    pub const GETSEGDATA: u32 = 714;
+    pub const GETSECTBYNAMEFROMHEADER: u32 = 715;
+    pub const GETSEGMENTBYNAMEFROMHEADER: u32 = 716;
+    pub const DISPATCH_ONCE_F: u32 = 717;
+    // Second range (820+): census-driven additions after the
+    // math kinds (660..818).
+    pub const DISPATCH_ASYNC_F: u32 = 878;
+    pub const DISPATCH_SYNC_F: u32 = 879;
+    pub const DISPATCH_AFTER_F: u32 = 880;
+    pub const DISPATCH_GROUP_ASYNC_F: u32 = 881;
+    pub const DISPATCH_ACTIVATE: u32 = 882;
+    pub const DISPATCH_RELEASE: u32 = 883;
+    pub const DISPATCH_SET_CONTEXT: u32 = 884;
+    pub const DISPATCH_GET_CONTEXT: u32 = 885;
+    pub const DISPATCH_SOURCE_SET_EVENT_HANDLER_F: u32 = 886;
+    pub const OS_LOG_IMPL: u32 = 887;
+    pub const OS_LOG_TYPE_ENABLED: u32 = 888;
+    pub const OS_SIGNPOST: u32 = 889;
+    pub const UUID_GENERATE: u32 = 890;
+    pub const UUID_CLEAR: u32 = 891;
+    pub const UUID_COMPARE: u32 = 892;
+    pub const UUID_COPY: u32 = 893;
+    pub const UUID_IS_NULL: u32 = 894;
+    pub const UUID_PARSE: u32 = 895;
+    pub const UUID_UNPARSE: u32 = 896;
+    pub const GMTIME: u32 = 897;
+    pub const LOCALTIME: u32 = 898;
+    pub const MKTIME: u32 = 899;
+    pub const STRFTIME: u32 = 900;
+    pub const TZSET: u32 = 901;
+    pub const TOUPPER: u32 = 902;
+    pub const TOLOWER: u32 = 903;
+    pub const MEMCPY_CHK: u32 = 904;
+    pub const MEMMOVE_CHK: u32 = 905;
+    pub const MEMSET_CHK: u32 = 906;
+    pub const STRCAT_CHK: u32 = 907;
+    pub const STRLCAT_CHK: u32 = 908;
+    pub const STRLCPY: u32 = 909;
+    pub const STRLCAT: u32 = 910;
+    pub const STRNLEN: u32 = 911;
+    pub const STRSPN: u32 = 912;
+    pub const STRCSPN: u32 = 913;
+    pub const STRNCASECMP: u32 = 914;
+    pub const STRTOD_L: u32 = 915;
+    pub const SSCANF: u32 = 916;
+    pub const GETLINE: u32 = 917;
+    pub const NS_GET_EXECUTABLE_PATH: u32 = 918;
+    pub const CONFSTR: u32 = 919;
+    pub const SYSDIR_ENUM: u32 = 920;
+    pub const ENOSYS_FAIL: u32 = 921;
+    pub const FTS_OPEN: u32 = 922;
+    pub const NOOP_ZERO: u32 = 923;
+    pub const GETPWNAM_R: u32 = 924;
+    pub const GETPWUID_R: u32 = 925;
+    pub const GETGRNAM_R: u32 = 926;
+    pub const GETGRGID_R: u32 = 927;
+    pub const MBRTWC: u32 = 928;
+    pub const MBSTOWCS: u32 = 929;
+    pub const WCRTOMB: u32 = 930;
+    pub const WCSTOMBS: u32 = 931;
+    pub const SETLOCALE: u32 = 932;
+    pub const USELOCALE: u32 = 933;
+    pub const NL_LANGINFO: u32 = 934;
+    pub const MASKRUNE: u32 = 935;
+    pub const MB_CUR_MAX: u32 = 936;
+    pub const RANDOM_FN: u32 = 937;
+    pub const DIV_FN: u32 = 938;
+    pub const QOS_CLASS_SELF: u32 = 939;
+    pub const PTHREAD_GETUGID_NP: u32 = 940;
+    pub const VM_COPY: u32 = 941;
+    pub const MALLOC_CREATE_ZONE: u32 = 942;
+    pub const MALLOC_ZONE_FROM_PTR: u32 = 943;
+    pub const STATFS: u32 = 944;
+    pub const FSTATFS: u32 = 945;
+    pub const UTIMES: u32 = 946;
+    pub const CF_EQUAL: u32 = 947;
+    pub const CF_HASH: u32 = 948;
+    pub const CG_TRANSFORM_EQUAL: u32 = 949;
+    pub const CG_COLORSPACE_CREATE_WITH_NAME: u32 = 950;
+    pub const CG_RETURN_ARG0: u32 = 951;
+    pub const CG_ZERO: u32 = 952;
+    pub const CG_MAKE_WITH_DICT: u32 = 953;
+    pub const CXX_NEW: u32 = 954;
+    pub const CXX_NEW_ALIGN: u32 = 955;
+    pub const CXX_DELETE: u32 = 956;
+    pub const CXX_STRING_APPEND_CSTR: u32 = 957;
+    pub const CXX_STRING_APPEND_CSTR_N: u32 = 958;
+    pub const CXX_STRING_APPEND_NC: u32 = 959;
+    pub const CXX_STRING_ASSIGN_CSTR: u32 = 960;
+    pub const CXX_STRING_INSERT_CSTR: u32 = 961;
+    pub const CXX_STRING_INSERT_CSTR_N: u32 = 962;
+    pub const CXX_STRING_RESIZE: u32 = 963;
+    pub const CXX_STRING_RESERVE: u32 = 964;
+    pub const CXX_STRING_PUSH_BACK: u32 = 965;
+    pub const CXX_STRING_ASSIGN: u32 = 966;
+    pub const CXX_STRING_PLUS: u32 = 967;
+    pub const CXX_STRING_CTOR_CSTR: u32 = 968;
+    pub const CXX_MUTEX_LOCK: u32 = 969;
+    pub const CXX_MUTEX_UNLOCK: u32 = 970;
+    pub const CXX_COND_WAIT: u32 = 971;
+    pub const CXX_HARDWARE_CONCURRENCY: u32 = 972;
+    pub const CXX_TO_STRING: u32 = 973;
+    pub const CXX_CALL_ONCE: u32 = 974;
+    pub const CXX_NEXT_PRIME: u32 = 975;
+    pub const CXA_ALLOCATE_EXCEPTION: u32 = 976;
+    pub const CXA_FREE_EXCEPTION: u32 = 977;
+    pub const CXA_BEGIN_CATCH: u32 = 978;
+    pub const CXA_END_CATCH: u32 = 979;
+    pub const CXA_DEMANGLE: u32 = 980;
+    pub const DYNAMIC_CAST: u32 = 981;
+    pub const GXX_PERSONALITY: u32 = 982;
+    pub const TERMINATE: u32 = 983;
+    pub const DIVTI3: u32 = 984;
+    pub const MODTI3: u32 = 985;
+    pub const UDIVTI3: u32 = 986;
+    pub const UMODTI3: u32 = 987;
+    pub const CXX_EXCEPTION_CTOR: u32 = 988;
+    pub const WHAT_FN: u32 = 989;
+    pub const SWIFT_ONCE: u32 = 990;
+    pub const FIRST: u32 = 396;
+    pub const LAST: u32 = 990;
+}
+
+/// Map a libSystem symbol to its bridge index. Math
+/// functions share four indices (double/float, one/two
+/// arguments) and dispatch on the symbol through
+/// `math_kind`; the index alone cannot name them, so math
+/// symbols resolve through `math_fn_for_symbol` into a
+/// packed (index, kind) the caller stores... C_FN stubs
+/// carry only the index, so each math symbol gets its own
+/// index in a second range.
+pub fn libsys_fn_for_symbol(name: &str) -> Option<u32> {
+    use libsys_fn as f;
+    if let Some(kind) = math_kind(name) {
+        return Some(f::MATH_BASE + kind);
+    }
+    Some(match name {
+        "_malloc" => f::MALLOC,
+        "_calloc" => f::CALLOC,
+        "_realloc" => f::REALLOC,
+        "_free" => f::FREE,
+        "_posix_memalign" => f::POSIX_MEMALIGN,
+        "_aligned_alloc" => f::ALIGNED_ALLOC,
+        "_malloc_size" => f::MALLOC_SIZE,
+        "_malloc_good_size" => f::MALLOC_GOOD_SIZE,
+        "_valloc" => f::VALLOC,
+        "_malloc_default_zone" => f::MALLOC_DEFAULT_ZONE,
+        "_malloc_zone_malloc" => f::MALLOC_ZONE_MALLOC,
+        "_malloc_zone_calloc" => f::MALLOC_ZONE_CALLOC,
+        "_malloc_zone_realloc" => f::MALLOC_ZONE_REALLOC,
+        "_malloc_zone_free" => f::MALLOC_ZONE_FREE,
+        "___error" => f::ERROR_FN,
+        "_write" => f::WRITE,
+        "_read" => f::READ,
+        "_open" => f::OPEN,
+        "_close" => f::CLOSE,
+        "_lseek" => f::LSEEK,
+        "_fstat" => f::FSTAT,
+        "_stat" => f::STAT,
+        "_lstat" => f::LSTAT,
+        "_access" => f::ACCESS,
+        "_ftruncate" => f::FTRUNCATE,
+        "_truncate" => f::TRUNCATE,
+        "_unlink" => f::UNLINK,
+        "_rename" => f::RENAME,
+        "_mkdir" => f::MKDIR,
+        "_rmdir" => f::RMDIR,
+        "_getcwd" => f::GETCWD,
+        "_chdir" => f::CHDIR,
+        "_realpath" => f::REALPATH,
+        "_pread" => f::PREAD,
+        "_pwrite" => f::PWRITE,
+        "_fcntl" => f::FCNTL,
+        "_ioctl" => f::IOCTL,
+        "_dup" => f::DUP,
+        "_dup2" => f::DUP2,
+        "_pipe" => f::PIPE,
+        "_isatty" => f::ISATTY,
+        "_fsync" => f::FSYNC,
+        "_opendir" => f::OPENDIR,
+        "_readdir" => f::READDIR,
+        "_closedir" => f::CLOSEDIR,
+        "_readlink" => f::READLINK,
+        "_symlink" => f::SYMLINK,
+        "_link" => f::LINK,
+        "_chmod" => f::CHMOD,
+        "_fchmod" => f::FCHMOD,
+        "_flock" => f::FLOCK,
+        "_mmap" => f::MMAP,
+        "_munmap" => f::MUNMAP,
+        "_mprotect" => f::MPROTECT,
+        "_msync" => f::MSYNC,
+        "_getenv" => f::GETENV,
+        "_setenv" => f::SETENV,
+        "_unsetenv" => f::UNSETENV,
+        "__NSGetEnviron" | "___NSGetEnviron" => f::NS_GET_ENVIRON,
+        "_getprogname" => f::GETPROGNAME,
+        "_setprogname" => f::SETPROGNAME,
+        "_abort" => f::ABORT,
+        "_exit" => f::EXIT,
+        "__exit" => f::EXIT,
+        "__Exit" => f::_EXIT,
+        "_atexit" => f::ATEXIT,
+        "___cxa_atexit" => f::CXA_ATEXIT,
+        "___cxa_finalize" => f::CXA_FINALIZE,
+        "___cxa_guard_acquire" => f::CXA_GUARD_ACQUIRE,
+        "___cxa_guard_release" => f::CXA_GUARD_RELEASE,
+        "___cxa_guard_abort" => f::CXA_GUARD_ABORT,
+        "___cxa_throw" => f::CXA_THROW,
+        "_clock_gettime" => f::CLOCK_GETTIME,
+        "_clock_getres" => f::CLOCK_GETRES,
+        "_gettimeofday" => f::GETTIMEOFDAY,
+        "_time" => f::TIME,
+        "_mach_absolute_time" => f::MACH_ABSOLUTE_TIME,
+        "_mach_timebase_info" => f::MACH_TIMEBASE_INFO,
+        "_nanosleep" => f::NANOSLEEP,
+        "_usleep" => f::USLEEP,
+        "_sleep" => f::SLEEP,
+        "_arc4random" => f::ARC4RANDOM,
+        "_arc4random_buf" => f::ARC4RANDOM_BUF,
+        "_getentropy" => f::GETENTROPY,
+        "_sysconf" => f::SYSCONF,
+        "_getpagesize" => f::GETPAGESIZE,
+        "_getpid" => f::GETPID,
+        "_getppid" => f::GETPPID,
+        "_getuid" => f::GETUID,
+        "_geteuid" => f::GETEUID,
+        "_getgid" => f::GETGID,
+        "_getegid" => f::GETEGID,
+        "_gethostname" => f::GETHOSTNAME,
+        "_uname" => f::UNAME,
+        "_sysctl" => f::SYSCTL,
+        "_sysctlbyname" => f::SYSCTLBYNAME,
+        "_issetugid" => f::ISSETUGID,
+        "_dlopen" => f::DLOPEN,
+        "_dlsym" => f::DLSYM,
+        "_dlclose" => f::DLCLOSE,
+        "_dlerror" => f::DLERROR,
+        "_dladdr" => f::DLADDR,
+        "_pthread_self" => f::PTHREAD_SELF,
+        "_pthread_equal" => f::PTHREAD_EQUAL,
+        "_pthread_key_create" => f::PTHREAD_KEY_CREATE,
+        "_pthread_key_delete" => f::PTHREAD_KEY_DELETE,
+        "_pthread_getspecific" => f::PTHREAD_GETSPECIFIC,
+        "_pthread_setspecific" => f::PTHREAD_SETSPECIFIC,
+        "_pthread_key_init_np" | "___pthread_key_init_np" => f::PTHREAD_KEY_INIT_NP,
+        "_pthread_once" => f::PTHREAD_ONCE,
+        "_pthread_mutex_init" => f::PTHREAD_MUTEX_INIT,
+        "_pthread_mutex_lock" => f::PTHREAD_MUTEX_LOCK,
+        "_pthread_mutex_unlock" => f::PTHREAD_MUTEX_UNLOCK,
+        "_pthread_mutex_trylock" => f::PTHREAD_MUTEX_TRYLOCK,
+        "_pthread_mutex_destroy" => f::PTHREAD_MUTEX_DESTROY,
+        "_pthread_mutexattr_init" | "_pthread_mutexattr_destroy"
+        | "_pthread_mutexattr_settype" => f::PTHREAD_ATTR,
+        "_pthread_rwlock_init" => f::PTHREAD_RWLOCK_INIT,
+        "_pthread_rwlock_rdlock" => f::PTHREAD_RWLOCK_RDLOCK,
+        "_pthread_rwlock_wrlock" => f::PTHREAD_RWLOCK_WRLOCK,
+        "_pthread_rwlock_unlock" => f::PTHREAD_RWLOCK_UNLOCK,
+        "_pthread_rwlock_destroy" => f::PTHREAD_RWLOCK_DESTROY,
+        "_pthread_cond_init" => f::PTHREAD_COND_INIT,
+        "_pthread_cond_wait" => f::PTHREAD_COND_WAIT,
+        "_pthread_cond_timedwait" => f::PTHREAD_COND_TIMEDWAIT,
+        "_pthread_cond_signal" => f::PTHREAD_COND_SIGNAL,
+        "_pthread_cond_broadcast" => f::PTHREAD_COND_BROADCAST,
+        "_pthread_cond_destroy" => f::PTHREAD_COND_DESTROY,
+        "_pthread_create" => f::PTHREAD_CREATE,
+        "_pthread_join" => f::PTHREAD_JOIN,
+        "_pthread_detach" => f::PTHREAD_DETACH,
+        "_pthread_exit" => f::PTHREAD_EXIT,
+        "_pthread_main_np" => f::PTHREAD_MAIN_NP,
+        "_pthread_threadid_np" => f::PTHREAD_THREADID_NP,
+        "_pthread_get_stackaddr_np" => f::PTHREAD_GET_STACKADDR_NP,
+        "_pthread_get_stacksize_np" => f::PTHREAD_GET_STACKSIZE_NP,
+        "_pthread_setname_np" => f::PTHREAD_SETNAME_NP,
+        "_pthread_getname_np" => f::PTHREAD_GETNAME_NP,
+        "_pthread_attr_init" | "_pthread_attr_destroy" | "_pthread_attr_setdetachstate"
+        | "_pthread_attr_setstacksize" | "_pthread_attr_setguardsize"
+        | "_pthread_attr_setinheritsched" | "_pthread_condattr_init"
+        | "_pthread_condattr_destroy" | "_pthread_rwlockattr_init"
+        | "_pthread_rwlockattr_destroy" => f::PTHREAD_ATTR,
+        "_sched_yield" => f::SCHED_YIELD,
+        "_os_unfair_lock_lock" | "_os_unfair_recursive_lock_lock" => f::OS_UNFAIR_LOCK_LOCK,
+        "_os_unfair_lock_unlock" | "_os_unfair_recursive_lock_unlock" => {
+            f::OS_UNFAIR_LOCK_UNLOCK
+        }
+        "_os_unfair_lock_trylock" | "_os_unfair_recursive_lock_trylock" => {
+            f::OS_UNFAIR_LOCK_TRYLOCK
+        }
+        "_os_unfair_lock_assert_owner" | "_os_unfair_lock_assert_not_owner"
+        | "_os_unfair_recursive_lock_assert_owner" => f::OS_UNFAIR_LOCK_ASSERT,
+        "__dyld_image_count" => f::DYLD_IMAGE_COUNT,
+        "__dyld_get_image_name" => f::DYLD_GET_IMAGE_NAME,
+        "__dyld_get_image_header" => f::DYLD_GET_IMAGE_HEADER,
+        "__dyld_get_image_vmaddr_slide" => f::DYLD_GET_IMAGE_VMADDR_SLIDE,
+        "__dyld_register_func_for_add_image" => f::DYLD_REGISTER_ADD_IMAGE,
+        "__dyld_register_func_for_remove_image" => f::DYLD_REGISTER_REMOVE_IMAGE,
+        "__dyld_get_image_uuid" => f::DYLD_GET_IMAGE_UUID,
+        "__dyld_get_program_sdk_version" => f::DYLD_GET_PROGRAM_SDK_VERSION,
+        "__dyld_get_sdk_version" => f::DYLD_GET_SDK_VERSION,
+        "__dyld_get_min_os_version" => f::DYLD_GET_MIN_OS_VERSION,
+        "__dyld_image_path_containing_address" => f::DYLD_IMAGE_PATH_CONTAINING_ADDRESS,
+        "__dyld_find_unwind_sections" => f::DYLD_FIND_UNWIND_SECTIONS,
+        "__dyld_is_objc_constant" => f::DYLD_IS_OBJC_CONSTANT,
+        "_fwrite" => f::FWRITE,
+        "_fread" => f::FREAD,
+        "_fputs" => f::FPUTS,
+        "_fputc" => f::FPUTC,
+        "_putchar" => f::PUTCHAR,
+        "_puts" => f::PUTS,
+        "_fflush" => f::FFLUSH,
+        "_fopen" => f::FOPEN,
+        "_fclose" => f::FCLOSE,
+        "_fseek" => f::FSEEK,
+        "_ftell" => f::FTELL,
+        "_rewind" => f::REWIND,
+        "_fgets" => f::FGETS,
+        "_fgetc" | "_getc" => f::FGETC,
+        "_ungetc" => f::UNGETC,
+        "_feof" => f::FEOF,
+        "_ferror" => f::FERROR,
+        "_clearerr" => f::CLEARERR,
+        "_fileno" => f::FILENO,
+        "_printf" => f::PRINTF,
+        "_vprintf" => f::VPRINTF,
+        "_fprintf" => f::FPRINTF,
+        "_vfprintf" => f::VFPRINTF,
+        "_sprintf" => f::SPRINTF,
+        "_vsprintf" => f::VSPRINTF,
+        "_snprintf" => f::SNPRINTF,
+        "_vsnprintf" => f::VSNPRINTF,
+        "_asprintf" => f::ASPRINTF,
+        "_vasprintf" => f::VASPRINTF,
+        "_dprintf" => f::DPRINTF,
+        "_vdprintf" => f::VDPRINTF,
+        "_strcmp" => f::STRCMP,
+        "_strncmp" => f::STRNCMP,
+        "_strchr" => f::STRCHR,
+        "_strrchr" => f::STRRCHR,
+        "_strstr" => f::STRSTR,
+        "_strcpy" => f::STRCPY,
+        "_strncpy" => f::STRNCPY,
+        "_strcat" => f::STRCAT,
+        "_strncat" => f::STRNCAT,
+        "_strdup" => f::STRDUP,
+        "_strndup" => f::STRNDUP,
+        "_strlen" => f::STRLEN,
+        "_memchr" => f::MEMCHR,
+        "_memcpy" => f::MEMCPY,
+        "_memmove" => f::MEMMOVE,
+        "_memset" => f::MEMSET,
+        "_memcmp" => f::MEMCMP,
+        "_bzero" => f::BZERO,
+        "_strerror" => f::STRERROR,
+        "_strerror_r" => f::STRERROR_R,
+        "_strtol" => f::STRTOL,
+        "_strtoll" => f::STRTOLL,
+        "_strtoul" | "_strtoull" => f::STRTOUL,
+        "_strtod" => f::STRTOD,
+        "_atoi" | "_atol" => f::ATOI,
+        "_atof" => f::ATOF,
+        "_qsort" => f::QSORT,
+        "_bsearch" => f::BSEARCH,
+        "__Block_copy" | "___Block_copy" => f::BLOCK_COPY,
+        "__Block_release" | "___Block_release" => f::BLOCK_RELEASE,
+        "_dispatch_apply" => f::DISPATCH_APPLY,
+        "_dispatch_barrier_async" | "_dispatch_barrier_sync" => f::DISPATCH_BARRIER,
+        "_dispatch_data_create" => f::DISPATCH_DATA_CREATE,
+        "_dispatch_data_get_size" => f::DISPATCH_DATA_GET_SIZE,
+        "_dispatch_data_copy_region" => f::DISPATCH_DATA_COPY_REGION,
+        "_dispatch_data_create_concat" => f::DISPATCH_DATA_CREATE_CONCAT,
+        "_dispatch_data_create_map" => f::DISPATCH_DATA_CREATE_MAP,
+        "_dispatch_data_apply" => f::DISPATCH_DATA_APPLY,
+        "_dispatch_data_create_subrange" => f::DISPATCH_DATA_CREATE_SUBRANGE,
+        "_dispatch_io_create" => f::DISPATCH_IO_CREATE,
+        "_dispatch_io_create_with_path" => f::DISPATCH_IO_CREATE_WITH_PATH,
+        "_dispatch_io_create_with_io" => f::DISPATCH_IO_CREATE,
+        "_dispatch_io_read" => f::DISPATCH_IO_READ,
+        "_dispatch_io_write" => f::DISPATCH_IO_WRITE,
+        "_dispatch_io_close" => f::DISPATCH_IO_CLOSE,
+        "_dispatch_io_set_interval" | "_dispatch_io_set_high_water"
+        | "_dispatch_io_set_low_water" => f::DISPATCH_IO_SET,
+        "_dispatch_read" => f::DISPATCH_READ,
+        "_dispatch_write" => f::DISPATCH_WRITE,
+        "_dispatch_source_create" => f::DISPATCH_SOURCE_CREATE,
+        "_dispatch_source_set_event_handler" => f::DISPATCH_SOURCE_SET_EVENT_HANDLER,
+        "_dispatch_source_set_cancel_handler" => f::DISPATCH_SOURCE_SET_CANCEL_HANDLER,
+        "_dispatch_source_set_registration_handler" => {
+            f::DISPATCH_SOURCE_SET_REGISTRATION_HANDLER
+        }
+        "_dispatch_source_set_timer" => f::DISPATCH_SOURCE_SET_TIMER,
+        "_dispatch_source_cancel" => f::DISPATCH_SOURCE_CANCEL,
+        "_dispatch_source_get_data" => f::DISPATCH_SOURCE_GET_DATA,
+        "_dispatch_source_get_handle" => f::DISPATCH_SOURCE_GET_HANDLE,
+        "_dispatch_source_get_mask" => f::DISPATCH_SOURCE_GET_MASK,
+        "_dispatch_source_testcancel" => f::DISPATCH_SOURCE_TESTCANCEL,
+        "_dispatch_resume" => f::DISPATCH_RESUME,
+        "_dispatch_suspend" => f::DISPATCH_SUSPEND,
+        "_dispatch_semaphore_create" => f::DISPATCH_SEMAPHORE_CREATE,
+        "_dispatch_semaphore_signal" => f::DISPATCH_SEMAPHORE_SIGNAL,
+        "_dispatch_semaphore_wait" => f::DISPATCH_SEMAPHORE_WAIT,
+        "_dispatch_group_async" => f::DISPATCH_GROUP_ASYNC,
+        "_dispatch_group_wait" => f::DISPATCH_GROUP_WAIT,
+        "_dispatch_queue_get_label" => f::DISPATCH_QUEUE_GET_LABEL,
+        "_dispatch_queue_set_specific" => f::DISPATCH_QUEUE_SET_SPECIFIC,
+        "_dispatch_queue_get_specific" => f::DISPATCH_QUEUE_GET_SPECIFIC,
+        "_dispatch_get_specific" => f::DISPATCH_GET_SPECIFIC,
+        "_dispatch_set_target_queue" => f::DISPATCH_SET_TARGET_QUEUE,
+        "_dispatch_walltime" => f::DISPATCH_WALLTIME,
+        "_dispatch_set_finalizer_f" => f::DISPATCH_SET_FINALIZER,
+        "_CMTimeMake" => f::CMTIME_MAKE,
+        "_CMTimeMakeWithSeconds" => f::CMTIME_MAKE_WITH_SECONDS,
+        "_CMTimeGetSeconds" => f::CMTIME_GET_SECONDS,
+        "_CMTimeAdd" => f::CMTIME_ADD,
+        "_CMTimeSubtract" => f::CMTIME_SUBTRACT,
+        "_CMTimeCompare" => f::CMTIME_COMPARE,
+        "_CMTimeConvertScale" => f::CMTIME_CONVERT_SCALE,
+        "_CMTimeMakeFromDictionary" => f::CMTIME_MAKE_FROM_DICTIONARY,
+        "_CMTimeRangeContainsTime" => f::CMTIME_RANGE_CONTAINS_TIME,
+        "_CMTimeRangeContainsTimeRange" => f::CMTIME_RANGE_CONTAINS_RANGE,
+        "_CMTimeRangeEqual" => f::CMTIME_RANGE_EQUAL,
+        "_CMTimeRangeFromTimeToTime" => f::CMTIME_RANGE_FROM_TIME_TO_TIME,
+        "_CMTimeRangeGetEnd" => f::CMTIME_RANGE_GET_END,
+        "_CMTimeRangeGetIntersection" => f::CMTIME_RANGE_GET_INTERSECTION,
+        "_CMTimeRangeGetUnion" => f::CMTIME_RANGE_GET_UNION,
+        "___sincos_stret" => f::SINCOS_STRET,
+        "___sincosf_stret" => f::SINCOSF_STRET,
+        "___invert_d2" => f::INVERT_D2,
+        "___invert_d3" => f::INVERT_D3,
+        "___invert_d4" => f::INVERT_D4,
+        "___invert_f2" => f::INVERT_F2,
+        "___invert_f3" => f::INVERT_F3,
+        "___invert_f4" => f::INVERT_F4,
+        "_dispatch_source_merge_data" => f::DISPATCH_SOURCE_MERGE_DATA,
+        "_getsectiondata" => f::GETSECTIONDATA,
+        "_getsectdata" => f::GETSECTDATA,
+        "_getsectionbyname" => f::GETSECTIONBYNAME,
+        "_getsegmentdata" => f::GETSEGMENTDATA,
+        "_getsegdata" => f::GETSEGDATA,
+        "_getsectbynamefromheader" => f::GETSECTBYNAMEFROMHEADER,
+        "_getsegmentbynamefromheader" => f::GETSEGMENTBYNAMEFROMHEADER,
+        "___chkstk_darwin" => f::CHKSTK,
+        "_memset_pattern16" => f::MEMSET_PATTERN16,
+        "_getaddrinfo" => f::GETADDRINFO,
+        "_freeaddrinfo" => f::FREEADDRINFO,
+        "_getnameinfo" => f::GETNAMEINFO,
+        "_sem_open" => f::SEM_OPEN,
+        "_sem_close" => f::SEM_CLOSE,
+        "_sem_wait" => f::SEM_WAIT,
+        "_sem_post" => f::SEM_POST,
+        "_signal" => f::SIGNAL,
+        "_sigaction" => f::SIGACTION,
+        "_raise" => f::RAISE,
+        "_kill" => f::KILL,
+        "_mach_task_self" | "_task_self_trap" => f::MACH_TASK_SELF,
+        "_mach_thread_self" | "_thread_self_trap" => f::MACH_THREAD_SELF,
+        "_vm_allocate" => f::VM_ALLOCATE,
+        "_vm_deallocate" => f::VM_DEALLOCATE,
+        "_vm_protect" => f::VM_PROTECT,
+        "_os_log" | "_os_log_error" | "_os_log_debug" | "_os_log_info" | "_os_log_fault" => {
+            f::OS_LOG
+        }
+        "_os_log_create" => f::OS_LOG_CREATE,
+        "_backtrace" => f::BACKTRACE,
+        "__NSGetArgv" => f::NS_GET_ARGV,
+        "__NSGetArgc" => f::NS_GET_ARGC,
+        "__NSGetMachExecuteHeader" => f::NS_GET_MACH_EXECUTE_HEADER,
+        "_getrusage" => f::GETRUSAGE,
+        "_CFRetain" => f::CF_RETAIN,
+        "_CFRelease" => f::CF_RELEASE,
+        "_CFAutorelease" => f::CF_AUTORELEASE,
+        "_dispatch_once_f" => f::DISPATCH_ONCE_F,
+        "_dispatch_async_f" => f::DISPATCH_ASYNC_F,
+        "_dispatch_sync_f" => f::DISPATCH_SYNC_F,
+        "_dispatch_after_f" => f::DISPATCH_AFTER_F,
+        "_dispatch_group_async_f" => f::DISPATCH_GROUP_ASYNC_F,
+        "_dispatch_activate" => f::DISPATCH_ACTIVATE,
+        "_dispatch_release" => f::DISPATCH_RELEASE,
+        "_dispatch_set_context" => f::DISPATCH_SET_CONTEXT,
+        "_dispatch_get_context" => f::DISPATCH_GET_CONTEXT,
+        "_dispatch_source_set_event_handler_f" => f::DISPATCH_SOURCE_SET_EVENT_HANDLER_F,
+        "_dispatch_assert_queue$V2" => f::NOOP_ZERO,
+        "__os_log_impl" => f::OS_LOG_IMPL,
+        "_os_log_type_enabled" => f::OS_LOG_TYPE_ENABLED,
+        "_os_signpost_enabled" | "_os_signpost_id_generate" | "_os_signpost_id_make_with_pointer"
+        | "__os_signpost_emit_with_name_impl" => f::OS_SIGNPOST,
+        "_os_release" => f::NOOP_ZERO,
+        "_uuid_generate" | "_uuid_generate_random" | "_uuid_generate_time" => f::UUID_GENERATE,
+        "_uuid_clear" => f::UUID_CLEAR,
+        "_uuid_compare" => f::UUID_COMPARE,
+        "_uuid_copy" => f::UUID_COPY,
+        "_uuid_is_null" => f::UUID_IS_NULL,
+        "_uuid_parse" => f::UUID_PARSE,
+        "_uuid_unparse" | "_uuid_unparse_upper" | "_uuid_unparse_lower" => f::UUID_UNPARSE,
+        "_gmtime" | "_gmtime_r" => f::GMTIME,
+        "_localtime" | "_localtime_r" => f::LOCALTIME,
+        "_mktime" => f::MKTIME,
+        "_strftime" => f::STRFTIME,
+        "_tzset" => f::TZSET,
+        "___toupper" => f::TOUPPER,
+        "___tolower" => f::TOLOWER,
+        "___memcpy_chk" => f::MEMCPY_CHK,
+        "___memmove_chk" => f::MEMMOVE_CHK,
+        "___memset_chk" => f::MEMSET_CHK,
+        "___strcat_chk" => f::STRCAT_CHK,
+        "___strlcat_chk" => f::STRLCAT_CHK,
+        "___strlcpy_chk" => f::STRLCPY,
+        "_strlcpy" => f::STRLCPY,
+        "_strlcat" => f::STRLCAT,
+        "_strnlen" => f::STRNLEN,
+        "_strspn" => f::STRSPN,
+        "_strcspn" => f::STRCSPN,
+        "_strncasecmp_l" | "_strncasecmp" => f::STRNCASECMP,
+        "_strtod_l" | "_strtof_l" | "_strtold_l" => f::STRTOD_L,
+        "_sscanf" => f::SSCANF,
+        "_getline" => f::GETLINE,
+        "_putc" => f::FPUTC,
+        "__NSGetExecutablePath" => f::NS_GET_EXECUTABLE_PATH,
+        "_confstr" => f::CONFSTR,
+        "_sysdir_start_search_path_enumeration" | "_sysdir_get_next_search_path_enumeration" => {
+            f::SYSDIR_ENUM
+        }
+        "_getattrlist" | "_fgetxattr" | "_getxattr" | "_fsetxattr" | "_setxattr"
+        | "_listxattr" | "_copyfile" | "_fcopyfile" | "_removefile" | "_removefile_state_alloc"
+        | "_removefile_state_free" | "_removefile_state_get" | "_removefile_state_set"
+        | "_fsctl" | "_quotactl" | "_mktemp" => f::ENOSYS_FAIL,
+        "_fts_open" => f::FTS_OPEN,
+        "_fts_close" | "_fts_read" | "_fts_set" => f::NOOP_ZERO,
+        "_chflags" | "_chown" | "_fchown" | "_flockfile" | "_funlockfile" => f::NOOP_ZERO,
+        "_getpwnam_r" => f::GETPWNAM_R,
+        "_getpwuid_r" => f::GETPWUID_R,
+        "_getgrnam_r" => f::GETGRNAM_R,
+        "_getgrgid_r" => f::GETGRGID_R,
+        "_mbrtowc" => f::MBRTWC,
+        "_mbstowcs" => f::MBSTOWCS,
+        "_wcrtomb" => f::WCRTOMB,
+        "_wcstombs" => f::WCSTOMBS,
+        "_setlocale" => f::SETLOCALE,
+        "_uselocale" => f::USELOCALE,
+        "_nl_langinfo" => f::NL_LANGINFO,
+        "___maskrune" => f::MASKRUNE,
+        "____mb_cur_max_l" => f::MB_CUR_MAX,
+        "_random" => f::RANDOM_FN,
+        "_srandomdev" | "_srandom" => f::NOOP_ZERO,
+        "_div" => f::DIV_FN,
+        "_qos_class_self" => f::QOS_CLASS_SELF,
+        "_pthread_getugid_np" => f::PTHREAD_GETUGID_NP,
+        "_voucher_adopt" | "_voucher_copy" => f::NOOP_ZERO,
+        "_vm_copy" => f::VM_COPY,
+        "_malloc_create_zone" => f::MALLOC_CREATE_ZONE,
+        "_malloc_set_zone_name" => f::NOOP_ZERO,
+        "_malloc_zone_from_ptr" => f::MALLOC_ZONE_FROM_PTR,
+        "_statfs" => f::STATFS,
+        "_fstatfs" => f::FSTATFS,
+        "_utimes" | "_futimes" => f::UTIMES,
+        "_CFEqual" => f::CF_EQUAL,
+        "_CFHash" => f::CF_HASH,
+        "_CFNumberIsFloatType" => f::CG_ZERO,
+        "_CGAffineTransformEqualToTransform" => f::CG_TRANSFORM_EQUAL,
+        "_CGColorSpaceCreateWithName" => f::CG_COLORSPACE_CREATE_WITH_NAME,
+        "_CGColorSpaceGetBaseColorSpace" | "_CGImageCreateWithMaskingColors"
+        | "_CGPathCreateCopyByDashingPath" | "_CGPathCreateCopyByStrokingPath" => {
+            f::CG_RETURN_ARG0
+        }
+        "_CGColorSpaceGetColorTable" | "_CGColorSpaceGetColorTableCount"
+        | "_CGContextDrawLayerAtPoint" | "_CGContextDrawLayerInRect" | "_CGContextEOClip"
+        | "_CGContextEOFillPath" | "_CGContextShowGlyphsAtPositions" | "_CGPathAddEllipseInRect"
+        | "_CGPathAddRelativeArc" => f::CG_ZERO,
+        "_CGPointMakeWithDictionaryRepresentation" | "_CGSizeMakeWithDictionaryRepresentation"
+        | "_CGRectMakeWithDictionaryRepresentation" => f::CG_MAKE_WITH_DICT,
+        "__Znwm" | "__Znam" => f::CXX_NEW,
+        "__ZnwmSt11align_val_t" | "__ZnamSt11align_val_t" => f::CXX_NEW_ALIGN,
+        "__ZdlPv" | "__ZdaPv" | "__ZdlPvm" | "__ZdlPvmSt11align_val_t" | "__ZdaPvm"
+        | "__ZdaPvmSt11align_val_t" => f::CXX_DELETE,
+        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKc" => {
+            f::CXX_STRING_APPEND_CSTR
+        }
+        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKcm" => {
+            f::CXX_STRING_APPEND_CSTR_N
+        }
+        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEmc" => {
+            f::CXX_STRING_APPEND_NC
+        }
+        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKc" => {
+            f::CXX_STRING_ASSIGN_CSTR
+        }
+        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKc" => {
+            f::CXX_STRING_INSERT_CSTR
+        }
+        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKcm" => {
+            f::CXX_STRING_INSERT_CSTR_N
+        }
+        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6resizeEmc" => {
+            f::CXX_STRING_RESIZE
+        }
+        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7reserveEm" => {
+            f::CXX_STRING_RESERVE
+        }
+        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9push_backEc" => {
+            f::CXX_STRING_PUSH_BACK
+        }
+        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSERKS5_" => {
+            f::CXX_STRING_ASSIGN
+        }
+        "__ZSt3__1plIcNS_11char_traitsIcEENS_9allocatorIcEEEENS_12basic_stringIT_T0_T1_EEPKS6_RKS9_" => {
+            f::CXX_STRING_PLUS
+        }
+        "__ZNSt3__15mutex4lockEv" => f::CXX_MUTEX_LOCK,
+        "__ZNSt3__15mutex6unlockEv" => f::CXX_MUTEX_UNLOCK,
+        "__ZNSt3__15mutexC1Ev" | "__ZNSt3__15mutexD1Ev" | "__ZNSt3__118condition_variableC1Ev"
+        | "__ZNSt3__118condition_variableD1Ev" | "__ZNSt3__118condition_variable10notify_allEv"
+        | "__ZNSt3__118condition_variable10notify_oneEv" => f::NOOP_ZERO,
+        "__ZNSt3__118condition_variable4waitERNS_11unique_lockINS_5mutexEEE" => {
+            f::CXX_COND_WAIT
+        }
+        "__ZNSt3__16thread20hardware_concurrencyEv" => f::CXX_HARDWARE_CONCURRENCY,
+        "__ZNSt3__19to_stringEi" | "__ZNSt3__19to_stringEj" | "__ZNSt3__19to_stringEm"
+        | "__ZNSt3__19to_stringEy" => f::CXX_TO_STRING,
+        "__ZNSt3__111__call_onceERVmPvPFvS2_E" => f::CXX_CALL_ONCE,
+        "__ZNSt3__112__next_primeEm" => f::CXX_NEXT_PRIME,
+        "__ZNSt11logic_errorC2EPKc" | "__ZNSt12length_errorC2EPKc"
+        | "__ZNSt20bad_array_new_lengthC1Ev" => f::CXX_EXCEPTION_CTOR,
+        "__ZNSt12length_errorD1Ev" | "__ZNSt20bad_array_new_lengthD1Ev"
+        | "__ZNSt11logic_errorD1Ev" => f::NOOP_ZERO,
+        "___cxa_allocate_exception" => f::CXA_ALLOCATE_EXCEPTION,
+        "___cxa_free_exception" => f::CXA_FREE_EXCEPTION,
+        "___cxa_begin_catch" => f::CXA_BEGIN_CATCH,
+        "___cxa_end_catch" => f::CXA_END_CATCH,
+        "___cxa_demangle" => f::CXA_DEMANGLE,
+        "___cxa_rethrow" | "___cxa_pure_virtual" | "___cxa_bad_typeid" => f::TERMINATE,
+        "___dynamic_cast" => f::DYNAMIC_CAST,
+        "___gxx_personality_v0" => f::GXX_PERSONALITY,
+        "__ZSt9terminatev" => f::TERMINATE,
+        "___divti3" => f::DIVTI3,
+        "___modti3" => f::MODTI3,
+        "___udivti3" => f::UDIVTI3,
+        "___umodti3" => f::UMODTI3,
+        "_swift_once" => f::SWIFT_ONCE,
+        _ => return None,
+    })
+}
+
+/// Math symbol to kind id (index = MATH_BASE + kind).
+/// Double kinds 0-59, float kinds mirror at +100.
+fn math_kind(name: &str) -> Option<u32> {
+    let kind = match name {
+        "_sin" => 0,
+        "_cos" => 1,
+        "_tan" => 2,
+        "_asin" => 3,
+        "_acos" => 4,
+        "_atan" => 5,
+        "_sinh" => 6,
+        "_cosh" => 7,
+        "_tanh" => 8,
+        "_asinh" => 9,
+        "_acosh" => 10,
+        "_atanh" => 11,
+        "_exp" => 12,
+        "_exp2" => 13,
+        "_expm1" => 14,
+        "_log" => 15,
+        "_log2" => 16,
+        "_log10" => 17,
+        "_log1p" => 18,
+        "_sqrt" => 19,
+        "_cbrt" => 20,
+        "_erf" => 21,
+        "_erfc" => 22,
+        "_tgamma" => 23,
+        "_j0" => 24,
+        "_j1" => 25,
+        "_y0" => 26,
+        "_y1" => 27,
+        "_fabs" => 28,
+        "_floor" => 29,
+        "_ceil" => 30,
+        "_round" => 31,
+        "_trunc" => 32,
+        "_rint" | "_nearbyint" => 33,
+        "_logb" => 34,
+        "___exp10" => 35,
+        "_atan2" => 40,
+        "_pow" => 41,
+        "_hypot" => 42,
+        "_fmod" => 43,
+        "_remainder" => 44,
+        "_fdim" => 45,
+        "_nextafter" => 46,
+        "_copysign" => 47,
+        "_fmax" => 48,
+        "_fmin" => 49,
+        "_scalbn" | "_ldexp" => 50,
+        "_jn" => 51,
+        "_yn" => 52,
+        "_lgamma_r" => 53,
+        "_nan" => 54,
+        "_frexp" => 55,
+        "_modf" => 56,
+        "_fma" => 57,
+        "_remquo" => 58,
+        "_sinf" => 100,
+        "_cosf" => 101,
+        "_tanf" => 102,
+        "_asinf" => 103,
+        "_acosf" => 104,
+        "_atanf" => 105,
+        "_sinhf" => 106,
+        "_coshf" => 107,
+        "_tanhf" => 108,
+        "_asinhf" => 109,
+        "_acoshf" => 110,
+        "_atanhf" => 111,
+        "_expf" => 112,
+        "_exp2f" => 113,
+        "_expm1f" => 114,
+        "_logf" => 115,
+        "_log2f" => 116,
+        "_log10f" => 117,
+        "_log1pf" => 118,
+        "_sqrtf" => 119,
+        "_cbrtf" => 120,
+        "_erff" => 121,
+        "_erfcf" => 122,
+        "_tgammaf" => 123,
+        "_fabsf" => 128,
+        "_floorf" => 129,
+        "_ceilf" => 130,
+        "_roundf" => 131,
+        "_truncf" => 132,
+        "_rintf" | "_nearbyintf" => 133,
+        "_logbf" => 134,
+        "_atan2f" => 140,
+        "_powf" => 141,
+        "_hypotf" => 142,
+        "_fmodf" => 143,
+        "_remainderf" => 144,
+        "_fdimf" => 145,
+        "_nextafterf" => 146,
+        "_copysignf" => 147,
+        "_fmaxf" => 148,
+        "_fminf" => 149,
+        "_scalbnf" | "_ldexpf" => 150,
+        "_lgammaf_r" => 153,
+        "_nanf" => 154,
+        "_frexpf" => 155,
+        "_modff" => 156,
+        "_fmaf" => 157,
+        "_remquof" => 158,
+        _ => return None,
+    };
+    Some(kind)
+}
+
+enum Fd {
+    Stdout,
+    Stderr,
+    Stdin,
+    File(std::fs::File),
+    Dir(PathBuf),
+    PipeRead(u64),
+    PipeWrite(u64),
+}
+
+struct DirState {
+    entries: Vec<(String, u8)>,
+    index: usize,
+    dirent_addr: u64,
+}
+
+struct SourceState {
+    source_type: u64,
+    handle: u64,
+    mask: u64,
+    queue: u64,
+    event_handler: u64,
+    cancel_handler: u64,
+    registration_handler: u64,
+    timer: Option<(u64, u64, u64)>,
+    resumed: bool,
+    cancelled: bool,
+    data: u64,
+}
+
+struct IoState {
+    fd: i32,
+    path: Option<PathBuf>,
+}
+
+/// libSystem bridge state, held in HleState.
+pub struct LibSysState {
+    heap_free: Vec<(u64, u64)>,
+    heap_used: HashMap<u64, (u64, u64, u64)>,
+    heap_next: u64,
+    errno_cell: u64,
+    pthread_keys: HashMap<u64, u64>,
+    pthread_values: HashMap<u64, u64>,
+    next_pthread_key: u64,
+    once_done: HashSet<u64>,
+    once_running: HashSet<u64>,
+    mutex_counts: HashMap<u64, u32>,
+    semaphores: HashMap<u64, i64>,
+    fds: HashMap<i32, Fd>,
+    closed_fds: HashSet<i32>,
+    next_fd: i32,
+    pipes: HashMap<u64, VecDeque<u8>>,
+    next_pipe: u64,
+    files: HashMap<u64, i32>,
+    file_pushback: HashMap<u64, Vec<u8>>,
+    file_eof: HashSet<u64>,
+    stdout_file: u64,
+    stderr_file: u64,
+    stdin_file: u64,
+    stdout_partial: String,
+    stderr_partial: String,
+    env: HashMap<String, String>,
+    envp_addr: u64,
+    environ_slot: u64,
+    atexit_handlers: Vec<(u64, u64)>,
+    pub exit_code: Option<u64>,
+    pub exit_skip_atexit: bool,
+    pub system_root: Option<PathBuf>,
+    sandbox_dir: Option<PathBuf>,
+    pub open_paths: Vec<String>,
+    dir_handles: HashMap<u64, DirState>,
+    next_dir: u64,
+    dl_flat: HashMap<String, u64>,
+    dl_by_image: HashMap<String, HashMap<String, u64>>,
+    /// (header, segment, section) -> (guest addr, size).
+    sections: HashMap<(u64, String, String), (u64, u64)>,
+    /// (header, segment) -> (guest addr, size, fileoff, initprot, nsects).
+    segments: HashMap<(u64, String), (u64, u64, u64, u32, u32)>,
+    section_structs: HashMap<(u64, String, String), u64>,
+    segment_structs: HashMap<(u64, String), u64>,
+    dl_handles: HashMap<u64, String>,
+    next_dl: u64,
+    dl_error_addr: u64,
+    dl_error: String,
+    dispatch_data: HashMap<u64, Vec<u8>>,
+    dispatch_data_empty: u64,
+    dispatch_sources: HashMap<u64, SourceState>,
+    /// Sources whose event handler is a C function
+    /// (dispatch_source_set_event_handler_f): called with
+    /// the source as context.
+    source_f_handlers: HashSet<u64>,
+    tm_buf: u64,
+    source_types: HashMap<u64, &'static str>,
+    queue_specifics: HashMap<(u64, u64), u64>,
+    queue_labels: HashMap<u64, String>,
+    io_objects: HashMap<u64, IoState>,
+    start: Instant,
+    pub stack_base: u64,
+    pub stack_size: u64,
+    pub progname: String,
+    pub argc: u64,
+    pub argv: u64,
+    pub mach_header: u64,
+    rng: u64,
+    strerror_buf: u64,
+    progname_addr: u64,
+    main_queue_specifics: HashMap<u64, u64>,
+    cxx_class_typeinfo_vtable: u64,
+    cxx_si_typeinfo_vtable: u64,
+    cxx_vmi_typeinfo_vtable: u64,
+    cxx_length_error_vtable: u64,
+}
+
+#[derive(Clone, Copy)]
+enum CxxVtableKind {
+    ClassTypeInfo,
+    SiTypeInfo,
+    VmiTypeInfo,
+    LengthError,
+}
+
+impl LibSysState {
+    pub fn new() -> Self {
+        let mut env = HashMap::new();
+        env.insert("ICU_DATA".to_string(), "/usr/share/icu".to_string());
+        env.insert(
+            "HOME".to_string(),
+            "/var/mobile/Containers/Data/Application/GuestApp".to_string(),
+        );
+        env.insert("TMPDIR".to_string(), "/tmp/".to_string());
+        env.insert("PATH".to_string(), "/usr/bin:/bin:/usr/sbin:/sbin".to_string());
+        env.insert("LANG".to_string(), "en_US.UTF-8".to_string());
+        env.insert("TZ".to_string(), "UTC".to_string());
+        env.insert("USER".to_string(), "mobile".to_string());
+        env.insert("LOGNAME".to_string(), "mobile".to_string());
+        env.insert("SHELL".to_string(), "/bin/sh".to_string());
+        Self {
+            heap_free: Vec::new(),
+            heap_used: HashMap::new(),
+            heap_next: 0,
+            errno_cell: 0,
+            pthread_keys: HashMap::new(),
+            pthread_values: HashMap::new(),
+            next_pthread_key: 1,
+            once_done: HashSet::new(),
+            once_running: HashSet::new(),
+            mutex_counts: HashMap::new(),
+            semaphores: HashMap::new(),
+            fds: HashMap::new(),
+            closed_fds: HashSet::new(),
+            next_fd: 3,
+            pipes: HashMap::new(),
+            next_pipe: 1,
+            files: HashMap::new(),
+            file_pushback: HashMap::new(),
+            file_eof: HashSet::new(),
+            stdout_file: 0,
+            stderr_file: 0,
+            stdin_file: 0,
+            stdout_partial: String::new(),
+            stderr_partial: String::new(),
+            env,
+            envp_addr: 0,
+            environ_slot: 0,
+            atexit_handlers: Vec::new(),
+            exit_code: None,
+            exit_skip_atexit: false,
+            system_root: None,
+            sandbox_dir: None,
+            open_paths: Vec::new(),
+            dir_handles: HashMap::new(),
+            next_dir: 1,
+            dl_flat: HashMap::new(),
+            dl_by_image: HashMap::new(),
+            sections: HashMap::new(),
+            segments: HashMap::new(),
+            section_structs: HashMap::new(),
+            segment_structs: HashMap::new(),
+            dl_handles: HashMap::new(),
+            next_dl: 2,
+            dl_error_addr: 0,
+            dl_error: String::new(),
+            dispatch_data: HashMap::new(),
+            dispatch_data_empty: 0,
+            dispatch_sources: HashMap::new(),
+            source_f_handlers: HashSet::new(),
+            tm_buf: 0,
+            source_types: HashMap::new(),
+            queue_specifics: HashMap::new(),
+            queue_labels: HashMap::new(),
+            io_objects: HashMap::new(),
+            start: Instant::now(),
+            stack_base: 0,
+            stack_size: 0,
+            progname: String::new(),
+            argc: 0,
+            argv: 0,
+            mach_header: 0,
+            rng: 0x2545_f491_4f6c_dd1d,
+            strerror_buf: 0,
+            progname_addr: 0,
+            main_queue_specifics: HashMap::new(),
+            cxx_class_typeinfo_vtable: 0,
+            cxx_si_typeinfo_vtable: 0,
+            cxx_vmi_typeinfo_vtable: 0,
+            cxx_length_error_vtable: 0,
+        }
+    }
+
+    /// Record image section/segment tables for the
+    /// getsectiondata family.
+    pub fn set_image_layout(
+        &mut self,
+        sections: HashMap<(u64, String, String), (u64, u64)>,
+        segments: HashMap<(u64, String), (u64, u64, u64, u32, u32)>,
+    ) {
+        self.sections = sections;
+        self.segments = segments;
+    }
+
+    /// Record the flat + per-image export maps dlsym reads.
+    pub fn set_dl_maps(
+        &mut self,
+        flat: HashMap<String, u64>,
+        by_image: HashMap<String, HashMap<String, u64>>,
+    ) {
+        self.dl_flat = flat;
+        self.dl_by_image = by_image;
+    }
+
+    /// Address of a bridge-owned C++ vtable symbol. The
+    /// same symbol must resolve to the same address at
+    /// every bind site: typeinfo identity (and therefore
+    /// `__dynamic_cast`) compares vtable pointers. The
+    /// returned address is the vtable symbol address
+    /// (offset-to-top slot); fixup addends (+16) produce
+    /// the address point stored in objects/typeinfos.
+    fn cxx_vtable(&mut self, core: &mut BridgeCore, kind: CxxVtableKind) -> u64 {
+        let slot = match kind {
+            CxxVtableKind::ClassTypeInfo => &mut self.cxx_class_typeinfo_vtable,
+            CxxVtableKind::SiTypeInfo => &mut self.cxx_si_typeinfo_vtable,
+            CxxVtableKind::VmiTypeInfo => &mut self.cxx_vmi_typeinfo_vtable,
+            CxxVtableKind::LengthError => &mut self.cxx_length_error_vtable,
+        };
+        if *slot != 0 {
+            return *slot;
+        }
+        let noop = core.stub_addr(
+            objc_runtime::direct::kind::C_FN,
+            libsys_fn::NOOP_ZERO as u64,
+        );
+        let what = core.stub_addr(
+            objc_runtime::direct::kind::C_FN,
+            libsys_fn::WHAT_FN as u64,
+        );
+        let addr = core.data_alloc(128, 8);
+        for i in 0..8u64 {
+            core.write_u64(addr + 16 + i * 8, noop);
+        }
+        if matches!(kind, CxxVtableKind::LengthError) {
+            // std::exception vtable: complete dtor, deleting
+            // dtor, what().
+            core.write_u64(addr + 32, what);
+        }
+        *slot = addr;
+        addr
+    }
+
+    /// Address points of the three Itanium typeinfo
+    /// vtables, allocating them on first use.
+    fn cxx_typeinfo_address_points(&mut self, core: &mut BridgeCore) -> (u64, u64, u64) {
+        (
+            self.cxx_vtable(core, CxxVtableKind::ClassTypeInfo) + 16,
+            self.cxx_vtable(core, CxxVtableKind::SiTypeInfo) + 16,
+            self.cxx_vtable(core, CxxVtableKind::VmiTypeInfo) + 16,
+        )
+    }
+
+    fn next_rand(&mut self) -> u64 {
+        // xorshift64*; /dev/urandom seeds the first call.
+        if self.rng == 0x2545_f491_4f6c_dd1d {
+            if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+                let mut buf = [0u8; 8];
+                if f.read_exact(&mut buf).is_ok() {
+                    self.rng = u64::from_le_bytes(buf) | 1;
+                }
+            }
+        }
+        let mut x = self.rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn fill_random(&mut self, out: &mut [u8]) {
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if f.read_exact(out).is_ok() {
+                return;
+            }
+        }
+        for chunk in out.chunks_mut(8) {
+            let v = self.next_rand().to_le_bytes();
+            chunk.copy_from_slice(&v[..chunk.len()]);
+        }
+    }
+
+    // --- heap ---
+
+    fn heap_alloc(&mut self, core: &BridgeCore, size: u64, align: u64) -> u64 {
+        let size = size.max(16);
+        let align = align.max(16).next_power_of_two();
+        // First fit over free blocks.
+        let mut best: Option<usize> = None;
+        for (i, &(addr, block_size)) in self.heap_free.iter().enumerate() {
+            let aligned = addr.div_ceil(align) * align;
+            let front = aligned - addr;
+            if front + size <= block_size {
+                best = Some(i);
+                break;
+            }
+        }
+        if let Some(i) = best {
+            let (addr, block_size) = self.heap_free.remove(i);
+            let aligned = addr.div_ceil(align) * align;
+            let front = aligned - addr;
+            let used_total = front + size;
+            let tail = block_size - used_total;
+            if front >= 32 {
+                self.heap_free.push((addr, front));
+                self.heap_used.insert(aligned, (size, aligned, size));
+            } else {
+                self.heap_used.insert(aligned, (size, addr, used_total));
+            }
+            if tail >= 32 {
+                self.heap_free.push((aligned + size, tail));
+            } else if tail > 0 {
+                let entry = self.heap_used.get_mut(&aligned).unwrap();
+                entry.2 += tail;
+            }
+            return aligned;
+        }
+        let offset = self.heap_next.div_ceil(align) * align;
+        let total = offset + size;
+        if total > 256 * 1024 * 1024 {
+            return 0;
+        }
+        self.heap_next = total.div_ceil(16) * 16;
+        let addr = core.heap_base + offset;
+        self.heap_used.insert(addr, (size, addr, size));
+        addr
+    }
+
+    fn heap_free_block(&mut self, addr: u64) {
+        if let Some((_, base, total)) = self.heap_used.remove(&addr) {
+            self.heap_free.push((base, total));
+            self.heap_free.sort();
+            // Coalesce adjacent blocks.
+            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(self.heap_free.len());
+            for (a, s) in self.heap_free.drain(..) {
+                if let Some(last) = merged.last_mut() {
+                    if last.0 + last.1 == a {
+                        last.1 += s;
+                        continue;
+                    }
+                }
+                merged.push((a, s));
+            }
+            self.heap_free = merged;
+        }
+    }
+
+    fn heap_size_of(&self, addr: u64) -> u64 {
+        self.heap_used.get(&addr).map(|(size, _, _)| *size).unwrap_or(0)
+    }
+
+    fn set_errno(&mut self, core: &mut BridgeCore, errno: i32) {
+        if self.errno_cell == 0 {
+            self.errno_cell = core.data_alloc(8, 8);
+        }
+        core.write_bytes(self.errno_cell, &errno.to_le_bytes()).ok();
+    }
+
+    fn errno_addr(&mut self, core: &mut BridgeCore) -> u64 {
+        if self.errno_cell == 0 {
+            self.errno_cell = core.data_alloc(8, 8);
+        }
+        self.errno_cell
+    }
+
+    // --- environment ---
+
+    fn ensure_environ(&mut self, core: &mut BridgeCore) -> u64 {
+        if self.environ_slot != 0 {
+            return self.environ_slot;
+        }
+        let mut entries: Vec<(String, String)> =
+            self.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        entries.sort();
+        let array = core.data_alloc((entries.len() + 1) * 8, 8);
+        for (i, (k, v)) in entries.iter().enumerate() {
+            let text = format!("{k}={v}");
+            let addr = core.data_alloc(text.len() + 1, 1);
+            let mut bytes = text.as_bytes().to_vec();
+            bytes.push(0);
+            core.write_bytes(addr, &bytes).ok();
+            core.write_u64(array + (i as u64) * 8, addr);
+        }
+        core.write_u64(array + (entries.len() as u64) * 8, 0);
+        self.envp_addr = array;
+        self.environ_slot = core.data_alloc(8, 8);
+        core.write_u64(self.environ_slot, array);
+        self.environ_slot
+    }
+
+    fn env_value_addr(&mut self, core: &mut BridgeCore, name: &str) -> u64 {
+        match self.env.get(name) {
+            Some(value) => {
+                let value = value.clone();
+                let addr = core.data_alloc(value.len() + 1, 1);
+                let mut bytes = value.as_bytes().to_vec();
+                bytes.push(0);
+                core.write_bytes(addr, &bytes).ok();
+                addr
+            }
+            None => 0,
+        }
+    }
+
+    // --- paths ---
+
+    fn sandbox(&mut self) -> PathBuf {
+        if let Some(dir) = &self.sandbox_dir {
+            return dir.clone();
+        }
+        let base = std::env::temp_dir().join(format!("ios-runtime-guest-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&base);
+        self.sandbox_dir = Some(base.clone());
+        base
+    }
+
+    /// Map a guest path to a host path. System paths read
+    /// from the guest system image; everything else lands in
+    /// the sandbox. Returns (host path, under_system).
+    fn resolve_path(&mut self, guest: &str) -> (PathBuf, bool) {
+        if let Some(rest) = guest
+            .strip_prefix("/usr/")
+            .map(|r| format!("usr/{r}"))
+            .or_else(|| guest.strip_prefix("/System/").map(|r| format!("System/{r}")))
+        {
+            if let Some(root) = &self.system_root {
+                return (root.join(rest), true);
+            }
+        }
+        let rel = guest.trim_start_matches('/');
+        let mut parts: Vec<&str> = Vec::new();
+        for part in rel.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                other => parts.push(other),
+            }
+        }
+        (self.sandbox().join(parts.join("/")), false)
+    }
+
+    fn guest_path_for(&self, host: &PathBuf, under_system: bool) -> String {
+        if under_system {
+            if let Some(root) = &self.system_root {
+                if let Ok(rel) = host.strip_prefix(root) {
+                    return format!("/{}", rel.to_string_lossy());
+                }
+            }
+        }
+        host.to_string_lossy().to_string()
+    }
+
+    // --- stdio files ---
+
+    fn ensure_files(&mut self, core: &mut BridgeCore) {
+        if self.stdout_file != 0 {
+            return;
+        }
+        let make = |core: &mut BridgeCore, fd: i32| {
+            let addr = core.data_alloc(64, 8);
+            core.write_bytes(addr, &fd.to_le_bytes()).ok();
+            core.write_u64(addr + 8, 0x4649_4c45); // "FILE"
+            addr
+        };
+        self.stdout_file = make(core, 1);
+        self.stderr_file = make(core, 2);
+        self.stdin_file = make(core, 0);
+        self.files.insert(self.stdout_file, 1);
+        self.files.insert(self.stderr_file, 2);
+        self.files.insert(self.stdin_file, 0);
+        self.fds.insert(0, Fd::Stdin);
+        self.fds.insert(1, Fd::Stdout);
+        self.fds.insert(2, Fd::Stderr);
+    }
+
+    fn file_for_fd(&mut self, core: &mut BridgeCore, fd: i32) -> u64 {
+        self.ensure_files(core);
+        if let Some((&addr, _)) = self.files.iter().find(|(_, &f)| f == fd) {
+            return addr;
+        }
+        let addr = core.data_alloc(64, 8);
+        core.write_bytes(addr, &fd.to_le_bytes()).ok();
+        core.write_u64(addr + 8, 0x4649_4c45);
+        self.files.insert(addr, fd);
+        addr
+    }
+
+    fn write_stdout(&mut self, log_lines: &mut Vec<String>, bytes: &[u8], stderr: bool) {
+        let text = String::from_utf8_lossy(bytes);
+        let partial = if stderr {
+            &mut self.stderr_partial
+        } else {
+            &mut self.stdout_partial
+        };
+        partial.push_str(&text);
+        while let Some(pos) = partial.find('\n') {
+            let line: String = partial.drain(..=pos).collect();
+            log_lines.push(line.trim_end_matches('\n').to_string());
+        }
+    }
+
+    pub(crate) fn flush_partials(&mut self, log_lines: &mut Vec<String>) {
+        if !self.stdout_partial.is_empty() {
+            let line = std::mem::take(&mut self.stdout_partial);
+            log_lines.push(line);
+        }
+        if !self.stderr_partial.is_empty() {
+            let line = std::mem::take(&mut self.stderr_partial);
+            log_lines.push(line);
+        }
+    }
+
+    // --- fd IO ---
+
+    fn fd_write(&mut self, log_lines: &mut Vec<String>, fd: i32, bytes: &[u8]) -> i64 {
+        if self.closed_fds.contains(&fd) {
+            return -1;
+        }
+        match self.fds.get_mut(&fd) {
+            Some(Fd::Stdout) => {
+                self.write_stdout(log_lines, bytes, false);
+                bytes.len() as i64
+            }
+            Some(Fd::Stderr) => {
+                self.write_stdout(log_lines, bytes, true);
+                bytes.len() as i64
+            }
+            Some(Fd::File(file)) => match file.write(bytes) {
+                Ok(n) => n as i64,
+                Err(_) => -1,
+            },
+            Some(Fd::PipeWrite(id)) => {
+                let id = *id;
+                if let Some(buf) = self.pipes.get_mut(&id) {
+                    buf.extend(bytes.iter().copied());
+                    bytes.len() as i64
+                } else {
+                    -1
+                }
+            }
+            _ => -1,
+        }
+    }
+
+    fn fd_read(&mut self, fd: i32, out: &mut [u8]) -> i64 {
+        if self.closed_fds.contains(&fd) {
+            return -1;
+        }
+        match self.fds.get_mut(&fd) {
+            Some(Fd::Stdin) => 0,
+            Some(Fd::File(file)) => match file.read(out) {
+                Ok(n) => n as i64,
+                Err(_) => -1,
+            },
+            Some(Fd::PipeRead(id)) => {
+                let id = *id;
+                match self.pipes.get_mut(&id) {
+                    Some(buf) => {
+                        let n = buf.len().min(out.len());
+                        for slot in out.iter_mut().take(n) {
+                            *slot = buf.pop_front().unwrap();
+                        }
+                        n as i64
+                    }
+                    None => -1,
+                }
+            }
+            _ => -1,
+        }
+    }
+
+    fn alloc_fd(&mut self, fd: Fd) -> i32 {
+        let id = self.next_fd;
+        self.next_fd += 1;
+        self.fds.insert(id, fd);
+        id
+    }
+}
+
+const ENOENT: i32 = 2;
+const EIO: i32 = 5;
+const EBADF: i32 = 9;
+const ENOMEM: i32 = 12;
+const EACCES: i32 = 13;
+const EEXIST: i32 = 17;
+const ENOTDIR: i32 = 20;
+const EISDIR: i32 = 21;
+const EINVAL: i32 = 22;
+const ENOTTY: i32 = 25;
+const EROFS: i32 = 30;
+const EPIPE: i32 = 32;
+const EAGAIN: i32 = 35;
+const ENOSYS: i32 = 78;
+const ENOTEMPTY: i32 = 66;
+
+fn read_cstr_lossy(core: &BridgeCore, addr: u64) -> String {
+    if addr == 0 {
+        return String::new();
+    }
+    core.read_cstr(addr).unwrap_or_default()
+}
+
+fn write_cstr(core: &mut BridgeCore, addr: u64, text: &str, max: usize) -> usize {
+    let bytes = text.as_bytes();
+    let n = bytes.len().min(max.saturating_sub(1));
+    if max > 0 {
+        core.write_bytes(addr, &bytes[..n]).ok();
+        core.write_bytes(addr + n as u64, &[0]).ok();
+    }
+    bytes.len()
+}
+
+fn guest_bytes(core: &BridgeCore, addr: u64, len: usize) -> Vec<u8> {
+    if addr == 0 || len == 0 {
+        return Vec::new();
+    }
+    core.read_bytes(addr, len).unwrap_or_default()
+}
+
+fn put_bytes(core: &mut BridgeCore, addr: u64, bytes: &[u8]) {
+    if addr != 0 && !bytes.is_empty() {
+        core.write_bytes(addr, bytes).ok();
+    }
+}
+
+fn rd_u64(core: &BridgeCore, addr: u64) -> Option<u64> {
+    if addr == 0 {
+        None
+    } else {
+        core.read_u64(addr).ok()
+    }
+}
+
+fn rd_i64(core: &BridgeCore, addr: u64) -> Option<i64> {
+    rd_u64(core, addr).map(|v| v as i64)
+}
+
+fn rd_u32(core: &BridgeCore, addr: u64) -> Option<u32> {
+    if addr == 0 {
+        return None;
+    }
+    let b = core.read_bytes(addr, 4).ok()?;
+    let arr: [u8; 4] = b.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+fn typeinfo_name(core: &BridgeCore, ti: u64) -> Option<String> {
+    let name_ptr = rd_u64(core, ti.wrapping_add(8))?;
+    if name_ptr == 0 {
+        return None;
+    }
+    let name = core.read_cstr(name_ptr).ok()?;
+    let name = name.strip_prefix('*').unwrap_or(&name).to_string();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+fn typeinfo_equal(core: &BridgeCore, a: u64, b: u64) -> bool {
+    if a == b {
+        return a != 0;
+    }
+    if a == 0 || b == 0 {
+        return false;
+    }
+    match (typeinfo_name(core, a), typeinfo_name(core, b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypeInfoKind {
+    Plain,
+    Si,
+    Vmi,
+}
+
+fn typeinfo_kind(
+    core: &BridgeCore,
+    ti: u64,
+    class_ap: u64,
+    si_ap: u64,
+    vmi_ap: u64,
+) -> TypeInfoKind {
+    let Some(vptr) = rd_u64(core, ti) else {
+        return TypeInfoKind::Plain;
+    };
+    if vptr == si_ap {
+        return TypeInfoKind::Si;
+    }
+    if vptr == vmi_ap {
+        return TypeInfoKind::Vmi;
+    }
+    if vptr == class_ap {
+        return TypeInfoKind::Plain;
+    }
+    if let Some(word) = rd_u64(core, ti.wrapping_add(16)) {
+        let flags = (word & 0xffff_ffff) as u32;
+        let count = (word >> 32) as u32;
+        if flags <= 3
+            && (1..=512).contains(&count)
+            && rd_u64(core, ti.wrapping_add(24))
+                .map(|b| b != 0)
+                .unwrap_or(false)
+        {
+            return TypeInfoKind::Vmi;
+        }
+        if word != 0 && rd_u64(core, word).is_some() && typeinfo_name(core, word).is_some() {
+            return TypeInfoKind::Si;
+        }
+    }
+    TypeInfoKind::Plain
+}
+
+struct CastSearch {
+    found: Vec<(i64, bool)>,
+    visited_virtual: HashMap<u64, i64>,
+    steps: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_cast(
+    core: &BridgeCore,
+    ti: u64,
+    offset: i64,
+    public: bool,
+    dynamic_vptr: u64,
+    dst: u64,
+    class_ap: u64,
+    si_ap: u64,
+    vmi_ap: u64,
+    search: &mut CastSearch,
+) {
+    if search.steps >= 4096 {
+        return;
+    }
+    search.steps += 1;
+    if typeinfo_equal(core, ti, dst) {
+        search.found.push((offset, public));
+    }
+    match typeinfo_kind(core, ti, class_ap, si_ap, vmi_ap) {
+        TypeInfoKind::Plain => {}
+        TypeInfoKind::Si => {
+            if let Some(base) = rd_u64(core, ti.wrapping_add(16)) {
+                if base != 0 {
+                    search_cast(
+                        core,
+                        base,
+                        offset,
+                        public,
+                        dynamic_vptr,
+                        dst,
+                        class_ap,
+                        si_ap,
+                        vmi_ap,
+                        search,
+                    );
+                }
+            }
+        }
+        TypeInfoKind::Vmi => {
+            let count = rd_u32(core, ti.wrapping_add(20)).unwrap_or(0).min(512);
+            for i in 0..count {
+                let entry = ti.wrapping_add(24 + (i as u64) * 16);
+                let Some(base) = rd_u64(core, entry) else {
+                    continue;
+                };
+                if base == 0 {
+                    continue;
+                }
+                let of = rd_i64(core, entry.wrapping_add(8)).unwrap_or(0);
+                let flags = (of & 0xff) as u64;
+                let is_virtual = flags & 1 != 0;
+                let is_public = flags & 2 != 0;
+                let raw_offset = of >> 8;
+                let sub_offset = if is_virtual {
+                    if let Some(&existing) = search.visited_virtual.get(&base) {
+                        existing
+                    } else {
+                        let vbase = rd_i64(
+                            core,
+                            dynamic_vptr.wrapping_add(raw_offset as u64),
+                        )
+                        .unwrap_or(0);
+                        search.visited_virtual.insert(base, vbase);
+                        vbase
+                    }
+                } else {
+                    offset.wrapping_add(raw_offset)
+                };
+                search_cast(
+                    core,
+                    base,
+                    sub_offset,
+                    public && is_public,
+                    dynamic_vptr,
+                    dst,
+                    class_ap,
+                    si_ap,
+                    vmi_ap,
+                    search,
+                );
+                if search.steps >= 4096 {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Itanium `__dynamic_cast`: return the `dst_type`
+/// subobject of the most-derived object containing
+/// `static_ptr`, or 0 when the cast is invalid. The
+/// dynamic type comes from the vtable RTTI, so a cast
+/// issued during base-class construction (construction
+/// vtable RTTI = the base type) correctly fails for a
+/// derived destination.
+fn dynamic_cast(
+    core: &BridgeCore,
+    static_ptr: u64,
+    src_type: u64,
+    dst_type: u64,
+    _src2dst_offset: i64,
+    class_ap: u64,
+    si_ap: u64,
+    vmi_ap: u64,
+) -> u64 {
+    if static_ptr == 0 || src_type == 0 || dst_type == 0 {
+        return 0;
+    }
+    let Some(vptr) = rd_u64(core, static_ptr) else {
+        return 0;
+    };
+    if vptr == 0 {
+        return 0;
+    }
+    let offset_to_top = rd_i64(core, vptr.wrapping_sub(16)).unwrap_or(0);
+    let dynamic_ptr = static_ptr.wrapping_add(offset_to_top as u64);
+    let Some(dynamic_type) = rd_u64(core, vptr.wrapping_sub(8)) else {
+        return 0;
+    };
+    if dynamic_type == 0 {
+        return 0;
+    }
+    if typeinfo_equal(core, dynamic_type, dst_type) {
+        return dynamic_ptr;
+    }
+    let dynamic_vptr = rd_u64(core, dynamic_ptr).unwrap_or(vptr);
+    let mut search = CastSearch {
+        found: Vec::new(),
+        visited_virtual: HashMap::new(),
+        steps: 0,
+    };
+    search_cast(
+        core,
+        dynamic_type,
+        0,
+        true,
+        dynamic_vptr,
+        dst_type,
+        class_ap,
+        si_ap,
+        vmi_ap,
+        &mut search,
+    );
+    let mut offsets: Vec<i64> = Vec::new();
+    for (off, public) in search.found {
+        if public && !offsets.contains(&off) {
+            offsets.push(off);
+        }
+    }
+    if offsets.len() == 1 {
+        dynamic_ptr.wrapping_add(offsets[0] as u64)
+    } else {
+        0
+    }
+}
+
+/// Data symbols the bridge owns (FILE* slots, dispatch
+/// constants, address constants). Called from
+/// resolve_hle_symbol before the bulk fallback.
+pub fn data_symbol(core: &mut BridgeCore, state: &mut HleState, name: &str) -> Option<u64> {
+    let libsys = &mut state.libsys;
+    match name {
+        "___stdoutp" => {
+            libsys.ensure_files(core);
+            let slot = core.data_alloc(8, 8);
+            core.write_u64(slot, libsys.stdout_file);
+            Some(slot)
+        }
+        "___stderrp" => {
+            libsys.ensure_files(core);
+            let slot = core.data_alloc(8, 8);
+            core.write_u64(slot, libsys.stderr_file);
+            Some(slot)
+        }
+        "___stdinp" => {
+            libsys.ensure_files(core);
+            let slot = core.data_alloc(8, 8);
+            core.write_u64(slot, libsys.stdin_file);
+            Some(slot)
+        }
+        "_environ" => Some(libsys.ensure_environ(core)),
+        "__dispatch_data_empty" => {
+            if libsys.dispatch_data_empty == 0 {
+                let addr = core.data_alloc(32, 8);
+                libsys.dispatch_data.insert(addr, Vec::new());
+                libsys.dispatch_data_empty = addr;
+            }
+            Some(libsys.dispatch_data_empty)
+        }
+        "__dispatch_queue_attr_concurrent" => {
+            let addr = core.data_alloc(8, 8);
+            core.write_u64(addr, 1);
+            Some(addr)
+        }
+        "__dispatch_data_destructor_free" => Some(core.stub_addr(
+            objc_runtime::direct::kind::C_FN,
+            libsys_fn::DISPATCH_DATA_DESTRUCTOR_FREE as u64,
+        )),
+        "__dispatch_data_destructor_munmap" => Some(core.stub_addr(
+            objc_runtime::direct::kind::C_FN,
+            libsys_fn::DISPATCH_DATA_DESTRUCTOR_MUNMAP as u64,
+        )),
+        "__dispatch_source_type_data_add"
+        | "__dispatch_source_type_data_or"
+        | "__dispatch_source_type_mach_recv"
+        | "__dispatch_source_type_mach_send"
+        | "__dispatch_source_type_proc"
+        | "__dispatch_source_type_read"
+        | "__dispatch_source_type_signal"
+        | "__dispatch_source_type_timer"
+        | "__dispatch_source_type_vnode"
+        | "__dispatch_source_type_write"
+        | "__dispatch_source_type_memorypressure" => {
+            let addr = core.data_alloc(8, 8);
+            let kind_name: &'static str = match name {
+                "__dispatch_source_type_timer" => "timer",
+                "__dispatch_source_type_read" => "read",
+                "__dispatch_source_type_write" => "write",
+                "__dispatch_source_type_signal" => "signal",
+                "__dispatch_source_type_proc" => "proc",
+                "__dispatch_source_type_vnode" => "vnode",
+                "__dispatch_source_type_data_add" => "data_add",
+                "__dispatch_source_type_data_or" => "data_or",
+                "__dispatch_source_type_mach_recv" => "mach_recv",
+                "__dispatch_source_type_mach_send" => "mach_send",
+                _ => "memorypressure",
+            };
+            libsys.source_types.insert(addr, kind_name);
+            Some(addr)
+        }
+        "_in6addr_any" => Some(core.data_slot(&[0u8; 16])),
+        "_in6addr_loopback" => {
+            let mut b = [0u8; 16];
+            b[15] = 1;
+            Some(core.data_slot(&b))
+        }
+        "_in6addr_linklocal_allnodes" => {
+            let mut b = [0u8; 16];
+            b[0] = 0xff;
+            b[1] = 0x02;
+            b[15] = 1;
+            Some(core.data_slot(&b))
+        }
+        "_in6addr_linklocal_allrouters" => {
+            let mut b = [0u8; 16];
+            b[0] = 0xff;
+            b[1] = 0x02;
+            b[15] = 2;
+            Some(core.data_slot(&b))
+        }
+        "_in6addr_nodelocal_allnodes" => {
+            let mut b = [0u8; 16];
+            b[0] = 0xff;
+            b[1] = 0x01;
+            b[15] = 1;
+            Some(core.data_slot(&b))
+        }
+        "_kCMTimeZero" => Some(core.data_slot(&cmtime_bytes(0, 0, 1, 0))),
+        "_kCMTimeInvalid" => Some(core.data_slot(&cmtime_bytes(0, 0, 0, 0))),
+        "_kCMTimePositiveInfinity" => Some(core.data_slot(&cmtime_bytes(0, 0, 5, 0))),
+        "_kCMTimeNegativeInfinity" => Some(core.data_slot(&cmtime_bytes(0, 0, 9, 0))),
+        "_kCMTimeIndefinite" => Some(core.data_slot(&cmtime_bytes(0, 0, 17, 0))),
+        "_kCMTimeRangeZero" => {
+            let mut b = cmtime_bytes(0, 0, 1, 0).to_vec();
+            b.extend_from_slice(&cmtime_bytes(0, 0, 1, 0));
+            Some(core.data_slot(&b))
+        }
+        "_kCMTimeRangeInvalid" => Some(core.data_slot(&[0u8; 48])),
+        "__swift_FORCE_LOAD_$_swiftFoundation" | "__swift_FORCE_LOAD_$_swiftContacts" => {
+            Some(core.data_slot(&[1u8]))
+        }
+        "__mh_execute_header" => {
+            if libsys.mach_header != 0 {
+                Some(libsys.mach_header)
+            } else {
+                None
+            }
+        }
+        "_mach_task_self_" => Some(core.data_slot(&1u64.to_le_bytes())),
+        "_vm_page_size" => Some(core.data_slot(&16384u64.to_le_bytes())),
+        "_timezone" => Some(core.data_slot(&0u64.to_le_bytes())),
+        "_tzname" => {
+            let utc = core.data_alloc(4, 1);
+            write_cstr(core, utc, "UTC", 4);
+            let array = core.data_alloc(16, 8);
+            core.write_u64(array, utc);
+            core.write_u64(array + 8, utc);
+            Some(array)
+        }
+        "___progname" => {
+            let name = if libsys.progname.is_empty() {
+                "GuestApp".to_string()
+            } else {
+                libsys.progname.clone()
+            };
+            let cstr = core.data_alloc(name.len() + 1, 1);
+            write_cstr(core, cstr, &name, name.len() + 1);
+            let slot = core.data_alloc(8, 8);
+            core.write_u64(slot, cstr);
+            Some(slot)
+        }
+        "__DefaultRuneLocale" => Some(core.data_alloc(256, 8)),
+        "___mb_cur_max" => Some(core.data_slot(&4u32.to_le_bytes())),
+        "__ZTVN10__cxxabiv117__class_type_infoE" => {
+            Some(libsys.cxx_vtable(core, CxxVtableKind::ClassTypeInfo))
+        }
+        "__ZTVN10__cxxabiv120__si_class_type_infoE" => {
+            Some(libsys.cxx_vtable(core, CxxVtableKind::SiTypeInfo))
+        }
+        "__ZTVN10__cxxabiv121__vmi_class_type_infoE" => {
+            Some(libsys.cxx_vtable(core, CxxVtableKind::VmiTypeInfo))
+        }
+        "__ZTVSt12length_error" => {
+            Some(libsys.cxx_vtable(core, CxxVtableKind::LengthError))
+        }
+        "__ZTISt12length_error" | "__ZTISt20bad_array_new_length" => {
+            Some(core.data_alloc(64, 8))
+        }
+        _ => None,
+    }
+}
+
+fn cmtime_bytes(value: i64, timescale: i32, flags: u32, epoch: i64) -> [u8; 24] {
+    let mut b = [0u8; 24];
+    b[0..8].copy_from_slice(&value.to_le_bytes());
+    b[8..12].copy_from_slice(&timescale.to_le_bytes());
+    b[12..16].copy_from_slice(&flags.to_le_bytes());
+    b[16..24].copy_from_slice(&epoch.to_le_bytes());
+    b
+}
+
+impl LibSysState {
+    /// Drain atexit handlers in LIFO order for the launch
+    /// exit path.
+    pub(crate) fn take_atexit(&mut self) -> Vec<(u64, u64)> {
+        let mut handlers = std::mem::take(&mut self.atexit_handlers);
+        handlers.reverse();
+        handlers
+    }
+}
+
+fn ret(gate: &mut DirectGate, value: u64) {
+    gate.x[0] = value;
+}
+
+fn ret_i64(gate: &mut DirectGate, value: i64) {
+    gate.x[0] = value as u64;
+}
+
+fn ret_f64(gate: &mut DirectGate, value: f64) {
+    gate.v[0] = value.to_bits() as u128;
+}
+
+fn ret_f32(gate: &mut DirectGate, value: f32) {
+    gate.v[0] = value.to_bits() as u128;
+}
+
+fn arg_f64(gate: &DirectGate, i: usize) -> f64 {
+    f64::from_bits(gate.v[i] as u64)
+}
+
+fn arg_f32(gate: &DirectGate, i: usize) -> f32 {
+    f32::from_bits(gate.v[i] as u32)
+}
+
+fn fail(core: &mut BridgeCore, state: &mut HleState, gate: &mut DirectGate, errno: i32) {
+    state.libsys.set_errno(core, errno);
+    gate.x[0] = u64::MAX;
+}
+
+fn exit_guest(
+    state: &mut HleState,
+    core: &BridgeCore,
+    gate: &mut DirectGate,
+    code: u64,
+    skip_atexit: bool,
+) {
+    state.libsys.exit_code = Some(code);
+    state.libsys.exit_skip_atexit = skip_atexit;
+    gate.x[0] = code;
+    if core.abort_lr != 0 {
+        gate.lr = core.abort_lr;
+    }
+}
+
+fn now_realtime() -> (i64, i64) {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos() as i64),
+        Err(_) => (0, 0),
+    }
+}
+
+fn fill_stat(core: &mut BridgeCore, addr: u64, meta: &std::fs::Metadata) {
+    use std::os::unix::fs::MetadataExt;
+    let mut b = [0u8; 144];
+    b[0..4].copy_from_slice(&(meta.dev() as u32).to_le_bytes());
+    b[4..6].copy_from_slice(&(meta.mode() as u16).to_le_bytes());
+    b[6..8].copy_from_slice(&(meta.nlink() as u16).to_le_bytes());
+    b[8..16].copy_from_slice(&meta.ino().to_le_bytes());
+    b[16..20].copy_from_slice(&meta.uid().to_le_bytes());
+    b[20..24].copy_from_slice(&meta.gid().to_le_bytes());
+    b[24..28].copy_from_slice(&(meta.rdev() as u32).to_le_bytes());
+    let times = [
+        (meta.atime(), meta.atime_nsec()),
+        (meta.mtime(), meta.mtime_nsec()),
+        (meta.ctime(), meta.ctime_nsec()),
+        (meta.mtime(), meta.mtime_nsec()),
+    ];
+    for (i, (sec, nsec)) in times.iter().enumerate() {
+        let off = 32 + i * 16;
+        b[off..off + 8].copy_from_slice(&sec.to_le_bytes());
+        b[off + 8..off + 16].copy_from_slice(&nsec.to_le_bytes());
+    }
+    b[96..104].copy_from_slice(&(meta.len() as i64).to_le_bytes());
+    b[104..112].copy_from_slice(&(meta.blocks() as i64).to_le_bytes());
+    b[112..116].copy_from_slice(&4096i32.to_le_bytes());
+    put_bytes(core, addr, &b);
+}
+
+fn errno_of(err: &std::io::Error) -> i32 {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::NotFound => ENOENT,
+        ErrorKind::PermissionDenied => EACCES,
+        ErrorKind::AlreadyExists => EEXIST,
+        ErrorKind::InvalidInput => EINVAL,
+        ErrorKind::NotADirectory => ENOTDIR,
+        ErrorKind::IsADirectory => EISDIR,
+        ErrorKind::DirectoryNotEmpty => ENOTEMPTY,
+        _ => EIO,
+    }
+}
+
+/// Open a guest path. Returns the fd or a Darwin errno.
+fn open_guest_path(
+    state: &mut HleState,
+    guest: &str,
+    flags: u32,
+) -> Result<i32, i32> {
+    let (host, under_system) = state.libsys.resolve_path(guest);
+    state.libsys.open_paths.push(guest.to_string());
+    let access = flags & 0x3;
+    let write_intent = access != 0 || flags & 0x400 != 0 || flags & 0x200 != 0;
+    if under_system && write_intent {
+        return Err(EROFS);
+    }
+    let want_dir = flags & 0x100000 != 0;
+    let meta = std::fs::metadata(&host);
+    if want_dir || matches!(&meta, Ok(m) if m.is_dir()) {
+        match meta {
+            Ok(m) if m.is_dir() => {
+                if write_intent {
+                    return Err(EISDIR);
+                }
+                return Ok(state.libsys.alloc_fd(Fd::Dir(host)));
+            }
+            Ok(_) => return Err(ENOTDIR),
+            Err(e) => return Err(errno_of(&e)),
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    match access {
+        1 => {
+            opts.write(true);
+        }
+        2 => {
+            opts.read(true).write(true);
+        }
+        _ => {
+            opts.read(true);
+        }
+    }
+    if flags & 0x200 != 0 {
+        if flags & 0x800 != 0 {
+            opts.create_new(true);
+        } else {
+            opts.create(true);
+        }
+    }
+    if flags & 0x400 != 0 {
+        opts.truncate(true);
+    }
+    if flags & 0x8 != 0 {
+        opts.append(true);
+    }
+    match opts.open(&host) {
+        Ok(file) => Ok(state.libsys.alloc_fd(Fd::File(file))),
+        Err(e) => Err(errno_of(&e)),
+    }
+}
+
+fn fd_meta(state: &HleState, fd: i32) -> Option<std::fs::Metadata> {
+    match state.libsys.fds.get(&fd) {
+        Some(Fd::File(file)) => file.metadata().ok(),
+        Some(Fd::Dir(path)) => std::fs::metadata(path).ok(),
+        Some(Fd::Stdout) | Some(Fd::Stderr) | Some(Fd::Stdin) => {
+            std::fs::metadata("/dev/null").ok()
+        }
+        _ => None,
+    }
+}
+
+/// The libSystem C-function handler. Indices 396+ (see
+/// libsys_fn) and MATH_BASE+kind for math symbols.
+pub fn call_libsys_fn(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    index: u32,
+    gate: &mut DirectGate,
+) -> Result<(), BridgeError> {
+    use libsys_fn as f;
+    let x = gate.x;
+    if (f::MATH_BASE..f::MATH_BASE + 160).contains(&index) {
+        return eval_math(core, index - f::MATH_BASE, gate);
+    }
+    match index {
+        // --- heap ---
+        f::MALLOC => {
+            let mut state = cell.borrow_mut();
+            let addr = state.libsys.heap_alloc(core, x[0], 16);
+            if addr == 0 {
+                fail(core, &mut state, gate, ENOMEM);
+            } else {
+                ret(gate, addr);
+            }
+        }
+        f::CALLOC => {
+            let mut state = cell.borrow_mut();
+            let total = x[0].saturating_mul(x[1]);
+            let addr = state.libsys.heap_alloc(core, total, 16);
+            if addr == 0 {
+                fail(core, &mut state, gate, ENOMEM);
+            } else {
+                let zeros = vec![0u8; total.min(1 << 24) as usize];
+                if total > 0 {
+                    put_bytes(core, addr, &zeros);
+                }
+                ret(gate, addr);
+            }
+        }
+        f::REALLOC => {
+            let mut state = cell.borrow_mut();
+            let (ptr, size) = (x[0], x[1]);
+            if ptr == 0 {
+                let addr = state.libsys.heap_alloc(core, size, 16);
+                ret(gate, addr);
+                return Ok(());
+            }
+            if size == 0 {
+                state.libsys.heap_free_block(ptr);
+                ret(gate, 0);
+                return Ok(());
+            }
+            let old_size = state.libsys.heap_size_of(ptr);
+            if size <= old_size {
+                // Shrink in place; free a large tail.
+                if let Some(entry) = state.libsys.heap_used.get_mut(&ptr) {
+                    let tail = entry.2 - size;
+                    entry.0 = size;
+                    if tail >= 32 {
+                        entry.2 = size;
+                        state.libsys.heap_free.push((ptr + size, tail));
+                    }
+                }
+                ret(gate, ptr);
+                return Ok(());
+            }
+            let addr = state.libsys.heap_alloc(core, size, 16);
+            if addr == 0 {
+                fail(core, &mut state, gate, ENOMEM);
+                return Ok(());
+            }
+            let copy_len = old_size.min(size) as usize;
+            let bytes = guest_bytes(core, ptr, copy_len);
+            put_bytes(core, addr, &bytes);
+            state.libsys.heap_free_block(ptr);
+            ret(gate, addr);
+        }
+        f::FREE => {
+            let mut state = cell.borrow_mut();
+            if x[0] != 0 {
+                state.libsys.heap_free_block(x[0]);
+            }
+            ret(gate, 0);
+        }
+        f::POSIX_MEMALIGN => {
+            let mut state = cell.borrow_mut();
+            let align = x[1];
+            if align < 8 || !align.is_power_of_two() {
+                ret(gate, EINVAL as u64);
+                return Ok(());
+            }
+            let addr = state.libsys.heap_alloc(core, x[2], align);
+            if addr == 0 {
+                ret(gate, ENOMEM as u64);
+            } else {
+                core.write_u64(x[0], addr);
+                ret(gate, 0);
+            }
+        }
+        f::ALIGNED_ALLOC => {
+            let mut state = cell.borrow_mut();
+            let addr = state.libsys.heap_alloc(core, x[1], x[0].max(16));
+            ret(gate, addr);
+        }
+        f::MALLOC_SIZE => {
+            let state = cell.borrow();
+            ret(gate, state.libsys.heap_size_of(x[0]));
+        }
+        f::MALLOC_GOOD_SIZE => {
+            ret(gate, x[0].max(16).div_ceil(16) * 16);
+        }
+        f::VALLOC => {
+            let mut state = cell.borrow_mut();
+            let addr = state.libsys.heap_alloc(core, x[0], 16384);
+            ret(gate, addr);
+        }
+        f::MALLOC_DEFAULT_ZONE => {
+            ret(gate, core.data_slot(&[0x5au8; 8]));
+        }
+        f::MALLOC_ZONE_MALLOC => {
+            let mut state = cell.borrow_mut();
+            ret(gate, state.libsys.heap_alloc(core, x[1], 16));
+        }
+        f::MALLOC_ZONE_CALLOC => {
+            let mut state = cell.borrow_mut();
+            let total = x[1].saturating_mul(x[2]);
+            let addr = state.libsys.heap_alloc(core, total, 16);
+            if addr != 0 && total > 0 {
+                let zeros = vec![0u8; total.min(1 << 24) as usize];
+                put_bytes(core, addr, &zeros);
+            }
+            ret(gate, addr);
+        }
+        f::MALLOC_ZONE_REALLOC => {
+            gate.x[0] = x[1];
+            gate.x[1] = x[2];
+            return call_libsys_fn(cell, core, f::REALLOC, gate);
+        }
+        f::MALLOC_ZONE_FREE => {
+            let mut state = cell.borrow_mut();
+            if x[1] != 0 {
+                state.libsys.heap_free_block(x[1]);
+            }
+            ret(gate, 0);
+        }
+        f::ERROR_FN => {
+            let mut state = cell.borrow_mut();
+            ret(gate, state.libsys.errno_addr(core));
+        }
+        // --- file IO ---
+        f::WRITE => {
+            let bytes = guest_bytes(core, x[1], x[2] as usize);
+            let mut state = cell.borrow_mut();
+            let HleState { libsys, log_lines, .. } = &mut *state;
+            let n = libsys.fd_write(log_lines, x[0] as i32, &bytes);
+            if n < 0 {
+                state.libsys.set_errno(core, EBADF);
+            }
+            ret_i64(gate, n);
+        }
+        f::READ => {
+            let mut buf = vec![0u8; x[2] as usize];
+            let mut state = cell.borrow_mut();
+            let n = state.libsys.fd_read(x[0] as i32, &mut buf);
+            if n < 0 {
+                state.libsys.set_errno(core, EBADF);
+            } else if n > 0 {
+                put_bytes(core, x[1], &buf[..n as usize]);
+            }
+            ret_i64(gate, n);
+        }
+        f::OPEN => {
+            let path = read_cstr_lossy(core, x[0]);
+            let mut state = cell.borrow_mut();
+            match open_guest_path(&mut state, &path, x[1] as u32) {
+                Ok(fd) => ret_i64(gate, fd as i64),
+                Err(e) => fail(core, &mut state, gate, e),
+            }
+        }
+        f::CLOSE => {
+            let mut state = cell.borrow_mut();
+            let fd = x[0] as i32;
+            if state.libsys.fds.remove(&fd).is_some() {
+                if fd <= 2 {
+                    state.libsys.closed_fds.insert(fd);
+                }
+                ret(gate, 0);
+            } else {
+                fail(core, &mut state, gate, EBADF);
+            }
+        }
+        f::LSEEK => {
+            let mut state = cell.borrow_mut();
+            let fd = x[0] as i32;
+            let offset = x[1] as i64;
+            let whence = x[2] as i32;
+            match state.libsys.fds.get_mut(&fd) {
+                Some(Fd::File(file)) => {
+                    let pos = match whence {
+                        0 => SeekFrom::Start(offset.max(0) as u64),
+                        1 => SeekFrom::Current(offset),
+                        _ => SeekFrom::End(offset),
+                    };
+                    match file.seek(pos) {
+                        Ok(p) => ret_i64(gate, p as i64),
+                        Err(e) => fail(core, &mut state, gate, errno_of(&e)),
+                    }
+                }
+                Some(Fd::Dir(_)) => ret_i64(gate, 0),
+                _ => fail(core, &mut state, gate, EBADF),
+            }
+        }
+        f::FSTAT => {
+            let state = cell.borrow();
+            match fd_meta(&state, x[0] as i32) {
+                Some(meta) => {
+                    fill_stat(core, x[1], &meta);
+                    ret(gate, 0);
+                }
+                None => {
+                    drop(state);
+                    let mut state = cell.borrow_mut();
+                    fail(core, &mut state, gate, EBADF);
+                }
+            }
+        }
+        f::STAT | f::LSTAT => {
+            let path = read_cstr_lossy(core, x[0]);
+            let mut state = cell.borrow_mut();
+            let (host, _) = state.libsys.resolve_path(&path);
+            let meta = if index == f::LSTAT {
+                std::fs::symlink_metadata(&host)
+            } else {
+                std::fs::metadata(&host)
+            };
+            match meta {
+                Ok(m) => {
+                    fill_stat(core, x[1], &m);
+                    ret(gate, 0);
+                }
+                Err(e) => fail(core, &mut state, gate, errno_of(&e)),
+            }
+        }
+        f::ACCESS => {
+            let path = read_cstr_lossy(core, x[0]);
+            let mut state = cell.borrow_mut();
+            let (host, under_system) = state.libsys.resolve_path(&path);
+            if !host.exists() {
+                fail(core, &mut state, gate, ENOENT);
+            } else if under_system && x[1] & 2 != 0 {
+                fail(core, &mut state, gate, EROFS);
+            } else {
+                ret(gate, 0);
+            }
+        }
+        f::FTRUNCATE => {
+            let mut state = cell.borrow_mut();
+            let fd = x[0] as i32;
+            match state.libsys.fds.get(&fd) {
+                Some(Fd::File(file)) => match file.set_len(x[1]) {
+                    Ok(()) => ret(gate, 0),
+                    Err(e) => fail(core, &mut state, gate, errno_of(&e)),
+                },
+                _ => fail(core, &mut state, gate, EBADF),
+            }
+        }
+        f::TRUNCATE => {
+            let path = read_cstr_lossy(core, x[0]);
+            let mut state = cell.borrow_mut();
+            let (host, under_system) = state.libsys.resolve_path(&path);
+            if under_system {
+                fail(core, &mut state, gate, EROFS);
+                return Ok(());
+            }
+            match std::fs::OpenOptions::new().write(true).open(&host) {
+                Ok(file) => match file.set_len(x[1]) {
+                    Ok(()) => ret(gate, 0),
+                    Err(e) => fail(core, &mut state, gate, errno_of(&e)),
+                },
+                Err(e) => fail(core, &mut state, gate, errno_of(&e)),
+            }
+        }
+        f::UNLINK => {
+            let path = read_cstr_lossy(core, x[0]);
+            let mut state = cell.borrow_mut();
+            let (host, under_system) = state.libsys.resolve_path(&path);
+            if under_system {
+                fail(core, &mut state, gate, EROFS);
+                return Ok(());
+            }
+            match std::fs::remove_file(&host) {
+                Ok(()) => ret(gate, 0),
+                Err(e) => fail(core, &mut state, gate, errno_of(&e)),
+            }
+        }
+        f::RENAME => {
+            let from = read_cstr_lossy(core, x[0]);
+            let to = read_cstr_lossy(core, x[1]);
+            let mut state = cell.borrow_mut();
+            let (host_from, sys_from) = state.libsys.resolve_path(&from);
+            let (host_to, sys_to) = state.libsys.resolve_path(&to);
+            if sys_from || sys_to {
+                fail(core, &mut state, gate, EROFS);
+                return Ok(());
+            }
+            match std::fs::rename(&host_from, &host_to) {
+                Ok(()) => ret(gate, 0),
+                Err(e) => fail(core, &mut state, gate, errno_of(&e)),
+            }
+        }
+        f::MKDIR => {
+            let path = read_cstr_lossy(core, x[0]);
+            let mut state = cell.borrow_mut();
+            let (host, under_system) = state.libsys.resolve_path(&path);
+            if under_system {
+                fail(core, &mut state, gate, EROFS);
+                return Ok(());
+            }
+            match std::fs::create_dir(&host) {
+                Ok(()) => ret(gate, 0),
+                Err(e) => fail(core, &mut state, gate, errno_of(&e)),
+            }
+        }
+        f::RMDIR => {
+            let path = read_cstr_lossy(core, x[0]);
+            let mut state = cell.borrow_mut();
+            let (host, under_system) = state.libsys.resolve_path(&path);
+            if under_system {
+                fail(core, &mut state, gate, EROFS);
+                return Ok(());
+            }
+            match std::fs::remove_dir(&host) {
+                Ok(()) => ret(gate, 0),
+                Err(e) => fail(core, &mut state, gate, errno_of(&e)),
+            }
+        }
+        f::GETCWD => {
+            let mut state = cell.borrow_mut();
+            let cwd = state.libsys.sandbox().to_string_lossy().to_string();
+            if x[0] == 0 {
+                let addr = state.libsys.heap_alloc(core, cwd.len() as u64 + 1, 16);
+                write_cstr(core, addr, &cwd, cwd.len() + 1);
+                ret(gate, addr);
+            } else {
+                write_cstr(core, x[0], &cwd, x[1] as usize);
+                ret(gate, x[0]);
+            }
+        }
+        f::CHDIR => {
+            let path = read_cstr_lossy(core, x[0]);
+            let mut state = cell.borrow_mut();
+            let (host, _) = state.libsys.resolve_path(&path);
+            if host.is_dir() {
+                ret(gate, 0);
+            } else {
+                fail(core, &mut state, gate, ENOENT);
+            }
+        }
+        f::REALPATH => {
+            let path = read_cstr_lossy(core, x[0]);
+            let mut state = cell.borrow_mut();
+            let (host, under_system) = state.libsys.resolve_path(&path);
+            if !host.exists() {
+                fail(core, &mut state, gate, ENOENT);
+                return Ok(());
+            }
+            let guest = state.libsys.guest_path_for(&host, under_system);
+            if x[1] == 0 {
+                let addr = state.libsys.heap_alloc(core, guest.len() as u64 + 1, 16);
+                write_cstr(core, addr, &guest, guest.len() + 1);
+                ret(gate, addr);
+            } else {
+                write_cstr(core, x[1], &guest, 1024);
+                ret(gate, x[1]);
+            }
+        }
+        f::PREAD => {
+            let mut buf = vec![0u8; x[2] as usize];
+            let mut state = cell.borrow_mut();
+            let fd = x[0] as i32;
+            let result = match state.libsys.fds.get(&fd) {
+                Some(Fd::File(file)) => {
+                    use std::os::unix::fs::FileExt;
+                    file.read_at(&mut buf, x[3])
+                }
+                _ => Err(std::io::Error::from_raw_os_error(9)),
+            };
+            match result {
+                Ok(n) => {
+                    put_bytes(core, x[1], &buf[..n]);
+                    ret_i64(gate, n as i64);
+                }
+                Err(e) => fail(core, &mut state, gate, errno_of(&e)),
+            }
+        }
+        f::PWRITE => {
+            let bytes = guest_bytes(core, x[1], x[2] as usize);
+            let mut state = cell.borrow_mut();
+            let fd = x[0] as i32;
+            let result = match state.libsys.fds.get(&fd) {
+                Some(Fd::File(file)) => {
+                    use std::os::unix::fs::FileExt;
+                    file.write_at(&bytes, x[3])
+                }
+                _ => Err(std::io::Error::from_raw_os_error(9)),
+            };
+            match result {
+                Ok(n) => ret_i64(gate, n as i64),
+                Err(e) => fail(core, &mut state, gate, errno_of(&e)),
+            }
+        }
+        f::FCNTL => {
+            let mut state = cell.borrow_mut();
+            let fd = x[0] as i32;
+            let cmd = x[1] as i32;
+            if !state.libsys.fds.contains_key(&fd) {
+                fail(core, &mut state, gate, EBADF);
+                return Ok(());
+            }
+            match cmd {
+                0 => {
+                    // F_DUPFD: duplicate to the lowest free fd.
+                    let cloned = match state.libsys.fds.get(&fd) {
+                        Some(Fd::File(file)) => file.try_clone().ok().map(Fd::File),
+                        Some(Fd::Dir(p)) => Some(Fd::Dir(p.clone())),
+                        Some(Fd::Stdout) => Some(Fd::Stdout),
+                        Some(Fd::Stderr) => Some(Fd::Stderr),
+                        Some(Fd::Stdin) => Some(Fd::Stdin),
+                        Some(Fd::PipeRead(id)) => Some(Fd::PipeRead(*id)),
+                        Some(Fd::PipeWrite(id)) => Some(Fd::PipeWrite(*id)),
+                        None => None,
+                    };
+                    match cloned {
+                        Some(new_fd_kind) => {
+                            let new_fd = state.libsys.alloc_fd(new_fd_kind);
+                            ret_i64(gate, new_fd as i64);
+                        }
+                        None => fail(core, &mut state, gate, EIO),
+                    }
+                }
+                1 | 3 => ret(gate, 0),
+                2 | 4 => ret(gate, 0),
+                _ => ret(gate, 0),
+            }
+        }
+        f::IOCTL => {
+            let mut state = cell.borrow_mut();
+            let request = x[1] as u32;
+            match request {
+                0x40087468 => {
+                    // TIOCGWINSZ: rows, cols, xpix, ypix.
+                    let mut b = [0u8; 8];
+                    b[0..2].copy_from_slice(&24u16.to_le_bytes());
+                    b[2..4].copy_from_slice(&80u16.to_le_bytes());
+                    put_bytes(core, x[2], &b);
+                    ret(gate, 0);
+                }
+                0x4004667f => {
+                    put_bytes(core, x[2], &0i32.to_le_bytes());
+                    ret(gate, 0);
+                }
+                _ => fail(core, &mut state, gate, ENOTTY),
+            }
+        }
+        f::DUP => {
+            let mut state = cell.borrow_mut();
+            let fd = x[0] as i32;
+            let cloned = match state.libsys.fds.get(&fd) {
+                Some(Fd::File(file)) => file.try_clone().ok().map(Fd::File),
+                Some(Fd::Dir(p)) => Some(Fd::Dir(p.clone())),
+                Some(Fd::Stdout) => Some(Fd::Stdout),
+                Some(Fd::Stderr) => Some(Fd::Stderr),
+                Some(Fd::Stdin) => Some(Fd::Stdin),
+                Some(Fd::PipeRead(id)) => Some(Fd::PipeRead(*id)),
+                Some(Fd::PipeWrite(id)) => Some(Fd::PipeWrite(*id)),
+                None => None,
+            };
+            match cloned {
+                Some(kind) => {
+                    let new_fd = state.libsys.alloc_fd(kind);
+                    ret_i64(gate, new_fd as i64);
+                }
+                None => fail(core, &mut state, gate, EBADF),
+            }
+        }
+        f::DUP2 => {
+            let mut state = cell.borrow_mut();
+            let (from, to) = (x[0] as i32, x[1] as i32);
+            if from == to {
+                ret_i64(gate, to as i64);
+                return Ok(());
+            }
+            let cloned = match state.libsys.fds.get(&from) {
+                Some(Fd::File(file)) => file.try_clone().ok().map(Fd::File),
+                Some(Fd::Dir(p)) => Some(Fd::Dir(p.clone())),
+                Some(Fd::Stdout) => Some(Fd::Stdout),
+                Some(Fd::Stderr) => Some(Fd::Stderr),
+                Some(Fd::Stdin) => Some(Fd::Stdin),
+                Some(Fd::PipeRead(id)) => Some(Fd::PipeRead(*id)),
+                Some(Fd::PipeWrite(id)) => Some(Fd::PipeWrite(*id)),
+                None => None,
+            };
+            match cloned {
+                Some(kind) => {
+                    state.libsys.fds.insert(to, kind);
+                    state.libsys.closed_fds.remove(&to);
+                    ret_i64(gate, to as i64);
+                }
+                None => fail(core, &mut state, gate, EBADF),
+            }
+        }
+        f::PIPE => {
+            let mut state = cell.borrow_mut();
+            let id = state.libsys.next_pipe;
+            state.libsys.next_pipe += 1;
+            state.libsys.pipes.insert(id, VecDeque::new());
+            let read_fd = state.libsys.alloc_fd(Fd::PipeRead(id));
+            let write_fd = state.libsys.alloc_fd(Fd::PipeWrite(id));
+            core.write_u64(x[0], ((write_fd as u64) << 32) | (read_fd as u64 & 0xffff_ffff));
+            ret(gate, 0);
+        }
+        f::ISATTY => {
+            ret(gate, 0);
+        }
+        f::FSYNC => {
+            let mut state = cell.borrow_mut();
+            let fd = x[0] as i32;
+            match state.libsys.fds.get(&fd) {
+                Some(Fd::File(file)) => match file.sync_all() {
+                    Ok(()) => ret(gate, 0),
+                    Err(e) => fail(core, &mut state, gate, errno_of(&e)),
+                },
+                Some(_) => ret(gate, 0),
+                None => fail(core, &mut state, gate, EBADF),
+            }
+        }
+        f::OPENDIR => {
+            let path = read_cstr_lossy(core, x[0]);
+            let mut state = cell.borrow_mut();
+            let (host, _) = state.libsys.resolve_path(&path);
+            match std::fs::read_dir(&host) {
+                Ok(read) => {
+                    let mut entries: Vec<(String, u8)> =
+                        vec![(".".to_string(), 4), ("..".to_string(), 4)];
+                    for entry in read.flatten() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        let dtype = match entry.file_type() {
+                            Ok(t) if t.is_dir() => 4,
+                            Ok(t) if t.is_symlink() => 10,
+                            Ok(t) if t.is_file() => 8,
+                            _ => 0,
+                        };
+                        entries.push((name, dtype));
+                    }
+                    let dirent_addr = core.data_alloc(1048, 8);
+                    let handle = core.data_alloc(64, 8);
+                    state.libsys.dir_handles.insert(
+                        handle,
+                        DirState { entries, index: 0, dirent_addr },
+                    );
+                    ret(gate, handle);
+                }
+                Err(e) => fail(core, &mut state, gate, errno_of(&e)),
+            }
+        }
+        f::READDIR => {
+            let mut state = cell.borrow_mut();
+            match state.libsys.dir_handles.get_mut(&x[0]) {
+                Some(dir) => {
+                    if dir.index >= dir.entries.len() {
+                        ret(gate, 0);
+                        return Ok(());
+                    }
+                    let (name, dtype) = dir.entries[dir.index].clone();
+                    let seekoff = dir.index as u64;
+                    dir.index += 1;
+                    let addr = dir.dirent_addr;
+                    let mut b = vec![0u8; 1048];
+                    let ino = name
+                        .bytes()
+                        .fold(0xcbf29ce484222325u64, |h, c| {
+                            (h ^ c as u64).wrapping_mul(0x100000001b3)
+                        });
+                    b[0..8].copy_from_slice(&ino.to_le_bytes());
+                    b[8..16].copy_from_slice(&seekoff.to_le_bytes());
+                    b[16..18].copy_from_slice(&1048u16.to_le_bytes());
+                    b[18..20].copy_from_slice(&(name.len() as u16).to_le_bytes());
+                    b[20] = dtype;
+                    let name_bytes = name.as_bytes();
+                    let n = name_bytes.len().min(1023);
+                    b[21..21 + n].copy_from_slice(&name_bytes[..n]);
+                    put_bytes(core, addr, &b);
+                    ret(gate, addr);
+                }
+                None => fail(core, &mut state, gate, EBADF),
+            }
+        }
+        f::CLOSEDIR => {
+            let mut state = cell.borrow_mut();
+            if state.libsys.dir_handles.remove(&x[0]).is_some() {
+                ret(gate, 0);
+            } else {
+                fail(core, &mut state, gate, EBADF);
+            }
+        }
+        f::READLINK => {
+            let path = read_cstr_lossy(core, x[0]);
+            let mut state = cell.borrow_mut();
+            let (host, _) = state.libsys.resolve_path(&path);
+            match std::fs::read_link(&host) {
+                Ok(target) => {
+                    let text = target.to_string_lossy().to_string();
+                    let n = text.len().min(x[2] as usize);
+                    put_bytes(core, x[1], &text.as_bytes()[..n]);
+                    ret_i64(gate, n as i64);
+                }
+                Err(e) => fail(core, &mut state, gate, errno_of(&e)),
+            }
+        }
+        f::SYMLINK => {
+            let target = read_cstr_lossy(core, x[0]);
+            let path = read_cstr_lossy(core, x[1]);
+            let mut state = cell.borrow_mut();
+            let (host, under_system) = state.libsys.resolve_path(&path);
+            if under_system {
+                fail(core, &mut state, gate, EROFS);
+                return Ok(());
+            }
+            match std::os::unix::fs::symlink(&target, &host) {
+                Ok(()) => ret(gate, 0),
+                Err(e) => fail(core, &mut state, gate, errno_of(&e)),
+            }
+        }
+        f::LINK => {
+            let from = read_cstr_lossy(core, x[0]);
+            let to = read_cstr_lossy(core, x[1]);
+            let mut state = cell.borrow_mut();
+            let (host_from, _) = state.libsys.resolve_path(&from);
+            let (host_to, under_system) = state.libsys.resolve_path(&to);
+            if under_system {
+                fail(core, &mut state, gate, EROFS);
+                return Ok(());
+            }
+            match std::fs::hard_link(&host_from, &host_to) {
+                Ok(()) => ret(gate, 0),
+                Err(e) => fail(core, &mut state, gate, errno_of(&e)),
+            }
+        }
+        f::CHMOD => {
+            let path = read_cstr_lossy(core, x[0]);
+            let mut state = cell.borrow_mut();
+            let (host, under_system) = state.libsys.resolve_path(&path);
+            if under_system {
+                fail(core, &mut state, gate, EROFS);
+                return Ok(());
+            }
+            use std::os::unix::fs::PermissionsExt;
+            match std::fs::set_permissions(
+                &host,
+                std::fs::Permissions::from_mode(x[1] as u32 & 0o7777),
+            ) {
+                Ok(()) => ret(gate, 0),
+                Err(e) => fail(core, &mut state, gate, errno_of(&e)),
+            }
+        }
+        f::FCHMOD => {
+            let mut state = cell.borrow_mut();
+            let fd = x[0] as i32;
+            match state.libsys.fds.get(&fd) {
+                Some(Fd::File(file)) => {
+                    use std::os::unix::fs::PermissionsExt;
+                    match file.set_permissions(std::fs::Permissions::from_mode(
+                        x[1] as u32 & 0o7777,
+                    )) {
+                        Ok(()) => ret(gate, 0),
+                        Err(e) => fail(core, &mut state, gate, errno_of(&e)),
+                    }
+                }
+                Some(_) => ret(gate, 0),
+                None => fail(core, &mut state, gate, EBADF),
+            }
+        }
+        f::FLOCK => {
+            ret(gate, 0);
+        }
+        f::MMAP => {
+            let mut state = cell.borrow_mut();
+            let len = x[1];
+            if len == 0 {
+                state.libsys.set_errno(core, EINVAL);
+                ret(gate, u64::MAX);
+                return Ok(());
+            }
+            let addr = state.libsys.heap_alloc(core, len, 16384);
+            if addr == 0 {
+                state.libsys.set_errno(core, ENOMEM);
+                ret(gate, u64::MAX);
+                return Ok(());
+            }
+            let fd = x[4] as i32;
+            if fd >= 0 {
+                if let Some(Fd::File(file)) = state.libsys.fds.get(&fd) {
+                    use std::os::unix::fs::FileExt;
+                    let mut buf = vec![0u8; len as usize];
+                    if let Ok(n) = file.read_at(&mut buf, x[5]) {
+                        put_bytes(core, addr, &buf[..n]);
+                    }
+                }
+            }
+            ret(gate, addr);
+        }
+        f::MUNMAP => {
+            let mut state = cell.borrow_mut();
+            state.libsys.heap_free_block(x[0]);
+            ret(gate, 0);
+        }
+        f::MPROTECT | f::MSYNC => {
+            ret(gate, 0);
+        }
+        // --- environment / process ---
+        f::GETENV => {
+            let name = read_cstr_lossy(core, x[0]);
+            let mut state = cell.borrow_mut();
+            ret(gate, state.libsys.env_value_addr(core, &name));
+        }
+        f::SETENV => {
+            let name = read_cstr_lossy(core, x[0]);
+            let value = read_cstr_lossy(core, x[1]);
+            let mut state = cell.borrow_mut();
+            if x[2] == 0 && state.libsys.env.contains_key(&name) {
+                ret(gate, 0);
+                return Ok(());
+            }
+            state.libsys.env.insert(name, value);
+            state.libsys.environ_slot = 0;
+            state.libsys.envp_addr = 0;
+            ret(gate, 0);
+        }
+        f::UNSETENV => {
+            let name = read_cstr_lossy(core, x[0]);
+            let mut state = cell.borrow_mut();
+            state.libsys.env.remove(&name);
+            state.libsys.environ_slot = 0;
+            state.libsys.envp_addr = 0;
+            ret(gate, 0);
+        }
+        f::NS_GET_ENVIRON => {
+            let mut state = cell.borrow_mut();
+            ret(gate, state.libsys.ensure_environ(core));
+        }
+        f::GETPROGNAME => {
+            let mut state = cell.borrow_mut();
+            if state.libsys.progname_addr == 0 {
+                let name = if state.libsys.progname.is_empty() {
+                    "GuestApp".to_string()
+                } else {
+                    state.libsys.progname.clone()
+                };
+                let addr = core.data_alloc(name.len() + 1, 1);
+                write_cstr(core, addr, &name, name.len() + 1);
+                state.libsys.progname_addr = addr;
+            }
+            ret(gate, state.libsys.progname_addr);
+        }
+        f::SETPROGNAME => {
+            let name = read_cstr_lossy(core, x[0]);
+            let mut state = cell.borrow_mut();
+            state.libsys.progname = name;
+            state.libsys.progname_addr = 0;
+            ret(gate, 0);
+        }
+        f::ABORT => {
+            return Err(BridgeError::Dispatch("guest abort".into()));
+        }
+        f::EXIT => {
+            let mut state = cell.borrow_mut();
+            exit_guest(&mut state, core, gate, x[0] & 0xff, false);
+        }
+        f::_EXIT => {
+            let mut state = cell.borrow_mut();
+            exit_guest(&mut state, core, gate, x[0] & 0xff, true);
+        }
+        f::ATEXIT => {
+            let mut state = cell.borrow_mut();
+            state.libsys.atexit_handlers.push((x[0], 0));
+            ret(gate, 0);
+        }
+        f::CXA_ATEXIT => {
+            let mut state = cell.borrow_mut();
+            state.libsys.atexit_handlers.push((x[0], x[1]));
+            ret(gate, 0);
+        }
+        f::CXA_FINALIZE => {
+            ret(gate, 0);
+        }
+        f::CXA_GUARD_ACQUIRE => {
+            let guard = core.read_bytes(x[0], 1).unwrap_or_default();
+            if guard.first().copied().unwrap_or(0) != 0 {
+                ret(gate, 0);
+            } else {
+                put_bytes(core, x[0], &[1u8]);
+                ret(gate, 1);
+            }
+        }
+        f::CXA_GUARD_RELEASE => {
+            put_bytes(core, x[0], &[1u8]);
+            ret(gate, 0);
+        }
+        f::CXA_GUARD_ABORT => {
+            put_bytes(core, x[0], &[0u8]);
+            ret(gate, 0);
+        }
+        f::CXA_THROW => {
+            return Err(BridgeError::Dispatch(
+                "__cxa_throw: C++ exceptions across the bridge are not supported".into(),
+            ));
+        }
+        // --- time ---
+        f::CLOCK_GETTIME => {
+            let clk = x[0] as i32;
+            let (sec, nsec) = if clk == 0 {
+                now_realtime()
+            } else {
+                let state = cell.borrow();
+                let d = state.libsys.start.elapsed();
+                (d.as_secs() as i64, d.subsec_nanos() as i64)
+            };
+            let mut b = [0u8; 16];
+            b[0..8].copy_from_slice(&sec.to_le_bytes());
+            b[8..16].copy_from_slice(&nsec.to_le_bytes());
+            put_bytes(core, x[1], &b);
+            ret(gate, 0);
+        }
+        f::CLOCK_GETRES => {
+            let mut b = [0u8; 16];
+            b[8..16].copy_from_slice(&1i64.to_le_bytes());
+            put_bytes(core, x[1], &b);
+            ret(gate, 0);
+        }
+        f::GETTIMEOFDAY => {
+            let (sec, nsec) = now_realtime();
+            let mut b = [0u8; 16];
+            b[0..8].copy_from_slice(&sec.to_le_bytes());
+            b[8..12].copy_from_slice(&((nsec / 1000) as i32).to_le_bytes());
+            put_bytes(core, x[0], &b);
+            ret(gate, 0);
+        }
+        f::TIME => {
+            let (sec, _) = now_realtime();
+            if x[0] != 0 {
+                core.write_u64(x[0], sec as u64);
+            }
+            ret_i64(gate, sec);
+        }
+        f::MACH_ABSOLUTE_TIME => {
+            let state = cell.borrow();
+            ret(gate, state.libsys.start.elapsed().as_nanos() as u64);
+        }
+        f::MACH_TIMEBASE_INFO => {
+            let mut b = [0u8; 8];
+            b[0..4].copy_from_slice(&1u32.to_le_bytes());
+            b[4..8].copy_from_slice(&1u32.to_le_bytes());
+            put_bytes(core, x[0], &b);
+            ret(gate, 0);
+        }
+        f::NANOSLEEP => {
+            let bytes = guest_bytes(core, x[0], 16);
+            if bytes.len() == 16 {
+                let sec = i64::from_le_bytes(bytes[0..8].try_into().unwrap());
+                let nsec = i64::from_le_bytes(bytes[8..16].try_into().unwrap());
+                let total = (sec.max(0) as u64)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(nsec.max(0) as u64)
+                    .min(10_000_000_000);
+                std::thread::sleep(std::time::Duration::from_nanos(total));
+            }
+            if x[1] != 0 {
+                put_bytes(core, x[1], &[0u8; 16]);
+            }
+            ret(gate, 0);
+        }
+        f::USLEEP => {
+            std::thread::sleep(std::time::Duration::from_micros(x[0].min(10_000_000)));
+            ret(gate, 0);
+        }
+        f::SLEEP => {
+            std::thread::sleep(std::time::Duration::from_secs(x[0].min(10)));
+            ret(gate, 0);
+        }
+        // --- random ---
+        f::ARC4RANDOM => {
+            let mut state = cell.borrow_mut();
+            ret(gate, state.libsys.next_rand() as u32 as u64);
+        }
+        f::ARC4RANDOM_BUF => {
+            let mut buf = vec![0u8; x[1] as usize];
+            let mut state = cell.borrow_mut();
+            state.libsys.fill_random(&mut buf);
+            put_bytes(core, x[0], &buf);
+            ret(gate, 0);
+        }
+        f::GETENTROPY => {
+            let mut buf = vec![0u8; x[1] as usize];
+            let mut state = cell.borrow_mut();
+            state.libsys.fill_random(&mut buf);
+            put_bytes(core, x[0], &buf);
+            ret(gate, 0);
+        }
+        // --- sysinfo ---
+        f::SYSCONF => {
+            let mut state = cell.borrow_mut();
+            match x[0] as i32 {
+                3 => ret_i64(gate, 100),
+                5 => ret_i64(gate, 10240),
+                29 => ret_i64(gate, 16384),
+                57 | 58 => ret_i64(gate, 4),
+                200 => ret_i64(gate, 524288),
+                _ => fail(core, &mut state, gate, EINVAL),
+            }
+        }
+        f::GETPAGESIZE => ret_i64(gate, 16384),
+        f::GETPID => ret_i64(gate, std::process::id() as i64),
+        f::GETPPID => ret_i64(gate, 1),
+        f::GETUID | f::GETEUID => ret_i64(gate, 501),
+        f::GETGID | f::GETEGID => ret_i64(gate, 20),
+        f::GETHOSTNAME => {
+            write_cstr(core, x[0], "iphone", x[1] as usize);
+            ret(gate, 0);
+        }
+        f::UNAME => {
+            let fields = [
+                "Darwin",
+                "iphone",
+                "24.0.0",
+                "Darwin Kernel Version 24.0.0",
+                "iPhone16,1",
+            ];
+            for (i, field) in fields.iter().enumerate() {
+                write_cstr(core, x[0] + (i as u64) * 256, field, 256);
+            }
+            ret(gate, 0);
+        }
+        f::SYSCTL => {
+            let mut state = cell.borrow_mut();
+            fail(core, &mut state, gate, ENOENT);
+        }
+        f::SYSCTLBYNAME => {
+            let name = read_cstr_lossy(core, x[0]);
+            let mut state = cell.borrow_mut();
+            let (oldp, oldlenp) = (x[1], x[2]);
+            let write_i32 = |core: &mut BridgeCore, value: i32| {
+                if oldlenp != 0 {
+                    let cap = core.read_u64(oldlenp).unwrap_or(0);
+                    if cap >= 4 && oldp != 0 {
+                        put_bytes(core, oldp, &value.to_le_bytes());
+                    }
+                    core.write_u64(oldlenp, 4);
+                }
+            };
+            let write_u64 = |core: &mut BridgeCore, value: u64| {
+                if oldlenp != 0 {
+                    let cap = core.read_u64(oldlenp).unwrap_or(0);
+                    if cap >= 8 && oldp != 0 {
+                        core.write_u64(oldp, value);
+                    }
+                    core.write_u64(oldlenp, 8);
+                }
+            };
+            let write_str = |core: &mut BridgeCore, value: &str| {
+                if oldlenp != 0 {
+                    let cap = core.read_u64(oldlenp).unwrap_or(0) as usize;
+                    if oldp != 0 && cap > 0 {
+                        write_cstr(core, oldp, value, cap);
+                    }
+                    core.write_u64(oldlenp, (value.len() + 1) as u64);
+                }
+            };
+            match name.as_str() {
+                "hw.ncpu" | "hw.logicalcpu" | "hw.physicalcpu" => {
+                    write_i32(core, 4);
+                    ret(gate, 0);
+                }
+                "hw.memsize" => {
+                    write_u64(core, 8 * 1024 * 1024 * 1024);
+                    ret(gate, 0);
+                }
+                "hw.pagesize" => {
+                    write_i32(core, 16384);
+                    ret(gate, 0);
+                }
+                "kern.osrelease" => {
+                    write_str(core, "24.0.0");
+                    ret(gate, 0);
+                }
+                "kern.ostype" => {
+                    write_str(core, "Darwin");
+                    ret(gate, 0);
+                }
+                "hw.machine" | "hw.model" => {
+                    write_str(core, "iPhone16,1");
+                    ret(gate, 0);
+                }
+                "machdep.cpu.brand_string" => {
+                    write_str(core, "Apple A17 Pro");
+                    ret(gate, 0);
+                }
+                "kern.hostname" => {
+                    write_str(core, "iphone");
+                    ret(gate, 0);
+                }
+                _ => fail(core, &mut state, gate, ENOENT),
+            }
+        }
+        f::ISSETUGID => ret(gate, 0),
+        // --- dl ---
+        f::DLOPEN => {
+            let mut state = cell.borrow_mut();
+            if x[0] == 0 {
+                ret(gate, 1);
+                return Ok(());
+            }
+            let path = read_cstr_lossy(core, x[0]);
+            let base = path.rsplit('/').next().unwrap_or(&path).to_string();
+            let found = core
+                .dyld_images
+                .iter()
+                .position(|img| {
+                    img.name == path
+                        || img.name.rsplit('/').next().unwrap_or(&img.name) == base
+                })
+                .map(|i| core.dyld_images[i].name.clone());
+            match found {
+                Some(name) => {
+                    let handle = state.libsys.next_dl;
+                    state.libsys.next_dl += 1;
+                    state.libsys.dl_handles.insert(handle, name);
+                    ret(gate, handle);
+                }
+                None => {
+                    state.libsys.dl_error = format!("dlopen({path}): image not found");
+                    ret(gate, 0);
+                }
+            }
+        }
+        f::DLSYM => {
+            let name = read_cstr_lossy(core, x[1]);
+            let state = cell.borrow();
+            let lookup = |map: &HashMap<String, u64>| -> Option<u64> {
+                map.get(&name)
+                    .copied()
+                    .or_else(|| map.get(&format!("_{name}")).copied())
+            };
+            let handle = x[0];
+            let addr = if handle == u64::MAX - 1 || handle == 0 {
+                lookup(&state.libsys.dl_flat)
+            } else if handle == 1 {
+                core.dyld_images
+                    .first()
+                    .and_then(|img| state.libsys.dl_by_image.get(&img.name))
+                    .and_then(|map| lookup(map))
+                    .or_else(|| lookup(&state.libsys.dl_flat))
+            } else if let Some(image_name) = state.libsys.dl_handles.get(&handle) {
+                state
+                    .libsys
+                    .dl_by_image
+                    .get(image_name)
+                    .and_then(|map| lookup(map))
+            } else {
+                lookup(&state.libsys.dl_flat)
+            };
+            drop(state);
+            match addr {
+                Some(addr) => ret(gate, addr),
+                None => {
+                    let mut state = cell.borrow_mut();
+                    state.libsys.dl_error = format!("dlsym({name}): symbol not found");
+                    ret(gate, 0);
+                }
+            }
+        }
+        f::DLCLOSE => ret(gate, 0),
+        f::DLERROR => {
+            let mut state = cell.borrow_mut();
+            if state.libsys.dl_error.is_empty() {
+                ret(gate, 0);
+                return Ok(());
+            }
+            if state.libsys.dl_error_addr == 0 {
+                state.libsys.dl_error_addr = core.data_alloc(512, 1);
+            }
+            let addr = state.libsys.dl_error_addr;
+            let text = std::mem::take(&mut state.libsys.dl_error);
+            write_cstr(core, addr, &text, 512);
+            ret(gate, addr);
+        }
+        f::DLADDR => {
+            let addr = x[0];
+            let state = cell.borrow();
+            let image = core
+                .dyld_images
+                .iter()
+                .find(|img| addr >= img.header && addr < img.end.max(img.header + 1))
+                .cloned();
+            match image {
+                Some(img) => {
+                    let mut sname = 0u64;
+                    let mut saddr = 0u64;
+                    if let Some(map) = state.libsys.dl_by_image.get(&img.name) {
+                        let mut best: Option<(&String, u64)> = None;
+                        for (sym, &sym_addr) in map {
+                            if sym_addr <= addr
+                                && best.map(|(_, b)| sym_addr > b).unwrap_or(true)
+                            {
+                                best = Some((sym, sym_addr));
+                            }
+                        }
+                        if let Some((sym, sym_addr)) = best {
+                            saddr = sym_addr;
+                            let text = sym.clone();
+                            drop(state);
+                            sname = core.data_alloc(text.len() + 1, 1);
+                            write_cstr(core, sname, &text, text.len() + 1);
+                        }
+                    }
+                    let info = x[1];
+                    if info != 0 {
+                        core.write_u64(info, img.name_addr);
+                        core.write_u64(info + 8, img.header);
+                        core.write_u64(info + 16, sname);
+                        core.write_u64(info + 24, saddr);
+                    }
+                    ret(gate, 1);
+                }
+                None => ret(gate, 0),
+            }
+        }
+        // --- pthread ---
+        f::PTHREAD_SELF => ret(gate, 1),
+        f::PTHREAD_EQUAL => ret(gate, u64::from(x[0] == x[1])),
+        f::PTHREAD_KEY_CREATE => {
+            let mut state = cell.borrow_mut();
+            let key = state.libsys.next_pthread_key;
+            state.libsys.next_pthread_key += 1;
+            state.libsys.pthread_keys.insert(key, x[1]);
+            core.write_u64(x[0], key);
+            ret(gate, 0);
+        }
+        f::PTHREAD_KEY_DELETE => {
+            let mut state = cell.borrow_mut();
+            state.libsys.pthread_keys.remove(&x[0]);
+            state.libsys.pthread_values.remove(&x[0]);
+            ret(gate, 0);
+        }
+        f::PTHREAD_GETSPECIFIC => {
+            let state = cell.borrow();
+            ret(gate, state.libsys.pthread_values.get(&x[0]).copied().unwrap_or(0));
+        }
+        f::PTHREAD_SETSPECIFIC => {
+            let mut state = cell.borrow_mut();
+            if x[1] == 0 {
+                state.libsys.pthread_values.remove(&x[0]);
+            } else {
+                state.libsys.pthread_values.insert(x[0], x[1]);
+            }
+            ret(gate, 0);
+        }
+        f::PTHREAD_KEY_INIT_NP => {
+            let current = core.read_u64(x[0]).unwrap_or(0);
+            if current == 0 {
+                let mut state = cell.borrow_mut();
+                let key = state.libsys.next_pthread_key;
+                state.libsys.next_pthread_key += 1;
+                state.libsys.pthread_keys.insert(key, x[1]);
+                core.write_u64(x[0], key);
+            }
+            ret(gate, 0);
+        }
+        f::PTHREAD_ONCE => {
+            let predicate = x[0];
+            let init = x[1];
+            let should_run = {
+                let mut state = cell.borrow_mut();
+                if state.libsys.once_done.contains(&predicate)
+                    || state.libsys.once_running.contains(&predicate)
+                {
+                    false
+                } else {
+                    state.libsys.once_running.insert(predicate);
+                    true
+                }
+            };
+            if should_run {
+                let result = core.call_guest_fn(init, &[], &[]);
+                let mut state = cell.borrow_mut();
+                state.libsys.once_running.remove(&predicate);
+                state.libsys.once_done.insert(predicate);
+                core.write_u64(predicate, 1);
+                result?;
+            }
+            ret(gate, 0);
+        }
+        f::PTHREAD_MUTEX_INIT | f::PTHREAD_RWLOCK_INIT | f::PTHREAD_COND_INIT => {
+            put_bytes(core, x[0], &[0u8; 64]);
+            let mut state = cell.borrow_mut();
+            state.libsys.mutex_counts.insert(x[0], 0);
+            ret(gate, 0);
+        }
+        f::PTHREAD_MUTEX_LOCK | f::PTHREAD_RWLOCK_RDLOCK | f::PTHREAD_RWLOCK_WRLOCK => {
+            let mut state = cell.borrow_mut();
+            *state.libsys.mutex_counts.entry(x[0]).or_insert(0) += 1;
+            ret(gate, 0);
+        }
+        f::PTHREAD_MUTEX_TRYLOCK => {
+            let mut state = cell.borrow_mut();
+            let count = state.libsys.mutex_counts.entry(x[0]).or_insert(0);
+            if *count > 0 {
+                ret(gate, 16); // EBUSY
+            } else {
+                *count = 1;
+                ret(gate, 0);
+            }
+        }
+        f::PTHREAD_MUTEX_UNLOCK | f::PTHREAD_RWLOCK_UNLOCK => {
+            let mut state = cell.borrow_mut();
+            let count = state.libsys.mutex_counts.entry(x[0]).or_insert(0);
+            *count = count.saturating_sub(1);
+            ret(gate, 0);
+        }
+        f::PTHREAD_MUTEX_DESTROY
+        | f::PTHREAD_RWLOCK_DESTROY
+        | f::PTHREAD_COND_DESTROY
+        | f::PTHREAD_COND_SIGNAL
+        | f::PTHREAD_COND_BROADCAST => {
+            ret(gate, 0);
+        }
+        f::PTHREAD_COND_WAIT | f::PTHREAD_COND_TIMEDWAIT => {
+            // Single guest thread: no other thread can signal,
+            // so waiting would deadlock by construction.
+            ret(gate, 0);
+        }
+        f::PTHREAD_CREATE => {
+            ret(gate, EAGAIN as u64);
+        }
+        f::PTHREAD_JOIN | f::PTHREAD_DETACH => {
+            ret(gate, 0);
+        }
+        f::PTHREAD_EXIT => {
+            let mut state = cell.borrow_mut();
+            exit_guest(&mut state, core, gate, 0, false);
+        }
+        f::PTHREAD_MAIN_NP => ret(gate, 1),
+        f::PTHREAD_THREADID_NP => {
+            if x[1] != 0 {
+                core.write_u64(x[1], 1);
+            }
+            ret(gate, 0);
+        }
+        f::PTHREAD_GET_STACKADDR_NP => {
+            let state = cell.borrow();
+            ret(gate, state.libsys.stack_base + state.libsys.stack_size);
+        }
+        f::PTHREAD_GET_STACKSIZE_NP => {
+            let state = cell.borrow();
+            ret(gate, state.libsys.stack_size);
+        }
+        f::PTHREAD_SETNAME_NP => ret(gate, 0),
+        f::PTHREAD_GETNAME_NP => {
+            write_cstr(core, x[1], "main", x[2] as usize);
+            ret(gate, 0);
+        }
+        f::PTHREAD_ATTR => {
+            put_bytes(core, x[0], &[0u8; 64]);
+            ret(gate, 0);
+        }
+        f::SCHED_YIELD => ret(gate, 0),
+        f::OS_UNFAIR_LOCK_LOCK => {
+            put_bytes(core, x[0], &1u32.to_le_bytes());
+            ret(gate, 0);
+        }
+        f::OS_UNFAIR_LOCK_UNLOCK => {
+            put_bytes(core, x[0], &0u32.to_le_bytes());
+            ret(gate, 0);
+        }
+        f::OS_UNFAIR_LOCK_TRYLOCK => {
+            let current = core
+                .read_bytes(x[0], 4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])))
+                .unwrap_or(0);
+            if current == 0 {
+                put_bytes(core, x[0], &1u32.to_le_bytes());
+                ret(gate, 1);
+            } else {
+                ret(gate, 0);
+            }
+        }
+        f::OS_UNFAIR_LOCK_ASSERT => ret(gate, 0),
+        // --- dyld image APIs ---
+        f::DYLD_IMAGE_COUNT => ret(gate, core.dyld_images.len() as u64),
+        f::DYLD_GET_IMAGE_NAME => {
+            ret(
+                gate,
+                core.dyld_images
+                    .get(x[0] as usize)
+                    .map(|img| img.name_addr)
+                    .unwrap_or(0),
+            );
+        }
+        f::DYLD_GET_IMAGE_HEADER => {
+            ret(
+                gate,
+                core.dyld_images
+                    .get(x[0] as usize)
+                    .map(|img| img.header)
+                    .unwrap_or(0),
+            );
+        }
+        f::DYLD_GET_IMAGE_VMADDR_SLIDE => {
+            ret(
+                gate,
+                core.dyld_images
+                    .get(x[0] as usize)
+                    .map(|img| img.slide)
+                    .unwrap_or(0),
+            );
+        }
+        f::DYLD_REGISTER_ADD_IMAGE => {
+            let images: Vec<(u64, u64)> = core
+                .dyld_images
+                .iter()
+                .map(|img| (img.header, img.slide))
+                .collect();
+            if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+                eprintln!(
+                    "trace: dyld_register_func_for_add_image {:#x} over {} images",
+                    x[0],
+                    images.len()
+                );
+            }
+            for (header, slide) in images {
+                core.call_guest_fn(x[0], &[header, slide], &[])?;
+            }
+            ret(gate, 0);
+        }
+        f::DYLD_REGISTER_REMOVE_IMAGE => {
+            ret(gate, 0);
+        }
+        f::DYLD_GET_IMAGE_UUID => {
+            match core.dyld_images.get(x[0] as usize) {
+                Some(img) => {
+                    let mut hash = 0xcbf29ce484222325u64;
+                    for byte in img.name.bytes() {
+                        hash ^= byte as u64;
+                        hash = hash.wrapping_mul(0x100000001b3);
+                    }
+                    let mut uuid = [0u8; 16];
+                    uuid[0..8].copy_from_slice(&hash.to_le_bytes());
+                    uuid[8..16].copy_from_slice(&hash.wrapping_mul(0x9e3779b97f4a7c15).to_le_bytes());
+                    put_bytes(core, x[1], &uuid);
+                    ret(gate, 1);
+                }
+                None => ret(gate, 0),
+            }
+        }
+        f::DYLD_GET_PROGRAM_SDK_VERSION | f::DYLD_GET_SDK_VERSION | f::DYLD_GET_MIN_OS_VERSION => {
+            ret(gate, 18 << 16);
+        }
+        f::DYLD_IMAGE_PATH_CONTAINING_ADDRESS => {
+            ret(
+                gate,
+                core.dyld_images
+                    .iter()
+                    .find(|img| x[0] >= img.header && x[0] < img.end.max(img.header + 1))
+                    .map(|img| img.name_addr)
+                    .unwrap_or(0),
+            );
+        }
+        f::DYLD_FIND_UNWIND_SECTIONS => {
+            put_bytes(core, x[1], &[0u8; 40]);
+            ret(gate, 0);
+        }
+        f::DYLD_IS_OBJC_CONSTANT => ret(gate, 0),
+        _ => {
+            return call_libsys_fn_rest(cell, core, index, gate);
+        }
+    }
+    Ok(())
+}
+
+fn file_fd(state: &HleState, file: u64) -> Option<i32> {
+    state.libsys.files.get(&file).copied()
+}
+
+fn read_file_bytes(
+    state: &mut HleState,
+    file: u64,
+    out: &mut [u8],
+) -> i64 {
+    let Some(fd) = file_fd(state, file) else {
+        return -1;
+    };
+    let mut filled = 0usize;
+    if let Some(pushback) = state.libsys.file_pushback.get_mut(&file) {
+        while filled < out.len() && !pushback.is_empty() {
+            out[filled] = pushback.remove(0);
+            filled += 1;
+        }
+    }
+    if filled < out.len() {
+        let n = state.libsys.fd_read(fd, &mut out[filled..]);
+        if n < 0 {
+            return if filled > 0 { filled as i64 } else { -1 };
+        }
+        filled += n as usize;
+        if n == 0 {
+            state.libsys.file_eof.insert(file);
+        }
+    }
+    filled as i64
+}
+
+fn write_file_bytes(state: &mut HleState, file: u64, bytes: &[u8]) -> i64 {
+    let Some(fd) = file_fd(state, file) else {
+        return -1;
+    };
+    let HleState { libsys, log_lines, .. } = state;
+    libsys.fd_write(log_lines, fd, bytes)
+}
+
+/// One va_list slot reader (Darwin arm64: variadic args are
+/// 8-byte stack slots; va_list points at them).
+struct VaCursor {
+    addr: u64,
+    index: u64,
+}
+
+impl VaCursor {
+    fn next_u64(&mut self, core: &BridgeCore) -> u64 {
+        let value = core.read_u64(self.addr + self.index * 8).unwrap_or(0);
+        self.index += 1;
+        value
+    }
+
+    fn next_i64(&mut self, core: &BridgeCore) -> i64 {
+        self.next_u64(core) as i64
+    }
+
+    fn next_f64(&mut self, core: &BridgeCore) -> f64 {
+        f64::from_bits(self.next_u64(core))
+    }
+}
+
+fn format_float_g(value: f64, precision: i32, upper: bool, alt: bool) -> String {
+    if value.is_nan() {
+        return if upper { "NAN".into() } else { "nan".into() };
+    }
+    if value.is_infinite() {
+        return if upper { "INF".into() } else { "inf".into() };
+    }
+    let prec = if precision < 0 { 6 } else if precision == 0 { 1 } else { precision };
+    if value == 0.0 {
+        return if alt {
+            format!("0.{}", "0".repeat((prec - 1).max(0) as usize))
+        } else {
+            "0".into()
+        };
+    }
+    let exp = value.abs().log10().floor() as i32;
+    if exp >= -4 && exp < prec {
+        let decimals = (prec - 1 - exp).max(0) as usize;
+        let mut s = format!("{:.*}", decimals, value);
+        if !alt {
+            if s.contains('.') {
+                while s.ends_with('0') {
+                    s.pop();
+                }
+                if s.ends_with('.') {
+                    s.pop();
+                }
+            }
+        }
+        s
+    } else {
+        let decimals = (prec - 1).max(0) as usize;
+        let raw = format!("{:.*e}", decimals, value);
+        let (mantissa, exponent) = raw.split_once('e').unwrap();
+        let mut mantissa = mantissa.to_string();
+        if !alt && mantissa.contains('.') {
+            while mantissa.ends_with('0') {
+                mantissa.pop();
+            }
+            if mantissa.ends_with('.') {
+                mantissa.pop();
+            }
+        }
+        let e: i32 = exponent.parse().unwrap_or(0);
+        let e_char = if upper { 'E' } else { 'e' };
+        format!("{mantissa}{e_char}{e:+03}")
+    }
+}
+
+fn format_float_e(value: f64, precision: i32, upper: bool, alt: bool) -> String {
+    if value.is_nan() {
+        return if upper { "NAN".into() } else { "nan".into() };
+    }
+    if value.is_infinite() {
+        return if upper { "INF".into() } else { "inf".into() };
+    }
+    let prec = if precision < 0 { 6 } else { precision } as usize;
+    let raw = format!("{:.*e}", prec, value);
+    let (mantissa, exponent) = raw.split_once('e').unwrap();
+    let mut mantissa = mantissa.to_string();
+    if alt && !mantissa.contains('.') {
+        mantissa.push('.');
+    }
+    let e: i32 = exponent.parse().unwrap_or(0);
+    let e_char = if upper { 'E' } else { 'e' };
+    format!("{mantissa}{e_char}{e:+03}")
+}
+
+fn pad_field(body: String, width: usize, left: bool, zero: bool, sign_prefix: usize) -> String {
+    if body.len() >= width {
+        return body;
+    }
+    let pad = width - body.len();
+    if left {
+        format!("{body}{}", " ".repeat(pad))
+    } else if zero {
+        let (head, tail) = body.split_at(sign_prefix.min(body.len()));
+        format!("{head}{}{tail}", "0".repeat(pad))
+    } else {
+        format!("{}{body}", " ".repeat(pad))
+    }
+}
+
+/// C printf engine over a Darwin stack va_list.
+fn format_c(core: &mut BridgeCore, fmt_addr: u64, va_addr: u64) -> String {
+    let fmt = read_cstr_lossy(core, fmt_addr);
+    let bytes = fmt.as_bytes();
+    let mut va = VaCursor { addr: va_addr, index: 0 };
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            // Copy one UTF-8 char.
+            let ch_len = utf8_len(bytes[i]);
+            let end = (i + ch_len).min(bytes.len());
+            out.push_str(&String::from_utf8_lossy(&bytes[i..end]));
+            i = end;
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'%' {
+            out.push('%');
+            i += 1;
+            continue;
+        }
+        let mut left = false;
+        let mut plus = false;
+        let mut space = false;
+        let mut alt = false;
+        let mut zero = false;
+        loop {
+            match bytes.get(i) {
+                Some(b'-') => left = true,
+                Some(b'+') => plus = true,
+                Some(b' ') => space = true,
+                Some(b'#') => alt = true,
+                Some(b'0') => zero = true,
+                Some(b'\'') => {}
+                _ => break,
+            }
+            i += 1;
+        }
+        let mut width: i32 = 0;
+        if bytes.get(i) == Some(&b'*') {
+            width = va.next_i64(core) as i32;
+            i += 1;
+            if width < 0 {
+                left = true;
+                width = -width;
+            }
+        } else {
+            while let Some(&d) = bytes.get(i) {
+                if d.is_ascii_digit() {
+                    width = width * 10 + (d - b'0') as i32;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        let mut precision: i32 = -1;
+        if bytes.get(i) == Some(&b'.') {
+            i += 1;
+            precision = 0;
+            if bytes.get(i) == Some(&b'*') {
+                precision = va.next_i64(core) as i32;
+                i += 1;
+                if precision < 0 {
+                    precision = -1;
+                }
+            } else {
+                while let Some(&d) = bytes.get(i) {
+                    if d.is_ascii_digit() {
+                        precision = precision * 10 + (d - b'0') as i32;
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        // Length modifiers.
+        let mut long = 0u32; // 1 = l/z/t/j, 2 = ll/q, -1 handled below
+        let mut short = 0u32;
+        loop {
+            match bytes.get(i) {
+                Some(b'l') => {
+                    long += 1;
+                    i += 1;
+                }
+                Some(b'h') => {
+                    short += 1;
+                    i += 1;
+                }
+                Some(b'z') | Some(b't') | Some(b'j') | Some(b'q') => {
+                    long = 2;
+                    i += 1;
+                }
+                Some(b'L') => {
+                    long = 2;
+                    i += 1;
+                }
+                _ => break,
+            }
+        }
+        let conv = match bytes.get(i) {
+            Some(&c) => c,
+            None => break,
+        };
+        i += 1;
+        let width_usize = width.max(0) as usize;
+        match conv {
+            b'd' | b'i' => {
+                let raw = va.next_i64(core);
+                let value = if short >= 2 {
+                    raw as i8 as i64
+                } else if short == 1 {
+                    raw as i16 as i64
+                } else if long == 0 {
+                    raw as i32 as i64
+                } else {
+                    raw
+                };
+                let sign = if value < 0 {
+                    "-"
+                } else if plus {
+                    "+"
+                } else if space {
+                    " "
+                } else {
+                    ""
+                };
+                let mut digits = value.unsigned_abs().to_string();
+                if precision >= 0 {
+                    zero = false;
+                    if value == 0 && precision == 0 {
+                        digits.clear();
+                    } else if digits.len() < precision as usize {
+                        digits = format!("{}{digits}", "0".repeat(precision as usize - digits.len()));
+                    }
+                }
+                let body = format!("{sign}{digits}");
+                out.push_str(&pad_field(body, width_usize, left, zero, sign.len()));
+            }
+            b'u' | b'x' | b'X' | b'o' => {
+                let raw = va.next_u64(core);
+                let value = if short >= 2 {
+                    raw as u8 as u64
+                } else if short == 1 {
+                    raw as u16 as u64
+                } else if long == 0 {
+                    raw as u32 as u64
+                } else {
+                    raw
+                };
+                let mut digits = match conv {
+                    b'u' => value.to_string(),
+                    b'x' => format!("{value:x}"),
+                    b'X' => format!("{value:X}"),
+                    _ => format!("{value:o}"),
+                };
+                let prefix = if alt && value != 0 {
+                    match conv {
+                        b'x' => "0x",
+                        b'X' => "0X",
+                        b'o' => "0",
+                        _ => "",
+                    }
+                } else {
+                    ""
+                };
+                if precision >= 0 {
+                    zero = false;
+                    if value == 0 && precision == 0 {
+                        digits.clear();
+                    } else if digits.len() < precision as usize {
+                        digits = format!("{}{digits}", "0".repeat(precision as usize - digits.len()));
+                    }
+                }
+                let body = format!("{prefix}{digits}");
+                out.push_str(&pad_field(body, width_usize, left, zero, prefix.len()));
+            }
+            b'c' => {
+                let value = va.next_u64(core) as u8;
+                let body = (value as char).to_string();
+                out.push_str(&pad_field(body, width_usize, left, false, 0));
+            }
+            b's' => {
+                let addr = va.next_u64(core);
+                let mut text = if addr == 0 {
+                    "(null)".to_string()
+                } else {
+                    read_cstr_lossy(core, addr)
+                };
+                if precision >= 0 {
+                    text.truncate(precision as usize);
+                }
+                out.push_str(&pad_field(text, width_usize, left, false, 0));
+            }
+            b'p' => {
+                let addr = va.next_u64(core);
+                let body = format!("{addr:#x}");
+                out.push_str(&pad_field(body, width_usize, left, zero, 2));
+            }
+            b'f' | b'F' => {
+                let value = va.next_f64(core);
+                let upper = conv == b'F';
+                let body = if value.is_nan() {
+                    if upper { "NAN".into() } else { "nan".into() }
+                } else if value.is_infinite() {
+                    if upper { "INF".into() } else { "inf".into() }
+                } else {
+                    let prec = if precision < 0 { 6 } else { precision } as usize;
+                    let mut s = format!("{:.*}", prec, value);
+                    if alt && !s.contains('.') {
+                        s.push('.');
+                    }
+                    s
+                };
+                let sign_len = usize::from(body.starts_with('-'));
+                let body = if !body.starts_with('-') && (plus || space) && value.is_finite() {
+                    format!("{}{body}", if plus { "+" } else { " " })
+                } else {
+                    body
+                };
+                let zero_ok = zero && value.is_finite();
+                out.push_str(&pad_field(body, width_usize, left, zero_ok, sign_len));
+            }
+            b'e' | b'E' => {
+                let value = va.next_f64(core);
+                let body = format_float_e(value, precision, conv == b'E', alt);
+                let sign_len = usize::from(body.starts_with('-'));
+                let body = if !body.starts_with('-') && (plus || space) && value.is_finite() {
+                    format!("{}{body}", if plus { "+" } else { " " })
+                } else {
+                    body
+                };
+                out.push_str(&pad_field(body, width_usize, left, zero && value.is_finite(), sign_len));
+            }
+            b'g' | b'G' => {
+                let value = va.next_f64(core);
+                let body = format_float_g(value, precision, conv == b'G', alt);
+                let sign_len = usize::from(body.starts_with('-'));
+                let body = if !body.starts_with('-') && (plus || space) && value.is_finite() {
+                    format!("{}{body}", if plus { "+" } else { " " })
+                } else {
+                    body
+                };
+                out.push_str(&pad_field(body, width_usize, left, zero && value.is_finite(), sign_len));
+            }
+            b'a' | b'A' => {
+                let value = va.next_f64(core);
+                let upper = conv == b'A';
+                let body = if value == 0.0 {
+                    if upper { "0X0P+0".into() } else { "0x0p+0".into() }
+                } else if !value.is_finite() {
+                    if value.is_nan() {
+                        if upper { "NAN".into() } else { "nan".into() }
+                    } else if upper {
+                        "INF".into()
+                    } else {
+                        "inf".into()
+                    }
+                } else {
+                    let bits = value.to_bits();
+                    let sign = if bits >> 63 != 0 { "-" } else { "" };
+                    let exp = ((bits >> 52) & 0x7ff) as i32 - 1023;
+                    let frac = bits & ((1u64 << 52) - 1);
+                    let prec = if precision < 0 { 13 } else { precision } as usize;
+                    let hex = format!("{frac:013x}");
+                    let hex = &hex[..prec.min(13)];
+                    if upper {
+                        format!("{sign}0X1.{hex}P{exp:+}", hex = hex.to_uppercase())
+                    } else {
+                        format!("{sign}0x1.{hex}p{exp:+}")
+                    }
+                };
+                out.push_str(&pad_field(body, width_usize, left, false, 0));
+            }
+            b'n' => {
+                let addr = va.next_u64(core);
+                if addr != 0 {
+                    put_bytes(core, addr, &(out.len() as i32).to_le_bytes());
+                }
+            }
+            _ => {
+                out.push('%');
+                out.push(conv as char);
+            }
+        }
+    }
+    out
+}
+
+fn utf8_len(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first >> 5 == 0b110 {
+        2
+    } else if first >> 4 == 0b1110 {
+        3
+    } else {
+        4
+    }
+}
+
+fn strerror_text(errno: i32) -> &'static str {
+    match errno {
+        1 => "Operation not permitted",
+        2 => "No such file or directory",
+        3 => "No such process",
+        4 => "Interrupted system call",
+        5 => "Input/output error",
+        6 => "Device not configured",
+        9 => "Bad file descriptor",
+        11 => "Resource deadlock avoided",
+        12 => "Cannot allocate memory",
+        13 => "Permission denied",
+        16 => "Resource busy",
+        17 => "File exists",
+        20 => "Not a directory",
+        21 => "Is a directory",
+        22 => "Invalid argument",
+        24 => "Too many open files",
+        25 => "Inappropriate ioctl for device",
+        28 => "No space left on device",
+        30 => "Read-only file system",
+        32 => "Broken pipe",
+        35 => "Resource temporarily unavailable",
+        36 => "Operation now in progress",
+        39 => "Directory not empty",
+        40 => "Too many levels of symbolic links",
+        66 => "Directory not empty",
+        78 => "Function not implemented",
+        _ => "Unknown error",
+    }
+}
+
+fn parse_int_prefix(text: &str, base: u32) -> (i128, usize, bool) {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+        i += 1;
+    }
+    let mut negative = false;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        negative = bytes[i] == b'-';
+        i += 1;
+    }
+    let mut radix = base;
+    if radix == 0 || radix == 16 {
+        if i + 1 < bytes.len() && bytes[i] == b'0' && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+            radix = 16;
+            i += 2;
+        } else if radix == 0 {
+            radix = if i < bytes.len() && bytes[i] == b'0' { 8 } else { 10 };
+        }
+    }
+    let mut value: i128 = 0;
+    let mut any = false;
+    while i < bytes.len() {
+        let digit = (bytes[i] as char).to_digit(radix);
+        match digit {
+            Some(d) => {
+                value = value.saturating_mul(radix as i128).saturating_add(d as i128);
+                any = true;
+                i += 1;
+            }
+            None => break,
+        }
+    }
+    if negative {
+        value = -value;
+    }
+    (value, if any { i } else { 0 }, any)
+}
+
+fn parse_float_prefix(text: &str) -> (f64, usize) {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let rest = &text[i..];
+    if rest.to_lowercase().starts_with("inf") {
+        let value = if text[start..].starts_with('-') {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+        return (value, i + 3);
+    }
+    if rest.to_lowercase().starts_with("nan") {
+        return (f64::NAN, i + 3);
+    }
+    let mut seen_digit = false;
+    let mut seen_dot = false;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if c.is_ascii_digit() {
+            seen_digit = true;
+            i += 1;
+        } else if c == '.' && !seen_dot {
+            seen_dot = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if seen_digit && i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mut j = i + 1;
+        if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'-') {
+            j += 1;
+        }
+        let exp_start = j;
+        while j < bytes.len() && (bytes[j] as char).is_ascii_digit() {
+            j += 1;
+        }
+        if j > exp_start {
+            i = j;
+        }
+    }
+    if !seen_digit {
+        return (0.0, 0);
+    }
+    let value: f64 = text[start..i].parse().unwrap_or(0.0);
+    (value, i)
+}
+
+fn call_libsys_fn_rest(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    index: u32,
+    gate: &mut DirectGate,
+) -> Result<(), BridgeError> {
+    use libsys_fn as f;
+    let x = gate.x;
+    match index {
+        // --- stdio ---
+        f::FWRITE => {
+            let bytes = guest_bytes(core, x[0], (x[1] * x[2]) as usize);
+            let mut state = cell.borrow_mut();
+            let n = write_file_bytes(&mut state, x[3], &bytes);
+            if n < 0 || x[1] == 0 {
+                ret(gate, 0);
+            } else {
+                ret(gate, n as u64 / x[1]);
+            }
+        }
+        f::FREAD => {
+            let mut buf = vec![0u8; (x[1] * x[2]) as usize];
+            let mut state = cell.borrow_mut();
+            let n = read_file_bytes(&mut state, x[3], &mut buf);
+            if n > 0 {
+                put_bytes(core, x[0], &buf[..n as usize]);
+            }
+            if n < 0 || x[1] == 0 {
+                ret(gate, 0);
+            } else {
+                ret(gate, n as u64 / x[1]);
+            }
+        }
+        f::FPUTS => {
+            let text = read_cstr_lossy(core, x[0]);
+            let mut state = cell.borrow_mut();
+            let n = write_file_bytes(&mut state, x[1], text.as_bytes());
+            ret_i64(gate, if n < 0 { -1 } else { 0 });
+        }
+        f::FPUTC => {
+            let mut state = cell.borrow_mut();
+            let n = write_file_bytes(&mut state, x[1], &[x[0] as u8]);
+            ret_i64(gate, if n < 0 { -1 } else { x[0] as i64 & 0xff });
+        }
+        f::PUTCHAR => {
+            let mut state = cell.borrow_mut();
+            state.libsys.ensure_files(core);
+            let stdout = state.libsys.stdout_file;
+            let n = write_file_bytes(&mut state, stdout, &[x[0] as u8]);
+            ret_i64(gate, if n < 0 { -1 } else { x[0] as i64 & 0xff });
+        }
+        f::PUTS => {
+            let mut text = read_cstr_lossy(core, x[0]);
+            text.push('\n');
+            let mut state = cell.borrow_mut();
+            state.libsys.ensure_files(core);
+            let stdout = state.libsys.stdout_file;
+            let n = write_file_bytes(&mut state, stdout, text.as_bytes());
+            ret_i64(gate, if n < 0 { -1 } else { 0 });
+        }
+        f::FFLUSH => {
+            let mut state = cell.borrow_mut();
+            let HleState { libsys, log_lines, .. } = &mut *state;
+            libsys.flush_partials(log_lines);
+            ret(gate, 0);
+        }
+        f::FOPEN => {
+            let path = read_cstr_lossy(core, x[0]);
+            let mode = read_cstr_lossy(core, x[1]);
+            let mut flags: u32 = if mode.starts_with('w') {
+                1 | 0x200 | 0x400
+            } else if mode.starts_with('a') {
+                1 | 0x200 | 0x8
+            } else {
+                0
+            };
+            if mode.contains('+') {
+                flags = (flags & !0x3) | 2;
+            }
+            let mut state = cell.borrow_mut();
+            match open_guest_path(&mut state, &path, flags) {
+                Ok(fd) => {
+                    let file = state.libsys.file_for_fd(core, fd);
+                    ret(gate, file);
+                }
+                Err(e) => {
+                    state.libsys.set_errno(core, e);
+                    ret(gate, 0);
+                }
+            }
+        }
+        f::FCLOSE => {
+            let mut state = cell.borrow_mut();
+            match state.libsys.files.remove(&x[0]) {
+                Some(fd) => {
+                    state.libsys.fds.remove(&fd);
+                    ret(gate, 0);
+                }
+                None => ret_i64(gate, -1),
+            }
+        }
+        f::FSEEK => {
+            let mut state = cell.borrow_mut();
+            let Some(fd) = file_fd(&state, x[0]) else {
+                ret_i64(gate, -1);
+                return Ok(());
+            };
+            state.libsys.file_pushback.remove(&x[0]);
+            state.libsys.file_eof.remove(&x[0]);
+            match state.libsys.fds.get_mut(&fd) {
+                Some(Fd::File(file)) => {
+                    let pos = match x[2] as i32 {
+                        0 => SeekFrom::Start((x[1] as i64).max(0) as u64),
+                        1 => SeekFrom::Current(x[1] as i64),
+                        _ => SeekFrom::End(x[1] as i64),
+                    };
+                    match file.seek(pos) {
+                        Ok(_) => ret(gate, 0),
+                        Err(_) => ret_i64(gate, -1),
+                    }
+                }
+                _ => ret(gate, 0),
+            }
+        }
+        f::FTELL => {
+            let mut state = cell.borrow_mut();
+            let Some(fd) = file_fd(&state, x[0]) else {
+                ret_i64(gate, -1);
+                return Ok(());
+            };
+            let pushback = state
+                .libsys
+                .file_pushback
+                .get(&x[0])
+                .map(|v| v.len() as i64)
+                .unwrap_or(0);
+            match state.libsys.fds.get_mut(&fd) {
+                Some(Fd::File(file)) => match file.stream_position() {
+                    Ok(p) => ret_i64(gate, p as i64 - pushback),
+                    Err(_) => ret_i64(gate, -1),
+                },
+                _ => ret_i64(gate, 0),
+            }
+        }
+        f::REWIND => {
+            gate.x[1] = 0;
+            gate.x[2] = 0;
+            return call_libsys_fn_rest(cell, core, f::FSEEK, gate);
+        }
+        f::FGETS => {
+            let size = x[1] as usize;
+            if size == 0 {
+                ret(gate, 0);
+                return Ok(());
+            }
+            let mut buf: Vec<u8> = Vec::new();
+            let mut state = cell.borrow_mut();
+            while buf.len() + 1 < size {
+                let mut one = [0u8; 1];
+                let n = read_file_bytes(&mut state, x[2], &mut one);
+                if n <= 0 {
+                    break;
+                }
+                buf.push(one[0]);
+                if one[0] == b'\n' {
+                    break;
+                }
+            }
+            if buf.is_empty() {
+                ret(gate, 0);
+            } else {
+                buf.push(0);
+                put_bytes(core, x[0], &buf);
+                ret(gate, x[0]);
+            }
+        }
+        f::FGETC => {
+            let mut one = [0u8; 1];
+            let mut state = cell.borrow_mut();
+            let n = read_file_bytes(&mut state, x[0], &mut one);
+            if n <= 0 {
+                ret_i64(gate, -1);
+            } else {
+                ret_i64(gate, one[0] as i64);
+            }
+        }
+        f::UNGETC => {
+            let mut state = cell.borrow_mut();
+            if x[0] as i64 == -1 {
+                ret_i64(gate, -1);
+                return Ok(());
+            }
+            state
+                .libsys
+                .file_pushback
+                .entry(x[1])
+                .or_default()
+                .insert(0, x[0] as u8);
+            state.libsys.file_eof.remove(&x[1]);
+            ret_i64(gate, x[0] as i64 & 0xff);
+        }
+        f::FEOF => {
+            let state = cell.borrow();
+            ret(gate, u64::from(state.libsys.file_eof.contains(&x[0])));
+        }
+        f::FERROR => ret(gate, 0),
+        f::CLEARERR => {
+            let mut state = cell.borrow_mut();
+            state.libsys.file_eof.remove(&x[0]);
+            ret(gate, 0);
+        }
+        f::FILENO => {
+            let state = cell.borrow();
+            match file_fd(&state, x[0]) {
+                Some(fd) => ret_i64(gate, fd as i64),
+                None => ret_i64(gate, -1),
+            }
+        }
+        f::PRINTF => {
+            let text = format_c(core, x[0], gate.sp);
+            let mut state = cell.borrow_mut();
+            let HleState { libsys, log_lines, .. } = &mut *state;
+            libsys.ensure_files(core);
+            let n = libsys.fd_write(log_lines, 1, text.as_bytes());
+            ret_i64(gate, if n < 0 { -1 } else { text.len() as i64 });
+        }
+        f::VPRINTF => {
+            let text = format_c(core, x[0], x[1]);
+            let mut state = cell.borrow_mut();
+            let HleState { libsys, log_lines, .. } = &mut *state;
+            libsys.ensure_files(core);
+            let n = libsys.fd_write(log_lines, 1, text.as_bytes());
+            ret_i64(gate, if n < 0 { -1 } else { text.len() as i64 });
+        }
+        f::FPRINTF => {
+            let text = format_c(core, x[1], gate.sp);
+            let mut state = cell.borrow_mut();
+            let n = write_file_bytes(&mut state, x[0], text.as_bytes());
+            ret_i64(gate, if n < 0 { -1 } else { text.len() as i64 });
+        }
+        f::VFPRINTF => {
+            let text = format_c(core, x[1], x[2]);
+            let mut state = cell.borrow_mut();
+            let n = write_file_bytes(&mut state, x[0], text.as_bytes());
+            ret_i64(gate, if n < 0 { -1 } else { text.len() as i64 });
+        }
+        f::SPRINTF => {
+            let text = format_c(core, x[1], gate.sp);
+            write_cstr(core, x[0], &text, text.len() + 1);
+            ret_i64(gate, text.len() as i64);
+        }
+        f::VSPRINTF => {
+            let text = format_c(core, x[1], x[2]);
+            write_cstr(core, x[0], &text, text.len() + 1);
+            ret_i64(gate, text.len() as i64);
+        }
+        f::SNPRINTF => {
+            let text = format_c(core, x[2], gate.sp);
+            write_cstr(core, x[0], &text, x[1] as usize);
+            ret_i64(gate, text.len() as i64);
+        }
+        f::VSNPRINTF => {
+            let text = format_c(core, x[2], x[3]);
+            write_cstr(core, x[0], &text, x[1] as usize);
+            ret_i64(gate, text.len() as i64);
+        }
+        f::ASPRINTF => {
+            let text = format_c(core, x[1], gate.sp);
+            let mut state = cell.borrow_mut();
+            let addr = state.libsys.heap_alloc(core, text.len() as u64 + 1, 16);
+            if addr == 0 {
+                ret_i64(gate, -1);
+            } else {
+                write_cstr(core, addr, &text, text.len() + 1);
+                core.write_u64(x[0], addr);
+                ret_i64(gate, text.len() as i64);
+            }
+        }
+        f::VASPRINTF => {
+            let text = format_c(core, x[1], x[2]);
+            let mut state = cell.borrow_mut();
+            let addr = state.libsys.heap_alloc(core, text.len() as u64 + 1, 16);
+            if addr == 0 {
+                ret_i64(gate, -1);
+            } else {
+                write_cstr(core, addr, &text, text.len() + 1);
+                core.write_u64(x[0], addr);
+                ret_i64(gate, text.len() as i64);
+            }
+        }
+        f::DPRINTF => {
+            let text = format_c(core, x[1], gate.sp);
+            let mut state = cell.borrow_mut();
+            let HleState { libsys, log_lines, .. } = &mut *state;
+            let n = libsys.fd_write(log_lines, x[0] as i32, text.as_bytes());
+            ret_i64(gate, if n < 0 { -1 } else { text.len() as i64 });
+        }
+        f::VDPRINTF => {
+            let text = format_c(core, x[1], x[2]);
+            let mut state = cell.borrow_mut();
+            let HleState { libsys, log_lines, .. } = &mut *state;
+            let n = libsys.fd_write(log_lines, x[0] as i32, text.as_bytes());
+            ret_i64(gate, if n < 0 { -1 } else { text.len() as i64 });
+        }
+        // --- strings ---
+        f::STRCMP | f::STRNCMP => {
+            let a = read_cstr_lossy(core, x[0]);
+            let b = read_cstr_lossy(core, x[1]);
+            let limit = if index == f::STRNCMP {
+                x[2] as usize
+            } else {
+                usize::MAX
+            };
+            let mut result = 0i64;
+            for i in 0..limit {
+                let ca = a.as_bytes().get(i).copied().unwrap_or(0);
+                let cb = b.as_bytes().get(i).copied().unwrap_or(0);
+                if ca != cb {
+                    result = ca as i64 - cb as i64;
+                    break;
+                }
+                if ca == 0 {
+                    break;
+                }
+            }
+            ret_i64(gate, result);
+        }
+        f::STRCHR | f::STRRCHR => {
+            let text = read_cstr_lossy(core, x[0]);
+            let needle = x[1] as u8;
+            let found = if needle == 0 {
+                Some(text.len())
+            } else if index == f::STRCHR {
+                text.as_bytes().iter().position(|&c| c == needle)
+            } else {
+                text.as_bytes().iter().rposition(|&c| c == needle)
+            };
+            match found {
+                Some(pos) => ret(gate, x[0] + pos as u64),
+                None => ret(gate, 0),
+            }
+        }
+        f::STRSTR => {
+            let haystack = read_cstr_lossy(core, x[0]);
+            let needle = read_cstr_lossy(core, x[1]);
+            match haystack.find(&needle) {
+                Some(pos) => ret(gate, x[0] + pos as u64),
+                None => ret(gate, 0),
+            }
+        }
+        f::STRCPY => {
+            let src = read_cstr_lossy(core, x[1]);
+            write_cstr(core, x[0], &src, src.len() + 1);
+            ret(gate, x[0]);
+        }
+        f::STRNCPY => {
+            let src = read_cstr_lossy(core, x[1]);
+            let n = x[2] as usize;
+            let mut buf = vec![0u8; n];
+            let copy = src.len().min(n);
+            buf[..copy].copy_from_slice(&src.as_bytes()[..copy]);
+            put_bytes(core, x[0], &buf);
+            ret(gate, x[0]);
+        }
+        f::STRCAT | f::STRNCAT => {
+            let dst = read_cstr_lossy(core, x[0]);
+            let src = read_cstr_lossy(core, x[1]);
+            let src = if index == f::STRNCAT {
+                src.chars().take(x[2] as usize).collect::<String>()
+            } else {
+                src
+            };
+            let combined = format!("{dst}{src}");
+            write_cstr(core, x[0], &combined, combined.len() + 1);
+            ret(gate, x[0]);
+        }
+        f::STRDUP | f::STRNDUP => {
+            let src = read_cstr_lossy(core, x[0]);
+            let src = if index == f::STRNDUP {
+                src.chars().take(x[1] as usize).collect::<String>()
+            } else {
+                src
+            };
+            let mut state = cell.borrow_mut();
+            let addr = state.libsys.heap_alloc(core, src.len() as u64 + 1, 16);
+            if addr != 0 {
+                write_cstr(core, addr, &src, src.len() + 1);
+            }
+            ret(gate, addr);
+        }
+        f::STRLEN => {
+            ret(gate, read_cstr_lossy(core, x[0]).len() as u64);
+        }
+        f::MEMCHR => {
+            let bytes = guest_bytes(core, x[0], x[2] as usize);
+            match bytes.iter().position(|&c| c == x[1] as u8) {
+                Some(pos) => ret(gate, x[0] + pos as u64),
+                None => ret(gate, 0),
+            }
+        }
+        f::MEMCPY | f::MEMMOVE => {
+            let bytes = guest_bytes(core, x[1], x[2] as usize);
+            put_bytes(core, x[0], &bytes);
+            ret(gate, x[0]);
+        }
+        f::MEMSET => {
+            let buf = vec![x[1] as u8; x[2] as usize];
+            put_bytes(core, x[0], &buf);
+            ret(gate, x[0]);
+        }
+        f::MEMCMP => {
+            let a = guest_bytes(core, x[0], x[2] as usize);
+            let b = guest_bytes(core, x[1], x[2] as usize);
+            let mut result = 0i64;
+            for i in 0..a.len().min(b.len()) {
+                if a[i] != b[i] {
+                    result = a[i] as i64 - b[i] as i64;
+                    break;
+                }
+            }
+            ret_i64(gate, result);
+        }
+        f::BZERO => {
+            let buf = vec![0u8; x[1] as usize];
+            put_bytes(core, x[0], &buf);
+            ret(gate, 0);
+        }
+        f::MEMSET_PATTERN16 => {
+            let pattern = guest_bytes(core, x[1], 16);
+            let len = x[2] as usize;
+            let mut buf = Vec::with_capacity(len);
+            while buf.len() < len {
+                buf.extend_from_slice(&pattern);
+            }
+            buf.truncate(len);
+            put_bytes(core, x[0], &buf);
+            ret(gate, 0);
+        }
+        f::STRERROR => {
+            let mut state = cell.borrow_mut();
+            if state.libsys.strerror_buf == 0 {
+                state.libsys.strerror_buf = core.data_alloc(128, 1);
+            }
+            let addr = state.libsys.strerror_buf;
+            write_cstr(core, addr, strerror_text(x[0] as i32), 128);
+            ret(gate, addr);
+        }
+        f::STRERROR_R => {
+            write_cstr(core, x[1], strerror_text(x[0] as i32), x[2] as usize);
+            ret(gate, 0);
+        }
+        f::STRTOL | f::STRTOLL | f::STRTOUL => {
+            let text = read_cstr_lossy(core, x[0]);
+            let (value, consumed, any) = parse_int_prefix(&text, x[2] as u32);
+            if x[1] != 0 {
+                core.write_u64(x[1], x[0] + consumed as u64);
+            }
+            if index == f::STRTOUL {
+                ret(gate, value as u64);
+            } else if index == f::STRTOL {
+                ret_i64(gate, value.clamp(i32::MIN as i128, i32::MAX as i128) as i64);
+            } else {
+                ret_i64(gate, value.clamp(i64::MIN as i128, i64::MAX as i128) as i64);
+            }
+            if !any {
+                let mut state = cell.borrow_mut();
+                state.libsys.set_errno(core, EINVAL);
+            }
+        }
+        f::STRTOD => {
+            let text = read_cstr_lossy(core, x[0]);
+            let (value, consumed) = parse_float_prefix(&text);
+            if x[1] != 0 {
+                core.write_u64(x[1], x[0] + consumed as u64);
+            }
+            ret_f64(gate, value);
+        }
+        f::ATOI => {
+            let text = read_cstr_lossy(core, x[0]);
+            let (value, _, _) = parse_int_prefix(&text, 10);
+            ret_i64(gate, value as i32 as i64);
+        }
+        f::ATOF => {
+            let text = read_cstr_lossy(core, x[0]);
+            let (value, _) = parse_float_prefix(&text);
+            ret_f64(gate, value);
+        }
+        f::QSORT => {
+            let (base, nmemb, size, compar) = (x[0], x[1] as usize, x[2] as usize, x[3]);
+            if nmemb > 1 && size > 0 && compar != 0 {
+                let bytes = guest_bytes(core, base, nmemb * size);
+                let mut indices: Vec<usize> = (0..nmemb).collect();
+                let mut failure: Option<BridgeError> = None;
+                indices.sort_by(|&a, &b| {
+                    if failure.is_some() {
+                        return std::cmp::Ordering::Equal;
+                    }
+                    match core.call_guest_fn(
+                        compar,
+                        &[base + (a * size) as u64, base + (b * size) as u64],
+                        &[],
+                    ) {
+                        Ok(v) => (v as i64).cmp(&0),
+                        Err(e) => {
+                            failure = Some(e);
+                            std::cmp::Ordering::Equal
+                        }
+                    }
+                });
+                if let Some(e) = failure {
+                    return Err(e);
+                }
+                let mut sorted = Vec::with_capacity(bytes.len());
+                for &idx in &indices {
+                    sorted.extend_from_slice(&bytes[idx * size..(idx + 1) * size]);
+                }
+                put_bytes(core, base, &sorted);
+            }
+            ret(gate, 0);
+        }
+        f::BSEARCH => {
+            let (key, base, nmemb, size, compar) =
+                (x[0], x[1], x[2] as usize, x[3] as usize, x[4]);
+            let mut lo = 0usize;
+            let mut hi = nmemb;
+            let mut found = 0u64;
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let elem = base + (mid * size) as u64;
+                let cmp = core.call_guest_fn(compar, &[key, elem], &[])? as i64;
+                match cmp.cmp(&0) {
+                    std::cmp::Ordering::Equal => {
+                        found = elem;
+                        break;
+                    }
+                    std::cmp::Ordering::Less => hi = mid,
+                    std::cmp::Ordering::Greater => lo = mid + 1,
+                }
+            }
+            ret(gate, found);
+        }
+        f::BLOCK_COPY => {
+            ret(gate, core.copy_block(x[0])?);
+        }
+        f::BLOCK_RELEASE => {
+            core.release_block(x[0])?;
+            ret(gate, 0);
+        }
+        _ => {
+            return call_libsys_fn_tail(cell, core, index, gate);
+        }
+    }
+    Ok(())
+}
+
+fn make_dispatch_data(state: &mut HleState, core: &mut BridgeCore, bytes: Vec<u8>) -> u64 {
+    let addr = core.data_alloc(32, 8);
+    state.libsys.dispatch_data.insert(addr, bytes);
+    addr
+}
+
+fn dispatch_data_bytes(state: &HleState, addr: u64) -> Vec<u8> {
+    state
+        .libsys
+        .dispatch_data
+        .get(&addr)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn heap_buffer_for(
+    state: &mut HleState,
+    core: &mut BridgeCore,
+    bytes: &[u8],
+) -> u64 {
+    let addr = state.libsys.heap_alloc(core, bytes.len().max(1) as u64, 16);
+    if addr != 0 && !bytes.is_empty() {
+        put_bytes(core, addr, bytes);
+    }
+    addr
+}
+
+fn run_block_arg(core: &mut BridgeCore, block: u64, args: &[u64]) -> Result<(), BridgeError> {
+    if block == 0 {
+        return Ok(());
+    }
+    let copied = core.copy_block(block)?;
+    core.call_guest_block(copied, args, &[])?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct CmTime {
+    value: i64,
+    timescale: i32,
+    flags: u32,
+    epoch: i64,
+}
+
+const CMTIME_VALID: u32 = 1;
+const CMTIME_POS_INF: u32 = 5;
+const CMTIME_NEG_INF: u32 = 9;
+const CMTIME_INDEFINITE: u32 = 17;
+
+fn read_cmtime(core: &BridgeCore, addr: u64) -> CmTime {
+    let b = guest_bytes(core, addr, 24);
+    if b.len() < 24 {
+        return CmTime { value: 0, timescale: 0, flags: 0, epoch: 0 };
+    }
+    CmTime {
+        value: i64::from_le_bytes(b[0..8].try_into().unwrap()),
+        timescale: i32::from_le_bytes(b[8..12].try_into().unwrap()),
+        flags: u32::from_le_bytes(b[12..16].try_into().unwrap()),
+        epoch: i64::from_le_bytes(b[16..24].try_into().unwrap()),
+    }
+}
+
+fn write_cmtime(core: &mut BridgeCore, addr: u64, time: CmTime) {
+    put_bytes(
+        core,
+        addr,
+        &cmtime_bytes(time.value, time.timescale, time.flags, time.epoch),
+    );
+}
+
+fn cmtime_invalid() -> CmTime {
+    CmTime { value: 0, timescale: 0, flags: 0, epoch: 0 }
+}
+
+fn cmtime_seconds(time: CmTime) -> f64 {
+    if time.flags & CMTIME_VALID == 0 {
+        return f64::NAN;
+    }
+    if time.flags == CMTIME_POS_INF {
+        return f64::INFINITY;
+    }
+    if time.flags == CMTIME_NEG_INF {
+        return f64::NEG_INFINITY;
+    }
+    if time.flags == CMTIME_INDEFINITE {
+        return f64::NAN;
+    }
+    if time.timescale == 0 {
+        return 0.0;
+    }
+    time.value as f64 / time.timescale as f64
+}
+
+fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
+    a = a.abs();
+    b = b.abs();
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
+fn cmtime_add(a: CmTime, b: CmTime, subtract: bool) -> CmTime {
+    if a.flags & CMTIME_VALID == 0 || b.flags & CMTIME_VALID == 0 {
+        return cmtime_invalid();
+    }
+    if a.flags != CMTIME_VALID || b.flags != CMTIME_VALID {
+        return cmtime_invalid();
+    }
+    if a.epoch != b.epoch {
+        return cmtime_invalid();
+    }
+    let ta = if a.timescale == 0 { 1 } else { a.timescale as i128 };
+    let tb = if b.timescale == 0 { 1 } else { b.timescale as i128 };
+    let lcm = ta / gcd_i128(ta, tb) * tb;
+    let va = a.value as i128 * (lcm / ta);
+    let vb = b.value as i128 * (lcm / tb);
+    let total = if subtract { va - vb } else { va + vb };
+    if total > i64::MAX as i128 || total < i64::MIN as i128 || lcm > i32::MAX as i128 {
+        return cmtime_invalid();
+    }
+    CmTime {
+        value: total as i64,
+        timescale: lcm as i32,
+        flags: CMTIME_VALID,
+        epoch: a.epoch,
+    }
+}
+
+fn cmtime_compare(a: CmTime, b: CmTime) -> i64 {
+    let sa = cmtime_seconds(a);
+    let sb = cmtime_seconds(b);
+    if sa.is_nan() && sb.is_nan() {
+        return 0;
+    }
+    if sa.is_nan() {
+        return -1;
+    }
+    if sb.is_nan() {
+        return 1;
+    }
+    if a.flags == CMTIME_VALID && b.flags == CMTIME_VALID && a.timescale != 0 && b.timescale != 0 {
+        let left = a.value as i128 * b.timescale as i128;
+        let right = b.value as i128 * a.timescale as i128;
+        return left.cmp(&right) as i64;
+    }
+    sa.partial_cmp(&sb).map(|o| o as i64).unwrap_or(0)
+}
+
+fn read_cmtime_range(core: &BridgeCore, addr: u64) -> (CmTime, CmTime) {
+    (read_cmtime(core, addr), read_cmtime(core, addr + 24))
+}
+
+fn write_cmtime_range(core: &mut BridgeCore, addr: u64, start: CmTime, duration: CmTime) {
+    write_cmtime(core, addr, start);
+    write_cmtime(core, addr + 24, duration);
+}
+
+fn call_libsys_fn_tail(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    index: u32,
+    gate: &mut DirectGate,
+) -> Result<(), BridgeError> {
+    use libsys_fn as f;
+    let x = gate.x;
+    match index {
+        // --- dispatch extras ---
+        f::DISPATCH_APPLY => {
+            let iterations = x[0];
+            let block = x[2];
+            if block != 0 {
+                let copied = core.copy_block(block)?;
+                for i in 0..iterations {
+                    core.call_guest_block(copied, &[i], &[])?;
+                }
+            }
+            ret(gate, 0);
+        }
+        f::DISPATCH_BARRIER => {
+            run_block_arg(core, x[1], &[])?;
+            ret(gate, 0);
+        }
+        f::DISPATCH_DATA_CREATE => {
+            let bytes = guest_bytes(core, x[0], x[1] as usize);
+            let mut state = cell.borrow_mut();
+            let destructor = x[3];
+            let free_stub = core.stub_addr(
+                objc_runtime::direct::kind::C_FN,
+                f::DISPATCH_DATA_DESTRUCTOR_FREE as u64,
+            );
+            let munmap_stub = core.stub_addr(
+                objc_runtime::direct::kind::C_FN,
+                f::DISPATCH_DATA_DESTRUCTOR_MUNMAP as u64,
+            );
+            if (destructor == free_stub || destructor == munmap_stub) && x[0] != 0 {
+                state.libsys.heap_free_block(x[0]);
+            }
+            let addr = make_dispatch_data(&mut state, core, bytes);
+            ret(gate, addr);
+        }
+        f::DISPATCH_DATA_GET_SIZE => {
+            let state = cell.borrow();
+            ret(gate, dispatch_data_bytes(&state, x[0]).len() as u64);
+        }
+        f::DISPATCH_DATA_COPY_REGION => {
+            let mut state = cell.borrow_mut();
+            let bytes = dispatch_data_bytes(&state, x[0]);
+            let offset = x[1] as usize;
+            if offset >= bytes.len() {
+                if x[2] != 0 {
+                    core.write_u64(x[2], 0);
+                }
+                let empty = make_dispatch_data(&mut state, core, Vec::new());
+                ret(gate, empty);
+                return Ok(());
+            }
+            let region = bytes[offset..].to_vec();
+            let buffer = heap_buffer_for(&mut state, core, &region);
+            if x[2] != 0 {
+                core.write_u64(x[2], buffer);
+            }
+            let addr = make_dispatch_data(&mut state, core, region);
+            ret(gate, addr);
+        }
+        f::DISPATCH_DATA_CREATE_CONCAT => {
+            let mut state = cell.borrow_mut();
+            let mut bytes = dispatch_data_bytes(&state, x[0]);
+            bytes.extend_from_slice(&dispatch_data_bytes(&state, x[1]));
+            let addr = make_dispatch_data(&mut state, core, bytes);
+            ret(gate, addr);
+        }
+        f::DISPATCH_DATA_CREATE_MAP => {
+            let mut state = cell.borrow_mut();
+            let bytes = dispatch_data_bytes(&state, x[0]);
+            let buffer = heap_buffer_for(&mut state, core, &bytes);
+            if x[1] != 0 {
+                core.write_u64(x[1], buffer);
+            }
+            if x[2] != 0 {
+                core.write_u64(x[2], bytes.len() as u64);
+            }
+            ret(gate, x[0]);
+        }
+        f::DISPATCH_DATA_APPLY => {
+            let (bytes, block) = {
+                let state = cell.borrow();
+                (dispatch_data_bytes(&state, x[0]), x[1])
+            };
+            if block != 0 {
+                let mut state = cell.borrow_mut();
+                let buffer = heap_buffer_for(&mut state, core, &bytes);
+                let region = make_dispatch_data(&mut state, core, bytes.clone());
+                drop(state);
+                let copied = core.copy_block(block)?;
+                core.call_guest_block(
+                    copied,
+                    &[region, 0, buffer, bytes.len() as u64],
+                    &[],
+                )?;
+            }
+            ret(gate, 1);
+        }
+        f::DISPATCH_DATA_CREATE_SUBRANGE => {
+            let mut state = cell.borrow_mut();
+            let bytes = dispatch_data_bytes(&state, x[0]);
+            let offset = (x[1] as usize).min(bytes.len());
+            let end = offset.saturating_add(x[2] as usize).min(bytes.len());
+            let addr = make_dispatch_data(&mut state, core, bytes[offset..end].to_vec());
+            ret(gate, addr);
+        }
+        f::DISPATCH_DATA_DESTRUCTOR_FREE | f::DISPATCH_DATA_DESTRUCTOR_MUNMAP => {
+            let mut state = cell.borrow_mut();
+            if x[0] != 0 {
+                state.libsys.heap_free_block(x[0]);
+            }
+            ret(gate, 0);
+        }
+        f::DISPATCH_IO_CREATE => {
+            let mut state = cell.borrow_mut();
+            let addr = core.data_alloc(32, 8);
+            state.libsys.io_objects.insert(
+                addr,
+                IoState { fd: x[1] as i32, path: None },
+            );
+            ret(gate, addr);
+        }
+        f::DISPATCH_IO_CREATE_WITH_PATH => {
+            let path = read_cstr_lossy(core, x[1]);
+            let mut state = cell.borrow_mut();
+            match open_guest_path(&mut state, &path, x[2] as u32) {
+                Ok(fd) => {
+                    let addr = core.data_alloc(32, 8);
+                    let (host, _) = state.libsys.resolve_path(&path);
+                    state.libsys.io_objects.insert(
+                        addr,
+                        IoState { fd, path: Some(host) },
+                    );
+                    ret(gate, addr);
+                }
+                Err(_) => ret(gate, 0),
+            }
+        }
+        f::DISPATCH_IO_READ => {
+            let (fd, handler) = {
+                let state = cell.borrow();
+                (
+                    state.libsys.io_objects.get(&x[0]).map(|io| io.fd).unwrap_or(-1),
+                    x[4],
+                )
+            };
+            let offset = x[1] as i64;
+            let length = x[2] as usize;
+            let mut buf = vec![0u8; length];
+            let mut state = cell.borrow_mut();
+            let n = if offset >= 0 {
+                match state.libsys.fds.get(&fd) {
+                    Some(Fd::File(file)) => {
+                        use std::os::unix::fs::FileExt;
+                        file.read_at(&mut buf, offset as u64).map(|n| n as i64).unwrap_or(-1)
+                    }
+                    _ => state.libsys.fd_read(fd, &mut buf),
+                }
+            } else {
+                state.libsys.fd_read(fd, &mut buf)
+            };
+            let data = if n > 0 {
+                make_dispatch_data(&mut state, core, buf[..n as usize].to_vec())
+            } else {
+                make_dispatch_data(&mut state, core, Vec::new())
+            };
+            drop(state);
+            run_block_arg(core, handler, &[1, data, 0])?;
+            ret(gate, 0);
+        }
+        f::DISPATCH_IO_WRITE => {
+            let (fd, handler) = {
+                let state = cell.borrow();
+                (
+                    state.libsys.io_objects.get(&x[0]).map(|io| io.fd).unwrap_or(-1),
+                    x[4],
+                )
+            };
+            let offset = x[1] as i64;
+            let mut state = cell.borrow_mut();
+            let bytes = dispatch_data_bytes(&state, x[2]);
+            let n = if offset >= 0 {
+                match state.libsys.fds.get(&fd) {
+                    Some(Fd::File(file)) => {
+                        use std::os::unix::fs::FileExt;
+                        file.write_at(&bytes, offset as u64).map(|n| n as i64).unwrap_or(-1)
+                    }
+                    _ => {
+                        let HleState { libsys, log_lines, .. } = &mut *state;
+                        libsys.fd_write(log_lines, fd, &bytes)
+                    }
+                }
+            } else {
+                let HleState { libsys, log_lines, .. } = &mut *state;
+                libsys.fd_write(log_lines, fd, &bytes)
+            };
+            let empty = make_dispatch_data(&mut state, core, Vec::new());
+            drop(state);
+            run_block_arg(core, handler, &[1, empty, u64::from(n < 0) * 5])?;
+            ret(gate, 0);
+        }
+        f::DISPATCH_IO_CLOSE => {
+            let mut state = cell.borrow_mut();
+            if let Some(io) = state.libsys.io_objects.remove(&x[0]) {
+                state.libsys.fds.remove(&io.fd);
+            }
+            ret(gate, 0);
+        }
+        f::DISPATCH_IO_SET => ret(gate, 0),
+        f::DISPATCH_READ => {
+            let handler = x[3];
+            let mut buf = vec![0u8; x[1] as usize];
+            let mut state = cell.borrow_mut();
+            let n = state.libsys.fd_read(x[0] as i32, &mut buf);
+            let data = if n > 0 {
+                make_dispatch_data(&mut state, core, buf[..n as usize].to_vec())
+            } else {
+                make_dispatch_data(&mut state, core, Vec::new())
+            };
+            drop(state);
+            run_block_arg(core, handler, &[data, 0])?;
+            ret(gate, 0);
+        }
+        f::DISPATCH_WRITE => {
+            let handler = x[3];
+            let mut state = cell.borrow_mut();
+            let bytes = dispatch_data_bytes(&state, x[1]);
+            let HleState { libsys, log_lines, .. } = &mut *state;
+            libsys.fd_write(log_lines, x[0] as i32, &bytes);
+            let empty = make_dispatch_data(&mut state, core, Vec::new());
+            drop(state);
+            run_block_arg(core, handler, &[empty, 0])?;
+            ret(gate, 0);
+        }
+        f::DISPATCH_SOURCE_CREATE => {
+            let mut state = cell.borrow_mut();
+            let addr = core.data_alloc(32, 8);
+            state.libsys.dispatch_sources.insert(
+                addr,
+                SourceState {
+                    source_type: x[0],
+                    handle: x[1],
+                    mask: x[2],
+                    queue: x[3],
+                    event_handler: 0,
+                    cancel_handler: 0,
+                    registration_handler: 0,
+                    timer: None,
+                    resumed: false,
+                    cancelled: false,
+                    data: 0,
+                },
+            );
+            ret(gate, addr);
+        }
+        f::DISPATCH_SOURCE_SET_EVENT_HANDLER => {
+            let mut state = cell.borrow_mut();
+            if let Some(source) = state.libsys.dispatch_sources.get_mut(&x[0]) {
+                source.event_handler = x[1];
+            }
+            ret(gate, 0);
+        }
+        f::DISPATCH_SOURCE_SET_CANCEL_HANDLER => {
+            let mut state = cell.borrow_mut();
+            if let Some(source) = state.libsys.dispatch_sources.get_mut(&x[0]) {
+                source.cancel_handler = x[1];
+            }
+            ret(gate, 0);
+        }
+        f::DISPATCH_SOURCE_SET_REGISTRATION_HANDLER => {
+            let mut state = cell.borrow_mut();
+            if let Some(source) = state.libsys.dispatch_sources.get_mut(&x[0]) {
+                source.registration_handler = x[1];
+            }
+            ret(gate, 0);
+        }
+        f::DISPATCH_SOURCE_SET_TIMER => {
+            let fire = {
+                let mut state = cell.borrow_mut();
+                match state.libsys.dispatch_sources.get_mut(&x[0]) {
+                    Some(source) => {
+                        source.timer = Some((x[1], x[2], x[3]));
+                        if source.resumed && !source.cancelled && x[1] == 0 {
+                            Some(source.event_handler)
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                }
+            };
+            if let Some(handler) = fire {
+                run_block_arg(core, handler, &[])?;
+            }
+            ret(gate, 0);
+        }
+        f::DISPATCH_SOURCE_CANCEL => {
+            let handler = {
+                let mut state = cell.borrow_mut();
+                match state.libsys.dispatch_sources.get_mut(&x[0]) {
+                    Some(source) => {
+                        source.cancelled = true;
+                        source.cancel_handler
+                    }
+                    None => 0,
+                }
+            };
+            run_block_arg(core, handler, &[])?;
+            ret(gate, 0);
+        }
+        f::DISPATCH_SOURCE_GET_DATA => {
+            let state = cell.borrow();
+            ret(
+                gate,
+                state
+                    .libsys
+                    .dispatch_sources
+                    .get(&x[0])
+                    .map(|s| s.data)
+                    .unwrap_or(0),
+            );
+        }
+        f::DISPATCH_SOURCE_GET_HANDLE => {
+            let state = cell.borrow();
+            ret(
+                gate,
+                state
+                    .libsys
+                    .dispatch_sources
+                    .get(&x[0])
+                    .map(|s| s.handle)
+                    .unwrap_or(0),
+            );
+        }
+        f::DISPATCH_SOURCE_GET_MASK => {
+            let state = cell.borrow();
+            ret(
+                gate,
+                state
+                    .libsys
+                    .dispatch_sources
+                    .get(&x[0])
+                    .map(|s| s.mask)
+                    .unwrap_or(0),
+            );
+        }
+        f::DISPATCH_SOURCE_MERGE_DATA => {
+            let handler = {
+                let mut state = cell.borrow_mut();
+                match state.libsys.dispatch_sources.get_mut(&x[0]) {
+                    Some(source) => {
+                        source.data = source.data.wrapping_add(x[1]);
+                        if source.resumed && !source.cancelled {
+                            source.event_handler
+                        } else {
+                            0
+                        }
+                    }
+                    None => 0,
+                }
+            };
+            run_block_arg(core, handler, &[])?;
+            ret(gate, 0);
+        }
+        f::DISPATCH_SOURCE_TESTCANCEL => {
+            let state = cell.borrow();
+            ret(
+                gate,
+                u64::from(
+                    state
+                        .libsys
+                        .dispatch_sources
+                        .get(&x[0])
+                        .map(|s| s.cancelled)
+                        .unwrap_or(false),
+                ),
+            );
+        }
+        f::DISPATCH_RESUME => {
+            let (registration, event) = {
+                let mut state = cell.borrow_mut();
+                match state.libsys.dispatch_sources.get_mut(&x[0]) {
+                    Some(source) => {
+                        let first = !source.resumed;
+                        source.resumed = true;
+                        let event = if !source.cancelled
+                            && source.timer.map(|(start, _, _)| start == 0).unwrap_or(false)
+                        {
+                            source.event_handler
+                        } else {
+                            0
+                        };
+                        (if first { source.registration_handler } else { 0 }, event)
+                    }
+                    None => (0, 0),
+                }
+            };
+            run_block_arg(core, registration, &[])?;
+            run_block_arg(core, event, &[])?;
+            ret(gate, 0);
+        }
+        f::DISPATCH_SUSPEND => ret(gate, 0),
+        f::DISPATCH_SEMAPHORE_CREATE => {
+            let mut state = cell.borrow_mut();
+            let addr = core.data_alloc(32, 8);
+            state.libsys.semaphores.insert(addr, x[0] as i64);
+            ret(gate, addr);
+        }
+        f::DISPATCH_SEMAPHORE_SIGNAL => {
+            let mut state = cell.borrow_mut();
+            *state.libsys.semaphores.entry(x[0]).or_insert(0) += 1;
+            ret(gate, 0);
+        }
+        f::DISPATCH_SEMAPHORE_WAIT => {
+            let mut state = cell.borrow_mut();
+            let count = state.libsys.semaphores.entry(x[0]).or_insert(0);
+            if *count > 0 {
+                *count -= 1;
+                ret(gate, 0);
+            } else if x[1] == u64::MAX {
+                // DISPATCH_TIME_FOREVER on a single guest
+                // thread can never be signaled; consume and
+                // continue rather than deadlock the launch.
+                *count -= 1;
+                ret(gate, 0);
+            } else {
+                let wait_ns = x[1].min(100_000_000);
+                drop(state);
+                std::thread::sleep(std::time::Duration::from_nanos(wait_ns));
+                ret(gate, 1);
+            }
+        }
+        f::DISPATCH_GROUP_ASYNC => {
+            {
+                let mut state = cell.borrow_mut();
+                state
+                    .groups
+                    .entry(x[0])
+                    .or_insert(crate::hle_dispatch::GroupState {
+                        count: 0,
+                        pending_blocks: Vec::new(),
+                    })
+                    .count += 1;
+            }
+            run_block_arg(core, x[2], &[])?;
+            let ready = {
+                let mut state = cell.borrow_mut();
+                match state.groups.get_mut(&x[0]) {
+                    Some(group) => {
+                        group.count -= 1;
+                        if group.count <= 0 {
+                            std::mem::take(&mut group.pending_blocks)
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    None => Vec::new(),
+                }
+            };
+            for block in ready {
+                run_block_arg(core, block, &[])?;
+            }
+            ret(gate, 0);
+        }
+        f::DISPATCH_GROUP_WAIT => {
+            let state = cell.borrow();
+            let count = state.groups.get(&x[0]).map(|g| g.count).unwrap_or(0);
+            ret(gate, u64::from(count > 0));
+        }
+        f::DISPATCH_QUEUE_GET_LABEL => {
+            let state = cell.borrow();
+            let label = if x[0] == core.main_queue_addr() {
+                "com.apple.main-thread".to_string()
+            } else {
+                state
+                    .libsys
+                    .queue_labels
+                    .get(&x[0])
+                    .cloned()
+                    .unwrap_or_else(|| "com.apple.root.default-qos".to_string())
+            };
+            drop(state);
+            let addr = core.data_alloc(label.len() + 1, 1);
+            write_cstr(core, addr, &label, label.len() + 1);
+            ret(gate, addr);
+        }
+        f::DISPATCH_QUEUE_SET_SPECIFIC => {
+            let mut state = cell.borrow_mut();
+            state.libsys.queue_specifics.insert((x[0], x[1]), x[2]);
+            ret(gate, 0);
+        }
+        f::DISPATCH_QUEUE_GET_SPECIFIC => {
+            let state = cell.borrow();
+            ret(
+                gate,
+                state
+                    .libsys
+                    .queue_specifics
+                    .get(&(x[0], x[1]))
+                    .copied()
+                    .unwrap_or(0),
+            );
+        }
+        f::DISPATCH_GET_SPECIFIC => {
+            let state = cell.borrow();
+            ret(
+                gate,
+                state
+                    .libsys
+                    .queue_specifics
+                    .get(&(core.main_queue_addr(), x[0]))
+                    .copied()
+                    .unwrap_or(0),
+            );
+        }
+        f::DISPATCH_SET_TARGET_QUEUE | f::DISPATCH_SET_FINALIZER => ret(gate, 0),
+        f::DISPATCH_WALLTIME => {
+            if x[0] == 0 {
+                ret(gate, x[1]);
+            } else {
+                let bytes = guest_bytes(core, x[0], 16);
+                let sec = i64::from_le_bytes(bytes[0..8].try_into().unwrap_or([0; 8]));
+                let nsec = i64::from_le_bytes(bytes[8..16].try_into().unwrap_or([0; 8]));
+                let base = (sec.max(0) as u64)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(nsec.max(0) as u64);
+                ret(gate, base.wrapping_add(x[1]));
+            }
+        }
+        // --- CMTime ---
+        f::CMTIME_MAKE => {
+            let time = if x[1] as i32 == 0 {
+                cmtime_invalid()
+            } else {
+                CmTime {
+                    value: x[0] as i64,
+                    timescale: x[1] as i32,
+                    flags: CMTIME_VALID,
+                    epoch: 0,
+                }
+            };
+            write_cmtime(core, x[8], time);
+            ret(gate, 0);
+        }
+        f::CMTIME_MAKE_WITH_SECONDS => {
+            let seconds = arg_f64(gate, 0);
+            let time = if seconds.is_nan() {
+                cmtime_invalid()
+            } else if seconds == f64::INFINITY {
+                CmTime { value: 0, timescale: 0, flags: CMTIME_POS_INF, epoch: 0 }
+            } else if seconds == f64::NEG_INFINITY {
+                CmTime { value: 0, timescale: 0, flags: CMTIME_NEG_INF, epoch: 0 }
+            } else {
+                let timescale = if (x[0] as i32) > 0 { x[0] as i32 } else { 600 };
+                CmTime {
+                    value: (seconds * timescale as f64).round() as i64,
+                    timescale,
+                    flags: CMTIME_VALID,
+                    epoch: 0,
+                }
+            };
+            write_cmtime(core, x[8], time);
+            ret(gate, 0);
+        }
+        f::CMTIME_GET_SECONDS => {
+            ret_f64(gate, cmtime_seconds(read_cmtime(core, x[0])));
+        }
+        f::CMTIME_ADD => {
+            let result = cmtime_add(read_cmtime(core, x[0]), read_cmtime(core, x[1]), false);
+            write_cmtime(core, x[8], result);
+            ret(gate, 0);
+        }
+        f::CMTIME_SUBTRACT => {
+            let result = cmtime_add(read_cmtime(core, x[0]), read_cmtime(core, x[1]), true);
+            write_cmtime(core, x[8], result);
+            ret(gate, 0);
+        }
+        f::CMTIME_COMPARE => {
+            ret_i64(gate, cmtime_compare(read_cmtime(core, x[0]), read_cmtime(core, x[1])));
+        }
+        f::CMTIME_CONVERT_SCALE => {
+            let time = read_cmtime(core, x[0]);
+            let new_scale = x[1] as i32;
+            let method = x[2] as i32;
+            let result = if time.flags != CMTIME_VALID || new_scale <= 0 {
+                cmtime_invalid()
+            } else if time.timescale == 0 {
+                CmTime { value: 0, timescale: new_scale, flags: CMTIME_VALID, epoch: time.epoch }
+            } else {
+                let scaled = time.value as f64 * new_scale as f64 / time.timescale as f64;
+                let rounded = match method {
+                    1 => scaled.trunc(),
+                    2 => scaled.abs().ceil() * scaled.signum(),
+                    4 => scaled.ceil(),
+                    5 => scaled.floor(),
+                    _ => scaled.round(),
+                };
+                CmTime {
+                    value: rounded as i64,
+                    timescale: new_scale,
+                    flags: CMTIME_VALID,
+                    epoch: time.epoch,
+                }
+            };
+            write_cmtime(core, x[8], result);
+            ret(gate, 0);
+        }
+        f::CMTIME_MAKE_FROM_DICTIONARY => {
+            write_cmtime(core, x[8], cmtime_invalid());
+            ret(gate, 0);
+        }
+        f::CMTIME_RANGE_CONTAINS_TIME => {
+            let (start, duration) = read_cmtime_range(core, x[0]);
+            let time = read_cmtime(core, x[1]);
+            let contains = if duration.flags == CMTIME_INDEFINITE {
+                cmtime_compare(time, start) >= 0
+            } else {
+                let end = cmtime_add(start, duration, false);
+                cmtime_compare(time, start) >= 0 && cmtime_compare(time, end) < 0
+            };
+            ret(gate, u64::from(contains));
+        }
+        f::CMTIME_RANGE_CONTAINS_RANGE => {
+            let (start1, dur1) = read_cmtime_range(core, x[0]);
+            let (start2, dur2) = read_cmtime_range(core, x[1]);
+            let end1 = cmtime_add(start1, dur1, false);
+            let end2 = cmtime_add(start2, dur2, false);
+            let contains = cmtime_compare(start2, start1) >= 0
+                && cmtime_compare(end2, end1) <= 0;
+            ret(gate, u64::from(contains));
+        }
+        f::CMTIME_RANGE_EQUAL => {
+            let (start1, dur1) = read_cmtime_range(core, x[0]);
+            let (start2, dur2) = read_cmtime_range(core, x[1]);
+            let equal = cmtime_compare(start1, start2) == 0
+                && cmtime_compare(dur1, dur2) == 0;
+            ret(gate, u64::from(equal));
+        }
+        f::CMTIME_RANGE_FROM_TIME_TO_TIME => {
+            let start = read_cmtime(core, x[0]);
+            let end = read_cmtime(core, x[1]);
+            let duration = cmtime_add(end, start, true);
+            write_cmtime_range(core, x[8], start, duration);
+            ret(gate, 0);
+        }
+        f::CMTIME_RANGE_GET_END => {
+            let (start, duration) = read_cmtime_range(core, x[0]);
+            write_cmtime(core, x[8], cmtime_add(start, duration, false));
+            ret(gate, 0);
+        }
+        f::CMTIME_RANGE_GET_INTERSECTION => {
+            let (start1, dur1) = read_cmtime_range(core, x[0]);
+            let (start2, dur2) = read_cmtime_range(core, x[1]);
+            let end1 = cmtime_add(start1, dur1, false);
+            let end2 = cmtime_add(start2, dur2, false);
+            let start = if cmtime_compare(start1, start2) >= 0 { start1 } else { start2 };
+            let end = if cmtime_compare(end1, end2) <= 0 { end1 } else { end2 };
+            if cmtime_compare(end, start) <= 0 {
+                write_cmtime_range(core, x[8], cmtime_invalid(), cmtime_invalid());
+            } else {
+                let duration = cmtime_add(end, start, true);
+                write_cmtime_range(core, x[8], start, duration);
+            }
+            ret(gate, 0);
+        }
+        f::CMTIME_RANGE_GET_UNION => {
+            let (start1, dur1) = read_cmtime_range(core, x[0]);
+            let (start2, dur2) = read_cmtime_range(core, x[1]);
+            let end1 = cmtime_add(start1, dur1, false);
+            let end2 = cmtime_add(start2, dur2, false);
+            let start = if cmtime_compare(start1, start2) <= 0 { start1 } else { start2 };
+            let end = if cmtime_compare(end1, end2) >= 0 { end1 } else { end2 };
+            let duration = cmtime_add(end, start, true);
+            write_cmtime_range(core, x[8], start, duration);
+            ret(gate, 0);
+        }
+        // --- sincos / matrix invert ---
+        f::SINCOS_STRET => {
+            let value = arg_f64(gate, 0);
+            let mut b = [0u8; 16];
+            b[0..8].copy_from_slice(&value.sin().to_le_bytes());
+            b[8..16].copy_from_slice(&value.cos().to_le_bytes());
+            put_bytes(core, x[8], &b);
+            ret(gate, 0);
+        }
+        f::SINCOSF_STRET => {
+            let value = arg_f32(gate, 0);
+            let mut b = [0u8; 8];
+            b[0..4].copy_from_slice(&value.sin().to_le_bytes());
+            b[4..8].copy_from_slice(&value.cos().to_le_bytes());
+            put_bytes(core, x[8], &b);
+            ret(gate, 0);
+        }
+        f::INVERT_D2 => {
+            let a = arg_f64(gate, 0);
+            let c = f64::from_bits((gate.v[0] >> 64) as u64);
+            let b = arg_f64(gate, 1);
+            let d = f64::from_bits((gate.v[1] >> 64) as u64);
+            let det = a * d - b * c;
+            if det == 0.0 {
+                gate.v[0] = 0;
+                gate.v[1] = 0;
+            } else {
+                gate.v[0] = (d / det).to_bits() as u128 | (((-c / det).to_bits() as u128) << 64);
+                gate.v[1] = ((-b / det).to_bits() as u128) | (((a / det).to_bits() as u128) << 64);
+            }
+            ret(gate, 0);
+        }
+        f::INVERT_D3 => {
+            let cols: [[f64; 3]; 3] = [
+                [
+                    arg_f64(gate, 0),
+                    f64::from_bits((gate.v[0] >> 64) as u64),
+                    arg_f64(gate, 1),
+                ],
+                [
+                    arg_f64(gate, 2),
+                    f64::from_bits((gate.v[2] >> 64) as u64),
+                    arg_f64(gate, 3),
+                ],
+                [
+                    arg_f64(gate, 4),
+                    f64::from_bits((gate.v[4] >> 64) as u64),
+                    arg_f64(gate, 5),
+                ],
+            ];
+            let m = [
+                [cols[0][0], cols[1][0], cols[2][0]],
+                [cols[0][1], cols[1][1], cols[2][1]],
+                [cols[0][2], cols[1][2], cols[2][2]],
+            ];
+            match invert3(m) {
+                Some(inv) => {
+                    for col in 0..3 {
+                        gate.v[col * 2] = inv[0][col].to_bits() as u128
+                            | ((inv[1][col].to_bits() as u128) << 64);
+                        gate.v[col * 2 + 1] = inv[2][col].to_bits() as u128;
+                    }
+                }
+                None => {
+                    for v in gate.v.iter_mut().take(6) {
+                        *v = 0;
+                    }
+                }
+            }
+            ret(gate, 0);
+        }
+        f::INVERT_D4 => {
+            let mut m = [[0f64; 4]; 4];
+            for col in 0..4 {
+                for row in 0..4 {
+                    let v = gate.v[col * 2 + row / 2];
+                    m[row][col] = f64::from_bits(if row % 2 == 0 {
+                        v as u64
+                    } else {
+                        (v >> 64) as u64
+                    });
+                }
+            }
+            match invert4(m) {
+                Some(inv) => {
+                    for col in 0..4 {
+                        for pair in 0..2 {
+                            let lo = inv[pair * 2][col].to_bits() as u128;
+                            let hi = inv[pair * 2 + 1][col].to_bits() as u128;
+                            gate.v[col * 2 + pair] = lo | (hi << 64);
+                        }
+                    }
+                }
+                None => {
+                    for v in gate.v.iter_mut() {
+                        *v = 0;
+                    }
+                }
+            }
+            ret(gate, 0);
+        }
+        f::INVERT_F2 => {
+            let a = arg_f32(gate, 0) as f64;
+            let c = f32::from_bits((gate.v[0] >> 32) as u32) as f64;
+            let b = arg_f32(gate, 1) as f64;
+            let d = f32::from_bits((gate.v[1] >> 32) as u32) as f64;
+            let det = a * d - b * c;
+            if det == 0.0 {
+                gate.v[0] = 0;
+                gate.v[1] = 0;
+            } else {
+                gate.v[0] = ((d / det) as f32).to_bits() as u128
+                    | (((( -c / det) as f32).to_bits() as u128) << 32);
+                gate.v[1] = (((-b / det) as f32).to_bits() as u128)
+                    | ((((a / det) as f32).to_bits() as u128) << 32);
+            }
+            ret(gate, 0);
+        }
+        f::INVERT_F3 => {
+            let mut m = [[0f64; 3]; 3];
+            for col in 0..3 {
+                for row in 0..3 {
+                    m[row][col] =
+                        f32::from_bits((gate.v[col] >> (row * 32)) as u32) as f64;
+                }
+            }
+            match invert3(m) {
+                Some(inv) => {
+                    for col in 0..3 {
+                        let mut packed = 0u128;
+                        for row in 0..3 {
+                            packed |= ((inv[row][col] as f32).to_bits() as u128) << (row * 32);
+                        }
+                        gate.v[col] = packed;
+                    }
+                }
+                None => {
+                    for v in gate.v.iter_mut().take(3) {
+                        *v = 0;
+                    }
+                }
+            }
+            ret(gate, 0);
+        }
+        f::INVERT_F4 => {
+            let mut m = [[0f64; 4]; 4];
+            for col in 0..4 {
+                for row in 0..4 {
+                    m[row][col] =
+                        f32::from_bits((gate.v[col] >> (row * 32)) as u32) as f64;
+                }
+            }
+            match invert4(m) {
+                Some(inv) => {
+                    for col in 0..4 {
+                        let mut packed = 0u128;
+                        for row in 0..4 {
+                            packed |= ((inv[row][col] as f32).to_bits() as u128) << (row * 32);
+                        }
+                        gate.v[col] = packed;
+                    }
+                }
+                None => {
+                    for v in gate.v.iter_mut().take(4) {
+                        *v = 0;
+                    }
+                }
+            }
+            ret(gate, 0);
+        }
+        // --- misc ---
+        f::CHKSTK => {
+            // ___chkstk_darwin probes the stack pages below SP
+            // for an alloca of the size in x8/x9 and preserves
+            // every register (callers keep the alloca size in
+            // x8 across the call), so leave gate.x untouched.
+            let size = x[8].min(1024 * 1024);
+            let mut probe = gate.sp;
+            let bottom = gate.sp.saturating_sub(size);
+            while probe > bottom {
+                probe = probe.saturating_sub(4096);
+                let _ = core.read_bytes(probe, 1);
+            }
+        }
+        f::GETADDRINFO => {
+            if x[3] != 0 {
+                core.write_u64(x[3], 0);
+            }
+            ret(gate, 8); // EAI_NONAME
+        }
+        f::FREEADDRINFO => ret(gate, 0),
+        f::GETNAMEINFO => ret(gate, 8),
+        f::SEM_OPEN => {
+            let mut state = cell.borrow_mut();
+            state.libsys.set_errno(core, ENOSYS);
+            ret(gate, u64::MAX);
+        }
+        f::SEM_CLOSE | f::SEM_WAIT | f::SEM_POST => {
+            let mut state = cell.borrow_mut();
+            fail(core, &mut state, gate, ENOSYS);
+        }
+        f::SIGNAL => ret(gate, 0),
+        f::SIGACTION => {
+            if x[2] != 0 {
+                put_bytes(core, x[2], &[0u8; 32]);
+            }
+            ret(gate, 0);
+        }
+        f::RAISE => ret(gate, 0),
+        f::KILL => {
+            let mut state = cell.borrow_mut();
+            if x[0] == 0 || x[0] == std::process::id() as u64 {
+                ret(gate, 0);
+            } else {
+                fail(core, &mut state, gate, 3);
+            }
+        }
+        f::MACH_TASK_SELF => ret(gate, 1),
+        f::MACH_THREAD_SELF => ret(gate, 2),
+        f::VM_ALLOCATE => {
+            let mut state = cell.borrow_mut();
+            let addr = state.libsys.heap_alloc(core, x[2], 16384);
+            if addr == 0 {
+                ret(gate, 3); // KERN_NO_SPACE
+            } else {
+                core.write_u64(x[1], addr);
+                ret(gate, 0);
+            }
+        }
+        f::VM_DEALLOCATE => {
+            let mut state = cell.borrow_mut();
+            state.libsys.heap_free_block(x[1]);
+            ret(gate, 0);
+        }
+        f::VM_PROTECT => ret(gate, 0),
+        f::OS_LOG => {
+            let mut state = cell.borrow_mut();
+            let format = read_cstr_lossy(core, x[3]);
+            if !format.is_empty() {
+                state.log_lines.push(format!("[os_log] {format}"));
+            }
+            ret(gate, 0);
+        }
+        f::OS_LOG_CREATE => {
+            ret(gate, core.data_alloc(8, 8));
+        }
+        f::BACKTRACE => ret(gate, 0),
+        f::NS_GET_ARGV => {
+            let state = cell.borrow();
+            let argv = state.libsys.argv;
+            drop(state);
+            let slot = core.data_alloc(8, 8);
+            core.write_u64(slot, argv);
+            ret(gate, slot);
+        }
+        f::NS_GET_ARGC => {
+            let state = cell.borrow();
+            let argc = state.libsys.argc;
+            drop(state);
+            let slot = core.data_alloc(8, 8);
+            core.write_u64(slot, argc);
+            ret(gate, slot);
+        }
+        f::NS_GET_MACH_EXECUTE_HEADER => {
+            let state = cell.borrow();
+            ret(gate, state.libsys.mach_header);
+        }
+        f::GETRUSAGE => {
+            let mut b = [0u8; 144];
+            b[32..40].copy_from_slice(&(32i64 * 1024 * 1024).to_le_bytes());
+            put_bytes(core, x[1], &b);
+            ret(gate, 0);
+        }
+        f::CF_RETAIN => {
+            ret(gate, core.retain(x[0]));
+        }
+        f::CF_RELEASE => {
+            core.release(x[0]);
+            ret(gate, 0);
+        }
+        f::CF_AUTORELEASE => {
+            ret(gate, x[0]);
+        }
+        f::GETSECTIONDATA => {
+            let seg = read_cstr_lossy(core, x[1]);
+            let sect = read_cstr_lossy(core, x[2]);
+            let state = cell.borrow();
+            let found = state.libsys.sections.get(&(x[0], seg.clone(), sect.clone())).copied();
+            if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+                eprintln!(
+                    "trace: getsectiondata header={:#x} seg={} sect={} -> {:?}",
+                    x[0], seg, sect, found
+                );
+            }
+            match found {
+                Some((addr, size)) => {
+                    if x[3] != 0 {
+                        core.write_u64(x[3], size);
+                    }
+                    ret(gate, addr);
+                }
+                None => ret(gate, 0),
+            }
+        }
+        f::GETSECTDATA => {
+            let seg = read_cstr_lossy(core, x[0]);
+            let sect = read_cstr_lossy(core, x[1]);
+            let state = cell.borrow();
+            match state
+                .libsys
+                .sections
+                .get(&(state.libsys.mach_header, seg, sect))
+            {
+                Some(&(addr, size)) => {
+                    if x[2] != 0 {
+                        core.write_u64(x[2], size);
+                    }
+                    ret(gate, addr);
+                }
+                None => ret(gate, 0),
+            }
+        }
+        f::GETSECTIONBYNAME | f::GETSECTBYNAMEFROMHEADER => {
+            let (header, seg, sect) = if index == f::GETSECTIONBYNAME {
+                let state = cell.borrow();
+                (
+                    state.libsys.mach_header,
+                    read_cstr_lossy(core, x[0]),
+                    read_cstr_lossy(core, x[1]),
+                )
+            } else {
+                (
+                    x[0],
+                    read_cstr_lossy(core, x[1]),
+                    read_cstr_lossy(core, x[2]),
+                )
+            };
+            let mut state = cell.borrow_mut();
+            let key = (header, seg.clone(), sect.clone());
+            match state.libsys.sections.get(&key).copied() {
+                Some((addr, size)) => {
+                    if let Some(&existing) = state.libsys.section_structs.get(&key) {
+                        ret(gate, existing);
+                        return Ok(());
+                    }
+                    let struct_addr = core.data_alloc(80, 8);
+                    let mut b = [0u8; 80];
+                    b[0..sect.len().min(16)]
+                        .copy_from_slice(&sect.as_bytes()[..sect.len().min(16)]);
+                    b[16..16 + seg.len().min(16)]
+                        .copy_from_slice(&seg.as_bytes()[..seg.len().min(16)]);
+                    b[32..40].copy_from_slice(&addr.to_le_bytes());
+                    b[40..48].copy_from_slice(&size.to_le_bytes());
+                    put_bytes(core, struct_addr, &b);
+                    state.libsys.section_structs.insert(key, struct_addr);
+                    ret(gate, struct_addr);
+                }
+                None => ret(gate, 0),
+            }
+        }
+        f::GETSEGMENTDATA => {
+            let seg = read_cstr_lossy(core, x[1]);
+            let state = cell.borrow();
+            match state.libsys.segments.get(&(x[0], seg)) {
+                Some(&(addr, size, _, _, _)) => {
+                    if x[2] != 0 {
+                        core.write_u64(x[2], size);
+                    }
+                    ret(gate, addr);
+                }
+                None => ret(gate, 0),
+            }
+        }
+        f::GETSEGDATA => {
+            let seg = read_cstr_lossy(core, x[0]);
+            let state = cell.borrow();
+            match state
+                .libsys
+                .segments
+                .get(&(state.libsys.mach_header, seg))
+            {
+                Some(&(addr, size, _, _, _)) => {
+                    if x[1] != 0 {
+                        core.write_u64(x[1], size);
+                    }
+                    ret(gate, addr);
+                }
+                None => ret(gate, 0),
+            }
+        }
+        _ if index >= f::DISPATCH_ONCE_F => {
+            return call_libsys_fn_census(cell, core, index, gate);
+        }
+        f::GETSEGMENTBYNAMEFROMHEADER => {
+            let seg = read_cstr_lossy(core, x[1]);
+            let mut state = cell.borrow_mut();
+            let key = (x[0], seg.clone());
+            match state.libsys.segments.get(&key).copied() {
+                Some((addr, size, fileoff, initprot, nsects)) => {
+                    if let Some(&existing) = state.libsys.segment_structs.get(&key) {
+                        ret(gate, existing);
+                        return Ok(());
+                    }
+                    let struct_addr = core.data_alloc(72, 8);
+                    let mut b = [0u8; 72];
+                    b[0..4].copy_from_slice(&0x19u32.to_le_bytes());
+                    b[4..8].copy_from_slice(&72u32.to_le_bytes());
+                    b[8..8 + seg.len().min(16)]
+                        .copy_from_slice(&seg.as_bytes()[..seg.len().min(16)]);
+                    b[24..32].copy_from_slice(&addr.to_le_bytes());
+                    b[32..40].copy_from_slice(&size.to_le_bytes());
+                    b[40..48].copy_from_slice(&fileoff.to_le_bytes());
+                    b[48..56].copy_from_slice(&size.to_le_bytes());
+                    b[56..60].copy_from_slice(&initprot.to_le_bytes());
+                    b[60..64].copy_from_slice(&initprot.to_le_bytes());
+                    b[64..68].copy_from_slice(&nsects.to_le_bytes());
+                    put_bytes(core, struct_addr, &b);
+                    state.libsys.segment_structs.insert(key, struct_addr);
+                    ret(gate, struct_addr);
+                }
+                None => ret(gate, 0),
+            }
+        }
+        _ => {
+            ret(gate, 0);
+        }
+    }
+    Ok(())
+}
+
+fn invert3(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    if det == 0.0 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    Some([
+        [
+            (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * inv_det,
+            (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * inv_det,
+            (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * inv_det,
+        ],
+        [
+            (m[1][2] * m[2][0] - m[1][0] * m[2][2]) * inv_det,
+            (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * inv_det,
+            (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * inv_det,
+        ],
+        [
+            (m[1][0] * m[2][1] - m[1][1] * m[2][0]) * inv_det,
+            (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * inv_det,
+            (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * inv_det,
+        ],
+    ])
+}
+
+fn invert4(m: [[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
+    let mut a = [[0f64; 8]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            a[i][j] = m[i][j];
+        }
+        a[i][4 + i] = 1.0;
+    }
+    for col in 0..4 {
+        let mut pivot = col;
+        for row in col + 1..4 {
+            if a[row][col].abs() > a[pivot][col].abs() {
+                pivot = row;
+            }
+        }
+        if a[pivot][col].abs() < 1e-300 {
+            return None;
+        }
+        a.swap(col, pivot);
+        let div = a[col][col];
+        for j in 0..8 {
+            a[col][j] /= div;
+        }
+        for row in 0..4 {
+            if row != col {
+                let factor = a[row][col];
+                for j in 0..8 {
+                    a[row][j] -= factor * a[col][j];
+                }
+            }
+        }
+    }
+    let mut out = [[0f64; 4]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            out[i][j] = a[i][4 + j];
+        }
+    }
+    Some(out)
+}
+
+fn erf_approx(x: f64) -> f64 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let x = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * x);
+    let poly = t
+        * (0.254829592
+            + t * (-0.284496736
+                + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    sign * (1.0 - poly * (-x * x).exp())
+}
+
+fn lgamma_lanczos(x: f64) -> (f64, i32) {
+    const COEFF: [f64; 9] = [
+        0.99999999999980993,
+        676.5203681218851,
+        -1259.1392167224028,
+        771.32342877765313,
+        -176.61502916214059,
+        12.507343278686905,
+        -0.13857109526572012,
+        9.9843695780195716e-6,
+        1.5056327351493116e-7,
+    ];
+    if x < 0.5 {
+        // Reflection: Gamma(1-x) * Gamma(x) = pi / sin(pi x).
+        let (lg, _) = lgamma_lanczos(1.0 - x);
+        let s = (std::f64::consts::PI * x).sin();
+        let sign = if s < 0.0 { -1 } else { 1 };
+        return (std::f64::consts::PI.ln() - s.abs().ln() - lg, sign);
+    }
+    let z = x - 1.0;
+    let mut sum = COEFF[0];
+    for (i, c) in COEFF.iter().enumerate().skip(1) {
+        sum += c / (z + i as f64);
+    }
+    let t = z + 7.5;
+    let value = 0.5 * (2.0 * std::f64::consts::PI).ln() + (z + 0.5) * t.ln() - t + sum.ln();
+    (value, 1)
+}
+
+fn bessel_j0(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax < 8.0 {
+        let mut sum = 0.0f64;
+        let mut term = 1.0f64;
+        let half = x / 2.0;
+        for k in 0..40 {
+            if k > 0 {
+                term *= -(half * half) / ((k as f64) * (k as f64));
+            }
+            sum += term;
+            if term.abs() < 1e-16 {
+                break;
+            }
+        }
+        sum
+    } else {
+        (2.0 / (std::f64::consts::PI * ax)).sqrt() * (ax - std::f64::consts::FRAC_PI_4).cos()
+    }
+}
+
+fn bessel_j1(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax < 8.0 {
+        let half = x / 2.0;
+        let mut sum = 0.0f64;
+        let mut term = half;
+        for k in 0..40 {
+            if k > 0 {
+                term *= -(half * half) / ((k as f64) * ((k + 1) as f64));
+            }
+            sum += term;
+            if term.abs() < 1e-16 {
+                break;
+            }
+        }
+        sum
+    } else {
+        (2.0 / (std::f64::consts::PI * ax)).sqrt()
+            * (ax - 3.0 * std::f64::consts::FRAC_PI_4).cos()
+            * x.signum()
+    }
+}
+
+fn bessel_jn(n: i32, x: f64) -> f64 {
+    if n == 0 {
+        return bessel_j0(x);
+    }
+    if n == 1 {
+        return bessel_j1(x);
+    }
+    let negative = n < 0;
+    let n = n.unsigned_abs() as usize;
+    let half = x / 2.0;
+    // Series: sum (-1)^k (x/2)^(2k+n) / (k! (k+n)!).
+    let mut term = half.powi(n as i32);
+    for i in 1..=n {
+        term /= i as f64;
+    }
+    let mut sum = term;
+    for k in 1..60 {
+        term *= -(half * half) / ((k as f64) * ((k + n) as f64));
+        sum += term;
+        if term.abs() < 1e-16 {
+            break;
+        }
+    }
+    if negative && n % 2 == 1 {
+        -sum
+    } else {
+        sum
+    }
+}
+
+fn bessel_y0(x: f64) -> f64 {
+    if x <= 0.0 {
+        return f64::NAN;
+    }
+    if x < 8.0 {
+        let half = x / 2.0;
+        let gamma = 0.5772156649015329f64;
+        let mut series = 0.0f64;
+        let mut term = 1.0f64;
+        let mut harmonic = 0.0f64;
+        for k in 1..40 {
+            term *= -(half * half) / ((k as f64) * (k as f64));
+            harmonic += 1.0 / k as f64;
+            series += -term * harmonic;
+            if term.abs() < 1e-16 {
+                break;
+            }
+        }
+        (2.0 / std::f64::consts::PI) * ((half.ln() + gamma) * bessel_j0(x) + series)
+    } else {
+        (2.0 / (std::f64::consts::PI * x)).sqrt() * (x - std::f64::consts::FRAC_PI_4).sin()
+    }
+}
+
+fn bessel_y1(x: f64) -> f64 {
+    if x <= 0.0 {
+        return f64::NAN;
+    }
+    if x < 8.0 {
+        let gamma = 0.5772156649015329f64;
+        let half = x / 2.0;
+        let j1 = bessel_j1(x);
+        let mut series = 0.0f64;
+        let mut term = half;
+        let mut harmonic = 1.0f64;
+        for k in 1..40 {
+            term *= -(half * half) / ((k as f64) * ((k + 1) as f64));
+            harmonic += 1.0 / (k + 1) as f64;
+            series += -term * harmonic;
+            if term.abs() < 1e-16 {
+                break;
+            }
+        }
+        -2.0 / (std::f64::consts::PI * x)
+            + (2.0 / std::f64::consts::PI) * ((half.ln() + gamma) * j1 + series)
+    } else {
+        (2.0 / (std::f64::consts::PI * x)).sqrt()
+            * (x - 3.0 * std::f64::consts::FRAC_PI_4).sin()
+    }
+}
+
+fn bessel_yn(n: i32, x: f64) -> f64 {
+    if n == 0 {
+        return bessel_y0(x);
+    }
+    if n == 1 {
+        return bessel_y1(x);
+    }
+    let negative = n < 0;
+    let n = n.unsigned_abs();
+    let mut y_prev = bessel_y0(x);
+    let mut y_curr = bessel_y1(x);
+    for k in 1..n {
+        let y_next = (2.0 * k as f64 / x) * y_curr - y_prev;
+        y_prev = y_curr;
+        y_curr = y_next;
+    }
+    if negative && n % 2 == 1 {
+        -y_curr
+    } else {
+        y_curr
+    }
+}
+
+fn nextafter_f64(x: f64, y: f64) -> f64 {
+    if x.is_nan() || y.is_nan() {
+        return f64::NAN;
+    }
+    if x == y {
+        return y;
+    }
+    if x == 0.0 {
+        return f64::from_bits(if y > 0.0 { 1 } else { (1u64 << 63) | 1 });
+    }
+    let bits = x.to_bits();
+    let next = if (y > x) == (x > 0.0) {
+        bits + 1
+    } else {
+        bits - 1
+    };
+    f64::from_bits(next)
+}
+
+fn eval_math(core: &mut BridgeCore, kind: u32, gate: &mut DirectGate) -> Result<(), BridgeError> {
+    let x = gate.x;
+    if kind >= 100 {
+        let a = arg_f32(gate, 0) as f64;
+        let b = arg_f32(gate, 1) as f64;
+        let value = match kind {
+            100 => a.sin(),
+            101 => a.cos(),
+            102 => a.tan(),
+            103 => a.asin(),
+            104 => a.acos(),
+            105 => a.atan(),
+            106 => a.sinh(),
+            107 => a.cosh(),
+            108 => a.tanh(),
+            109 => a.asinh(),
+            110 => a.acosh(),
+            111 => a.atanh(),
+            112 => a.exp(),
+            113 => a.exp2(),
+            114 => a.exp_m1(),
+            115 => a.ln(),
+            116 => a.log2(),
+            117 => a.log10(),
+            118 => a.ln_1p(),
+            119 => a.sqrt(),
+            120 => a.cbrt(),
+            121 => erf_approx(a),
+            122 => 1.0 - erf_approx(a),
+            123 => {
+                let (lg, sign) = lgamma_lanczos(a);
+                sign as f64 * lg.exp()
+            }
+            128 => a.abs(),
+            129 => a.floor(),
+            130 => a.ceil(),
+            131 => a.round(),
+            132 => a.trunc(),
+            133 => a.round_ties_even(),
+            134 => {
+                if a == 0.0 {
+                    f64::NEG_INFINITY
+                } else if a.is_nan() {
+                    f64::NAN
+                } else if a.is_infinite() {
+                    f64::INFINITY
+                } else {
+                    a.abs().log2().floor()
+                }
+            }
+            140 => a.atan2(b),
+            141 => a.powf(b),
+            142 => a.hypot(b),
+            143 => a % b,
+            144 => {
+                let q = (a / b).round_ties_even();
+                a - q * b
+            }
+            145 => {
+                if a.is_nan() || b.is_nan() {
+                    f64::NAN
+                } else {
+                    (a - b).max(0.0)
+                }
+            }
+            146 => {
+                let next = nextafter_f64(a, b);
+                next as f32 as f64
+            }
+            147 => a.abs().copysign(b),
+            148 => a.max(b),
+            149 => a.min(b),
+            150 => a * 2f64.powi(x[0] as i32),
+            153 => {
+                let (lg, sign) = lgamma_lanczos(a);
+                if x[0] != 0 {
+                    put_bytes(core, x[0], &sign.to_le_bytes());
+                }
+                lg
+            }
+            154 => f64::NAN,
+            155 => {
+                let (mantissa, exp) = frexp(a);
+                if x[0] != 0 {
+                    put_bytes(core, x[0], &exp.to_le_bytes());
+                }
+                mantissa
+            }
+            156 => {
+                if x[0] != 0 {
+                    put_bytes(core, x[0], &(a.trunc() as f32).to_le_bytes());
+                }
+                a.fract()
+            }
+            157 => a.mul_add(b, arg_f32(gate, 2) as f64),
+            158 => {
+                let q = (a / b).round_ties_even();
+                if x[0] != 0 {
+                    let quo = (q as i64 & 7) as i32 * if q < 0.0 { -1 } else { 1 };
+                    put_bytes(core, x[0], &quo.to_le_bytes());
+                }
+                a - q * b
+            }
+            _ => 0.0,
+        };
+        ret_f32(gate, value as f32);
+        return Ok(());
+    }
+    let a = arg_f64(gate, 0);
+    let b = arg_f64(gate, 1);
+    let value = match kind {
+        0 => a.sin(),
+        1 => a.cos(),
+        2 => a.tan(),
+        3 => a.asin(),
+        4 => a.acos(),
+        5 => a.atan(),
+        6 => a.sinh(),
+        7 => a.cosh(),
+        8 => a.tanh(),
+        9 => a.asinh(),
+        10 => a.acosh(),
+        11 => a.atanh(),
+        12 => a.exp(),
+        13 => a.exp2(),
+        14 => a.exp_m1(),
+        15 => a.ln(),
+        16 => a.log2(),
+        17 => a.log10(),
+        18 => a.ln_1p(),
+        19 => a.sqrt(),
+        20 => a.cbrt(),
+        21 => erf_approx(a),
+        22 => 1.0 - erf_approx(a),
+        23 => {
+            let (lg, sign) = lgamma_lanczos(a);
+            sign as f64 * lg.exp()
+        }
+        24 => bessel_j0(a),
+        25 => bessel_j1(a),
+        26 => bessel_y0(a),
+        27 => bessel_y1(a),
+        28 => a.abs(),
+        29 => a.floor(),
+        30 => a.ceil(),
+        31 => a.round(),
+        32 => a.trunc(),
+        33 => a.round_ties_even(),
+        34 => {
+            if a == 0.0 {
+                f64::NEG_INFINITY
+            } else if a.is_nan() {
+                f64::NAN
+            } else if a.is_infinite() {
+                f64::INFINITY
+            } else {
+                a.abs().log2().floor()
+            }
+        }
+        35 => 10f64.powf(a),
+        40 => a.atan2(b),
+        41 => a.powf(b),
+        42 => a.hypot(b),
+        43 => a % b,
+        44 => {
+            let q = (a / b).round_ties_even();
+            a - q * b
+        }
+        45 => {
+            if a.is_nan() || b.is_nan() {
+                f64::NAN
+            } else {
+                (a - b).max(0.0)
+            }
+        }
+        46 => nextafter_f64(a, b),
+        47 => a.abs().copysign(b),
+        48 => a.max(b),
+        49 => a.min(b),
+        50 => a * 2f64.powi(x[0] as i32),
+        51 => bessel_jn(x[0] as i32, a),
+        52 => bessel_yn(x[0] as i32, a),
+        53 => {
+            let (lg, sign) = lgamma_lanczos(a);
+            if x[0] != 0 {
+                put_bytes(core, x[0], &sign.to_le_bytes());
+            }
+            lg
+        }
+        54 => f64::NAN,
+        55 => {
+            let (mantissa, exp) = frexp(a);
+            if x[0] != 0 {
+                put_bytes(core, x[0], &exp.to_le_bytes());
+            }
+            mantissa
+        }
+        56 => {
+            if x[0] != 0 {
+                put_bytes(core, x[0], &a.trunc().to_le_bytes());
+            }
+            a.fract()
+        }
+        57 => a.mul_add(b, arg_f64(gate, 2)),
+        58 => {
+            let q = (a / b).round_ties_even();
+            if x[0] != 0 {
+                let quo = (q as i64 & 7) as i32 * if q < 0.0 { -1 } else { 1 };
+                put_bytes(core, x[0], &quo.to_le_bytes());
+            }
+            a - q * b
+        }
+        _ => 0.0,
+    };
+    ret_f64(gate, value);
+    Ok(())
+}
+
+fn frexp(x: f64) -> (f64, i32) {
+    if x == 0.0 || !x.is_finite() {
+        return (x, 0);
+    }
+    let bits = x.to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i32 - 1022;
+    let mantissa_bits = (bits & !(0x7ffu64 << 52)) | (1022u64 << 52);
+    (f64::from_bits(mantissa_bits), exp)
+}
+
+fn fire_source_event(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    source: u64,
+    handler: u64,
+) -> Result<(), BridgeError> {
+    if handler == 0 {
+        return Ok(());
+    }
+    let is_f = cell.borrow().libsys.source_f_handlers.contains(&source);
+    if is_f {
+        core.call_guest_fn(handler, &[source], &[])?;
+        Ok(())
+    } else {
+        run_block_arg(core, handler, &[])
+    }
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    // Howard Hinnant's civil_from_days (days since 1970-01-01).
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn fill_tm(core: &mut BridgeCore, addr: u64, epoch: i64) {
+    let days = epoch.div_euclid(86400);
+    let secs = epoch.rem_euclid(86400);
+    let (year, month, day) = civil_from_days(days);
+    let wday = (days + 4).rem_euclid(7); // 1970-01-01 was Thursday
+    let yday = days - days_from_civil(year, 1, 1);
+    let mut b = [0u8; 56];
+    let fields = [
+        (secs % 60) as i32,
+        ((secs / 60) % 60) as i32,
+        (secs / 3600) as i32,
+        day as i32,
+        month as i32 - 1,
+        (year - 1900) as i32,
+        wday as i32,
+        yday as i32,
+        0,
+    ];
+    for (i, value) in fields.iter().enumerate() {
+        b[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    put_bytes(core, addr, &b);
+    let zone = core.data_alloc(4, 1);
+    write_cstr(core, zone, "UTC", 4);
+    core.write_u64(addr + 48, zone);
+}
+
+fn read_tm(core: &BridgeCore, addr: u64) -> [i32; 9] {
+    let b = guest_bytes(core, addr, 36);
+    let mut out = [0i32; 9];
+    for i in 0..9 {
+        if b.len() >= i * 4 + 4 {
+            out[i] = i32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+    }
+    out
+}
+
+fn cxx_string_read(core: &BridgeCore, addr: u64) -> String {
+    let b = guest_bytes(core, addr, 24);
+    if b.len() < 24 {
+        return String::new();
+    }
+    if b[0] & 1 == 0 {
+        let len = (b[0] >> 1) as usize;
+        String::from_utf8_lossy(&b[1..1 + len.min(22)]).to_string()
+    } else {
+        let size = u64::from_le_bytes(b[8..16].try_into().unwrap()) as usize;
+        let ptr = u64::from_le_bytes(b[16..24].try_into().unwrap());
+        let bytes = guest_bytes(core, ptr, size);
+        String::from_utf8_lossy(&bytes).to_string()
+    }
+}
+
+fn cxx_string_write(state: &mut HleState, core: &mut BridgeCore, addr: u64, text: &str) {
+    let old = guest_bytes(core, addr, 24);
+    if old.len() == 24 && old[0] & 1 == 1 {
+        let ptr = u64::from_le_bytes(old[16..24].try_into().unwrap());
+        state.libsys.heap_free_block(ptr);
+    }
+    let mut b = [0u8; 24];
+    if text.len() <= 22 {
+        b[0] = (text.len() as u8) << 1;
+        b[1..1 + text.len()].copy_from_slice(text.as_bytes());
+        put_bytes(core, addr, &b);
+    } else {
+        let cap = (text.len() + 1) as u64;
+        let ptr = state.libsys.heap_alloc(core, cap, 16);
+        if ptr != 0 {
+            let mut bytes = text.as_bytes().to_vec();
+            bytes.push(0);
+            put_bytes(core, ptr, &bytes);
+        }
+        b[0..8].copy_from_slice(&(cap | 1).to_le_bytes());
+        b[8..16].copy_from_slice(&(text.len() as u64).to_le_bytes());
+        b[16..24].copy_from_slice(&ptr.to_le_bytes());
+        put_bytes(core, addr, &b);
+    }
+}
+
+fn fill_statfs(core: &mut BridgeCore, addr: u64) {
+    let mut b = vec![0u8; 2168];
+    b[0..4].copy_from_slice(&4096u32.to_le_bytes());
+    b[4..8].copy_from_slice(&4096i32.to_le_bytes());
+    b[8..16].copy_from_slice(&1_000_000u64.to_le_bytes());
+    b[16..24].copy_from_slice(&500_000u64.to_le_bytes());
+    b[24..32].copy_from_slice(&500_000u64.to_le_bytes());
+    b[32..40].copy_from_slice(&100_000u64.to_le_bytes());
+    b[40..48].copy_from_slice(&50_000u64.to_le_bytes());
+    b[64..69].copy_from_slice(b"apfs\0");
+    b[80..82].copy_from_slice(b"/\0");
+    b[1104..1115].copy_from_slice(b"/dev/disk0s1");
+    put_bytes(core, addr, &b);
+}
+
+fn call_libsys_fn_census(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    index: u32,
+    gate: &mut DirectGate,
+) -> Result<(), BridgeError> {
+    use libsys_fn as f;
+    let x = gate.x;
+    match index {
+        f::DISPATCH_ONCE_F => {
+            let predicate = core.read_u64(x[0]).unwrap_or(0);
+            if predicate != u64::MAX {
+                core.call_guest_fn(x[2], &[x[1]], &[])?;
+                core.write_u64(x[0], u64::MAX);
+            }
+            ret(gate, 0);
+        }
+        f::DISPATCH_ASYNC_F | f::DISPATCH_SYNC_F => {
+            core.call_guest_fn(x[2], &[x[1]], &[])?;
+            ret(gate, 0);
+        }
+        f::DISPATCH_AFTER_F => {
+            core.call_guest_fn(x[3], &[x[2]], &[])?;
+            ret(gate, 0);
+        }
+        f::DISPATCH_GROUP_ASYNC_F => {
+            {
+                let mut state = cell.borrow_mut();
+                state
+                    .groups
+                    .entry(x[0])
+                    .or_insert(crate::hle_dispatch::GroupState {
+                        count: 0,
+                        pending_blocks: Vec::new(),
+                    })
+                    .count += 1;
+            }
+            core.call_guest_fn(x[3], &[x[2]], &[])?;
+            let ready = {
+                let mut state = cell.borrow_mut();
+                match state.groups.get_mut(&x[0]) {
+                    Some(group) => {
+                        group.count -= 1;
+                        if group.count <= 0 {
+                            std::mem::take(&mut group.pending_blocks)
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    None => Vec::new(),
+                }
+            };
+            for block in ready {
+                run_block_arg(core, block, &[])?;
+            }
+            ret(gate, 0);
+        }
+        f::DISPATCH_ACTIVATE => {
+            let (registration, event) = {
+                let mut state = cell.borrow_mut();
+                match state.libsys.dispatch_sources.get_mut(&x[0]) {
+                    Some(source) => {
+                        let first = !source.resumed;
+                        source.resumed = true;
+                        let event = if !source.cancelled
+                            && source.timer.map(|(start, _, _)| start == 0).unwrap_or(false)
+                        {
+                            source.event_handler
+                        } else {
+                            0
+                        };
+                        (if first { source.registration_handler } else { 0 }, event)
+                    }
+                    None => (0, 0),
+                }
+            };
+            run_block_arg(core, registration, &[])?;
+            fire_source_event(cell, core, x[0], event)?;
+            ret(gate, 0);
+        }
+        f::DISPATCH_RELEASE => ret(gate, 0),
+        f::DISPATCH_SET_CONTEXT => {
+            let mut state = cell.borrow_mut();
+            state.libsys.queue_specifics.insert((x[0], u64::MAX), x[1]);
+            ret(gate, 0);
+        }
+        f::DISPATCH_GET_CONTEXT => {
+            let state = cell.borrow();
+            ret(
+                gate,
+                state
+                    .libsys
+                    .queue_specifics
+                    .get(&(x[0], u64::MAX))
+                    .copied()
+                    .unwrap_or(0),
+            );
+        }
+        f::DISPATCH_SOURCE_SET_EVENT_HANDLER_F => {
+            let mut state = cell.borrow_mut();
+            if let Some(source) = state.libsys.dispatch_sources.get_mut(&x[0]) {
+                source.event_handler = x[1];
+            }
+            state.libsys.source_f_handlers.insert(x[0]);
+            ret(gate, 0);
+        }
+        f::OS_LOG_IMPL => {
+            let format = read_cstr_lossy(core, x[3]);
+            let mut state = cell.borrow_mut();
+            if !format.is_empty() {
+                state.log_lines.push(format!("[os_log] {format}"));
+            }
+            ret(gate, 0);
+        }
+        f::OS_LOG_TYPE_ENABLED => ret(gate, 1),
+        f::OS_SIGNPOST => ret(gate, 0),
+        f::UUID_GENERATE => {
+            let mut buf = [0u8; 16];
+            let mut state = cell.borrow_mut();
+            state.libsys.fill_random(&mut buf);
+            buf[6] = (buf[6] & 0x0f) | 0x40;
+            buf[8] = (buf[8] & 0x3f) | 0x80;
+            put_bytes(core, x[0], &buf);
+            ret(gate, 0);
+        }
+        f::UUID_CLEAR => {
+            put_bytes(core, x[0], &[0u8; 16]);
+            ret(gate, 0);
+        }
+        f::UUID_COMPARE => {
+            let a = guest_bytes(core, x[0], 16);
+            let b = guest_bytes(core, x[1], 16);
+            ret_i64(gate, a.cmp(&b) as i64);
+        }
+        f::UUID_COPY => {
+            let bytes = guest_bytes(core, x[1], 16);
+            put_bytes(core, x[0], &bytes);
+            ret(gate, 0);
+        }
+        f::UUID_IS_NULL => {
+            let bytes = guest_bytes(core, x[0], 16);
+            ret(gate, u64::from(bytes.iter().all(|&b| b == 0)));
+        }
+        f::UUID_PARSE => {
+            let text = read_cstr_lossy(core, x[0]);
+            let hex: String = text.chars().filter(|c| *c != '-').collect();
+            if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                ret_i64(gate, -1);
+                return Ok(());
+            }
+            let mut buf = [0u8; 16];
+            for i in 0..16 {
+                buf[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
+            }
+            put_bytes(core, x[1], &buf);
+            ret(gate, 0);
+        }
+        f::UUID_UNPARSE => {
+            let bytes = guest_bytes(core, x[0], 16);
+            if bytes.len() < 16 {
+                ret(gate, 0);
+                return Ok(());
+            }
+            let text = format!(
+                "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15]
+            );
+            write_cstr(core, x[1], &text, 37);
+            ret(gate, 0);
+        }
+        f::GMTIME | f::LOCALTIME => {
+            let epoch = core.read_u64(x[0]).unwrap_or(0) as i64;
+            if x[1] != 0 {
+                fill_tm(core, x[1], epoch);
+                ret(gate, x[1]);
+            } else {
+                let mut state = cell.borrow_mut();
+                if state.libsys.tm_buf == 0 {
+                    state.libsys.tm_buf = core.data_alloc(56, 8);
+                }
+                let buf = state.libsys.tm_buf;
+                drop(state);
+                fill_tm(core, buf, epoch);
+                ret(gate, buf);
+            }
+        }
+        f::MKTIME => {
+            let tm = read_tm(core, x[0]);
+            let days = days_from_civil(tm[5] as i64 + 1900, (tm[4] + 1) as u32, tm[3] as u32);
+            let epoch = days * 86400 + tm[2] as i64 * 3600 + tm[1] as i64 * 60 + tm[0] as i64;
+            ret_i64(gate, epoch);
+        }
+        f::STRFTIME => {
+            let format = read_cstr_lossy(core, x[2]);
+            let tm = read_tm(core, x[3]);
+            let days = days_from_civil(tm[5] as i64 + 1900, (tm[4] + 1) as u32, tm[3] as u32);
+            let epoch = days * 86400 + tm[2] as i64 * 3600 + tm[1] as i64 * 60 + tm[0] as i64;
+            let months = [
+                "January", "February", "March", "April", "May", "June", "July", "August",
+                "September", "October", "November", "December",
+            ];
+            let weekdays = [
+                "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+            ];
+            let mut out = String::new();
+            let mut chars = format.chars();
+            while let Some(c) = chars.next() {
+                if c != '%' {
+                    out.push(c);
+                    continue;
+                }
+                match chars.next() {
+                    Some('Y') => out.push_str(&format!("{}", tm[5] + 1900)),
+                    Some('m') => out.push_str(&format!("{:02}", tm[4] + 1)),
+                    Some('d') => out.push_str(&format!("{:02}", tm[3])),
+                    Some('e') => out.push_str(&format!("{:2}", tm[3])),
+                    Some('H') => out.push_str(&format!("{:02}", tm[2])),
+                    Some('M') => out.push_str(&format!("{:02}", tm[1])),
+                    Some('S') => out.push_str(&format!("{:02}", tm[0])),
+                    Some('F') => out.push_str(&format!(
+                        "{}-{:02}-{:02}",
+                        tm[5] + 1900,
+                        tm[4] + 1,
+                        tm[3]
+                    )),
+                    Some('T') => out.push_str(&format!("{:02}:{:02}:{:02}", tm[2], tm[1], tm[0])),
+                    Some('z') => out.push_str("+0000"),
+                    Some('Z') => out.push_str("UTC"),
+                    Some('a') => out.push_str(&weekdays[tm[6] as usize % 7][..3]),
+                    Some('A') => out.push_str(weekdays[tm[6] as usize % 7]),
+                    Some('b') | Some('h') => {
+                        out.push_str(&months[tm[4] as usize % 12][..3])
+                    }
+                    Some('B') => out.push_str(months[tm[4] as usize % 12]),
+                    Some('j') => out.push_str(&format!("{:03}", tm[7] + 1)),
+                    Some('p') => out.push_str(if tm[2] < 12 { "AM" } else { "PM" }),
+                    Some('s') => out.push_str(&epoch.to_string()),
+                    Some('%') => out.push('%'),
+                    Some(other) => {
+                        out.push('%');
+                        out.push(other);
+                    }
+                    None => out.push('%'),
+                }
+            }
+            let max = x[1] as usize;
+            if out.len() >= max {
+                ret(gate, 0);
+            } else {
+                write_cstr(core, x[0], &out, max);
+                ret(gate, out.len() as u64);
+            }
+        }
+        f::TZSET => ret(gate, 0),
+        f::TOUPPER => {
+            let c = x[0] as u8;
+            ret(gate, c.to_ascii_uppercase() as u64);
+        }
+        f::TOLOWER => {
+            let c = x[0] as u8;
+            ret(gate, c.to_ascii_lowercase() as u64);
+        }
+        f::MEMCPY_CHK | f::MEMMOVE_CHK => {
+            let bytes = guest_bytes(core, x[1], x[2] as usize);
+            put_bytes(core, x[0], &bytes);
+            ret(gate, x[0]);
+        }
+        f::MEMSET_CHK => {
+            let buf = vec![x[1] as u8; x[2] as usize];
+            put_bytes(core, x[0], &buf);
+            ret(gate, x[0]);
+        }
+        f::STRCAT_CHK => {
+            let dst = read_cstr_lossy(core, x[0]);
+            let src = read_cstr_lossy(core, x[1]);
+            let combined = format!("{dst}{src}");
+            write_cstr(core, x[0], &combined, combined.len() + 1);
+            ret(gate, x[0]);
+        }
+        f::STRLCAT_CHK | f::STRLCAT => {
+            let dst = read_cstr_lossy(core, x[0]);
+            let src = read_cstr_lossy(core, x[1]);
+            let size = x[2] as usize;
+            let total = dst.len() + src.len();
+            if size > dst.len() {
+                let room = size - dst.len() - 1;
+                let combined = format!("{dst}{}", &src[..src.len().min(room)]);
+                write_cstr(core, x[0], &combined, size);
+            }
+            ret(gate, total as u64);
+        }
+        f::STRLCPY => {
+            let src = read_cstr_lossy(core, x[1]);
+            write_cstr(core, x[0], &src, x[2] as usize);
+            ret(gate, src.len() as u64);
+        }
+        f::STRNLEN => {
+            let text = read_cstr_lossy(core, x[0]);
+            ret(gate, text.len().min(x[1] as usize) as u64);
+        }
+        f::STRSPN | f::STRCSPN => {
+            let text = read_cstr_lossy(core, x[0]);
+            let set = read_cstr_lossy(core, x[1]);
+            let mut n = 0usize;
+            for c in text.chars() {
+                let in_set = set.contains(c);
+                if (index == f::STRSPN) == in_set {
+                    n += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            ret(gate, n as u64);
+        }
+        f::STRNCASECMP => {
+            let a = read_cstr_lossy(core, x[0]).to_lowercase();
+            let b = read_cstr_lossy(core, x[1]).to_lowercase();
+            let limit = x[2] as usize;
+            let mut result = 0i64;
+            for i in 0..limit {
+                let ca = a.as_bytes().get(i).copied().unwrap_or(0);
+                let cb = b.as_bytes().get(i).copied().unwrap_or(0);
+                if ca != cb {
+                    result = ca as i64 - cb as i64;
+                    break;
+                }
+                if ca == 0 {
+                    break;
+                }
+            }
+            ret_i64(gate, result);
+        }
+        f::STRTOD_L => {
+            let text = read_cstr_lossy(core, x[0]);
+            let (value, consumed) = parse_float_prefix(&text);
+            if x[1] != 0 {
+                core.write_u64(x[1], x[0] + consumed as u64);
+            }
+            ret_f64(gate, value);
+        }
+        f::SSCANF => {
+            let input = read_cstr_lossy(core, x[0]);
+            let format = read_cstr_lossy(core, x[1]);
+            let mut va = VaCursor { addr: gate.sp, index: 0 };
+            let assigned = sscanf_into(core, &input, &format, &mut va);
+            ret_i64(gate, assigned);
+        }
+        f::GETLINE => {
+            let mut state = cell.borrow_mut();
+            let file = x[2];
+            let mut line: Vec<u8> = Vec::new();
+            loop {
+                let mut one = [0u8; 1];
+                let n = read_file_bytes(&mut state, file, &mut one);
+                if n <= 0 {
+                    break;
+                }
+                line.push(one[0]);
+                if one[0] == b'\n' {
+                    break;
+                }
+            }
+            if line.is_empty() {
+                ret_i64(gate, -1);
+                return Ok(());
+            }
+            let mut capacity = core.read_u64(x[1]).unwrap_or(0);
+            let mut buffer = core.read_u64(x[0]).unwrap_or(0);
+            if capacity < line.len() as u64 + 1 {
+                capacity = (line.len() as u64 + 1).next_power_of_two();
+                buffer = state.libsys.heap_alloc(core, capacity, 16);
+                core.write_u64(x[0], buffer);
+                core.write_u64(x[1], capacity);
+            }
+            line.push(0);
+            put_bytes(core, buffer, &line);
+            ret_i64(gate, line.len() as i64 - 1);
+        }
+        f::NS_GET_EXECUTABLE_PATH => {
+            let state = cell.borrow();
+            let prog = if state.libsys.progname.is_empty() {
+                "GuestApp".to_string()
+            } else {
+                state.libsys.progname.clone()
+            };
+            drop(state);
+            let path = format!(
+                "/private/var/containers/Bundle/Application/GuestApp/{prog}.app/{prog}"
+            );
+            let capacity = core.read_u64(x[1]).unwrap_or(0) as usize;
+            if capacity < path.len() + 1 {
+                core.write_u64(x[1], path.len() as u64 + 1);
+                ret_i64(gate, -1);
+            } else {
+                write_cstr(core, x[0], &path, capacity);
+                core.write_u64(x[1], path.len() as u64 + 1);
+                ret(gate, 0);
+            }
+        }
+        f::CONFSTR => {
+            let value = match x[0] {
+                65537 => "/tmp/",
+                65536 => "/var/mobile/Library/Caches/",
+                _ => "",
+            };
+            if value.is_empty() {
+                ret(gate, 0);
+            } else {
+                write_cstr(core, x[1], value, x[2] as usize);
+                ret(gate, value.len() as u64 + 1);
+            }
+        }
+        f::SYSDIR_ENUM => ret(gate, 0),
+        f::ENOSYS_FAIL => {
+            let mut state = cell.borrow_mut();
+            fail(core, &mut state, gate, ENOSYS);
+        }
+        f::FTS_OPEN => ret(gate, 0),
+        f::NOOP_ZERO => ret(gate, 0),
+        f::GETPWNAM_R | f::GETPWUID_R => {
+            // struct passwd: name, passwd, uid, gid, change,
+            // class, gecos, dir, shell, expire.
+            let pwd = x[1];
+            let name = core.data_alloc(8, 1);
+            write_cstr(core, name, "mobile", 8);
+            let dir = core.data_alloc(64, 1);
+            write_cstr(
+                core,
+                dir,
+                "/var/mobile/Containers/Data/Application/GuestApp",
+                64,
+            );
+            let shell = core.data_alloc(8, 1);
+            write_cstr(core, shell, "/bin/sh", 8);
+            core.write_u64(pwd, name);
+            core.write_u64(pwd + 8, name);
+            core.write_u64(pwd + 16, 501 | (20u64 << 32));
+            core.write_u64(pwd + 24, 0);
+            core.write_u64(pwd + 32, name);
+            core.write_u64(pwd + 40, name);
+            core.write_u64(pwd + 48, dir);
+            core.write_u64(pwd + 56, shell);
+            core.write_u64(pwd + 64, 0);
+            if x[4] != 0 {
+                core.write_u64(x[4], pwd);
+            }
+            ret(gate, 0);
+        }
+        f::GETGRNAM_R | f::GETGRGID_R => {
+            let grp = x[1];
+            let name = core.data_alloc(8, 1);
+            write_cstr(core, name, "staff", 8);
+            core.write_u64(grp, name);
+            core.write_u64(grp + 8, name);
+            core.write_u64(grp + 16, 20);
+            core.write_u64(grp + 24, 0);
+            if x[4] != 0 {
+                core.write_u64(x[4], grp);
+            }
+            ret(gate, 0);
+        }
+        f::MBRTWC => {
+            let bytes = guest_bytes(core, x[1], x[2] as usize);
+            if bytes.is_empty() {
+                ret(gate, 0);
+                return Ok(());
+            }
+            match std::str::from_utf8(&bytes) {
+                Ok(text) => {
+                    let c = text.chars().next().unwrap_or('\0');
+                    if x[0] != 0 {
+                        put_bytes(core, x[0], &(c as u32).to_le_bytes());
+                    }
+                    ret(gate, c.len_utf8() as u64);
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        let text = std::str::from_utf8(&bytes[..valid]).unwrap();
+                        let c = text.chars().next().unwrap();
+                        if x[0] != 0 {
+                            put_bytes(core, x[0], &(c as u32).to_le_bytes());
+                        }
+                        ret(gate, c.len_utf8() as u64);
+                    } else if e.error_len().is_none() {
+                        ret_i64(gate, -2);
+                    } else {
+                        ret_i64(gate, -1);
+                    }
+                }
+            }
+        }
+        f::MBSTOWCS => {
+            let text = read_cstr_lossy(core, x[1]);
+            let mut count = 0usize;
+            for c in text.chars() {
+                if x[0] != 0 && count < x[2] as usize {
+                    put_bytes(core, x[0] + (count as u64) * 4, &(c as u32).to_le_bytes());
+                }
+                count += 1;
+            }
+            if x[0] != 0 && count < x[2] as usize {
+                put_bytes(core, x[0] + (count as u64) * 4, &0u32.to_le_bytes());
+            }
+            ret(gate, count as u64);
+        }
+        f::WCRTOMB => {
+            let c = char::from_u32(x[1] as u32).unwrap_or('\0');
+            let mut buf = [0u8; 4];
+            let encoded = c.encode_utf8(&mut buf);
+            put_bytes(core, x[0], encoded.as_bytes());
+            ret(gate, encoded.len() as u64);
+        }
+        f::WCSTOMBS => {
+            let mut text = String::new();
+            let mut i = 0u64;
+            loop {
+                let b = guest_bytes(core, x[1] + i * 4, 4);
+                if b.len() < 4 {
+                    break;
+                }
+                let wc = u32::from_le_bytes(b.try_into().unwrap());
+                if wc == 0 {
+                    break;
+                }
+                text.push(char::from_u32(wc).unwrap_or('\u{fffd}'));
+                i += 1;
+            }
+            if x[0] != 0 {
+                write_cstr(core, x[0], &text, x[2] as usize);
+            }
+            ret(gate, text.len() as u64);
+        }
+        f::SETLOCALE => {
+            let addr = core.data_alloc(16, 1);
+            write_cstr(core, addr, "C", 16);
+            ret(gate, addr);
+        }
+        f::USELOCALE => ret(gate, x[0]),
+        f::NL_LANGINFO => {
+            let value = if x[0] == 0 { "UTF-8" } else { "" };
+            let addr = core.data_alloc(value.len() + 1, 1);
+            write_cstr(core, addr, value, value.len() + 1);
+            ret(gate, addr);
+        }
+        f::MASKRUNE => {
+            let c = x[0] as u8 as char;
+            let mask = x[1];
+            let mut bits = 0u64;
+            if c.is_ascii_alphabetic() {
+                bits |= 0x0001;
+            }
+            if c.is_ascii_control() {
+                bits |= 0x0002;
+            }
+            if c.is_ascii_digit() {
+                bits |= 0x0004;
+            }
+            if c.is_ascii_graphic() {
+                bits |= 0x0008;
+            }
+            if c.is_ascii_lowercase() {
+                bits |= 0x0010;
+            }
+            if c.is_ascii_punctuation() {
+                bits |= 0x0020;
+            }
+            if c.is_ascii_whitespace() {
+                bits |= 0x0040;
+            }
+            if c.is_ascii_uppercase() {
+                bits |= 0x0080;
+            }
+            if c.is_ascii_hexdigit() {
+                bits |= 0x0100;
+            }
+            if c == ' ' {
+                bits |= 0x0200;
+            }
+            ret(gate, bits & mask);
+        }
+        f::MB_CUR_MAX => ret(gate, 4),
+        f::RANDOM_FN => {
+            let mut state = cell.borrow_mut();
+            ret(gate, (state.libsys.next_rand() >> 33) & 0x7fff_ffff);
+        }
+        f::DIV_FN => {
+            let a = x[0] as i32 as i64;
+            let b = x[1] as i32 as i64;
+            if b == 0 {
+                ret(gate, 0);
+            } else {
+                let q = (a / b) as u64 & 0xffff_ffff;
+                let r = (a % b) as u64 & 0xffff_ffff;
+                ret(gate, q | (r << 32));
+            }
+        }
+        f::QOS_CLASS_SELF => ret(gate, 0x15),
+        f::PTHREAD_GETUGID_NP => {
+            if x[0] != 0 {
+                put_bytes(core, x[0], &501u32.to_le_bytes());
+            }
+            if x[1] != 0 {
+                put_bytes(core, x[1], &20u32.to_le_bytes());
+            }
+            ret(gate, 0);
+        }
+        f::VM_COPY => {
+            let bytes = guest_bytes(core, x[1], x[2] as usize);
+            put_bytes(core, x[3], &bytes);
+            ret(gate, 0);
+        }
+        f::MALLOC_CREATE_ZONE => {
+            ret(gate, core.data_alloc(8, 8));
+        }
+        f::MALLOC_ZONE_FROM_PTR => {
+            ret(gate, core.data_slot(&[0x5au8; 8]));
+        }
+        f::STATFS => {
+            fill_statfs(core, x[1]);
+            ret(gate, 0);
+        }
+        f::FSTATFS => {
+            fill_statfs(core, x[1]);
+            ret(gate, 0);
+        }
+        f::UTIMES => ret(gate, 0),
+        f::CF_EQUAL => {
+            if x[0] == x[1] {
+                ret(gate, 1);
+                return Ok(());
+            }
+            let mut state = cell.borrow_mut();
+            let a = state.nsstring_value_of(core, x[0]);
+            let b = state.nsstring_value_of(core, x[1]);
+            ret(gate, u64::from(a.is_some() && a == b));
+        }
+        f::CF_HASH => {
+            let mut state = cell.borrow_mut();
+            match state.nsstring_value_of(core, x[0]) {
+                Some(text) => {
+                    let mut hash = 0xcbf29ce484222325u64;
+                    for byte in text.bytes() {
+                        hash ^= byte as u64;
+                        hash = hash.wrapping_mul(0x100000001b3);
+                    }
+                    ret(gate, hash);
+                }
+                None => ret(gate, x[0] >> 4),
+            }
+        }
+        f::CG_TRANSFORM_EQUAL => {
+            let a = guest_bytes(core, x[0], 48);
+            let b = guest_bytes(core, x[1], 48);
+            ret(gate, u64::from(a == b && a.len() == 48));
+        }
+        f::CG_COLORSPACE_CREATE_WITH_NAME => {
+            ret(gate, core.data_alloc(8, 8));
+        }
+        f::CG_RETURN_ARG0 => ret(gate, x[0]),
+        f::CG_ZERO => ret(gate, 0),
+        f::CG_MAKE_WITH_DICT => {
+            put_bytes(core, x[1], &[0u8; 32]);
+            ret(gate, 0);
+        }
+        f::CXX_NEW => {
+            let mut state = cell.borrow_mut();
+            let addr = state.libsys.heap_alloc(core, x[0].max(1), 16);
+            if addr == 0 {
+                return Err(BridgeError::Dispatch("operator new: out of memory".into()));
+            }
+            ret(gate, addr);
+        }
+        f::CXX_NEW_ALIGN => {
+            let mut state = cell.borrow_mut();
+            let addr = state.libsys.heap_alloc(core, x[0].max(1), x[1].max(16));
+            if addr == 0 {
+                return Err(BridgeError::Dispatch("operator new: out of memory".into()));
+            }
+            ret(gate, addr);
+        }
+        f::CXX_DELETE => {
+            let mut state = cell.borrow_mut();
+            if x[0] != 0 {
+                state.libsys.heap_free_block(x[0]);
+            }
+            ret(gate, 0);
+        }
+        f::CXX_STRING_APPEND_CSTR => {
+            let src = read_cstr_lossy(core, x[1]);
+            let mut state = cell.borrow_mut();
+            let mut text = cxx_string_read(core, x[0]);
+            text.push_str(&src);
+            cxx_string_write(&mut state, core, x[0], &text);
+            ret(gate, x[0]);
+        }
+        f::CXX_STRING_APPEND_CSTR_N => {
+            let bytes = guest_bytes(core, x[1], x[2] as usize);
+            let src = String::from_utf8_lossy(&bytes).to_string();
+            let mut state = cell.borrow_mut();
+            let mut text = cxx_string_read(core, x[0]);
+            text.push_str(&src);
+            cxx_string_write(&mut state, core, x[0], &text);
+            ret(gate, x[0]);
+        }
+        f::CXX_STRING_APPEND_NC => {
+            let mut state = cell.borrow_mut();
+            let mut text = cxx_string_read(core, x[0]);
+            for _ in 0..x[1] {
+                text.push(x[2] as u8 as char);
+            }
+            cxx_string_write(&mut state, core, x[0], &text);
+            ret(gate, x[0]);
+        }
+        f::CXX_STRING_ASSIGN_CSTR => {
+            let src = read_cstr_lossy(core, x[1]);
+            let mut state = cell.borrow_mut();
+            cxx_string_write(&mut state, core, x[0], &src);
+            ret(gate, x[0]);
+        }
+        f::CXX_STRING_INSERT_CSTR => {
+            let src = read_cstr_lossy(core, x[2]);
+            let mut state = cell.borrow_mut();
+            let mut text = cxx_string_read(core, x[0]);
+            let pos = (x[1] as usize).min(text.len());
+            text.insert_str(pos, &src);
+            cxx_string_write(&mut state, core, x[0], &text);
+            ret(gate, x[0]);
+        }
+        f::CXX_STRING_INSERT_CSTR_N => {
+            let bytes = guest_bytes(core, x[2], x[3] as usize);
+            let src = String::from_utf8_lossy(&bytes).to_string();
+            let mut state = cell.borrow_mut();
+            let mut text = cxx_string_read(core, x[0]);
+            let pos = (x[1] as usize).min(text.len());
+            text.insert_str(pos, &src);
+            cxx_string_write(&mut state, core, x[0], &text);
+            ret(gate, x[0]);
+        }
+        f::CXX_STRING_RESIZE => {
+            let mut state = cell.borrow_mut();
+            let mut text = cxx_string_read(core, x[0]);
+            let n = x[1] as usize;
+            if text.len() > n {
+                text.truncate(n);
+            } else {
+                while text.len() < n {
+                    text.push(x[2] as u8 as char);
+                }
+            }
+            cxx_string_write(&mut state, core, x[0], &text);
+            ret(gate, 0);
+        }
+        f::CXX_STRING_RESERVE => {
+            let mut state = cell.borrow_mut();
+            let text = cxx_string_read(core, x[0]);
+            if x[1] as usize > 22 && text.len() <= 22 {
+                // Force long form so capacity is real.
+                let mut forced = text.clone();
+                while forced.len() <= 22 {
+                    forced.push('\0');
+                }
+                cxx_string_write(&mut state, core, x[0], &forced);
+                let trimmed = cxx_string_read(core, x[0]);
+                let _ = trimmed;
+                // Restore logical contents by rewriting size.
+                let size_addr = x[0] + 8;
+                core.write_u64(size_addr, text.len() as u64);
+            }
+            ret(gate, 0);
+        }
+        f::CXX_STRING_PUSH_BACK => {
+            let mut state = cell.borrow_mut();
+            let mut text = cxx_string_read(core, x[0]);
+            text.push(x[1] as u8 as char);
+            cxx_string_write(&mut state, core, x[0], &text);
+            ret(gate, 0);
+        }
+        f::CXX_STRING_ASSIGN => {
+            let text = cxx_string_read(core, x[1]);
+            let mut state = cell.borrow_mut();
+            cxx_string_write(&mut state, core, x[0], &text);
+            ret(gate, x[0]);
+        }
+        f::CXX_STRING_PLUS => {
+            let left = read_cstr_lossy(core, x[0]);
+            let right = cxx_string_read(core, x[1]);
+            let mut state = cell.borrow_mut();
+            cxx_string_write(&mut state, core, x[8], &format!("{left}{right}"));
+            ret(gate, x[8]);
+        }
+        f::CXX_STRING_CTOR_CSTR => {
+            let src = read_cstr_lossy(core, x[1]);
+            let mut state = cell.borrow_mut();
+            cxx_string_write(&mut state, core, x[0], &src);
+            ret(gate, x[0]);
+        }
+        f::CXX_MUTEX_LOCK => {
+            let mut state = cell.borrow_mut();
+            *state.libsys.mutex_counts.entry(x[0]).or_insert(0) += 1;
+            ret(gate, 0);
+        }
+        f::CXX_MUTEX_UNLOCK => {
+            let mut state = cell.borrow_mut();
+            let count = state.libsys.mutex_counts.entry(x[0]).or_insert(0);
+            *count = count.saturating_sub(1);
+            ret(gate, 0);
+        }
+        f::CXX_COND_WAIT => ret(gate, 0),
+        f::CXX_HARDWARE_CONCURRENCY => ret(gate, 4),
+        f::CXX_TO_STRING => {
+            let text = (x[0] as i64).to_string();
+            let mut state = cell.borrow_mut();
+            cxx_string_write(&mut state, core, x[8], &text);
+            ret(gate, x[8]);
+        }
+        f::CXX_CALL_ONCE => {
+            let flag = core.read_u64(x[0]).unwrap_or(0);
+            if flag == 0 {
+                core.call_guest_fn(x[2], &[x[1]], &[])?;
+                core.write_u64(x[0], 1);
+            }
+            ret(gate, 0);
+        }
+        f::CXX_NEXT_PRIME => {
+            let mut n = x[0].max(2);
+            loop {
+                let mut prime = true;
+                let mut d = 2u64;
+                while d * d <= n {
+                    if n % d == 0 {
+                        prime = false;
+                        break;
+                    }
+                    d += 1;
+                }
+                if prime {
+                    break;
+                }
+                n += 1;
+            }
+            ret(gate, n);
+        }
+        f::CXX_EXCEPTION_CTOR => {
+            let msg = read_cstr_lossy(core, x[1]);
+            let vtable = core.data_alloc(64, 8);
+            core.write_u64(x[0], vtable + 16);
+            let mut state = cell.borrow_mut();
+            cxx_string_write(&mut state, core, x[0] + 8, &msg);
+            ret(gate, x[0]);
+        }
+        f::CXA_ALLOCATE_EXCEPTION => {
+            let mut state = cell.borrow_mut();
+            let addr = state.libsys.heap_alloc(core, x[0] + 128, 16);
+            ret(gate, if addr == 0 { 0 } else { addr + 128 });
+        }
+        f::CXA_FREE_EXCEPTION => {
+            let mut state = cell.borrow_mut();
+            if x[0] >= 128 {
+                state.libsys.heap_free_block(x[0] - 128);
+            }
+            ret(gate, 0);
+        }
+        f::CXA_BEGIN_CATCH => ret(gate, x[0]),
+        f::CXA_END_CATCH => ret(gate, 0),
+        f::CXA_DEMANGLE => {
+            if x[3] != 0 {
+                put_bytes(core, x[3], &(-2i32).to_le_bytes());
+            }
+            ret(gate, 0);
+        }
+        f::DYNAMIC_CAST => {
+            let (class_ap, si_ap, vmi_ap) = {
+                let mut state = cell.borrow_mut();
+                state.libsys.cxx_typeinfo_address_points(core)
+            };
+            let result =
+                dynamic_cast(core, x[0], x[1], x[2], x[3] as i64, class_ap, si_ap, vmi_ap);
+            ret(gate, result);
+        }
+        f::GXX_PERSONALITY => ret(gate, 8),
+        f::TERMINATE => {
+            return Err(BridgeError::Dispatch("guest std::terminate".into()));
+        }
+        f::DIVTI3 | f::MODTI3 | f::UDIVTI3 | f::UMODTI3 => {
+            let a = (x[0] as u128) | ((x[1] as u128) << 64);
+            let b = (x[2] as u128) | ((x[3] as u128) << 64);
+            let result = if b == 0 {
+                0
+            } else if index == f::UDIVTI3 {
+                a / b
+            } else if index == f::UMODTI3 {
+                a % b
+            } else {
+                let sa = a as i128;
+                let sb = b as i128;
+                if index == f::DIVTI3 {
+                    (sa / sb) as u128
+                } else {
+                    (sa % sb) as u128
+                }
+            };
+            gate.x[0] = result as u64;
+            gate.x[1] = (result >> 64) as u64;
+        }
+        f::WHAT_FN => {
+            let addr = core.data_alloc(16, 1);
+            write_cstr(core, addr, "std::exception", 16);
+            ret(gate, addr);
+        }
+        f::SWIFT_ONCE => {
+            // swift_once(token, init): token 0 = not run,
+            // -1 = complete.
+            let token = core.read_u64(x[0]).unwrap_or(0);
+            if token == 0 {
+                core.call_guest_fn(x[1], &[], &[])?;
+                core.write_u64(x[0], u64::MAX);
+            }
+            ret(gate, 0);
+        }
+        _ => ret(gate, 0),
+    }
+    Ok(())
+}
+
+fn sscanf_into(core: &mut BridgeCore, input: &str, format: &str, va: &mut VaCursor) -> i64 {
+    let input_bytes = input.as_bytes();
+    let mut pos = 0usize;
+    let mut assigned = 0i64;
+    let mut chars = format.chars().peekable();
+    let skip_ws = |pos: &mut usize| {
+        while *pos < input_bytes.len() && (input_bytes[*pos] as char).is_whitespace() {
+            *pos += 1;
+        }
+    };
+    while let Some(c) = chars.next() {
+        if c.is_whitespace() {
+            skip_ws(&mut pos);
+            continue;
+        }
+        if c != '%' {
+            if pos < input_bytes.len() && input_bytes[pos] as char == c {
+                pos += 1;
+            } else {
+                break;
+            }
+            continue;
+        }
+        let mut suppress = false;
+        if chars.peek() == Some(&'*') {
+            suppress = true;
+            chars.next();
+        }
+        let mut width: usize = usize::MAX;
+        let mut width_text = String::new();
+        while let Some(&d) = chars.peek() {
+            if d.is_ascii_digit() {
+                width_text.push(d);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if !width_text.is_empty() {
+            width = width_text.parse().unwrap_or(usize::MAX);
+        }
+        let mut long = 0u32;
+        while let Some(&l) = chars.peek() {
+            if l == 'l' || l == 'h' {
+                if l == 'l' {
+                    long += 1;
+                }
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let conv = match chars.next() {
+            Some(c) => c,
+            None => break,
+        };
+        match conv {
+            '%' => {
+                if pos < input_bytes.len() && input_bytes[pos] == b'%' {
+                    pos += 1;
+                } else {
+                    break;
+                }
+            }
+            'n' => {
+                let addr = va.next_u64(core);
+                if addr != 0 {
+                    put_bytes(core, addr, &(pos as i32).to_le_bytes());
+                }
+            }
+            'c' => {
+                let n = if width == usize::MAX { 1 } else { width };
+                if pos >= input_bytes.len() {
+                    break;
+                }
+                let take = n.min(input_bytes.len() - pos);
+                if !suppress {
+                    let addr = va.next_u64(core);
+                    put_bytes(core, addr, &input_bytes[pos..pos + take]);
+                    assigned += 1;
+                }
+                pos += take;
+            }
+            's' => {
+                skip_ws(&mut pos);
+                let start = pos;
+                while pos < input_bytes.len()
+                    && !(input_bytes[pos] as char).is_whitespace()
+                    && pos - start < width
+                {
+                    pos += 1;
+                }
+                if pos == start {
+                    break;
+                }
+                if !suppress {
+                    let addr = va.next_u64(core);
+                    let text = String::from_utf8_lossy(&input_bytes[start..pos]).to_string();
+                    write_cstr(core, addr, &text, text.len() + 1);
+                    assigned += 1;
+                }
+            }
+            'd' | 'i' | 'u' | 'x' | 'X' | 'o' => {
+                skip_ws(&mut pos);
+                let slice = &input[pos.min(input.len())..];
+                let base = match conv {
+                    'x' | 'X' => 16,
+                    'o' => 8,
+                    'i' => 0,
+                    _ => 10,
+                };
+                let (value, consumed, any) = parse_int_prefix(slice, base);
+                if !any {
+                    break;
+                }
+                pos += consumed.min(width);
+                if !suppress {
+                    let addr = va.next_u64(core);
+                    if long >= 2 {
+                        put_bytes(core, addr, &(value as i64).to_le_bytes());
+                    } else if long == 1 {
+                        put_bytes(core, addr, &(value as i64).to_le_bytes());
+                    } else {
+                        put_bytes(core, addr, &(value as i32).to_le_bytes());
+                    }
+                    assigned += 1;
+                }
+            }
+            'f' | 'e' | 'E' | 'g' | 'G' | 'a' => {
+                skip_ws(&mut pos);
+                let slice = &input[pos.min(input.len())..];
+                let (value, consumed) = parse_float_prefix(slice);
+                if consumed == 0 {
+                    break;
+                }
+                pos += consumed;
+                if !suppress {
+                    let addr = va.next_u64(core);
+                    if long >= 1 {
+                        put_bytes(core, addr, &value.to_le_bytes());
+                    } else {
+                        put_bytes(core, addr, &(value as f32).to_le_bytes());
+                    }
+                    assigned += 1;
+                }
+            }
+            'p' => {
+                skip_ws(&mut pos);
+                let slice = &input[pos.min(input.len())..];
+                let (value, consumed, any) = parse_int_prefix(slice, 0);
+                if !any {
+                    break;
+                }
+                pos += consumed;
+                if !suppress {
+                    let addr = va.next_u64(core);
+                    core.write_u64(addr, value as u64);
+                    assigned += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    if assigned == 0 && pos == 0 {
+        -1
+    } else {
+        assigned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_cstr(core: &mut BridgeCore, text: &str) -> u64 {
+        let addr = core.data_alloc(text.len() + 1, 1);
+        core.write_bytes(addr, text.as_bytes()).unwrap();
+        core.write_bytes(addr + text.len() as u64, &[0]).unwrap();
+        addr
+    }
+
+    fn make_typeinfo(core: &mut BridgeCore, vptr: u64, name: &str, base: u64) -> u64 {
+        let ti = core.data_alloc(24, 8);
+        core.write_u64(ti, vptr);
+        let n = write_cstr(core, name);
+        core.write_u64(ti + 8, n);
+        core.write_u64(ti + 16, base);
+        ti
+    }
+
+    fn make_vmi_typeinfo(
+        core: &mut BridgeCore,
+        vptr: u64,
+        name: &str,
+        bases: &[(u64, i64)],
+    ) -> u64 {
+        let ti = core.data_alloc(24 + bases.len() * 16, 8);
+        core.write_u64(ti, vptr);
+        let n = write_cstr(core, name);
+        core.write_u64(ti + 8, n);
+        core.write_u64(ti + 16, (bases.len() as u64) << 32);
+        for (i, (base, of)) in bases.iter().enumerate() {
+            let e = ti + 24 + (i as u64) * 16;
+            core.write_u64(e, *base);
+            core.write_u64(e + 8, *of as u64);
+        }
+        ti
+    }
+
+    fn make_vtable(core: &mut BridgeCore, rtti: u64, offset_to_top: i64) -> u64 {
+        let base = core.data_alloc(64, 8);
+        core.write_u64(base, offset_to_top as u64);
+        core.write_u64(base + 8, rtti);
+        base + 16
+    }
+
+    fn make_object(core: &mut BridgeCore, vptr: u64) -> u64 {
+        let obj = core.data_alloc(64, 8);
+        core.write_u64(obj, vptr);
+        obj
+    }
+
+    #[test]
+    fn cxx_vtable_symbol_is_stable_per_kind() {
+        let mut core = BridgeCore::new().unwrap();
+        let mut libsys = LibSysState::new();
+        let a = libsys.cxx_vtable(&mut core, CxxVtableKind::SiTypeInfo);
+        let b = libsys.cxx_vtable(&mut core, CxxVtableKind::SiTypeInfo);
+        assert_eq!(a, b);
+        let c = libsys.cxx_vtable(&mut core, CxxVtableKind::VmiTypeInfo);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn dynamic_cast_fails_for_derived_during_base_construction() {
+        let mut core = BridgeCore::new().unwrap();
+        let mut libsys = LibSysState::new();
+        let (class_ap, si_ap, vmi_ap) = libsys.cxx_typeinfo_address_points(&mut core);
+        let uobject = make_typeinfo(&mut core, class_ap, "N3icu7UObjectE", 0);
+        let calendar = make_typeinfo(&mut core, si_ap, "N3icu8CalendarE", uobject);
+        let gregorian = make_typeinfo(&mut core, si_ap, "N3icu17GregorianCalendarE", calendar);
+        let buddhist = make_typeinfo(&mut core, si_ap, "N3icu16BuddhistCalendarE", gregorian);
+        let construction_vptr = make_vtable(&mut core, calendar, 0);
+        let obj = make_object(&mut core, construction_vptr);
+        assert_eq!(
+            dynamic_cast(&core, obj, calendar, gregorian, -1, class_ap, si_ap, vmi_ap),
+            0
+        );
+        let greg_vptr = make_vtable(&mut core, gregorian, 0);
+        core.write_u64(obj, greg_vptr);
+        assert_eq!(
+            dynamic_cast(&core, obj, calendar, gregorian, -1, class_ap, si_ap, vmi_ap),
+            obj
+        );
+        assert_eq!(
+            dynamic_cast(&core, obj, gregorian, calendar, -1, class_ap, si_ap, vmi_ap),
+            obj
+        );
+        assert_eq!(
+            dynamic_cast(&core, obj, gregorian, buddhist, -1, class_ap, si_ap, vmi_ap),
+            0
+        );
+        assert_eq!(
+            dynamic_cast(&core, 0, calendar, gregorian, -1, class_ap, si_ap, vmi_ap),
+            0
+        );
+    }
+
+    #[test]
+    fn dynamic_cast_cross_cast_multiple_inheritance() {
+        let mut core = BridgeCore::new().unwrap();
+        let mut libsys = LibSysState::new();
+        let (class_ap, si_ap, vmi_ap) = libsys.cxx_typeinfo_address_points(&mut core);
+        let a = make_typeinfo(&mut core, class_ap, "1A", 0);
+        let b = make_typeinfo(&mut core, class_ap, "1B", 0);
+        let d = make_vmi_typeinfo(&mut core, vmi_ap, "1D", &[(a, 2), (b, (16 << 8) | 2)]);
+        let primary = make_vtable(&mut core, d, 0);
+        let secondary = make_vtable(&mut core, d, -16);
+        let obj = make_object(&mut core, primary);
+        core.write_u64(obj + 16, secondary);
+        assert_eq!(
+            dynamic_cast(&core, obj + 16, b, a, -1, class_ap, si_ap, vmi_ap),
+            obj
+        );
+        assert_eq!(
+            dynamic_cast(&core, obj, d, b, -1, class_ap, si_ap, vmi_ap),
+            obj + 16
+        );
+        assert_eq!(
+            dynamic_cast(&core, obj + 16, b, d, -1, class_ap, si_ap, vmi_ap),
+            obj
+        );
+    }
+}

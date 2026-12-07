@@ -333,11 +333,16 @@ pub struct DirectGate {
     pub lr: u64,        // 232: return address (host may redirect)
 }
 
-/// Stub frame size: gate (240) + saved callee-saved registers (96).
-const STUB_FRAME: u32 = 336;
-/// Bytes per stub slot: 51 instructions + 4 pad + 24 pool = 232,
+/// Stub frame size: gate (240) + saved callee-saved registers
+/// (96) + saved x9-x15 (56), padded to a 16-byte multiple so
+/// the gate pointer (the frame base) stays 16-aligned for the
+/// gate's u128 vector fields. A 392-byte frame left the gate
+/// 8-mod-16, which is UB for `&mut DirectGate` and corrupted
+/// host results in release builds.
+const STUB_FRAME: u32 = 400;
+/// Bytes per stub slot: 60 instructions + 24 pool = 264,
 /// rounded up to a 16-byte slot.
-const STUB_SLOT: usize = 240;
+const STUB_SLOT: usize = 272;
 /// C-function stub slots pre-emitted for the caller's table.
 pub const C_FN_SLOTS: u64 = 1024;
 /// Bulk-trap stub slots pre-emitted for unimplemented imports.
@@ -348,12 +353,19 @@ pub const HOST_BLOCK_SLOTS: u64 = 64;
 /// Emit one direct stub. `host_fn` is the address of
 /// `hle_direct_entry`.
 fn emit_direct_stub(kind: u64, index: u64, host_fn: u64) -> [u8; STUB_SLOT] {
-    let mut words: Vec<u32> = Vec::with_capacity(52);
+    let mut words: Vec<u32> = Vec::with_capacity(60);
     words.push(enc_sub_sp_imm(STUB_FRAME));
     for i in 0..5u32 {
         words.push(enc_stp_x(19 + i * 2, 20 + i * 2, 31, 240 + (i * 16) as i32));
     }
     words.push(enc_stp_x(29, 30, 31, 320));
+    // Save x9-x15 too: ___chkstk_darwin preserves every
+    // register, and alloca sequences keep the aligned size
+    // in x12 across probe calls.
+    for i in 0..3u32 {
+        words.push(enc_stp_x(9 + i * 2, 10 + i * 2, 31, 336 + (i * 16) as i32));
+    }
+    words.push(enc_str_u64(15, 31, 384));
     for i in 0..9u32 {
         words.push(enc_str_u64(i, 31, 16 + i * 8));
     }
@@ -363,8 +375,8 @@ fn emit_direct_stub(kind: u64, index: u64, host_fn: u64) -> [u8; STUB_SLOT] {
     words.push(enc_add_imm(9, 31, STUB_FRAME));
     words.push(enc_str_u64(9, 31, 224));
     words.push(enc_str_u64(30, 31, 232));
-    // Pool sits after 51 instructions + 1 pad = byte 208.
-    let pool = 208i32;
+    // Pool sits after 60 instructions = byte 240.
+    let pool = 240i32;
     let at = |words: &Vec<u32>| (words.len() * 4) as i32;
     words.push(enc_ldr_literal(9, pool - at(&words)));
     words.push(enc_str_u64(9, 31, 0));
@@ -373,12 +385,19 @@ fn emit_direct_stub(kind: u64, index: u64, host_fn: u64) -> [u8; STUB_SLOT] {
     words.push(enc_add_imm(0, 31, 0)); // mov x0, sp
     words.push(enc_ldr_literal(16, pool + 16 - at(&words)));
     words.push(enc_blr(16));
-    for i in 0..8u32 {
+    // Restore x0-x8: x8 (the indirect-result register) must
+    // survive the stub because ___chkstk_darwin callers keep
+    // the alloca size in x8 across the probe call.
+    for i in 0..9u32 {
         words.push(enc_ldr_u64(i, 31, 16 + i * 8));
     }
     for i in 0..4u32 {
         words.push(enc_ldp_q(i * 2, i * 2 + 1, 31, 96 + (i * 32) as i32));
     }
+    for i in 0..3u32 {
+        words.push(enc_ldp_x(9 + i * 2, 10 + i * 2, 31, 336 + (i * 16) as i32));
+    }
+    words.push(enc_ldr_u64(15, 31, 384));
     for i in 0..5u32 {
         words.push(enc_ldp_x(19 + i * 2, 20 + i * 2, 31, 240 + (i * 16) as i32));
     }
@@ -386,15 +405,14 @@ fn emit_direct_stub(kind: u64, index: u64, host_fn: u64) -> [u8; STUB_SLOT] {
     words.push(enc_ldr_u64(30, 31, 232));
     words.push(enc_add_sp_imm(STUB_FRAME));
     words.push(enc_ret());
-    debug_assert_eq!(words.len(), 51);
-    words.push(enc_nop());
+    debug_assert_eq!(words.len(), 60);
     let mut out = [0u8; STUB_SLOT];
     for (i, w) in words.iter().enumerate() {
         out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
     }
-    out[208..216].copy_from_slice(&kind.to_le_bytes());
-    out[216..224].copy_from_slice(&index.to_le_bytes());
-    out[224..232].copy_from_slice(&host_fn.to_le_bytes());
+    out[240..248].copy_from_slice(&kind.to_le_bytes());
+    out[248..256].copy_from_slice(&index.to_le_bytes());
+    out[256..264].copy_from_slice(&host_fn.to_le_bytes());
     out
 }
 
@@ -826,11 +844,7 @@ impl BridgeCore {
     /// and outside every loaded image (stret buffers live on
     /// the stack or in heap objects, never in image globals;
     /// for non-stret calls x8 holds an arbitrary leftover
-    /// value that must not be written through). A live object
-    /// or class address is never a struct-return buffer:
-    /// callers allocate raw storage for sret, so an x8 that
-    /// happens to hold an object pointer (a bulk-trapped call
-    /// made with self in x8, say) must not be zeroed through.
+    /// value that must not be written through).
     pub fn is_stret_buffer(&self, guest: u64) -> bool {
         if guest == 0 || self.writable_room(guest) == 0 {
             return false;
@@ -4167,18 +4181,19 @@ mod tests {
 
     /// Words emitted by the NDK assembler for the stub source
     /// (kind/index/host pool values are the test constants). The
-    /// three `ldr` literal words (23, 25, 28) differ from the raw
+    /// three `ldr` literal words (27, 29, 32) differ from the raw
     /// assembler output by one word of offset: the emitted stub
-    /// pads the pool to an 8-byte boundary at byte 208.
-    const ASSEMBLER_WORDS: [u32; 51] = [
-        0xd10543ff, 0xa90f53f3, 0xa9105bf5, 0xa91163f7, 0xa9126bf9, 0xa91373fb, 0xa9147bfd,
-        0xf9000be0, 0xf9000fe1, 0xf90013e2, 0xf90017e3, 0xf9001be4, 0xf9001fe5, 0xf90023e6,
-        0xf90027e7, 0xf9002be8, 0xad0307e0, 0xad040fe2, 0xad0517e4, 0xad061fe6, 0x910543e9,
-        0xf90073e9, 0xf90077fe, 0x580003a9, 0xf90003e9, 0x580003a9, 0xf90007e9, 0x910003e0,
-        0x58000390, 0xd63f0200, 0xf9400be0, 0xf9400fe1, 0xf94013e2, 0xf94017e3, 0xf9401be4,
-        0xf9401fe5, 0xf94023e6, 0xf94027e7, 0xad4307e0, 0xad440fe2, 0xad4517e4, 0xad461fe6,
-        0xa94f53f3, 0xa9505bf5, 0xa95163f7, 0xa9526bf9, 0xa95373fb, 0xf940a3fd, 0xf94077fe,
-        0x910543ff, 0xd65f03c0,
+    /// pads the pool to an 8-byte boundary at byte 240.
+    const ASSEMBLER_WORDS: [u32; 60] = [
+        0xd10643ff, 0xa90f53f3, 0xa9105bf5, 0xa91163f7, 0xa9126bf9, 0xa91373fb, 0xa9147bfd,
+        0xa9152be9, 0xa91633eb, 0xa9173bed, 0xf900c3ef, 0xf9000be0, 0xf9000fe1, 0xf90013e2,
+        0xf90017e3, 0xf9001be4, 0xf9001fe5, 0xf90023e6, 0xf90027e7, 0xf9002be8, 0xad0307e0,
+        0xad040fe2, 0xad0517e4, 0xad061fe6, 0x910643e9, 0xf90073e9, 0xf90077fe, 0x58000429,
+        0xf90003e9, 0x58000429, 0xf90007e9, 0x910003e0, 0x58000410, 0xd63f0200, 0xf9400be0,
+        0xf9400fe1, 0xf94013e2, 0xf94017e3, 0xf9401be4, 0xf9401fe5, 0xf94023e6, 0xf94027e7,
+        0xf9402be8, 0xad4307e0, 0xad440fe2, 0xad4517e4, 0xad461fe6, 0xa9552be9, 0xa95633eb,
+        0xa9573bed, 0xf940c3ef, 0xa94f53f3, 0xa9505bf5, 0xa95163f7, 0xa9526bf9, 0xa95373fb,
+        0xf940a3fd, 0xf94077fe, 0x910643ff, 0xd65f03c0,
     ];
 
     #[test]
@@ -4193,15 +4208,15 @@ mod tests {
             assert_eq!(got, *want, "word {i}");
         }
         assert_eq!(
-            u64::from_le_bytes(stub[208..216].try_into().unwrap()),
+            u64::from_le_bytes(stub[240..248].try_into().unwrap()),
             0x1122_3344_5566_7788
         );
         assert_eq!(
-            u64::from_le_bytes(stub[216..224].try_into().unwrap()),
+            u64::from_le_bytes(stub[248..256].try_into().unwrap()),
             0x99aa_bbcc_ddee_ff00
         );
         assert_eq!(
-            u64::from_le_bytes(stub[224..232].try_into().unwrap()),
+            u64::from_le_bytes(stub[256..264].try_into().unwrap()),
             0x0102_0304_0506_0708
         );
     }
