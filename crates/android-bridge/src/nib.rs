@@ -358,7 +358,7 @@ mod tests {
     /// subset, used to prove the parser round-trips.
     fn build_archive(objects: &[(&str, Vec<(&str, NibValue)>)]) -> Vec<u8> {
         let mut keys: Vec<String> = Vec::new();
-        let mut key_index = |keys: &mut Vec<String>, key: &str| -> u64 {
+        let key_index = |keys: &mut Vec<String>, key: &str| -> u64 {
             if let Some(i) = keys.iter().position(|k| k == key) {
                 i as u64
             } else {

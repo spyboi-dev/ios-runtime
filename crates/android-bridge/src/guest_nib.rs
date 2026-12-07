@@ -15,7 +15,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use objc_runtime::bridge::{BridgeError, MsgCall, MsgSendArgs, MsgSendResult};
+use objc_runtime::bridge::{BridgeError, MsgSendArgs, MsgSendResult};
+use objc_runtime::direct::MsgCall;
 use objc_runtime::direct::{BridgeCore, DirectGate};
 
 use crate::hle_dispatch::{dispatch_call, result_addr, HleState};
@@ -107,7 +108,7 @@ fn nib_call(
     }
 }
 
-fn class_of(core: &BridgeCore, addr: u64) -> String {
+fn class_of(core: &mut BridgeCore, addr: u64) -> String {
     core.lookup_object(addr)
         .map(|(class, _)| class)
         .or_else(|| match core.resolve_receiver(addr) {
