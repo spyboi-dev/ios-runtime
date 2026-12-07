@@ -24,14 +24,8 @@ build_overlay() {
   [ -f "$orig" ] || { echo "FAIL: $orig not collected"; exit 1; }
   cp "$orig" "$stub"
   install_name_tool -id "@rpath/libswift${name}Stub.dylib" "$stub"
-  # The clang types (OSLog, CAFrameRateRange) enter the overlay
-  # module through a bridging header, so they mangle as clang types
-  # of this module exactly as in Apple's overlays.
-  local bridge="$GC_DIR/overlays/${name}Overlay-Bridging.h"
-  [ "$name" = "os" ] && bridge="$GC_DIR/overlays/OSOverlay-Bridging.h"
   swiftc -O -emit-library -parse-as-library \
     -module-name "$module" \
-    -import-objc-header "$bridge" \
     -target arm64-apple-ios18.0 \
     -sdk "$SDK" \
     -Xlinker -install_name -Xlinker "/usr/lib/swift/libswift${name}.dylib" \
