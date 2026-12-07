@@ -28,13 +28,21 @@ build_overlay() {
   # point swiftc at the SDK modulemap for it explicitly.
   local mm_args=()
   for mm in "$SDK/usr/include/$module/module.modulemap" \
-            "$SDK/System/Library/Frameworks/$module.framework/Modules/module.modulemap"; do
-    if [ -f "$mm" ]; then mm_args=(-Xcc "-fmodule-map-file=$mm"); break; fi
+            "$SDK/System/Library/Frameworks/$module.framework/Modules/module.modulemap" \
+            "$SDK/usr/include/module.modulemap"; do
+    if [ -f "$mm" ] && grep -q "^module $module" "$mm"; then
+      mm_args=(-Xcc "-fmodule-map-file=$mm"); break
+    fi
   done
+  if [ "${#mm_args[@]}" -eq 0 ]; then
+    mm="$(grep -rl "^module $module" "$SDK/usr/include" 2>/dev/null | head -1 || true)"
+    [ -n "$mm" ] && mm_args=(-Xcc "-fmodule-map-file=$mm")
+  fi
+  echo "overlay $module modulemap: ${mm_args[*]:-none found}"
   swiftc -O -emit-library -parse-as-library \
     -module-name "$module" \
     -Xfrontend -import-underlying-module \
-    "${mm_args[@]}" \
+    ${mm_args[@]+"${mm_args[@]}"} \
     -target arm64-apple-ios18.0 \
     -sdk "$SDK" \
     -Xlinker -install_name -Xlinker "/usr/lib/swift/libswift${name}.dylib" \
