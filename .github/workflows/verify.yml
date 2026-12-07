@@ -49,6 +49,8 @@ jobs:
           - guest_gestures_probe
           - uikit_fixture_probe
           - shipped_framework_probe
+          - guest_webview_probe
+          - guest_player_probe
           - nib_probe
           - storyboard_probe
     steps:
