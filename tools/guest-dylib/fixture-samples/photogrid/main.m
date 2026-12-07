@@ -86,8 +86,12 @@ static void check(BOOL condition) { if (!condition) g_failures++; }
     [_collection setDelegate:self];
     [_collection registerClass:[PhotoCell class] forCellWithReuseIdentifier:@"photo"];
     [view addSubview:_collection];
+    [_collection reloadData];
 
     check([UIImage imageNamed:@"photo0.png"] != nil);
+}
+- (NSInteger)numberOfSectionsInCollectionView:(UICollectionView *)collectionView {
+    return 1;
 }
 - (NSInteger)collectionView:(UICollectionView *)collectionView
      numberOfItemsInSection:(NSInteger)section {

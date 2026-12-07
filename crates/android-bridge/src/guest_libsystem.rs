@@ -1528,6 +1528,16 @@ impl LibSysState {
         }
         let base = std::env::temp_dir().join(format!("ios-runtime-guest-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&base);
+        // App container skeleton, as installd creates it:
+        // HOME/Documents, Library/Preferences, tmp.
+        for sub in [
+            "var/mobile/Containers/Data/Application/GuestApp/Documents",
+            "var/mobile/Containers/Data/Application/GuestApp/Library/Preferences",
+            "var/mobile/Containers/Data/Application/GuestApp/tmp",
+            "tmp",
+        ] {
+            let _ = std::fs::create_dir_all(base.join(sub));
+        }
         self.sandbox_dir = Some(base.clone());
         base
     }

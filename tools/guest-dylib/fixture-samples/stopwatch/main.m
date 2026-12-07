@@ -6,6 +6,10 @@
 
 @class UIApplication;
 
+@interface NSRunLoop : NSObject
++ (NSRunLoop *)mainRunLoop;
+@end
+
 @interface NSTimer : NSObject
 + (NSTimer *)scheduledTimerWithTimeInterval:(double)interval
                                      target:(id)target
@@ -89,6 +93,7 @@ static void check(BOOL condition) { if (!condition) g_failures++; }
 
     _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(frame:)];
     check(_link != nil);
+    [_link addToRunLoop:[NSRunLoop mainRunLoop] forMode:@"common"];
 }
 - (void)start:(UIButton *)sender {
     if (_running) return;

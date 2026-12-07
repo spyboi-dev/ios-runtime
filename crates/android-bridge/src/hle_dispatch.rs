@@ -2168,7 +2168,7 @@ fn dispatch_object_arg(state: &mut HleState, core: &mut BridgeCore, addr: u64) -
                 }
             }
             if class == "NSArray" || class == "NSMutableArray" {
-                if let Some(elements) = guest_array_elements(core, addr) {
+            if let Some(elements) = guest_array_elements(core, addr) {
                     let converted: Vec<DispatchArg> = elements
                         .iter()
                         .map(|element| dispatch_object_arg(state, core, *element))
@@ -17390,6 +17390,8 @@ fn bridge_tick(
         now
     };
     let _ = now_ms;
+    // Deliver timers/performs the run-loop advance fired.
+    drain_foundation_pending(cell, core);
     Ok(drain_uikit_pending(cell, core))
 }
 
@@ -18716,6 +18718,45 @@ fn run_guest_block(core: &mut BridgeCore, block: u64, arg: Option<u64>) -> Resul
 /// reached a handler. Reentrant drains return at once; the
 /// outer loop runs until the queues stay empty.
 pub(crate) fn drain_uikit_pending(cell: &Rc<RefCell<HleState>>, core: &mut BridgeCore) -> usize {
+    {
+        // Materialize guest defaults values (guest NSArray /
+        // NSString) into foundation values so they persist.
+        let entries = cell.borrow().foundation.defaults_entries();
+        for (suite, key, id) in entries {
+            let addr = cell.borrow().foundation.external_addr(id);
+            let Some(addr) = addr.filter(|a| *a != 0) else {
+                continue;
+            };
+            if let Some(elements) = guest_array_elements(core, addr) {
+                let mut strings: Vec<String> = Vec::new();
+                let mut complete = true;
+                for el in &elements {
+                    let text = guest_string_value(core, *el).or_else(|| {
+                        let mut state_ref = cell.borrow_mut();
+                        let id = state_ref.foundation_id_of(core, *el)?;
+                        state_ref.foundation.nsstring_value(id)
+                    });
+                    match text {
+                        Some(text) => strings.push(text),
+                        None => {
+                            complete = false;
+                            break;
+                        }
+                    }
+                }
+                let strings = complete.then_some(strings);
+                if let Some(strings) = strings {
+                    let mut state_ref = cell.borrow_mut();
+                    let array = state_ref.foundation.make_string_array(&strings);
+                    state_ref.foundation.set_default_value(&suite, &key, array);
+                }
+            } else if let Some(text) = guest_string_value(core, addr) {
+                let mut state_ref = cell.borrow_mut();
+                let string = state_ref.foundation.make_string(text.clone());
+                state_ref.foundation.set_default_value(&suite, &key, string);
+            }
+        }
+    }
     {
         // Persist NSUserDefaults when the app changed them.
         let mut state_ref = cell.borrow_mut();

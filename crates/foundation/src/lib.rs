@@ -1402,6 +1402,38 @@ impl FoundationRuntime {
     /// suite, key, type tag, escaped value. Strings, numbers,
     /// booleans, and arrays of strings round-trip; other
     /// value types are skipped.
+    /// All persistent-domain entries as (suite, key, id),
+    /// for bridge-side materialization of guest values.
+    pub fn defaults_entries(&self) -> Vec<(String, String, ObjectId)> {
+        let mut out = Vec::new();
+        for (suite, store) in &self.defaults_stores {
+            for (key, id) in store {
+                out.push((suite.clone(), key.clone(), *id));
+            }
+        }
+        out
+    }
+
+    /// Replace one persistent-domain value (materialized
+    /// guest values become foundation values here).
+    pub fn set_default_value(&mut self, suite: &str, key: &str, id: ObjectId) {
+        let store = self.defaults_stores.entry(suite.to_string()).or_default();
+        if let Some(slot) = store.iter_mut().find(|(k, _)| k == key) {
+            slot.1 = id;
+        } else {
+            store.push((key.to_string(), id));
+        }
+    }
+
+    /// A foundation NSArray of foundation NSStrings.
+    pub fn make_string_array(&mut self, items: &[String]) -> ObjectId {
+        let ids: Vec<ObjectId> = items
+            .iter()
+            .map(|item| self.alloc(FoundationObject::String(item.clone())))
+            .collect();
+        self.alloc(FoundationObject::Array(ids))
+    }
+
     pub fn export_defaults(&self) -> String {
         fn esc(v: &str) -> String {
             v.replace('\\', "\\\\")

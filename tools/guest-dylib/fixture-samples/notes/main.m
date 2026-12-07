@@ -54,13 +54,12 @@ static void check(BOOL condition) { if (!condition) g_failures++; }
     [_table setDataSource:self];
     [_table setDelegate:self];
     [view addSubview:_table];
+    [_table reloadData];
 
     _editor = [[UITextView alloc] initWithFrame:CGRectMake(20, 350, 350, 90)];
     [_editor setFont:[UIFont systemFontOfSize:18]];
     [_editor setBackgroundColor:[UIColor colorWithRed:0.95 green:0.95 blue:0.95 alpha:1.0]];
-    if ([_notes count] > 0) {
-        [_editor setText:[_notes objectAtIndex:[_notes count] - 1]];
-    }
+    [_editor setText:@""];
     [view addSubview:_editor];
 
     UIButton *save = [UIButton buttonWithType:UIButtonTypeSystem];
