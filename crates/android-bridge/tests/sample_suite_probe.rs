@@ -33,7 +33,10 @@ fn system_root() -> PathBuf {
 }
 
 fn sandbox_base() -> PathBuf {
-    std::env::temp_dir().join(format!("ios-runtime-guest-{}", std::process::id()))
+    std::env::var_os("TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join(format!("ios-runtime-guest-{}", std::process::id()))
 }
 
 fn clean_sandbox() {

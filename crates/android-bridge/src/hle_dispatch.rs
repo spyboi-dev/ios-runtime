@@ -17789,7 +17789,10 @@ pub fn launch_real_ipa_session_with_system(
     {
         // NSUserDefaults persistence: load the sandbox
         // preferences file written by previous launches.
-        let base = std::env::temp_dir().join(format!("ios-runtime-guest-{}", std::process::id()));
+        let tmp = std::env::var_os("TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+        let base = tmp.join(format!("ios-runtime-guest-{}", std::process::id()));
         let path = base
             .join("var/mobile/Containers/Data/Application/GuestApp/Library/Preferences/defaults.txt");
         let mut state_ref = state.borrow_mut();
