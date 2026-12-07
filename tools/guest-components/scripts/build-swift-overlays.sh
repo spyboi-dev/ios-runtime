@@ -24,8 +24,17 @@ build_overlay() {
   [ -f "$orig" ] || { echo "FAIL: $orig not collected"; exit 1; }
   cp "$orig" "$stub"
   install_name_tool -id "@rpath/libswift${name}Stub.dylib" "$stub"
+  # Overlay modules merge with the clang module of the same name;
+  # point swiftc at the SDK modulemap for it explicitly.
+  local mm_args=()
+  for mm in "$SDK/usr/include/$module/module.modulemap" \
+            "$SDK/System/Library/Frameworks/$module.framework/Modules/module.modulemap"; do
+    if [ -f "$mm" ]; then mm_args=(-Xcc "-fmodule-map-file=$mm"); break; fi
+  done
   swiftc -O -emit-library -parse-as-library \
     -module-name "$module" \
+    -Xfrontend -import-underlying-module \
+    "${mm_args[@]}" \
     -target arm64-apple-ios18.0 \
     -sdk "$SDK" \
     -Xlinker -install_name -Xlinker "/usr/lib/swift/libswift${name}.dylib" \
