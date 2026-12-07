@@ -30,15 +30,7 @@ build_overlay() {
   # QuartzCore, use the framework modulemap.
   local mm_args=()
   if [ "$module" = "os" ]; then
-    mkdir -p "$OUT/overlay-modulemaps"
-    cat > "$OUT/overlay-modulemaps/os.modulemap" <<EOF
-module os [system] {
-  header "$SDK/usr/include/os/log.h"
-  header "$SDK/usr/include/os/signpost.h"
-  export *
-}
-EOF
-    mm_args=(-Xcc "-fmodule-map-file=$OUT/overlay-modulemaps/os.modulemap")
+    mm_args=(-Xcc "-fmodule-map-file=$SDK/usr/include/os.modulemap")
   else
     local mm="$SDK/System/Library/Frameworks/$module.framework/Modules/module.modulemap"
     [ -f "$mm" ] && mm_args=(-Xcc "-fmodule-map-file=$mm")
