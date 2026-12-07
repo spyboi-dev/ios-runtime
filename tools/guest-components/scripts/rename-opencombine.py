@@ -56,6 +56,12 @@ for module in modules:
             # for platforms without the system framework.
             text = text.replace("#if !canImport(Combine)", "#if true")
             rel = os.path.relpath(path, src)
+            # swiftc rejects duplicate basenames across the
+            # merged module (Utils.swift exists in two trees);
+            # prefix every file with its source module tag.
+            tag = {"OpenCombine": "OC", "OpenCombineFoundation": "OCF",
+                   "OpenCombineDispatch": "OCD"}[module]
+            rel = os.path.join(os.path.dirname(rel), f"{tag}_{os.path.basename(rel)}")
             dst = os.path.join(out_dir, module, rel)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             open(dst, "w").write(text)
