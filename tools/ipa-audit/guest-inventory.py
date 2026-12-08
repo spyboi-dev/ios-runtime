@@ -2,7 +2,8 @@
 """Guest IMP inventory for the registry re-audit.
 
 Parses the guest dylib sources (GuestFoundation.m, GuestUIKit.m,
-GuestQuartzCore.m) and emits one TSV row per implemented
+GuestQuartzCore.m, GuestWebKit.m, GuestAVFoundation.m) and emits
+one TSV row per implemented
 (class, selector) with a verdict:
 
   real          guest IMP with real behavior: it calls a host
@@ -32,7 +33,13 @@ import re
 import sys
 from pathlib import Path
 
-SOURCES = ["GuestFoundation.m", "GuestUIKit.m", "GuestQuartzCore.m"]
+SOURCES = [
+    "GuestFoundation.m",
+    "GuestUIKit.m",
+    "GuestQuartzCore.m",
+    "GuestWebKit.m",
+    "GuestAVFoundation.m",
+]
 
 IMPL_RE = re.compile(r"@implementation\s+(\w+)(?:\s*\((\w+)\))?")
 METHOD_RE = re.compile(

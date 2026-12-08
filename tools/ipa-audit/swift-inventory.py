@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Swift guest inventory for the registry re-audit.
 
-Extracts exported Foundation-module symbols from the P2 guest
-libswiftFoundation.dylib and demangles them far enough to
+Extracts exported symbols of one Swift module from a guest
+dylib (libswiftFoundation.dylib for Foundation, the guest
+Combine dylib for Combine) and demangles them far enough to
 recover (type path, member) pairs, which the audit matches
 against the registry's demangled Swift names
 ("Type.member(args)", "Type.Nested").
 
 Demangle-lite rules (Swift mangling, nominal types):
-  _$s10Foundation <type> <member...>
+  _$s<len><Module> <type> <member...>
   <type>   := <len><ident> [V|C|O] [<len><ident> [V|C|O]]*
               (nested types repeat the ident+kind pattern)
   <member> := <len><ident> ...   named member
@@ -20,7 +21,7 @@ Demangle-lite rules (Swift mangling, nominal types):
   getter+setter pair is one registry entry ("Type.prop").
 
 Only symbols whose type path parses cleanly are emitted.
-Protocol witnesses on Foundation types from other modules
+Protocol witnesses on module types from other modules
 (e.g. $sSS10FoundationE...) are extensions: the registry
 lists those under the extended type's framework entry names
 like "String.range(of:options:locale:)", so they are emitted
@@ -28,7 +29,10 @@ with the extended type recovered from the module prefix
 (SS=String, Sa=Array, SD=Dictionary, Sh=Set, Sb=Bool,
 Si=Int, Sy=Substring, Sn=Range).
 
-Usage: swift-inventory.py <libswiftFoundation.dylib> <out.tsv>
+Usage: swift-inventory.py <dylib> <out.tsv> [Module]
+Module defaults to Foundation. Rows carry the module name in
+the framework column; the audit matches registry entries of
+the same framework only.
 Requires llvm-nm (NDK) or nm on PATH; override with NM env.
 """
 import os
@@ -62,7 +66,7 @@ def read_ident(s, i):
     return ident, start + n
 
 
-def parse_foundation_symbol(sym):
+def parse_module_symbol(sym, module):
     """Return (type_path, member) or None."""
     s = sym
     if s.startswith("_$s"):
@@ -71,11 +75,12 @@ def parse_foundation_symbol(sym):
         s = s[2:]
     else:
         return None
+    prefix = f"{len(module)}{module}"
     ext_type = None
-    if s.startswith("10Foundation"):
-        s = s[len("10Foundation") :]
+    if s.startswith(prefix):
+        s = s[len(prefix) :]
     else:
-        m = re.match(r"^([A-Za-z]{2})10FoundationE", s)
+        m = re.match(r"^([A-Za-z]{2})" + re.escape(prefix) + r"E", s)
         if not m or m.group(1) not in EXT_TYPES:
             return None
         ext_type = EXT_TYPES[m.group(1)]
@@ -123,6 +128,8 @@ def parse_foundation_symbol(sym):
 
 def main():
     dylib, out = sys.argv[1], sys.argv[2]
+    module = sys.argv[3] if len(sys.argv) > 3 else "Foundation"
+    prefix = f"{len(module)}{module}"
     nm = os.environ.get("NM", "llvm-nm")
     text = subprocess.run(
         [nm, dylib], capture_output=True, text=True, check=True
@@ -136,10 +143,10 @@ def main():
         if len(parts) < 3:
             continue
         sym = parts[2]
-        if "10Foundation" not in sym:
+        if prefix not in sym:
             continue
         total += 1
-        r = parse_foundation_symbol(sym)
+        r = parse_module_symbol(sym, module)
         if r is None:
             continue
         parsed += 1
@@ -150,10 +157,13 @@ def main():
     with open(out, "w") as f:
         f.write("framework\tkind\tname\n")
         for t in sorted(types):
-            f.write(f"Foundation\ttype\t{t}\n")
+            f.write(f"{module}\ttype\t{t}\n")
         for t, m in sorted(members):
-            f.write(f"Foundation\tfunction\t{t}.{m}\n")
-    print(f"symbols: {total} parsed: {parsed} types: {len(types)} members: {len(members)}")
+            f.write(f"{module}\tfunction\t{t}.{m}\n")
+    print(
+        f"module {module}: symbols: {total} parsed: {parsed} "
+        f"types: {len(types)} members: {len(members)}"
+    )
 
 
 if __name__ == "__main__":

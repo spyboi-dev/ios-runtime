@@ -20,7 +20,7 @@ Install it, open the app, tap **Import IPA**, and pick an IPA file. The app save
 
 ## Coverage
 
-Registry coverage, measured 2026-12-07 against the full Apple API surface (every public class, selector, function, constant, and Swift type/function in the registry; the rest binds as bulk stubs): **15.6% real overall** counting host implementations and guest-dylib implementations together (UIKit 31.1%, Foundation 29.2%, QuartzCore 31.1%, SwiftUI 0% until a SwiftUI app renders). Counting rule and per-framework numbers: [docs/reference/coverage-counting.md](docs/reference/coverage-counting.md).
+Registry coverage, measured 2026-12-08 against the full Apple API surface (every public class, selector, function, constant, and Swift type/function in the registry; the rest binds as bulk stubs): **15.7% real overall** counting host implementations and guest-dylib implementations together (UIKit 31.2%, Foundation 29.2%, QuartzCore 31.1%, Combine 15.6%, AVFoundation 11.3%, Metal 5.9%, WebKit 3.7%, SwiftUI 0% until a SwiftUI app renders). Counting rule and per-framework numbers: [docs/reference/coverage-counting.md](docs/reference/coverage-counting.md).
 
 
 - Mach-O 64 parsing and loading, dyld export trie, chained fixups (including arm64e), lazy binding, interposition, dyld shared cache parsing

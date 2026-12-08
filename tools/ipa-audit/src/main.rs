@@ -143,8 +143,8 @@ fn print_guest_adjusted(
             }
         }
     }
-    let mut swift_types: HashSet<String> = HashSet::new();
-    let mut swift_members: HashSet<String> = HashSet::new();
+    let mut swift_types: HashSet<(String, String)> = HashSet::new();
+    let mut swift_members: HashSet<(String, String)> = HashSet::new();
     if let Some(path) = swift_inventory {
         let text = std::fs::read_to_string(path).unwrap_or_default();
         for line in text.lines().skip(1) {
@@ -152,10 +152,10 @@ fn print_guest_adjusted(
             if f.len() >= 3 {
                 match f[1] {
                     "type" => {
-                        swift_types.insert(f[2].to_string());
+                        swift_types.insert((f[0].to_string(), f[2].to_string()));
                     }
                     "function" => {
-                        swift_members.insert(f[2].to_string());
+                        swift_members.insert((f[0].to_string(), f[2].to_string()));
                     }
                     _ => {}
                 }
@@ -176,19 +176,21 @@ fn print_guest_adjusted(
             *class_added.entry(framework).or_default() += 1;
         }
     }
-    // The Swift inventory is libswiftFoundation exports, so
-    // matches count only under Foundation; a same-named type
+    // Swift inventory rows carry their module as the
+    // framework column (Foundation from libswiftFoundation,
+    // Combine from the guest Combine dylib); matches count
+    // only under the same framework, since a same-named type
     // in another framework is a different API.
     let mut type_added: HashMap<&str, usize> = HashMap::new();
     for (framework, name, _) in api_registry::SWIFT_TYPES {
-        if *framework == "Foundation" && swift_types.contains(*name) {
+        if swift_types.contains(&((*framework).to_string(), (*name).to_string())) {
             *type_added.entry(framework).or_default() += 1;
         }
     }
     let mut fn_added: HashMap<&str, usize> = HashMap::new();
     for (framework, name) in api_registry::SWIFT_FUNCTIONS {
         let base = name.split('(').next().unwrap_or(name);
-        if *framework == "Foundation" && swift_members.contains(base) {
+        if swift_members.contains(&((*framework).to_string(), base.to_string())) {
             *fn_added.entry(framework).or_default() += 1;
         }
     }
@@ -205,7 +207,13 @@ fn print_guest_adjusted(
         let real = fw.real() + added;
         total_real += real;
         total_all += fw.total();
-        if added > 0 || matches!(fw.framework.as_str(), "UIKit" | "Foundation" | "QuartzCore" | "SwiftUI") {
+        if added > 0
+            || matches!(
+                fw.framework.as_str(),
+                "UIKit" | "Foundation" | "QuartzCore" | "SwiftUI" | "AVFoundation" | "WebKit"
+                    | "Combine" | "Metal"
+            )
+        {
             println!(
                 "   {:<28} host {:>5.1}%  guest +{:<5} adjusted {:>5.1}%  (sel +{} class +{} swift-type +{} swift-fn +{})",
                 fw.framework,
