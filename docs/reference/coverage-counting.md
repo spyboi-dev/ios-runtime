@@ -1,12 +1,19 @@
 # Coverage counting rule
 
 How the registry real % counts guest-dylib surface. Measured
-2026-12-07; run it with:
+2026-12-08; run it with:
 
 ```
 python3 tools/ipa-audit/guest-inventory.py guest-inv.tsv
 NM=<llvm-nm> python3 tools/ipa-audit/swift-inventory.py \
-  <guest-image>/usr/lib/swift/libswiftFoundation.dylib swift-inv.tsv
+  <guest-image>/usr/lib/swift/libswiftFoundation.dylib \
+  swift-foundation.tsv Foundation
+NM=<llvm-nm> python3 tools/ipa-audit/swift-inventory.py \
+  tools/guest-dylib/guest-system/System/Library/Frameworks/Combine.framework/Combine \
+  swift-combine.tsv Combine
+head -1 swift-foundation.tsv > swift-inv.tsv
+tail -n +2 swift-foundation.tsv >> swift-inv.tsv
+tail -n +2 swift-combine.tsv >> swift-inv.tsv
 ipa-audit --registry --guest-inventory guest-inv.tsv \
   --swift-inventory swift-inv.tsv
 ```
@@ -23,9 +30,12 @@ registry totals and do not change.
   not already have it.
 - Class: real when the host routes it, or the guest
   implements at least one `real` method on it.
-- Swift type/function (Foundation only, from
-  libswiftFoundation exports): real when the exported symbol
-  demangles to the registry type path or `Type.member`.
+- Swift type/function (per module, from guest dylib
+  exports: libswiftFoundation for Foundation, the guest
+  Combine dylib for Combine): real when the exported symbol
+  demangles to the registry type path or `Type.member`, and
+  the registry entry's framework is the inventory row's
+  module.
 - SwiftUI counts 0 until a SwiftUI fixture renders a frame.
   A built, bind-proven dylib with no rendered frame is not
   behavior an app can observe.
@@ -76,20 +86,44 @@ not an overcount. Spot-checked matches are real API:
 `PropertyListEncoder.encode(_:configuration:)`,
 `URL.homeDirectory(forUser:)`.
 
-## Numbers (2026-12-07)
+Combine (2026-12-08): 7,856 of 9,276 Combine-module symbols
+parsed, giving 229 type paths and 636 members. Matching
+lands 76 of 547 registry Combine functions (13.9%) and 27
+of 106 types. Same undercount direction; spot-checked
+matches are real API: `AnyCancellable.store(in:)`,
+`CurrentValueSubject.value`, `Just.append(_:)`,
+`ImmediateScheduler.schedule(options:_:)`. Operator
+overloads on `Publisher` extensions mostly parse to member
+names the registry lists under concrete publisher types, so
+they miss.
+
+## Numbers (2026-12-08, after v0.135.0)
 
 | framework | host only | guest adds | adjusted |
 |---|---|---|---|
-| overall | 15.0% | +1,202 entries | 15.6% |
-| UIKit | 30.9% | +36 (32 sel, 4 class) | 31.1% |
+| overall | 15.0% | +1,400 entries | 15.7% |
+| UIKit | 30.9% | +52 (45 sel, 7 class) | 31.2% |
 | Foundation | 24.8% | +868 (4 sel, 74 type, 790 fn) | 29.2% |
 | QuartzCore | 13.3% | +298 (277 sel, 21 class) | 31.1% |
+| Combine | 0.0% | +103 (27 type, 76 fn) | 15.6% |
+| AVFoundation | 10.9% | +47 (41 sel, 6 class) | 11.3% |
+| Metal | 5.9% | +0 | 5.9% |
+| WebKit | 3.1% | +32 (26 sel, 6 class) | 3.7% |
 | SwiftUI | 0.0% | +0 | 0.0% |
 
-The 2026-12-06 host audit read 14.7% overall, UIKit 30.9%,
-Foundation 24.7%. Host-only movement since then (15.0%,
-Foundation 24.8%) is host code landed in the tree after that
-audit, not guest counting.
+Delta vs the 2026-12-07 audit (15.6% overall): +0.1 point,
++198 guest entries. UIKit gained 16 from the nib/storyboard
+guest classes (UINib, UIStoryboard, UIStoryboardSegue and
+their selectors). Combine, AVFoundation, and WebKit lines
+are new. Metal reads host-only here; the guest Metal slice
+had not landed in this tree at audit time. Host-only numbers
+did not move.
+
+2026-12-07 numbers, for reference: overall 15.6% (host
+15.0%, guest +1,202), UIKit 31.1% (+36), Foundation 29.2%
+(+868), QuartzCore 31.1% (+298), SwiftUI 0.0%. The
+2026-12-06 host audit read 14.7% overall, UIKit 30.9%,
+Foundation 24.7%.
 
 UIKit's small guest delta is expected: slices 1–4 ported
 behavior Wave 2 already covered host-side, so the union
@@ -99,7 +133,27 @@ that; the registry % measures surface covered either way.
 
 ## Cross-check
 
-130 (class, selector) pairs with probe evidence of guest
+2026-12-08 addendum: 21 (class, selector) pairs with probe
+evidence from the media and nib gates (webview and player
+fixtures, nib and storyboard fixtures) against the
+inventory: 19 counted real (WKWebView
+loadHTMLString:baseURL:/evaluateJavaScript:completionHandler:/
+loadRequest:/title/scrollView, AVPlayer play/pause/
+seekToTime:/currentTime/
+addPeriodicTimeObserverForInterval:queue:usingBlock:,
+AVPlayerLayer player, AVPlayerItem status/duration, UINib
+nibWithNibName:bundle:/instantiateWithOwner:options:,
+UIStoryboard storyboardWithName:bundle:/
+instantiateInitialViewController, UIViewController
+initWithNibName:bundle:/performSegueWithIdentifier:sender:).
+The 2 misses undercount: `UIStoryboardSegue perform` is
+storage-only in the guest (the host runs the push/present),
+and `WKNavigation` is a shell. No overcount found: every
+counted AVFoundation/WebKit selector has a real-verdict IMP,
+and the Combine Swift matches spot-checked are real API
+(see Swift matching limits).
+
+2026-12-07: 130 (class, selector) pairs with probe evidence of guest
 service (split lines and guest IMP dispatch lists in the
 qemu logs) against the inventory: 121 counted real (118
 direct, 3 through superclass IMPs), 1 storage-only
