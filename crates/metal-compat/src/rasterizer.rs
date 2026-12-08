@@ -62,6 +62,24 @@ impl Framebuffer {
         })
     }
 
+    /// Wrap existing RGBA8 pixels (a render target's
+    /// current contents) with a fresh depth buffer, so a
+    /// draw can continue into the same target.
+    pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, MetalError> {
+        let count = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or(MetalError::InvalidSize { length: 0 })?;
+        if width == 0 || height == 0 || rgba.len() != count * 4 {
+            return Err(MetalError::InvalidSize { length: rgba.len() });
+        }
+        Ok(Self {
+            width,
+            height,
+            pixels: rgba,
+            depth: vec![f32::INFINITY; count],
+        })
+    }
+
     pub fn clear(&mut self, color: [f32; 4]) {
         let rgba = f32_to_rgba_u8(color);
         for px in self.pixels.chunks_exact_mut(4) {

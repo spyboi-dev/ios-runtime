@@ -55,6 +55,7 @@ jobs:
           - nib_probe
           - guest_player_probe
           - guest_webview_probe
+          - guest_metal_probe
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

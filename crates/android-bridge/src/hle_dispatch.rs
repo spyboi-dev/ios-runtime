@@ -171,6 +171,9 @@ pub struct HleState {
     pub(crate) guest_layers: HashMap<u64, u32>,
     pub(crate) media_web: crate::guest_media::MediaWebMap,
     pub(crate) media_players: crate::guest_media::MediaPlayerMap,
+    /// Guest Metal registry (devices, buffers,
+    /// textures, drawables) behind the Metal bridge.
+    pub(crate) metal: crate::guest_metal::MetalState,
     /// Registered guest display links: address to paused.
     pub(crate) display_links: HashMap<u64, bool>,
     /// Guest gesture recognizer address to its host mirror
@@ -368,6 +371,7 @@ impl HleState {
             guest_layers: HashMap::new(),
             media_web: HashMap::new(),
             media_players: HashMap::new(),
+            metal: crate::guest_metal::MetalState::default(),
             display_links: HashMap::new(),
             media_epoch: std::time::Instant::now(),
             guest_controllers: HashMap::new(),
@@ -10379,6 +10383,9 @@ fn c_fn_for_symbol(name: &str) -> Option<u32> {
     if let Some(index) = crate::guest_media::media_fn_for_symbol(name) {
         return Some(index);
     }
+    if let Some(index) = crate::guest_metal::metal_fn_for_symbol(name) {
+        return Some(index);
+    }
     Some(match name {
         "_UIApplicationMain" => c_fn::UI_APPLICATION_MAIN,
         "_NSStringFromClass" => c_fn::NS_STRING_FROM_CLASS,
@@ -10938,6 +10945,9 @@ fn call_c_fn(
     }
     if index == crate::guest_media::MEDIA_BRIDGE {
         return crate::guest_media::call_media_fn(cell, core, gate);
+    }
+    if index == crate::guest_metal::METAL_BRIDGE {
+        return crate::guest_metal::call_metal_fn(cell, core, gate);
     }
     if index >= crate::guest_libsystem::libsys_fn::FIRST
         && index <= crate::guest_libsystem::libsys_fn::LAST

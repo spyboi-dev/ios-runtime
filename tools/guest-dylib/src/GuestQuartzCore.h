@@ -995,6 +995,21 @@ void CGPathApply(CGPathRef path, void *info, CGPathApplierFunction function);
 - (id)nextDrawable;
 @end
 
+// The drawable vended by CAMetalLayer. Its texture is
+// the host render target the Metal bridge draws into;
+// presenting copies it into this layer's host mirror.
+@interface CAMetalDrawable : NSObject {
+@public
+    unsigned long long _hostId;
+    unsigned long long _textureId;
+    id _texture;
+    NSUInteger _width;
+    NSUInteger _height;
+}
+- (id)texture;
+- (void)present;
+@end
+
 // Zero-method shells: the class exists so apps pass class
 // probes; behavior is not implemented.
 @interface CAEAGLLayer : CALayer

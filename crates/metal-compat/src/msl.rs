@@ -195,7 +195,7 @@ impl MslProgram {
         let mut env = HashMap::new();
         env.insert("position".to_string(), position.to_vec());
         add_uniforms(&mut env, uniforms);
-        let out = eval(&self.vertex.body, &env)?;
+        let out = eval(&self.vertex.body, &env, &buffer_elements(&self.vertex))?;
         vec4(out)
     }
 
@@ -209,7 +209,7 @@ impl MslProgram {
         let mut env = HashMap::new();
         env.insert("in".to_string(), varying.to_vec());
         add_uniforms(&mut env, uniforms);
-        let out = eval(&self.fragment.body, &env)?;
+        let out = eval(&self.fragment.body, &env, &buffer_elements(&self.fragment))?;
         vec4(out)
     }
 }
@@ -305,7 +305,7 @@ impl MslKernel {
         let mut out = Vec::with_capacity(count);
         for gid in 0..count {
             env.insert(self.index_param.clone(), vec![gid as f32]);
-            let value = eval(&self.assignment.value, &env)?;
+            let value = eval(&self.assignment.value, &env, &HashMap::new())?;
             if value.len() != 1 {
                 return Err(MslError::Type(format!(
                     "kernel body must produce one float, got {} values",
@@ -770,7 +770,24 @@ fn component_index(member: char) -> usize {
     }
 }
 
-fn eval(expr: &Expr, env: &HashMap<String, Vec<f32>>) -> Result<Vec<f32>, MslError> {
+/// Buffer parameters (`constant float4 *color`) index by
+/// element, not by component: `color[0]` is the float4 at
+/// element 0. Maps each constant parameter name to its
+/// element's component count.
+fn buffer_elements(function: &MslFunction) -> HashMap<String, usize> {
+    function
+        .params
+        .iter()
+        .filter(|param| param.constant)
+        .map(|param| (param.name.clone(), param.ty.components()))
+        .collect()
+}
+
+fn eval(
+    expr: &Expr,
+    env: &HashMap<String, Vec<f32>>,
+    buffers: &HashMap<String, usize>,
+) -> Result<Vec<f32>, MslError> {
     match expr {
         Expr::Number(value) => Ok(vec![*value]),
         Expr::Ident(name) => env
@@ -778,7 +795,7 @@ fn eval(expr: &Expr, env: &HashMap<String, Vec<f32>>) -> Result<Vec<f32>, MslErr
             .cloned()
             .ok_or_else(|| MslError::UnknownName(name.clone())),
         Expr::Member(inner, member) => {
-            let value = eval(inner, env)?;
+            let value = eval(inner, env, buffers)?;
             let index = component_index(*member);
             value.get(index).copied().map(|v| vec![v]).ok_or_else(|| {
                 MslError::Type(format!(
@@ -788,11 +805,26 @@ fn eval(expr: &Expr, env: &HashMap<String, Vec<f32>>) -> Result<Vec<f32>, MslErr
             })
         }
         Expr::Index(inner, index) => {
-            let values = eval(inner, env)?;
-            let at = eval(index, env)?;
+            let values = eval(inner, env, buffers)?;
+            let at = eval(index, env, buffers)?;
             let i = at.first().copied().ok_or_else(|| {
                 MslError::Type("empty index".to_string())
             })? as usize;
+            // A buffer parameter indexes by element: the
+            // element is the parameter type's component count.
+            if let Expr::Ident(name) = inner.as_ref() {
+                if let Some(size) = buffers.get(name) {
+                    let start = i * size;
+                    return values
+                        .get(start..start + size)
+                        .map(|chunk| chunk.to_vec())
+                        .ok_or_else(|| {
+                            MslError::Type(format!(
+                                "index {i} is out of bounds for buffer {name}"
+                            ))
+                        });
+                }
+            }
             values.get(i).copied().map(|v| vec![v]).ok_or_else(|| {
                 MslError::Type(format!(
                     "index {i} is out of bounds for a {}-element array",
@@ -803,7 +835,7 @@ fn eval(expr: &Expr, env: &HashMap<String, Vec<f32>>) -> Result<Vec<f32>, MslErr
         Expr::Constructor(ty, args) => {
             let mut flat = Vec::new();
             for arg in args {
-                flat.extend(eval(arg, env)?);
+                flat.extend(eval(arg, env, buffers)?);
             }
             let want = ty.components();
             if args.len() == 1 && flat.len() == 1 && want > 1 {
@@ -818,8 +850,8 @@ fn eval(expr: &Expr, env: &HashMap<String, Vec<f32>>) -> Result<Vec<f32>, MslErr
             Ok(flat)
         }
         Expr::Binary(op, left, right) => {
-            let l = eval(left, env)?;
-            let r = eval(right, env)?;
+            let l = eval(left, env, buffers)?;
+            let r = eval(right, env, buffers)?;
             let len = if l.len() == 1 {
                 r.len()
             } else if r.len() == 1 {
@@ -870,6 +902,21 @@ mod tests {
              fragment float4 fmain(float4 in [[stage_in]], constant float4 *color [[buffer(0)]], constant float4 *color2 [[buffer(1)]]) {{ {body} }}"
         );
         MslProgram::parse(&source).unwrap()
+    }
+
+    #[test]
+    fn fragment_buffer_index_reads_the_element() {
+        let program = program_with_fragment("return color[0];");
+        let uniforms = Uniforms {
+            color: [0.25, 0.5, 0.75, 1.0],
+            ..Uniforms::default()
+        };
+        assert_eq!(
+            program.run_fragment([0.0; 4], &uniforms).unwrap(),
+            [0.25, 0.5, 0.75, 1.0]
+        );
+        let oob = program_with_fragment("return color[1];");
+        assert!(oob.run_fragment([0.0; 4], &uniforms).is_err());
     }
 
     #[test]

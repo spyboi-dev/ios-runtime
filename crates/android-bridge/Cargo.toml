@@ -27,6 +27,7 @@ guest-memory = { path = "../guest-memory" }
 coreanimation = { path = "../coreanimation" }
 avfoundation = { path = "../avfoundation" }
 javascriptcore = { path = "../javascriptcore" }
+metal-compat = { path = "../metal-compat" }
 libc = "0.2"
 jni = "0.21"
 
