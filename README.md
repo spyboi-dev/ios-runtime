@@ -16,7 +16,7 @@ Verified on hardware: the test IPA loads through the launcher on a real Android 
 
 ## Coverage
 
-Real API coverage measured 2026-12-08 against the full registry of public Apple classes, selectors, functions, and Swift types: **15.7% overall** (UIKit 31.2%, Foundation 29.2%, QuartzCore 31.1%, Combine 15.6%, AVFoundation 11.3%, Metal 5.9%, WebKit 3.7%, SwiftUI 0%). APIs outside the covered set bind as stubs. Counting rule and per-framework numbers: [docs/reference/coverage-counting.md](docs/reference/coverage-counting.md).
+Coverage is audited against the full registry of public Apple classes, selectors, functions, and Swift types. APIs outside the covered set bind as stubs. Counting rule and per-framework numbers: [docs/reference/coverage-counting.md](docs/reference/coverage-counting.md).
 
 Covered areas include Mach-O loading with dyld fixups and shared-cache parsing, the Objective-C and Swift runtimes, UIKit views and gestures with real text rendering, nib and storyboard loading, Metal rendering and compute in software, AVFoundation playback of WAV and test containers, WebKit with an HTML subset and JavaScript, HTTP/1.1 and HTTP/2 networking with TLS, CoreData on SQLite, and Keychain storage encrypted with AES-256-GCM.
 
