@@ -76,11 +76,14 @@ pub fn push_constant_bytes(uniforms: &Uniforms) -> Vec<u8> {
 }
 
 /// Compile an MSL program to SPIR-V vertex and fragment modules.
-/// Only the legacy shape compiles: float2 position, no
-/// second vertex attribute, no texture sampling. Other
-/// programs run on the CPU interpreter.
+/// Covers the full MSL subset the interpreter runs: float2/3/4
+/// positions, an optional float4 vertex attribute carried
+/// through the varying, and fragment texture sampling through
+/// one combined image sampler at descriptor set 0, binding 0.
+/// Programs outside that shape run on the CPU interpreter.
 pub fn compile_msl_to_spirv(program: &MslProgram) -> SpirvResult<CompiledShaders> {
-    if program.vertex_layout() != (2, false) || program.fragment_samples_texture() {
+    let (pos_comp, _) = program.vertex_layout();
+    if !(2..=4).contains(&pos_comp) {
         return Err(SpirvError::Type(
             "program shape is not on the SPIR-V path".to_string(),
         ));
@@ -132,11 +135,18 @@ struct ModuleBuilder {
     vec4: spirv::Word,
     uint: spirv::Word,
     ptr_input_vec2: spirv::Word,
+    ptr_input_vec3: spirv::Word,
     ptr_input_vec4: spirv::Word,
     ptr_output_vec4: spirv::Word,
     ptr_pc_vec4: spirv::Word,
+    sampled_image_ty: spirv::Word,
+    ptr_sampled_image: spirv::Word,
     fn_ty: spirv::Word,
     pc: spirv::Word,
+    /// The fragment texture variable, when the program
+    /// samples one; set by `compile_fragment`.
+    tex_var: Option<spirv::Word>,
+    tex_name: Option<String>,
 }
 
 impl ModuleBuilder {
@@ -173,9 +183,28 @@ impl ModuleBuilder {
         );
         let pc_ptr = b.type_pointer(None, spirv::StorageClass::PushConstant, pc_struct);
         let ptr_input_vec2 = b.type_pointer(None, spirv::StorageClass::Input, vec2);
+        let ptr_input_vec3 = b.type_pointer(None, spirv::StorageClass::Input, vec3);
         let ptr_input_vec4 = b.type_pointer(None, spirv::StorageClass::Input, vec4);
         let ptr_output_vec4 = b.type_pointer(None, spirv::StorageClass::Output, vec4);
         let ptr_pc_vec4 = b.type_pointer(None, spirv::StorageClass::PushConstant, vec4);
+        // Combined image sampler for fragment texture sampling:
+        // a 2D sampled image of float texels.
+        let image_ty = b.type_image(
+            float,
+            spirv::Dim::Dim2D,
+            0,
+            0,
+            0,
+            1,
+            spirv::ImageFormat::Unknown,
+            None,
+        );
+        let sampled_image_ty = b.type_sampled_image(image_ty);
+        let ptr_sampled_image = b.type_pointer(
+            None,
+            spirv::StorageClass::UniformConstant,
+            sampled_image_ty,
+        );
         let fn_ty = b.type_function(void, vec![]);
         let pc = b.variable(pc_ptr, None, spirv::StorageClass::PushConstant, None);
         Self {
@@ -187,11 +216,16 @@ impl ModuleBuilder {
             vec4,
             uint,
             ptr_input_vec2,
+            ptr_input_vec3,
             ptr_input_vec4,
             ptr_output_vec4,
             ptr_pc_vec4,
+            sampled_image_ty,
+            ptr_sampled_image,
             fn_ty,
             pc,
+            tex_var: None,
+            tex_name: None,
         }
     }
 
@@ -271,9 +305,60 @@ impl ModuleBuilder {
                 let out = build_err(self.b.composite_construct(ty_id, None, parts))?;
                 Ok((out, out_ty))
             }
-            Expr::Sample(_, _) => Err(SpirvError::Type(
-                "texture sampling is not on the SPIR-V path".to_string(),
-            )),
+            Expr::Sample(base, uv) => {
+                // `tex.sample(sampler, uv)`: the base names the
+                // texture parameter, bound as the combined
+                // image sampler at set 0, binding 0.
+                let name = match &**base {
+                    Expr::Ident(name) => name.clone(),
+                    _ => {
+                        return Err(SpirvError::Type(
+                            "texture sample base must name the texture parameter"
+                                .to_string(),
+                        ))
+                    }
+                };
+                if self.tex_name.as_deref() != Some(name.as_str()) {
+                    return Err(SpirvError::UnknownName(name));
+                }
+                let tex_var = self.tex_var.ok_or_else(|| {
+                    SpirvError::Type("texture sample with no texture variable".to_string())
+                })?;
+                let (uv_id, uv_ty) = self.expr(uv, env)?;
+                let uv2 = match components(uv_ty) {
+                    2 => uv_id,
+                    3 | 4 => {
+                        let x = build_err(
+                            self.b.composite_extract(self.float, None, uv_id, vec![0]),
+                        )?;
+                        let y = build_err(
+                            self.b.composite_extract(self.float, None, uv_id, vec![1]),
+                        )?;
+                        build_err(self.b.composite_construct(self.vec2, None, vec![x, y]))?
+                    }
+                    _ => {
+                        return Err(SpirvError::Type(
+                            "texture sample uv must be a vector".to_string(),
+                        ))
+                    }
+                };
+                let sampled = build_err(self.b.load(
+                    self.sampled_image_ty,
+                    None,
+                    tex_var,
+                    None,
+                    vec![],
+                ))?;
+                let out = build_err(self.b.image_sample_implicit_lod(
+                    self.vec4,
+                    None,
+                    sampled,
+                    uv2,
+                    None,
+                    std::iter::empty(),
+                ))?;
+                Ok((out, MslType::Float4))
+            }
             Expr::Constructor(ty, args) => {
                 let want = components(*ty);
                 let mut flat: Vec<spirv::Word> = Vec::new();
@@ -394,9 +479,34 @@ impl ModuleBuilder {
     }
 }
 
+/// Truncate a vec4 value to `n` components as the matching
+/// MSL type (n in 2..=4).
+fn truncate_vec4(m: &mut ModuleBuilder, id: spirv::Word, n: usize) -> SpirvResult<(spirv::Word, MslType)> {
+    match n {
+        4 => Ok((id, MslType::Float4)),
+        2 | 3 => {
+            let mut parts = Vec::new();
+            for i in 0..n {
+                parts.push(build_err(
+                    m.b.composite_extract(m.float, None, id, vec![i as u32]),
+                )?);
+            }
+            let ty_id = if n == 2 { m.vec2 } else { m.vec3 };
+            let out = build_err(m.b.composite_construct(ty_id, None, parts))?;
+            Ok((out, if n == 2 { MslType::Float2 } else { MslType::Float3 }))
+        }
+        _ => Err(SpirvError::Type(format!("unsupported component count {n}"))),
+    }
+}
+
 fn compile_vertex(program: &MslProgram) -> SpirvResult<Vec<u32>> {
     let mut m = ModuleBuilder::new();
-    let in_ptr = m.ptr_input_vec2;
+    let (pos_comp, has_attr) = program.vertex_layout();
+    let in_ptr = match pos_comp {
+        2 => m.ptr_input_vec2,
+        3 => m.ptr_input_vec3,
+        _ => m.ptr_input_vec4,
+    };
     let in_pos = m
         .b
         .variable(in_ptr, None, spirv::StorageClass::Input, None);
@@ -405,6 +515,22 @@ fn compile_vertex(program: &MslProgram) -> SpirvResult<Vec<u32>> {
         spirv::Decoration::Location,
         vec![Operand::LiteralBit32(0)],
     );
+    let in_attr = if has_attr {
+        let v = m.b.variable(
+            m.ptr_input_vec4,
+            None,
+            spirv::StorageClass::Input,
+            None,
+        );
+        m.b.decorate(
+            v,
+            spirv::Decoration::Location,
+            vec![Operand::LiteralBit32(1)],
+        );
+        Some(v)
+    } else {
+        None
+    };
     let out_ptr = m.ptr_output_vec4;
     let gl_pos = m
         .b
@@ -431,19 +557,69 @@ fn compile_vertex(program: &MslProgram) -> SpirvResult<Vec<u32>> {
     ))?;
     // The push-constant variable is used by the entry point, so
     // the validator requires it in the interface list.
+    let mut interface = vec![in_pos, gl_pos, varying, m.pc];
+    if let Some(v) = in_attr {
+        interface.push(v);
+    }
     m.b.entry_point(
         spirv::ExecutionModel::Vertex,
         main,
         "main",
-        &[in_pos, gl_pos, varying, m.pc],
+        &interface,
     );
     build_err(m.b.begin_block(None))?;
-    let pos = build_err(m.b.load(m.vec2, None, in_pos, None, vec![]))?;
+    let pos_ty = match pos_comp {
+        2 => m.vec2,
+        3 => m.vec3,
+        _ => m.vec4,
+    };
+    let pos = build_err(m.b.load(pos_ty, None, in_pos, None, vec![]))?;
+    let pos_msl_ty = match pos_comp {
+        2 => MslType::Float2,
+        3 => MslType::Float3,
+        _ => MslType::Float4,
+    };
+    let attr = match in_attr {
+        Some(v) => Some(build_err(m.b.load(m.vec4, None, v, None, vec![]))?),
+        None => None,
+    };
     let scale = m.uniform_scale()?;
     let color = m.uniform_vec4(1)?;
     let color2 = m.uniform_vec4(2)?;
+    // Bind parameters the way the interpreter does: the first
+    // non-constant parameter receives the position, the second
+    // the attribute; `position` stays bound as a legacy alias.
     let mut env = HashMap::new();
-    env.insert("position".to_string(), (pos, MslType::Float2));
+    let mut attrs = program
+        .vertex
+        .params
+        .iter()
+        .filter(|p| !p.constant && components(p.ty) > 0);
+    if let Some(first) = attrs.next() {
+        env.insert(first.name.clone(), (pos, pos_msl_ty));
+    }
+    if !env.contains_key("position") {
+        let xy = if pos_comp == 2 {
+            (pos, MslType::Float2)
+        } else {
+            let pos4 = match pos_comp {
+                3 => {
+                    let x = build_err(m.b.composite_extract(m.float, None, pos, vec![0]))?;
+                    let y = build_err(m.b.composite_extract(m.float, None, pos, vec![1]))?;
+                    let z = build_err(m.b.composite_extract(m.float, None, pos, vec![2]))?;
+                    let one = m.fconst(1.0);
+                    build_err(m.b.composite_construct(m.vec4, None, vec![x, y, z, one]))?
+                }
+                _ => pos,
+            };
+            truncate_vec4(&mut m, pos4, 2)?
+        };
+        env.insert("position".to_string(), xy);
+    }
+    if let (Some(second), Some(attr_id)) = (attrs.next(), attr) {
+        let bound = truncate_vec4(&mut m, attr_id, components(second.ty))?;
+        env.insert(second.name.clone(), bound);
+    }
     env.insert("scale".to_string(), (scale, MslType::Float2));
     env.insert("color".to_string(), (color, MslType::Float4));
     env.insert("color2".to_string(), (color2, MslType::Float4));
@@ -454,15 +630,19 @@ fn compile_vertex(program: &MslProgram) -> SpirvResult<Vec<u32>> {
         )));
     }
     build_err(m.b.store(gl_pos, out, None, vec![]))?;
-    // The varying is the interpolated vertex color, which the
-    // interpreter takes from the test triangle: constant red.
-    let one = m.fconst(1.0);
-    let zero = m.fconst(0.0);
-    let red = build_err(
-        m.b
-            .composite_construct(m.vec4, None, vec![one, zero, zero, one]),
-    )?;
-    build_err(m.b.store(varying, red, None, vec![]))?;
+    // The varying is the attribute passed through, matching the
+    // interpreter; without an attribute it is white.
+    let varying_value = match attr {
+        Some(id) => id,
+        None => {
+            let one = m.fconst(1.0);
+            build_err(
+                m.b
+                    .composite_construct(m.vec4, None, vec![one, one, one, one]),
+            )?
+        }
+    };
+    build_err(m.b.store(varying, varying_value, None, vec![]))?;
     build_err(m.b.ret())?;
     build_err(m.b.end_function())?;
     Ok(m.b.module().assemble())
@@ -488,6 +668,33 @@ fn compile_fragment(program: &MslProgram) -> SpirvResult<Vec<u32>> {
         spirv::Decoration::Location,
         vec![Operand::LiteralBit32(0)],
     );
+    // Texture parameter, when present: one combined image
+    // sampler at descriptor set 0, binding 0.
+    if let Some(tex_param) = program
+        .fragment
+        .params
+        .iter()
+        .find(|p| p.ty == MslType::Texture)
+    {
+        let tex_var = m.b.variable(
+            m.ptr_sampled_image,
+            None,
+            spirv::StorageClass::UniformConstant,
+            None,
+        );
+        m.b.decorate(
+            tex_var,
+            spirv::Decoration::DescriptorSet,
+            vec![Operand::LiteralBit32(0)],
+        );
+        m.b.decorate(
+            tex_var,
+            spirv::Decoration::Binding,
+            vec![Operand::LiteralBit32(0)],
+        );
+        m.tex_var = Some(tex_var);
+        m.tex_name = Some(tex_param.name.clone());
+    }
     let fn_ty = m.fn_ty;
     let main = build_err(m.b.begin_function(
         m.void,
@@ -497,11 +704,15 @@ fn compile_fragment(program: &MslProgram) -> SpirvResult<Vec<u32>> {
     ))?;
     // The push-constant variable is used by the entry point, so
     // the validator requires it in the interface list.
+    let mut interface = vec![in_color, out_color, m.pc];
+    if let Some(v) = m.tex_var {
+        interface.push(v);
+    }
     m.b.entry_point(
         spirv::ExecutionModel::Fragment,
         main,
         "main",
-        &[in_color, out_color, m.pc],
+        &interface,
     );
     m.b.execution_mode(
         main,
@@ -514,7 +725,18 @@ fn compile_fragment(program: &MslProgram) -> SpirvResult<Vec<u32>> {
     let color = m.uniform_vec4(1)?;
     let color2 = m.uniform_vec4(2)?;
     let mut env = HashMap::new();
-    env.insert("in".to_string(), (varying, MslType::Float4));
+    // Bind the varying to the first non-constant, non-texture
+    // parameter (any name), and to the legacy name `in`.
+    if let Some(first) = program
+        .fragment
+        .params
+        .iter()
+        .find(|p| !p.constant && components(p.ty) > 0)
+    {
+        env.insert(first.name.clone(), (varying, MslType::Float4));
+    }
+    env.entry("in".to_string())
+        .or_insert((varying, MslType::Float4));
     env.insert("scale".to_string(), (scale, MslType::Float2));
     env.insert("color".to_string(), (color, MslType::Float4));
     env.insert("color2".to_string(), (color2, MslType::Float4));
@@ -601,6 +823,41 @@ mod tests {
             compile_msl_to_spirv(&program),
             Err(SpirvError::UnknownName(_))
         ));
+    }
+
+    #[test]
+    fn attribute_and_float3_position_compile() {
+        let source = "vertex float4 vmain(float3 position [[position]], float4 tint [[attribute(0)]]) { \
+            return float4(position.x, position.y, position.z, 1.0); } \
+            fragment float4 fmain(float4 in [[stage_in]]) { return in; }";
+        let program = MslProgram::parse(source).unwrap();
+        assert_eq!(program.vertex_layout(), (3, true));
+        let compiled = compile_msl_to_spirv(&program).unwrap();
+        validate_spirv(&compiled.vertex).unwrap();
+        validate_spirv(&compiled.fragment).unwrap();
+        let text = rspirv::dr::load_words(&compiled.vertex)
+            .unwrap()
+            .disassemble();
+        assert!(text.contains("Location 1"), "{text}");
+    }
+
+    #[test]
+    fn texture_sampling_compiles_with_binding() {
+        let source = "vertex float4 vmain(float2 position [[position]], float4 uv [[attribute(0)]]) { \
+            return float4(position.x, position.y, 0.0, 1.0); } \
+            fragment float4 fmain(float4 in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]]) { \
+            return tex.sample(s, in.xy); }";
+        let program = MslProgram::parse(source).unwrap();
+        assert!(program.fragment_samples_texture());
+        let compiled = compile_msl_to_spirv(&program).unwrap();
+        validate_spirv(&compiled.vertex).unwrap();
+        validate_spirv(&compiled.fragment).unwrap();
+        let text = rspirv::dr::load_words(&compiled.fragment)
+            .unwrap()
+            .disassemble();
+        assert!(text.contains("OpImageSampleImplicitLod"), "{text}");
+        assert!(text.contains("DescriptorSet 0"), "{text}");
+        assert!(text.contains("Binding 0"), "{text}");
     }
 
     #[test]
