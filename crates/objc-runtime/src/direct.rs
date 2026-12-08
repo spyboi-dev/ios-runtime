@@ -1235,9 +1235,35 @@ impl BridgeCore {
     }
 
     pub fn superclass_name(&self, name: &str) -> Option<&str> {
-        self.classes
+        // SwiftObject is the Swift root class: its metadata
+        // superclass is null, but on device it answers the
+        // NSObject protocol basics (class, hash, isEqual:,
+        // ...). Report NSObject as its superclass so dispatch
+        // walks reach the host basics instead of recording
+        // unknown dispatches for pure Swift objects.
+        if name == "_TtCs12_SwiftObject" {
+            return Some("NSObject");
+        }
+        if let Some(superclass) = self
+            .classes
             .get(name)
             .and_then(|info| info.superclass.as_deref())
+        {
+            return Some(superclass);
+        }
+        // Guest classes registered before their superclass's
+        // image (Combine before libswiftCore) recorded no
+        // superclass name. Resolve it live from the class
+        // struct's superclass pointer.
+        let info = self.classes.get(name)?;
+        if !info.is_guest {
+            return None;
+        }
+        let superclass_addr = self.read_u64(info.addr + 8).ok()?;
+        if superclass_addr == 0 {
+            return None;
+        }
+        self.class_by_addr.get(&superclass_addr).map(|s| s.as_str())
     }
 
     pub fn is_guest_class(&self, name: &str) -> bool {
@@ -1584,7 +1610,13 @@ impl BridgeCore {
             self.metaclass_addrs.insert(metaclass_addr);
         }
         let superclass_name = if superclass_addr == 0 {
-            None
+            // Swift root classes (SwiftObject) carry a null
+            // superclass in metadata but answer the NSObject
+            // protocol basics (class, hash, isEqual:, ...) on
+            // device. Route their chain to NSObject so host
+            // basics serve those selectors instead of an
+            // unknown dispatch.
+            Some("NSObject".to_string())
         } else if let Some(super_name) = self.class_by_addr.get(&superclass_addr) {
             Some(super_name.clone())
         } else {

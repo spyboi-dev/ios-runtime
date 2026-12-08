@@ -47,6 +47,7 @@ jobs:
           - guest_uikit_controls_probe
           - guest_quartzcore_probe
           - guest_gestures_probe
+          - combine_fixture_probe
           - uikit_fixture_probe
           - shipped_framework_probe
           - sample_suite_probe
