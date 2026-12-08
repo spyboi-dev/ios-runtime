@@ -1,10 +1,10 @@
 # ios-runtime
 
-Run 64-bit iOS app binaries on ARM64 Android. Native ARM64 execution, no CPU emulator, no iPhone or Mac required.
+Run 64-bit iOS app binaries on ARM64 Android, executed natively on the device CPU.
 
 ## What it is
 
-ios-runtime is a compatibility runtime written in Rust. It loads ARM64 Mach-O executables, resolves their imports against high-level reimplementations of iOS frameworks (Foundation, UIKit, SwiftUI, Metal, WebKit, and others), and runs the guest code directly on the phone's ARM64 CPU. It does not boot iOS and does not emulate a CPU.
+ios-runtime is a compatibility runtime written in Rust. It loads ARM64 Mach-O executables, resolves their imports against high-level reimplementations of iOS frameworks (Foundation, UIKit, SwiftUI, Metal, WebKit, and others), and runs the guest code directly on the phone's ARM64 CPU.
 
 ## Status
 
@@ -16,7 +16,7 @@ ios-runtime is a compatibility runtime written in Rust. It loads ARM64 Mach-O ex
 
 Download the latest APK from [Releases](https://github.com/spyboi-dev/ios-runtime/releases). Android 14 or later, ARM64.
 
-Install it, open the app, tap **Import IPA**, and pick an IPA file. The app saves it and loads it through the runtime.
+Install it, open the app, tap **Import IPA**, and pick an IPA file.
 
 ## Coverage
 
@@ -51,11 +51,11 @@ The APK builds on GitHub Actions on every push to main and is published to Relea
 
 ## Layout
 
-- `crates/` — the runtime, one crate per subsystem (loader, dyld, ObjC, Swift, frameworks, Android bridge)
-- `android-launcher/` — the Android app (Java, `dev.spyboy.iosruntime`)
-- `tools/` — Mach-O inspector, test IPA builder, stub iOS SDK, fixtures
-- `docs/ARCHITECTURE.md` — design notes
-- `docs/CHANGELOG.md` — per-version history
+- `crates/`: the runtime, one crate per subsystem (loader, dyld, ObjC, Swift, frameworks, Android bridge)
+- `android-launcher/`: the Android app (Java, `dev.spyboy.iosruntime`)
+- `tools/`: Mach-O inspector, test IPA builder, stub iOS SDK, fixtures
+- `docs/ARCHITECTURE.md`: design notes
+- `docs/CHANGELOG.md`: per-version history
 
 ## Limitations
 
