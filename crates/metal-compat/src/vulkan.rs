@@ -1390,18 +1390,32 @@ impl VulkanSoftwareDevice {
             vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
         )?;
         if scene.clear.is_none() {
-            self.write_host_buffer(&color_staging, scene.initial_rgba)?;
+            // Upload in Vulkan row order (flipped), matching
+            // the readback flip, so loaded contents keep
+            // their Metal orientation.
+            let row = (width as usize) * 4;
+            let mut flipped = vec![0u8; scene.initial_rgba.len()];
+            for y in 0..height as usize {
+                let src = y * row;
+                let dst = (height as usize - 1 - y) * row;
+                flipped[dst..dst + row].copy_from_slice(&scene.initial_rgba[src..src + row]);
+            }
+            self.write_host_buffer(&color_staging, &flipped)?;
         }
         let depth_staging = self.host_buffer(
             (pixel_count * 4) as u64,
             vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
         )?;
         if scene.depth_clear.is_none() {
-            let depth_bytes: Vec<u8> = scene
-                .initial_depth
-                .iter()
-                .flat_map(|d| d.clamp(0.0, 1.0).to_le_bytes())
-                .collect();
+            let mut depth_bytes = vec![0u8; pixel_count * 4];
+            for y in 0..height as usize {
+                for x in 0..width as usize {
+                    let src = y * width as usize + x;
+                    let dst = ((height as usize - 1 - y) * width as usize + x) * 4;
+                    depth_bytes[dst..dst + 4]
+                        .copy_from_slice(&scene.initial_depth[src].clamp(0.0, 1.0).to_le_bytes());
+                }
+            }
             self.write_host_buffer(&depth_staging, &depth_bytes)?;
         }
         let tex_staging = match scene.texture {
@@ -2134,6 +2148,21 @@ mod tests {
             .filter(|(v, c)| v.iter().zip(c.iter()).all(|(a, b)| (*a as i32 - *b as i32).abs() <= 2))
             .count();
         let total = (SCENE_W * SCENE_H) as usize;
+        if agree * 100 / total < 98 {
+            let mut shown = 0;
+            for y in 0..SCENE_H {
+                for x in 0..SCENE_W {
+                    let v = pixel(&vk.rgba, SCENE_W, x, y);
+                    let c = cpu.pixel(x, y).unwrap();
+                    if v.iter().zip(c.iter()).any(|(a, b)| (*a as i32 - *b as i32).abs() > 2)
+                        && shown < 12
+                    {
+                        eprintln!("mismatch ({x},{y}): vulkan {v:?} cpu {c:?}");
+                        shown += 1;
+                    }
+                }
+            }
+        }
         assert!(
             agree * 100 / total >= 98,
             "only {agree}/{total} pixels agree"
@@ -2281,7 +2310,16 @@ mod tests {
             &program, &red, &tri(0.5), &rgba, Some([0.0, 0.0, 1.0, 1.0]), &depth, Some(1.0),
             depth_state, Some(blend), None,
         );
-        assert_eq!(pixel(&vk1.rgba, SCENE_W, 32, 32), [128, 0, 128, 255]);
+        // Half-alpha red over blue: [128, 0, 128] up to
+        // UNORM rounding (lavapipe gives 127 on blue).
+        let blended = pixel(&vk1.rgba, SCENE_W, 32, 32);
+        assert!(
+            (blended[0] as i32 - 128).abs() <= 1
+                && blended[1] == 0
+                && (blended[2] as i32 - 128).abs() <= 1
+                && blended[3] == 255,
+            "{blended:?}"
+        );
         assert_scene_agrees(&vk1, &cpu1, &[(32, 32), (0, 0)]);
         // Pass 2: green farther (z 0.75) must lose the depth
         // test against pass 1's depth; nearer (z 0.25) wins.
@@ -2293,7 +2331,7 @@ mod tests {
             &dev, &program, &green, &tri(0.75), &vk1.rgba, None, &vk1.depth, None,
             depth_state, None, None,
         );
-        assert_eq!(pixel(&vk_far.rgba, SCENE_W, 32, 32), [128, 0, 128, 255]);
+        assert_eq!(pixel(&vk_far.rgba, SCENE_W, 32, 32), blended);
         let vk_near = vulkan_scene(
             &dev, &program, &green, &tri(0.25), &vk1.rgba, None, &vk1.depth, None,
             depth_state, None, None,
