@@ -37,6 +37,7 @@ pub mod guest_libsystem;
 pub mod guest_nib;
 pub mod nib;
 pub mod guest_media;
+pub mod guest_metal;
 pub mod guest_uikit;
 pub mod hle_dispatch;
 pub mod round2;

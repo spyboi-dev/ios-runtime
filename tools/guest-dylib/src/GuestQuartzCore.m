@@ -3504,8 +3504,27 @@ static void gq_path_last_point(void *info, const CGPathElement *element) {
 
 // --- CAMetalLayer --------------------------------------------------------
 //
-// Properties are stored; nextDrawable returns nil (no
-// Metal drawable backs the guest layer path).
+// nextDrawable vends a real drawable backed by a host
+// render target (Metal bridge index 1022): the guest
+// Metal encoder draws into its texture and present
+// copies the pixels into this layer's host mirror.
+// With no device set (or the GPU bridge unavailable)
+// nextDrawable returns nil, so Metal apps fall back
+// instead of dying mid-frame.
+
+long IOSGuestMetalBridge(long op, long a, long b, long c, long d, long e, long f);
+Class objc_getClass(const char *name);
+
+enum {
+    GQMetalNextDrawable = 8,
+    GQMetalDrawableTexture = 13,
+};
+
+@protocol GQMetalTexture
+- (void)gm_setHostId:(unsigned long long)hostId
+               width:(NSUInteger)width
+              height:(NSUInteger)height;
+@end
 
 @implementation CAMetalLayer
 
@@ -3540,7 +3559,61 @@ static void gq_path_last_point(void *info, const CGPathElement *element) {
 - (void)setColorspace:(CGColorSpaceRef)colorspace { _colorspace = colorspace; }
 
 - (id)nextDrawable {
-    return nil;
+    if (!_device) {
+        return nil;
+    }
+    CGSize size = _drawableSize;
+    if (size.width <= 0 || size.height <= 0) {
+        CGFloat scale = [self contentsScale];
+        if (scale <= 0) {
+            scale = 1;
+        }
+        size.width = _bounds.size.width * scale;
+        size.height = _bounds.size.height * scale;
+    }
+    long w = (long)(size.width + 0.5);
+    long h = (long)(size.height + 0.5);
+    if (w <= 0 || h <= 0) {
+        return nil;
+    }
+    long did = IOSGuestMetalBridge(GQMetalNextDrawable, (long)self, w, h, 0, 0, 0);
+    if (did == 0) {
+        return nil;
+    }
+    CAMetalDrawable *drawable = [[CAMetalDrawable alloc] init];
+    drawable->_hostId = (unsigned long long)did;
+    drawable->_textureId =
+        (unsigned long long)IOSGuestMetalBridge(GQMetalDrawableTexture, did, 0, 0, 0, 0, 0);
+    drawable->_width = (NSUInteger)w;
+    drawable->_height = (NSUInteger)h;
+    return drawable;
+}
+
+@end
+
+@implementation CAMetalDrawable
+
+- (unsigned long long)gm_hostId {
+    return _hostId;
+}
+
+- (id)texture {
+    if (!_texture) {
+        Class textureClass = objc_getClass("MTLTexture");
+        if (!textureClass) {
+            return nil;
+        }
+        id texture = [[textureClass alloc] init];
+        [(id<GQMetalTexture>)texture gm_setHostId:_textureId width:_width height:_height];
+        _texture = texture;
+    }
+    return _texture;
+}
+
+- (void)present {
+    // Presentation rides the command buffer's present
+    // entry; a bare present with no encoded frame is a
+    // no-op here.
 }
 
 @end
