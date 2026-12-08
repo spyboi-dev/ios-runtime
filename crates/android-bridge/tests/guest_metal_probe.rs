@@ -97,17 +97,35 @@ const COVERED: &[(&str, &str)] = &[
     ("MTLDevice", "newLibraryWithSource:options:error:"),
     ("MTLDevice", "newRenderPipelineStateWithDescriptor:error:"),
     ("MTLDevice", "newBufferWithBytes:length:options:"),
+    ("MTLDevice", "newTextureWithDescriptor:"),
+    ("MTLDevice", "newComputePipelineStateWithFunction:error:"),
+    ("MTLDevice", "newDepthStencilStateWithDescriptor:"),
     ("MTLLibrary", "newFunctionWithName:"),
     ("MTLCommandQueue", "commandBuffer"),
     ("MTLCommandBuffer", "renderCommandEncoderWithDescriptor:"),
+    ("MTLCommandBuffer", "computeCommandEncoder"),
     ("MTLCommandBuffer", "presentDrawable:"),
     ("MTLCommandBuffer", "commit"),
     ("MTLCommandBuffer", "waitUntilCompleted"),
     ("MTLRenderCommandEncoder", "setRenderPipelineState:"),
     ("MTLRenderCommandEncoder", "setVertexBuffer:offset:atIndex:"),
     ("MTLRenderCommandEncoder", "setFragmentBytes:length:atIndex:"),
+    ("MTLRenderCommandEncoder", "setFragmentTexture:atIndex:"),
+    ("MTLRenderCommandEncoder", "setDepthStencilState:"),
     ("MTLRenderCommandEncoder", "drawPrimitives:vertexStart:vertexCount:"),
+    (
+        "MTLRenderCommandEncoder",
+        "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
+    ),
     ("MTLRenderCommandEncoder", "endEncoding"),
+    ("MTLComputeCommandEncoder", "setComputePipelineState:"),
+    ("MTLComputeCommandEncoder", "setBuffer:offset:atIndex:"),
+    (
+        "MTLComputeCommandEncoder",
+        "dispatchThreadgroups:threadsPerThreadgroup:",
+    ),
+    ("MTLComputeCommandEncoder", "endEncoding"),
+    ("MTLTexture", "replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),
     ("MTLBuffer", "contents"),
     ("MTLBuffer", "didModifyRange:"),
     ("CAMetalLayer", "nextDrawable"),
@@ -184,10 +202,13 @@ fn metal_fixture_on_guest_metal() {
         "MTLCommandBuffer",
         "MTLRenderCommandEncoder",
         "MTLRenderPipelineState",
+        "MTLComputeCommandEncoder",
+        "MTLComputePipelineState",
         "MTLLibrary",
         "MTLFunction",
         "MTLBuffer",
         "MTLTexture",
+        "MTLSamplerState",
         "CAMetalDrawable",
     ] {
         assert!(
@@ -252,6 +273,87 @@ fn metal_fixture_on_guest_metal() {
             "moved right red (triangle arrived), got {right:?}"
         );
         assert!(has_label(&session, "Status: 4"), "second commit completed");
+
+        // Indexed: float3 positions + per-vertex colors,
+        // uint16 indexed quad. Near the top-left vertex
+        // the color is red-dominant; the center sits on
+        // the green-blue diagonal.
+        tap_button(&mut session, "Indexed");
+        let tl = frame_pixel(&mut session, 166, 336);
+        eprintln!("indexed tl pixel: {tl:?}");
+        let icenter = frame_pixel(&mut session, 390, 560);
+        eprintln!("indexed center pixel: {icenter:?}");
+        session
+            .render_png(780, 1688, "/home/hatch/workspace/guest-metal-indexed.png")
+            .expect("indexed PNG");
+        assert!(
+            tl[0] > 200 && tl[1] < 40 && tl[2] < 40,
+            "indexed top-left red-dominant, got {tl:?}"
+        );
+        assert!(
+            icenter[0] < 60 && icenter[1] > 90 && icenter[2] > 90,
+            "indexed center green-blue mix, got {icenter:?}"
+        );
+        assert!(has_label(&session, "Status: 4"), "indexed commit completed");
+
+        // Texture: 2x2 sampled quad, uint32 indices.
+        tap_button(&mut session, "Texture");
+        let q_tl = frame_pixel(&mut session, 262, 432);
+        let q_tr = frame_pixel(&mut session, 518, 432);
+        let q_bl = frame_pixel(&mut session, 262, 688);
+        let q_br = frame_pixel(&mut session, 518, 688);
+        eprintln!("texture pixels: tl {q_tl:?} tr {q_tr:?} bl {q_bl:?} br {q_br:?}");
+        session
+            .render_png(780, 1688, "/home/hatch/workspace/guest-metal-texture.png")
+            .expect("texture PNG");
+        assert_eq!(q_tl, [255, 0, 0, 255], "texture top-left red");
+        assert_eq!(q_tr, [0, 255, 0, 255], "texture top-right green");
+        assert_eq!(q_bl, [0, 0, 255, 255], "texture bottom-left blue");
+        assert_eq!(q_br, [255, 255, 255, 255], "texture bottom-right white");
+        assert!(has_label(&session, "Status: 4"), "texture commit completed");
+
+        // Compute: kernel add writes 11 22 33 44.
+        tap_button(&mut session, "Compute");
+        eprintln!("labels: {:?}", session.ui_stats().label_texts);
+        assert!(
+            has_label(&session, "Compute: 11 22 33 44"),
+            "compute output label"
+        );
+        assert!(has_label(&session, "Status: 4"), "compute commit completed");
+
+        // Blend: half-alpha red over blue clear.
+        tap_button(&mut session, "Blend");
+        let blended = frame_pixel(&mut session, 390, 560);
+        eprintln!("blend center pixel: {blended:?}");
+        session
+            .render_png(780, 1688, "/home/hatch/workspace/guest-metal-blend.png")
+            .expect("blend PNG");
+        assert!(
+            (120..=136).contains(&blended[0])
+                && blended[1] < 12
+                && (120..=136).contains(&blended[2]),
+            "blend center half red half blue, got {blended:?}"
+        );
+        assert!(has_label(&session, "Status: 4"), "blend commit completed");
+
+        // Depth: near red drawn first, far green second;
+        // green loses at the center, wins below.
+        tap_button(&mut session, "Depth");
+        let dcenter = frame_pixel(&mut session, 390, 560);
+        let dgreen = frame_pixel(&mut session, 390, 752);
+        eprintln!("depth center pixel: {dcenter:?} green pixel: {dgreen:?}");
+        session
+            .render_png(780, 1688, "/home/hatch/workspace/guest-metal-depth.png")
+            .expect("depth PNG");
+        assert!(
+            dcenter[0] > 200 && dcenter[1] < 60 && dcenter[2] < 60,
+            "depth center red (near wins), got {dcenter:?}"
+        );
+        assert!(
+            dgreen[1] > 200 && dgreen[0] < 60 && dgreen[2] < 60,
+            "depth lower green (far visible), got {dgreen:?}"
+        );
+        assert!(has_label(&session, "Status: 4"), "depth commit completed");
 
         eprintln!("guest-run dispatches: {}", session.dispatch_count());
         eprintln!("guest IMP calls: {}", session.guest_imp_calls());

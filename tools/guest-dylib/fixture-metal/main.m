@@ -28,6 +28,42 @@ static NSString *kShaderSource =
     @"    return color[0];\n"
     @"}\n";
 
+static NSString *kIndexedSource =
+    @"vertex float4 vertex_main(float3 position [[position]], "
+    @"float4 color [[attribute(1)]]) {\n"
+    @"    return float4(position, 1.0);\n"
+    @"}\n"
+    @"fragment float4 fragment_main(float4 in [[stage_in]]) {\n"
+    @"    return in;\n"
+    @"}\n";
+
+static NSString *kTextureSource =
+    @"vertex float4 vertex_main(float2 position [[position]], "
+    @"float4 uv [[attribute(1)]]) {\n"
+    @"    return float4(position, 0.0, 1.0);\n"
+    @"}\n"
+    @"fragment float4 fragment_main(float4 in [[stage_in]], "
+    @"texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+    @"    return tex.sample(s, in.xy);\n"
+    @"}\n";
+
+static NSString *kDepthSource =
+    @"vertex float4 vertex_main(float3 position [[position]]) {\n"
+    @"    return float4(position, 1.0);\n"
+    @"}\n"
+    @"fragment float4 fragment_main(float4 in [[stage_in]], "
+    @"constant float4 *color [[buffer(0)]]) {\n"
+    @"    return color[0];\n"
+    @"}\n";
+
+static NSString *kComputeSource =
+    @"kernel void add_kernel(device const float *a [[buffer(0)]], "
+    @"device const float *b [[buffer(1)]], "
+    @"device float *out [[buffer(2)]], "
+    @"uint gid [[thread_position_in_grid]]) {\n"
+    @"    out[gid] = a[gid] + b[gid];\n"
+    @"}\n";
+
 @interface MetalView : UIView
 @end
 
@@ -47,6 +83,7 @@ static NSString *kShaderSource =
     MTLBuffer *_vertexBuffer;
     CAMetalLayer *_metalLayer;
     UILabel *_statusLabel;
+    UILabel *_resultLabel;
     BOOL _moved;
 }
 @end
@@ -105,6 +142,238 @@ static NSString *kShaderSource =
     [self drawFrame];
 }
 
+- (MTLRenderPipelineState *)pipelineWithSource:(NSString *)source blend:(BOOL)blend {
+    NSError *error = nil;
+    MTLLibrary *library = [_device newLibraryWithSource:source options:nil error:&error];
+    if (!library) {
+        return nil;
+    }
+    MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
+    desc.vertexFunction = [library newFunctionWithName:@"vertex_main"];
+    desc.fragmentFunction = [library newFunctionWithName:@"fragment_main"];
+    MTLRenderPipelineColorAttachmentDescriptor *att =
+        [[desc colorAttachments] objectAtIndexedSubscript:0];
+    att.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    if (blend) {
+        att.blendingEnabled = YES;
+        att.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        att.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        att.destinationAlphaBlendFactor = MTLBlendFactorZero;
+    }
+    return [_device newRenderPipelineStateWithDescriptor:desc error:&error];
+}
+
+- (MTLRenderPassDescriptor *)passForDrawable:(CAMetalDrawable *)drawable
+                                       clear:(MTLClearColor)clear {
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    MTLRenderPassColorAttachmentDescriptor *att =
+        [[pass colorAttachments] objectAtIndexedSubscript:0];
+    att.texture = [drawable texture];
+    att.loadAction = MTLLoadActionClear;
+    att.storeAction = MTLStoreActionStore;
+    att.clearColor = clear;
+    return pass;
+}
+
+- (void)finishBuffer:(MTLCommandBuffer *)commandBuffer drawable:(CAMetalDrawable *)drawable {
+    [commandBuffer presentDrawable:drawable];
+    [commandBuffer commit];
+    [commandBuffer waitUntilCompleted];
+    _statusLabel.text = [NSString stringWithFormat:@"Status: %lu",
+                                                   (unsigned long)[commandBuffer status]];
+}
+
+- (void)indexedTapped:(id)sender {
+    if (!_device) {
+        return;
+    }
+    MTLRenderPipelineState *pipeline = [self pipelineWithSource:kIndexedSource blend:NO];
+    if (!pipeline) {
+        _statusLabel.text = @"Status: indexed-pipeline";
+        return;
+    }
+    // Interleaved float3 position + float4 color.
+    float verts[28] = {
+        -0.8f, 0.8f, 0.5f, 1.0f, 0.0f, 0.0f, 1.0f,
+        0.8f, 0.8f, 0.5f, 0.0f, 1.0f, 0.0f, 1.0f,
+        -0.8f, -0.8f, 0.5f, 0.0f, 0.0f, 1.0f, 1.0f,
+        0.8f, -0.8f, 0.5f, 1.0f, 1.0f, 1.0f, 1.0f,
+    };
+    unsigned short indices[6] = {0, 1, 2, 2, 1, 3};
+    MTLBuffer *vbuf = [_device newBufferWithBytes:verts length:sizeof(verts) options:MTLStorageModeShared];
+    MTLBuffer *ibuf = [_device newBufferWithBytes:indices length:sizeof(indices) options:MTLStorageModeShared];
+    CAMetalDrawable *drawable = [_metalLayer nextDrawable];
+    MTLCommandBuffer *cb = [_queue commandBuffer];
+    MTLRenderCommandEncoder *enc = [cb renderCommandEncoderWithDescriptor:
+        [self passForDrawable:drawable clear:MTLClearColorMake(0.0, 0.0, 0.0, 1.0)]];
+    [enc setRenderPipelineState:pipeline];
+    [enc setVertexBuffer:vbuf offset:0 atIndex:0];
+    [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6
+                     indexType:MTLIndexTypeUInt16 indexBuffer:ibuf indexBufferOffset:0];
+    [enc endEncoding];
+    [self finishBuffer:cb drawable:drawable];
+}
+
+- (void)textureTapped:(id)sender {
+    if (!_device) {
+        return;
+    }
+    MTLRenderPipelineState *pipeline = [self pipelineWithSource:kTextureSource blend:NO];
+    if (!pipeline) {
+        _statusLabel.text = @"Status: texture-pipeline";
+        return;
+    }
+    MTLTextureDescriptor *tdesc = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                     width:2 height:2 mipmapped:NO];
+    tdesc.usage = MTLTextureUsageShaderRead;
+    MTLTexture *texture = [_device newTextureWithDescriptor:tdesc];
+    // Row 0: red, green. Row 1: blue, white.
+    unsigned char pixels[16] = {
+        255, 0, 0, 255, 0, 255, 0, 255,
+        0, 0, 255, 255, 255, 255, 255, 255,
+    };
+    [texture replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0
+                 withBytes:pixels bytesPerRow:8];
+    MTLSamplerState *sampler = [_device newSamplerStateWithDescriptor:[[MTLSamplerDescriptor alloc] init]];
+    // Interleaved float2 position + float4 uv.
+    float verts[24] = {
+        -0.8f, 0.8f, 0.0f, 0.0f, 0.0f, 0.0f,
+        0.8f, 0.8f, 1.0f, 0.0f, 0.0f, 0.0f,
+        -0.8f, -0.8f, 0.0f, 1.0f, 0.0f, 0.0f,
+        0.8f, -0.8f, 1.0f, 1.0f, 0.0f, 0.0f,
+    };
+    unsigned int indices[6] = {0, 1, 2, 2, 1, 3};
+    MTLBuffer *vbuf = [_device newBufferWithBytes:verts length:sizeof(verts) options:MTLStorageModeShared];
+    MTLBuffer *ibuf = [_device newBufferWithBytes:indices length:sizeof(indices) options:MTLStorageModeShared];
+    CAMetalDrawable *drawable = [_metalLayer nextDrawable];
+    MTLCommandBuffer *cb = [_queue commandBuffer];
+    MTLRenderCommandEncoder *enc = [cb renderCommandEncoderWithDescriptor:
+        [self passForDrawable:drawable clear:MTLClearColorMake(0.0, 0.0, 0.0, 1.0)]];
+    [enc setRenderPipelineState:pipeline];
+    [enc setVertexBuffer:vbuf offset:0 atIndex:0];
+    [enc setFragmentTexture:texture atIndex:0];
+    [enc setFragmentSamplerState:sampler atIndex:0];
+    [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6
+                     indexType:MTLIndexTypeUInt32 indexBuffer:ibuf indexBufferOffset:0];
+    [enc endEncoding];
+    [self finishBuffer:cb drawable:drawable];
+}
+
+- (void)computeTapped:(id)sender {
+    if (!_device) {
+        return;
+    }
+    NSError *error = nil;
+    MTLLibrary *library = [_device newLibraryWithSource:kComputeSource options:nil error:&error];
+    if (!library) {
+        _statusLabel.text = @"Status: compute-library";
+        return;
+    }
+    MTLComputePipelineState *pipeline = [_device
+        newComputePipelineStateWithFunction:[library newFunctionWithName:@"add_kernel"]
+                                      error:&error];
+    if (!pipeline) {
+        _statusLabel.text = @"Status: compute-pipeline";
+        return;
+    }
+    float a[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    float b[4] = {10.0f, 20.0f, 30.0f, 40.0f};
+    MTLBuffer *abuf = [_device newBufferWithBytes:a length:sizeof(a) options:MTLStorageModeShared];
+    MTLBuffer *bbuf = [_device newBufferWithBytes:b length:sizeof(b) options:MTLStorageModeShared];
+    MTLBuffer *outbuf = [_device newBufferWithLength:16 options:MTLStorageModeShared];
+    MTLCommandBuffer *cb = [_queue commandBuffer];
+    MTLComputeCommandEncoder *enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pipeline];
+    [enc setBuffer:abuf offset:0 atIndex:0];
+    [enc setBuffer:bbuf offset:0 atIndex:1];
+    [enc setBuffer:outbuf offset:0 atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    float *out = (float *)[outbuf contents];
+    _resultLabel.text = [NSString stringWithFormat:@"Compute: %d %d %d %d",
+        (int)out[0], (int)out[1], (int)out[2], (int)out[3]];
+    _statusLabel.text = [NSString stringWithFormat:@"Status: %lu",
+                                                   (unsigned long)[cb status]];
+    [self drawFrame];
+}
+
+- (void)blendTapped:(id)sender {
+    if (!_device) {
+        return;
+    }
+    MTLRenderPipelineState *pipeline = [self pipelineWithSource:kShaderSource blend:YES];
+    if (!pipeline) {
+        _statusLabel.text = @"Status: blend-pipeline";
+        return;
+    }
+    CAMetalDrawable *drawable = [_metalLayer nextDrawable];
+    MTLCommandBuffer *cb = [_queue commandBuffer];
+    MTLRenderCommandEncoder *enc = [cb renderCommandEncoderWithDescriptor:
+        [self passForDrawable:drawable clear:MTLClearColorMake(0.0, 0.0, 1.0, 1.0)]];
+    [enc setRenderPipelineState:pipeline];
+    float verts[6] = {0.0f, 0.6f, -0.6f, -0.6f, 0.6f, -0.6f};
+    MTLBuffer *vbuf = [_device newBufferWithBytes:verts length:sizeof(verts) options:MTLStorageModeShared];
+    [enc setVertexBuffer:vbuf offset:0 atIndex:0];
+    float halfRed[4] = {1.0f, 0.0f, 0.0f, 0.5f};
+    [enc setFragmentBytes:halfRed length:sizeof(halfRed) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    [self finishBuffer:cb drawable:drawable];
+}
+
+- (void)depthTapped:(id)sender {
+    if (!_device) {
+        return;
+    }
+    MTLRenderPipelineState *pipeline = [self pipelineWithSource:kDepthSource blend:NO];
+    if (!pipeline) {
+        _statusLabel.text = @"Status: depth-pipeline";
+        return;
+    }
+    MTLTextureDescriptor *ddesc = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                     width:640 height:640 mipmapped:NO];
+    ddesc.usage = MTLTextureUsageRenderTarget;
+    MTLTexture *depthTexture = [_device newTextureWithDescriptor:ddesc];
+    MTLDepthStencilDescriptor *dsdesc = [[MTLDepthStencilDescriptor alloc] init];
+    dsdesc.depthCompareFunction = MTLCompareFunctionLess;
+    dsdesc.depthWriteEnabled = YES;
+    MTLDepthStencilState *depthState = [_device newDepthStencilStateWithDescriptor:dsdesc];
+    float nearVerts[9] = {-0.3f, -0.3f, 0.25f, 0.3f, -0.3f, 0.25f, 0.0f, 0.3f, 0.25f};
+    float farVerts[9] = {-0.9f, -0.9f, 0.75f, 0.9f, -0.9f, 0.75f, 0.0f, 0.9f, 0.75f};
+    MTLBuffer *nearBuf = [_device newBufferWithBytes:nearVerts length:sizeof(nearVerts) options:MTLStorageModeShared];
+    MTLBuffer *farBuf = [_device newBufferWithBytes:farVerts length:sizeof(farVerts) options:MTLStorageModeShared];
+    CAMetalDrawable *drawable = [_metalLayer nextDrawable];
+    MTLRenderPassDescriptor *pass = [self passForDrawable:drawable
+                                                    clear:MTLClearColorMake(0.0, 0.0, 1.0, 1.0)];
+    MTLRenderPassDepthAttachmentDescriptor *datt = [pass depthAttachment];
+    datt.texture = depthTexture;
+    datt.loadAction = MTLLoadActionClear;
+    datt.storeAction = MTLStoreActionStore;
+    datt.clearDepth = 1.0;
+    MTLCommandBuffer *cb = [_queue commandBuffer];
+    MTLRenderCommandEncoder *enc = [cb renderCommandEncoderWithDescriptor:pass];
+    [enc setRenderPipelineState:pipeline];
+    [enc setDepthStencilState:depthState];
+    // Near red first, then far green: green must lose
+    // the depth test where red already wrote 0.25.
+    [enc setVertexBuffer:nearBuf offset:0 atIndex:0];
+    float red[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+    [enc setFragmentBytes:red length:sizeof(red) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc setVertexBuffer:farBuf offset:0 atIndex:0];
+    float green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+    [enc setFragmentBytes:green length:sizeof(green) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    [self finishBuffer:cb drawable:drawable];
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor whiteColor];
@@ -121,6 +390,22 @@ static NSString *kShaderSource =
     [move setTitle:@"Move" forState:UIControlStateNormal];
     [move addTarget:self action:@selector(moveTapped:) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:move];
+
+    struct { NSString *title; SEL action; CGFloat y; } stages[] = {
+        {@"Indexed", @selector(indexedTapped:), 590},
+        {@"Texture", @selector(textureTapped:), 630},
+        {@"Compute", @selector(computeTapped:), 670},
+        {@"Blend", @selector(blendTapped:), 710},
+        {@"Depth", @selector(depthTapped:), 750},
+    };
+    for (int i = 0; i < 5; i++) {
+        UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+        button.frame = CGRectMake(20, stages[i].y, 140, 36);
+        [button setTitle:stages[i].title forState:UIControlStateNormal];
+        [button addTarget:self action:stages[i].action forControlEvents:UIControlEventTouchUpInside];
+        [self.view addSubview:button];
+    }
+    _resultLabel = [self labelAt:CGRectMake(20, 795, 340, 24) text:@"Result: -"];
 
     _device = MTLCreateSystemDefaultDevice();
     if (!_device) {

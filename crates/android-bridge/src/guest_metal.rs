@@ -35,8 +35,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use metal_compat::msl::{MslProgram, Uniforms};
-use metal_compat::rasterizer::{Framebuffer, Triangle, Vertex};
+use metal_compat::msl::{MslKernel, MslLibrary, MslProgram, SampledTexture, Uniforms};
+use metal_compat::rasterizer::{BlendState, DepthState, Framebuffer, Triangle, Vertex};
 use metal_compat::spirv::{compile_msl_to_spirv, push_constant_bytes, CompiledShaders};
 use objc_runtime::bridge::BridgeError;
 use objc_runtime::direct::{BridgeCore, DirectGate};
@@ -81,6 +81,15 @@ const OP_SET_FRAGMENT_BYTES: u32 = 6;
 const OP_DRAW: u32 = 7;
 const OP_PRESENT: u32 = 8;
 const OP_END_PASS: u32 = 9;
+const OP_DRAW_INDEXED: u32 = 10;
+const OP_SET_FRAGMENT_TEXTURE: u32 = 11;
+const OP_BEGIN_COMPUTE: u32 = 12;
+const OP_SET_COMPUTE_PIPELINE: u32 = 13;
+const OP_SET_COMPUTE_BUFFER: u32 = 14;
+const OP_DISPATCH: u32 = 15;
+const OP_END_COMPUTE: u32 = 16;
+const OP_SET_DEPTH_STATE: u32 = 17;
+const OP_SET_FRAGMENT_SAMPLER: u32 = 18;
 
 // Bridge ops (x0).
 const B_DEVICE_CREATE: u64 = 1;
@@ -96,6 +105,9 @@ const B_LAST_ERROR: u64 = 10;
 const B_DEVICE_INFO: u64 = 11;
 const B_TEXTURE_INFO: u64 = 12;
 const B_DRAWABLE_TEXTURE: u64 = 13;
+const B_TEXTURE_UPLOAD: u64 = 14;
+const B_PIPELINE_BLEND: u64 = 15;
+const B_COMPUTE_PIPELINE_CREATE: u64 = 16;
 
 // Error codes returned to the guest (x0 on failure paths
 // that report status; MTLCommandBuffer status error = 5
@@ -112,7 +124,8 @@ pub const ERR_FAULT: u64 = 7;
 // --- Registry state -----------------------------------------
 
 pub struct MetalLibrary {
-    pub program: MslProgram,
+    pub program: Option<MslProgram>,
+    pub kernels: Vec<MslKernel>,
     pub shaders: Option<CompiledShaders>,
 }
 
@@ -120,6 +133,12 @@ pub struct MetalPipeline {
     pub library: u64,
     pub vertex_name: String,
     pub fragment_name: String,
+    pub blend: Option<BlendState>,
+}
+
+pub struct MetalComputePipeline {
+    pub library: u64,
+    pub kernel_name: String,
 }
 
 pub struct MetalBuffer {
@@ -134,6 +153,9 @@ pub struct MetalTexture {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// Stored depths when used as a depth attachment;
+    /// persists across passes. Cleared to 1.0.
+    pub depth: Vec<f32>,
     /// Guest CAMetalLayer address when this texture backs
     /// a drawable; 0 for standalone textures.
     pub layer_addr: u64,
@@ -152,6 +174,7 @@ pub struct MetalState {
     pub queues: HashMap<u64, u64>, // queue -> device
     pub libraries: HashMap<u64, MetalLibrary>,
     pub pipelines: HashMap<u64, MetalPipeline>,
+    pub compute_pipelines: HashMap<u64, MetalComputePipeline>,
     pub buffers: HashMap<u64, MetalBuffer>,
     pub textures: HashMap<u64, MetalTexture>,
     pub drawables: HashMap<u64, MetalDrawable>,
@@ -249,11 +272,21 @@ pub fn call_metal_fn(
                 state.metal.fail(ERR_UNKNOWN_OBJECT, "library for unknown device");
                 return Ok(());
             }
-            match MslProgram::parse(&source) {
-                Ok(program) => {
-                    let shaders = compile_msl_to_spirv(&program).ok();
+            match MslLibrary::parse(&source) {
+                Ok(lib) => {
+                    let shaders = lib
+                        .program
+                        .as_ref()
+                        .and_then(|p| compile_msl_to_spirv(p).ok());
                     let id = state.metal.alloc_id();
-                    state.metal.libraries.insert(id, MetalLibrary { program, shaders });
+                    state.metal.libraries.insert(
+                        id,
+                        MetalLibrary {
+                            program: lib.program,
+                            kernels: lib.kernels,
+                            shaders,
+                        },
+                    );
                     state.metal.last_error = ERR_OK;
                     gate.x[0] = id;
                 }
@@ -264,17 +297,23 @@ pub fn call_metal_fn(
         }
         // 4 function lookup: x1 library, x2 name ptr,
         // x3 name len -> 1 exists (x1 out = stage:
-        // 0 vertex, 1 fragment), 0 missing.
+        // 0 vertex, 1 fragment, 2 kernel), 0 missing.
         B_FUNCTION_LOOKUP => {
             let name = read_guest_string(core, x[2], x[3]);
             let state = cell.borrow();
             if let Some(lib) = state.metal.libraries.get(&x[1]) {
-                if lib.program.vertex.name == name {
+                if let Some(program) = &lib.program {
+                    if program.vertex.name == name {
+                        gate.x[0] = 1;
+                        gate.x[1] = 0;
+                    } else if program.fragment.name == name {
+                        gate.x[0] = 1;
+                        gate.x[1] = 1;
+                    }
+                }
+                if gate.x[0] == 0 && lib.kernels.iter().any(|k| k.name == name) {
                     gate.x[0] = 1;
-                    gate.x[1] = 0;
-                } else if lib.program.fragment.name == name {
-                    gate.x[0] = 1;
-                    gate.x[1] = 1;
+                    gate.x[1] = 2;
                 }
             }
         }
@@ -291,9 +330,9 @@ pub fn call_metal_fn(
                     .metal
                     .libraries
                     .get(&x[2])
-                    .map(|lib| {
-                        lib.program.vertex.name == vname
-                            && lib.program.fragment.name == fname
+                    .and_then(|lib| lib.program.as_ref())
+                    .map(|program| {
+                        program.vertex.name == vname && program.fragment.name == fname
                     })
                     .unwrap_or(false);
             if !ok {
@@ -307,6 +346,7 @@ pub fn call_metal_fn(
                     library: x[2],
                     vertex_name: vname,
                     fragment_name: fname,
+                    blend: None,
                 },
             );
             gate.x[0] = id;
@@ -360,6 +400,7 @@ pub fn call_metal_fn(
                     width: w,
                     height: h,
                     rgba: vec![0; (w as usize) * (h as usize) * 4],
+                    depth: vec![1.0; (w as usize) * (h as usize)],
                     layer_addr: 0,
                 },
             );
@@ -410,6 +451,7 @@ pub fn call_metal_fn(
                     width: w,
                     height: h,
                     rgba: vec![0; (w as usize) * (h as usize) * 4],
+                    depth: vec![1.0; (w as usize) * (h as usize)],
                     layer_addr,
                 },
             );
@@ -457,6 +499,122 @@ pub fn call_metal_fn(
             if let Some(d) = state.metal.drawables.get(&x[1]) {
                 gate.x[0] = d.texture;
             }
+        }
+        // 14 texture upload (replaceRegion): x1 texture,
+        // x2 guest ptr, x3 bytesPerRow,
+        // x4 = originX | originY<<32,
+        // x5 = width | height<<32 -> error code.
+        B_TEXTURE_UPLOAD => {
+            let (ox, oy) = ((x[4] & 0xFFFF_FFFF) as u32, (x[4] >> 32) as u32);
+            let (w, h) = ((x[5] & 0xFFFF_FFFF) as u32, (x[5] >> 32) as u32);
+            let row_bytes = x[3] as usize;
+            let mut state = cell.borrow_mut();
+            let tex = match state.metal.textures.get_mut(&x[1]) {
+                Some(t) => t,
+                None => {
+                    state.metal.fail(ERR_UNKNOWN_OBJECT, "upload to unknown texture");
+                    return Ok(());
+                }
+            };
+            if w == 0
+                || h == 0
+                || ox + w > tex.width
+                || oy + h > tex.height
+                || row_bytes < (w as usize) * 4
+            {
+                state.metal.fail(ERR_OUT_OF_BOUNDS, "upload region out of range");
+                return Ok(());
+            }
+            let total = row_bytes * (h as usize);
+            if total > MAX_BUFFER_BYTES {
+                state.metal.fail(ERR_OUT_OF_BOUNDS, "upload over cap");
+                return Ok(());
+            }
+            match core.read_bytes(x[2], total) {
+                Ok(bytes) => {
+                    let tw = tex.width as usize;
+                    for row in 0..h as usize {
+                        let src = &bytes[row * row_bytes..row * row_bytes + (w as usize) * 4];
+                        let dst_off = ((oy as usize + row) * tw + ox as usize) * 4;
+                        tex.rgba[dst_off..dst_off + src.len()].copy_from_slice(src);
+                    }
+                    state.metal.last_error = ERR_OK;
+                    gate.x[0] = ERR_OK;
+                }
+                Err(_) => {
+                    state.metal.fail(ERR_FAULT, "upload bytes unreadable");
+                }
+            }
+        }
+        // 15 pipeline blend: x1 pipeline, x2 packed
+        // (enabled | srcRGB<<8 | dstRGB<<16 |
+        // srcA<<24 | dstA<<32 | rgbOp<<40 |
+        // alphaOp<<48) -> error code. Only the Add
+        // blend operation (0) is supported.
+        B_PIPELINE_BLEND => {
+            let packed = x[2];
+            let mut state = cell.borrow_mut();
+            let pipe = match state.metal.pipelines.get_mut(&x[1]) {
+                Some(p) => p,
+                None => {
+                    state.metal.fail(ERR_UNKNOWN_OBJECT, "blend for unknown pipeline");
+                    return Ok(());
+                }
+            };
+            let enabled = packed & 0xFF != 0;
+            let src_rgb = ((packed >> 8) & 0xFF) as u32;
+            let dst_rgb = ((packed >> 16) & 0xFF) as u32;
+            let src_a = ((packed >> 24) & 0xFF) as u32;
+            let dst_a = ((packed >> 32) & 0xFF) as u32;
+            let rgb_op = (packed >> 40) & 0xFF;
+            let alpha_op = (packed >> 48) & 0xFF;
+            if rgb_op != 0 || alpha_op != 0 {
+                state.metal.fail(ERR_UNSUPPORTED, "only Add blend operation");
+                return Ok(());
+            }
+            if [src_rgb, dst_rgb, src_a, dst_a].iter().any(|f| *f > 9) {
+                state.metal.fail(ERR_UNSUPPORTED, "blend factor out of range");
+                return Ok(());
+            }
+            pipe.blend = if enabled {
+                Some(BlendState {
+                    src_rgb,
+                    dst_rgb,
+                    src_alpha: src_a,
+                    dst_alpha: dst_a,
+                })
+            } else {
+                None
+            };
+            state.metal.last_error = ERR_OK;
+            gate.x[0] = ERR_OK;
+        }
+        // 16 compute pipeline create: x1 device,
+        // x2 library, x3 kernel name ptr, x4 len ->
+        // compute pipeline id, 0 on error.
+        B_COMPUTE_PIPELINE_CREATE => {
+            let name = read_guest_string(core, x[3], x[4]);
+            let mut state = cell.borrow_mut();
+            let ok = state.metal.devices.contains_key(&x[1])
+                && state
+                    .metal
+                    .libraries
+                    .get(&x[2])
+                    .map(|lib| lib.kernels.iter().any(|k| k.name == name))
+                    .unwrap_or(false);
+            if !ok {
+                state.metal.fail(ERR_BAD_SHADER, "kernel not in library");
+                return Ok(());
+            }
+            let id = state.metal.alloc_id();
+            state.metal.compute_pipelines.insert(
+                id,
+                MetalComputePipeline {
+                    library: x[2],
+                    kernel_name: name,
+                },
+            );
+            gate.x[0] = id;
         }
         // 11 device info: x1 device -> backend code
         // (0 CPU rasterizer, 1 Vulkan/lavapipe).
@@ -557,13 +715,41 @@ struct DrawJob {
     vertex_scale_bytes: Option<Vec<u8>>,
     fragment_buffer: Option<(u64, u64)>,
     fragment_bytes: Option<Vec<u8>>,
+    fragment_texture: Option<u64>,
     vertex_start: u32,
     vertex_count: u32,
+    /// Resolved indices for an indexed draw.
+    indices: Option<Vec<u32>>,
+    depth_texture: Option<u64>,
+    depth_clear: Option<f32>,
+    depth_state: Option<DepthState>,
+}
+
+struct ComputeJob {
+    pipeline: u64,
+    /// Bound buffers by binding index: (id, offset).
+    buffers: Vec<Option<(u64, u64)>>,
+    count: usize,
 }
 
 enum Job {
     Draw(DrawJob),
+    Compute(ComputeJob),
     Present(u64),
+}
+
+/// Vertex stride in bytes for a pipeline's program:
+/// position components (2/3/4 floats) plus an optional
+/// float4 second attribute, interleaved per vertex.
+fn vertex_stride(metal: &MetalState, pipeline: u64) -> usize {
+    let layout = metal
+        .pipelines
+        .get(&pipeline)
+        .and_then(|p| metal.libraries.get(&p.library))
+        .and_then(|l| l.program.as_ref())
+        .map(|prog| prog.vertex_layout())
+        .unwrap_or((2, false));
+    (layout.0 + if layout.1 { 4 } else { 0 }) * 4
 }
 
 /// Validate the whole block against the registry and
@@ -577,9 +763,12 @@ fn validate(
     let unknown = |m: &str| (ERR_UNKNOWN_OBJECT, m.to_string());
     let oob = |m: &str| (ERR_OUT_OF_BOUNDS, m.to_string());
     let bad = |m: &str| (ERR_BAD_BLOCK, m.to_string());
+    let unsupported = |m: &str| (ERR_UNSUPPORTED, m.to_string());
     let mut jobs = Vec::new();
     let mut pass_texture: Option<u64> = None;
     let mut pass_clear: Option<[f32; 4]> = None;
+    let mut pass_depth_texture: Option<u64> = None;
+    let mut pass_depth_clear: Option<f32> = None;
     let mut pipeline: Option<u64> = None;
     let mut vbuf: Option<(u64, u64)> = None;
     let mut vbytes: Option<Vec<u8>> = None;
@@ -587,12 +776,35 @@ fn validate(
     let mut vscale_bytes: Option<Vec<u8>> = None;
     let mut fbuf: Option<(u64, u64)> = None;
     let mut fbytes: Option<Vec<u8>> = None;
+    let mut ftex: Option<u64> = None;
+    let mut depth_state: Option<DepthState> = None;
     let mut pass_has_draw = false;
+    // Compute encoder state.
+    let mut in_compute = false;
+    let mut compute_pipeline: Option<u64> = None;
+    let mut compute_buffers: Vec<Option<(u64, u64)>> = vec![None; 8];
+
+    // Vertex capacity (vertices addressable from the
+    // bound vertex data at the pipeline's stride).
+    let vertex_capacity = |pipeline: u64,
+                           vbuf: &Option<(u64, u64)>,
+                           vbytes: &Option<Vec<u8>>|
+     -> usize {
+        let stride = vertex_stride(metal, pipeline);
+        if let Some((id, offset)) = vbuf {
+            let len = metal.buffers.get(id).map(|b| b.length).unwrap_or(0);
+            len.saturating_sub(*offset as usize) / stride
+        } else if let Some(bytes) = vbytes {
+            bytes.len() / stride
+        } else {
+            0
+        }
+    };
 
     for e in entries {
         match e.opcode {
             OP_BEGIN_PASS => {
-                if pass_texture.is_some() {
+                if pass_texture.is_some() || in_compute {
                     return Err(bad("nested render pass"));
                 }
                 let tex = payload_u64(&e.payload, 0).ok_or_else(|| bad("begin pass payload"))?;
@@ -600,23 +812,44 @@ fn validate(
                 if !metal.textures.contains_key(&tex) {
                     return Err(unknown("render pass texture not registered"));
                 }
+                // MTLLoadAction: DontCare 0, Load 1,
+                // Clear 2. DontCare clears to transparent
+                // black for determinism.
                 pass_clear = match load {
-                    // MTLLoadActionClear = 2.
                     2 => Some([
                         payload_f32(&e.payload, 12).unwrap_or(0.0),
                         payload_f32(&e.payload, 16).unwrap_or(0.0),
                         payload_f32(&e.payload, 20).unwrap_or(0.0),
                         payload_f32(&e.payload, 24).unwrap_or(1.0),
                     ]),
-                    // Load = 0 keeps contents; DontCare
-                    // = 1 clears to transparent black for
-                    // determinism.
-                    0 => None,
-                    1 => Some([0.0, 0.0, 0.0, 0.0]),
+                    1 => None,
+                    0 => Some([0.0, 0.0, 0.0, 0.0]),
                     _ => return Err(bad("unknown load action")),
                 };
+                // Depth attachment (payload 44 bytes;
+                // legacy 28-byte payloads have none).
+                pass_depth_texture = None;
+                pass_depth_clear = None;
+                if e.payload.len() >= 44 {
+                    let dtex = payload_u64(&e.payload, 28).unwrap_or(0);
+                    if dtex != 0 {
+                        if !metal.textures.contains_key(&dtex) {
+                            return Err(unknown("depth attachment not registered"));
+                        }
+                        let dload = payload_u32(&e.payload, 36).unwrap_or(0);
+                        pass_depth_clear = match dload {
+                            2 => Some(payload_f32(&e.payload, 40).unwrap_or(1.0)),
+                            1 => None,
+                            0 => Some(1.0),
+                            _ => return Err(bad("unknown depth load action")),
+                        };
+                        pass_depth_texture = Some(dtex);
+                    }
+                }
                 pass_texture = Some(tex);
                 pass_has_draw = false;
+                depth_state = None;
+                ftex = None;
             }
             OP_SET_PIPELINE => {
                 let id = payload_u64(&e.payload, 0).ok_or_else(|| bad("pipeline payload"))?;
@@ -624,6 +857,19 @@ fn validate(
                     return Err(unknown("pipeline not registered"));
                 }
                 pipeline = Some(id);
+            }
+            OP_SET_DEPTH_STATE => {
+                let compare =
+                    payload_u32(&e.payload, 0).ok_or_else(|| bad("depth state payload"))?;
+                let write =
+                    payload_u32(&e.payload, 4).ok_or_else(|| bad("depth state payload"))?;
+                if compare > 7 {
+                    return Err(unsupported("depth compare function out of range"));
+                }
+                depth_state = Some(DepthState {
+                    compare,
+                    write: write != 0,
+                });
             }
             OP_SET_VERTEX_BUFFER => {
                 let id = payload_u64(&e.payload, 0).ok_or_else(|| bad("vertex buffer payload"))?;
@@ -645,7 +891,7 @@ fn validate(
                     vscale_buf = Some((id, offset));
                     vscale_bytes = None;
                 } else {
-                    return Err((ERR_UNSUPPORTED, "vertex buffer index > 1".to_string()));
+                    return Err(unsupported("vertex buffer index > 1"));
                 }
             }
             OP_SET_VERTEX_BYTES => {
@@ -663,7 +909,7 @@ fn validate(
                     vscale_bytes = Some(e.payload[8..8 + len].to_vec());
                     vscale_buf = None;
                 } else {
-                    return Err((ERR_UNSUPPORTED, "vertex bytes index > 1".to_string()));
+                    return Err(unsupported("vertex bytes index > 1"));
                 }
             }
             OP_SET_FRAGMENT_BUFFER => {
@@ -681,7 +927,7 @@ fn validate(
                     return Err(oob("fragment buffer offset past end"));
                 }
                 if index != 0 {
-                    return Err((ERR_UNSUPPORTED, "fragment buffer index > 0".to_string()));
+                    return Err(unsupported("fragment buffer index > 0"));
                 }
                 fbuf = Some((id, offset));
                 fbytes = None;
@@ -696,46 +942,123 @@ fn validate(
                     return Err(oob("fragment bytes length out of range"));
                 }
                 if index != 0 {
-                    return Err((ERR_UNSUPPORTED, "fragment bytes index > 0".to_string()));
+                    return Err(unsupported("fragment bytes index > 0"));
                 }
                 fbytes = Some(e.payload[8..8 + len].to_vec());
                 fbuf = None;
             }
-            OP_DRAW => {
+            OP_SET_FRAGMENT_TEXTURE => {
+                let id =
+                    payload_u64(&e.payload, 0).ok_or_else(|| bad("fragment texture payload"))?;
+                let index =
+                    payload_u32(&e.payload, 8).ok_or_else(|| bad("fragment texture payload"))?;
+                if index != 0 {
+                    return Err(unsupported("fragment texture index > 0"));
+                }
+                if id != 0 && !metal.textures.contains_key(&id) {
+                    return Err(unknown("fragment texture not registered"));
+                }
+                ftex = if id == 0 { None } else { Some(id) };
+            }
+            OP_SET_FRAGMENT_SAMPLER => {
+                let index =
+                    payload_u32(&e.payload, 0).ok_or_else(|| bad("fragment sampler payload"))?;
+                if index != 0 {
+                    return Err(unsupported("fragment sampler index > 0"));
+                }
+                // Sampler state is fixed (nearest,
+                // clamp-to-edge) in this subset.
+            }
+            OP_DRAW | OP_DRAW_INDEXED => {
                 let prim = payload_u32(&e.payload, 0).ok_or_else(|| bad("draw payload"))?;
-                let start = payload_u32(&e.payload, 4).ok_or_else(|| bad("draw payload"))?;
-                let count = payload_u32(&e.payload, 8).ok_or_else(|| bad("draw payload"))?;
                 // MTLPrimitiveTypeTriangle = 3.
                 if prim != 3 {
-                    return Err((ERR_UNSUPPORTED, "only triangle primitives".to_string()));
-                }
-                if count > MAX_VERTICES {
-                    return Err(oob("vertex count over cap"));
+                    return Err(unsupported("only triangle primitives"));
                 }
                 let tex = pass_texture.ok_or_else(|| bad("draw outside render pass"))?;
                 let pipe = pipeline.ok_or_else(|| bad("draw with no pipeline"))?;
                 if vbuf.is_none() && vbytes.is_none() {
                     return Err(bad("draw with no vertex data"));
                 }
-                // Bounds: float2 positions, 8 bytes each.
-                let need = (start as usize + count as usize) * 8;
-                if let Some((id, offset)) = vbuf {
-                    let buf = &metal.buffers[&id];
-                    if offset as usize + need > buf.length {
+                let capacity = vertex_capacity(pipe, &vbuf, &vbytes);
+                let (start, count, indices) = if e.opcode == OP_DRAW {
+                    let start =
+                        payload_u32(&e.payload, 4).ok_or_else(|| bad("draw payload"))?;
+                    let count =
+                        payload_u32(&e.payload, 8).ok_or_else(|| bad("draw payload"))?;
+                    if count > MAX_VERTICES {
+                        return Err(oob("vertex count over cap"));
+                    }
+                    if start as usize + count as usize > capacity {
                         return Err(oob("vertex range past buffer end"));
                     }
-                    // The guest bytes must be readable.
-                    if core
-                        .read_bytes(buf.guest_ptr + offset, need.min(4096))
-                        .is_err()
-                    {
+                    (start, count, None)
+                } else {
+                    let count =
+                        payload_u32(&e.payload, 4).ok_or_else(|| bad("draw payload"))?;
+                    let itype =
+                        payload_u32(&e.payload, 8).ok_or_else(|| bad("draw payload"))?;
+                    let ibuf_id =
+                        payload_u64(&e.payload, 16).ok_or_else(|| bad("draw payload"))?;
+                    let ioffset =
+                        payload_u64(&e.payload, 24).ok_or_else(|| bad("draw payload"))?;
+                    if count > MAX_VERTICES {
+                        return Err(oob("index count over cap"));
+                    }
+                    let ibuf = metal
+                        .buffers
+                        .get(&ibuf_id)
+                        .ok_or_else(|| unknown("index buffer not registered"))?;
+                    let isize = match itype {
+                        0 => 2usize, // MTLIndexTypeUInt16
+                        1 => 4usize, // MTLIndexTypeUInt32
+                        _ => return Err(unsupported("unknown index type")),
+                    };
+                    let need = (count as usize) * isize;
+                    if ioffset as usize + need > ibuf.length {
+                        return Err(oob("index range past buffer end"));
+                    }
+                    let raw = core
+                        .read_bytes(ibuf.guest_ptr + ioffset, need)
+                        .map_err(|_| (ERR_FAULT, "index buffer unreadable".to_string()))?;
+                    let mut indices = Vec::with_capacity(count as usize);
+                    for i in 0..count as usize {
+                        let v = if isize == 2 {
+                            u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]) as u32
+                        } else {
+                            u32::from_le_bytes([
+                                raw[i * 4],
+                                raw[i * 4 + 1],
+                                raw[i * 4 + 2],
+                                raw[i * 4 + 3],
+                            ])
+                        };
+                        if v as usize >= capacity {
+                            return Err(oob("index past vertex capacity"));
+                        }
+                        indices.push(v);
+                    }
+                    (0, count, Some(indices))
+                };
+                // The vertex bytes must be readable.
+                if let Some((id, offset)) = vbuf {
+                    let buf = &metal.buffers[&id];
+                    let stride = vertex_stride(metal, pipe);
+                    let need = (capacity * stride).min(4096);
+                    if need > 0 && core.read_bytes(buf.guest_ptr + offset, need).is_err() {
                         return Err((ERR_FAULT, "vertex buffer unreadable".to_string()));
                     }
                 }
-                if let Some(bytes) = &vbytes {
-                    if need > bytes.len() {
-                        return Err(oob("vertex range past bytes end"));
-                    }
+                // A sampling fragment needs a bound texture.
+                let samples = metal
+                    .pipelines
+                    .get(&pipe)
+                    .and_then(|p| metal.libraries.get(&p.library))
+                    .and_then(|l| l.program.as_ref())
+                    .map(|prog| prog.fragment_samples_texture())
+                    .unwrap_or(false);
+                if samples && ftex.is_none() {
+                    return Err(bad("sampling fragment with no texture bound"));
                 }
                 jobs.push(Job::Draw(DrawJob {
                     texture: tex,
@@ -747,8 +1070,13 @@ fn validate(
                     vertex_scale_bytes: vscale_bytes.clone(),
                     fragment_buffer: fbuf,
                     fragment_bytes: fbytes.clone(),
+                    fragment_texture: ftex,
                     vertex_start: start,
                     vertex_count: count,
+                    indices,
+                    depth_texture: pass_depth_texture,
+                    depth_clear: if pass_has_draw { None } else { pass_depth_clear },
+                    depth_state,
                 }));
                 pass_has_draw = true;
             }
@@ -777,13 +1105,115 @@ fn validate(
                             vertex_scale_bytes: None,
                             fragment_buffer: None,
                             fragment_bytes: None,
+                            fragment_texture: None,
                             vertex_start: 0,
                             vertex_count: 0,
+                            indices: None,
+                            depth_texture: pass_depth_texture,
+                            depth_clear: pass_depth_clear,
+                            depth_state: None,
                         }));
                     }
                 }
                 pass_texture = None;
                 pass_clear = None;
+                pass_depth_texture = None;
+                pass_depth_clear = None;
+            }
+            OP_BEGIN_COMPUTE => {
+                if in_compute || pass_texture.is_some() {
+                    return Err(bad("nested compute encoder"));
+                }
+                in_compute = true;
+                compute_pipeline = None;
+                compute_buffers = vec![None; 8];
+            }
+            OP_SET_COMPUTE_PIPELINE => {
+                if !in_compute {
+                    return Err(bad("compute pipeline outside compute encoder"));
+                }
+                let id =
+                    payload_u64(&e.payload, 0).ok_or_else(|| bad("compute pipeline payload"))?;
+                if !metal.compute_pipelines.contains_key(&id) {
+                    return Err(unknown("compute pipeline not registered"));
+                }
+                compute_pipeline = Some(id);
+            }
+            OP_SET_COMPUTE_BUFFER => {
+                if !in_compute {
+                    return Err(bad("compute buffer outside compute encoder"));
+                }
+                let id =
+                    payload_u64(&e.payload, 0).ok_or_else(|| bad("compute buffer payload"))?;
+                let offset =
+                    payload_u64(&e.payload, 8).ok_or_else(|| bad("compute buffer payload"))?;
+                let index =
+                    payload_u32(&e.payload, 16).ok_or_else(|| bad("compute buffer payload"))?
+                        as usize;
+                if index >= compute_buffers.len() {
+                    return Err(unsupported("compute buffer index > 7"));
+                }
+                let buf = metal
+                    .buffers
+                    .get(&id)
+                    .ok_or_else(|| unknown("compute buffer not registered"))?;
+                if offset as usize > buf.length {
+                    return Err(oob("compute buffer offset past end"));
+                }
+                compute_buffers[index] = Some((id, offset));
+            }
+            OP_DISPATCH => {
+                if !in_compute {
+                    return Err(bad("dispatch outside compute encoder"));
+                }
+                let pipe = compute_pipeline.ok_or_else(|| bad("dispatch with no pipeline"))?;
+                let mut dims = [0u32; 6];
+                for (i, d) in dims.iter_mut().enumerate() {
+                    *d = payload_u32(&e.payload, i * 4)
+                        .ok_or_else(|| bad("dispatch payload"))?;
+                }
+                if dims.iter().any(|d| *d == 0) {
+                    return Err(bad("dispatch with a zero dimension"));
+                }
+                let count: u64 = dims.iter().map(|d| *d as u64).product();
+                if count > (1 << 24) {
+                    return Err(oob("dispatch thread count over cap"));
+                }
+                // Every kernel buffer binding must be
+                // bound; the target must fit the count.
+                let kernel = metal
+                    .compute_pipelines
+                    .get(&pipe)
+                    .and_then(|cp| {
+                        metal
+                            .libraries
+                            .get(&cp.library)
+                            .and_then(|l| l.kernels.iter().find(|k| k.name == cp.kernel_name))
+                    })
+                    .ok_or_else(|| unknown("compute kernel vanished"))?;
+                for (binding, kb) in kernel.buffers.iter().enumerate() {
+                    let bound = compute_buffers
+                        .get(binding)
+                        .copied()
+                        .flatten()
+                        .ok_or_else(|| bad("kernel buffer binding unbound"))?;
+                    let buf = &metal.buffers[&bound.0];
+                    let floats = (buf.length - bound.1 as usize) / 4;
+                    if kb.writable && (count as usize) > floats {
+                        return Err(oob("dispatch writes past target buffer"));
+                    }
+                }
+                jobs.push(Job::Compute(ComputeJob {
+                    pipeline: pipe,
+                    buffers: compute_buffers.clone(),
+                    count: count as usize,
+                }));
+            }
+            OP_END_COMPUTE => {
+                if !in_compute {
+                    return Err(bad("end compute with no encoder"));
+                }
+                in_compute = false;
             }
             other => {
                 return Err(bad(&format!("unknown opcode {other}")));
@@ -793,8 +1223,12 @@ fn validate(
     if pass_texture.is_some() {
         return Err(bad("unterminated render pass"));
     }
+    if in_compute {
+        return Err(bad("unterminated compute encoder"));
+    }
     Ok(jobs)
 }
+
 
 fn commit_block(
     cell: &Rc<RefCell<HleState>>,
@@ -847,6 +1281,12 @@ fn commit_block(
                     return state.metal.fail(code, &msg);
                 }
             }
+            Job::Compute(compute) => {
+                if let Err((code, msg)) = execute_compute(cell, core, &compute) {
+                    let mut state = cell.borrow_mut();
+                    return state.metal.fail(code, &msg);
+                }
+            }
             Job::Present(did) => present_drawable(cell, did),
         }
     }
@@ -860,31 +1300,67 @@ fn execute_draw(
     core: &BridgeCore,
     draw: &DrawJob,
 ) -> Result<(), (u64, String)> {
-    // Resolve uniforms + positions.
-    let (positions, uniforms, program_shaders) = {
+    // Resolve vertices (position + attribute), uniforms,
+    // program, blend, and the bound texture.
+    let (vertices, uniforms, program_shaders, blend, tex_data, legacy_shape) = {
         let state = cell.borrow();
         let metal = &state.metal;
-        // Positions: float2 per vertex.
+        let (program, shaders, blend) = if draw.pipeline != 0 {
+            let pipe = &metal.pipelines[&draw.pipeline];
+            let lib = &metal.libraries[&pipe.library];
+            let program = lib
+                .program
+                .clone()
+                .ok_or((ERR_BAD_SHADER, "pipeline library has no render program".to_string()))?;
+            (Some(program), lib.shaders.clone(), pipe.blend)
+        } else {
+            (None, None, None)
+        };
+        let (pos_comp, has_attr) = program
+            .as_ref()
+            .map(|p| p.vertex_layout())
+            .unwrap_or((2, false));
+        let stride = (pos_comp + if has_attr { 4 } else { 0 }) * 4;
+        // Vertex data: the whole addressable range.
         let raw: Vec<u8> = if let Some((id, offset)) = draw.vertex_buffer {
             let buf = &metal.buffers[&id];
-            let need = (draw.vertex_start as usize + draw.vertex_count as usize) * 8;
-            core.read_bytes(buf.guest_ptr + offset, need)
+            let avail = buf.length - offset as usize;
+            core.read_bytes(buf.guest_ptr + offset, avail)
                 .map_err(|_| (ERR_FAULT, "vertex buffer read fault".to_string()))?
         } else if let Some(bytes) = &draw.vertex_bytes {
             bytes.clone()
         } else {
             Vec::new()
         };
-        let mut positions = Vec::new();
-        let start = draw.vertex_start as usize;
-        for i in start..start + draw.vertex_count as usize {
-            let off = i * 8;
-            if off + 8 > raw.len() {
+        let fetch = |index: usize| -> Result<([f32; 4], [f32; 4]), (u64, String)> {
+            let off = index * stride;
+            if off + stride > raw.len() {
                 return Err((ERR_OUT_OF_BOUNDS, "vertex read past data".to_string()));
             }
-            let x = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
-            let y = f32::from_le_bytes([raw[off + 4], raw[off + 5], raw[off + 6], raw[off + 7]]);
-            positions.push([x, y]);
+            let f = |o: usize| {
+                f32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]])
+            };
+            let mut pos = [0.0f32, 0.0, 0.0, 1.0];
+            for i in 0..pos_comp {
+                pos[i] = f(off + i * 4);
+            }
+            let mut attr = [1.0f32, 1.0, 1.0, 1.0];
+            if has_attr {
+                for i in 0..4 {
+                    attr[i] = f(off + (pos_comp + i) * 4);
+                }
+            }
+            Ok((pos, attr))
+        };
+        let order: Vec<usize> = if let Some(indices) = &draw.indices {
+            indices.iter().map(|i| *i as usize).collect()
+        } else {
+            (draw.vertex_start as usize..draw.vertex_start as usize + draw.vertex_count as usize)
+                .collect()
+        };
+        let mut vertices = Vec::with_capacity(order.len());
+        for &i in &order {
+            vertices.push(fetch(i)?);
         }
         // Uniforms: fragment color (float4) from
         // fragment buffer/bytes 0; vertex scale
@@ -922,39 +1398,85 @@ fn execute_draw(
                 ];
             }
         }
-        let shaders = if draw.pipeline != 0 {
-            let pipe = &metal.pipelines[&draw.pipeline];
-            let lib = &metal.libraries[&pipe.library];
-            Some((lib.program.clone(), lib.shaders.clone()))
-        } else {
-            None
-        };
-        (positions, uniforms, shaders)
+        let tex_data = draw.fragment_texture.and_then(|id| {
+            metal
+                .textures
+                .get(&id)
+                .map(|t| (t.width, t.height, t.rgba.clone()))
+        });
+        let legacy_shape = pos_comp == 2
+            && !has_attr
+            && draw.indices.is_none()
+            && draw.fragment_texture.is_none()
+            && blend.is_none()
+            && draw.depth_texture.is_none();
+        let program_shaders = program.map(|p| (p, shaders));
+        (vertices, uniforms, program_shaders, blend, tex_data, legacy_shape)
+    };
+
+    // Depth state resolution: with a depth attachment,
+    // the set state applies (absent state = test
+    // disabled); without one, the legacy per-draw
+    // nearer-wins test applies.
+    let depth_state = if draw.depth_texture.is_some() {
+        draw.depth_state.unwrap_or(DepthState {
+            compare: 7,
+            write: false,
+        })
+    } else {
+        DepthState::LEGACY
     };
 
     let mut state = cell.borrow_mut();
-    let tex = state
-        .metal
-        .textures
-        .get_mut(&draw.texture)
-        .ok_or((ERR_UNKNOWN_OBJECT, "texture vanished".to_string()))?;
-    let (w, h) = (tex.width, tex.height);
-    let mut fb = Framebuffer::from_rgba(w, h, tex.rgba.clone())
+    let (w, h, rgba, depth) = {
+        let tex = state
+            .metal
+            .textures
+            .get(&draw.texture)
+            .ok_or((ERR_UNKNOWN_OBJECT, "texture vanished".to_string()))?;
+        let depth = match draw.depth_texture {
+            Some(did) => state
+                .metal
+                .textures
+                .get(&did)
+                .map(|t| t.depth.clone())
+                .unwrap_or_else(|| vec![1.0; (tex.width * tex.height) as usize]),
+            None => vec![f32::INFINITY; (tex.width * tex.height) as usize],
+        };
+        (tex.width, tex.height, tex.rgba.clone(), depth)
+    };
+    let mut fb = Framebuffer::from_rgba_depth(w, h, rgba, depth)
         .map_err(|e| (ERR_BAD_BLOCK, format!("framebuffer: {e:?}")))?;
     if let Some(clear) = draw.clear {
+        // clear() also resets depth; restore attachment
+        // depth semantics below via depth_clear.
+        let saved_depth = fb.depth().to_vec();
         fb.clear(clear);
+        if draw.depth_texture.is_some() {
+            let mut restored = Framebuffer::from_rgba_depth(w, h, fb.pixels().to_vec(), saved_depth)
+                .map_err(|e| (ERR_BAD_BLOCK, format!("framebuffer: {e:?}")))?;
+            std::mem::swap(&mut fb, &mut restored);
+        }
+    }
+    if let Some(dc) = draw.depth_clear {
+        fb.clear_depth(dc);
     }
     if draw.vertex_count > 0 {
         let (program, shaders) = program_shaders
             .ok_or((ERR_BAD_BLOCK, "draw with no program".to_string()))?;
-        // Vulkan path: x86_64 + SPIR-V + single triangle.
+        // Vulkan path: x86_64 + SPIR-V + legacy shape +
+        // single triangle.
         let mut rendered = false;
         #[cfg(target_arch = "x86_64")]
         {
-            if positions.len() == 3 {
+            if legacy_shape && vertices.len() == 3 {
                 if let Some(shaders) = &shaders {
                     if let Ok(device) = metal_compat::vulkan::VulkanSoftwareDevice::new() {
-                        let verts = [positions[0], positions[1], positions[2]];
+                        let verts = [
+                            [vertices[0].0[0], vertices[0].0[1]],
+                            [vertices[1].0[0], vertices[1].0[1]],
+                            [vertices[2].0[0], vertices[2].0[1]],
+                        ];
                         let clear = draw.clear.unwrap_or([0.0, 0.0, 0.0, 0.0]);
                         if let Ok(rgba) = device.render_with_spirv(
                             w,
@@ -966,7 +1488,9 @@ fn execute_draw(
                             &push_constant_bytes(&uniforms),
                         ) {
                             if rgba.len() == (w as usize) * (h as usize) * 4 {
-                                fb = Framebuffer::from_rgba(w, h, rgba).unwrap_or(fb);
+                                let depth = fb.depth().to_vec();
+                                fb = Framebuffer::from_rgba_depth(w, h, rgba, depth)
+                                    .unwrap_or(fb);
                                 rendered = true;
                             }
                         }
@@ -977,28 +1501,114 @@ fn execute_draw(
         if !rendered {
             // CPU path: vertex shader per vertex, then
             // rasterize with the fragment interpreter.
+            let sampled = tex_data.as_ref().map(|(tw, th, rgba)| SampledTexture {
+                width: *tw,
+                height: *th,
+                rgba,
+            });
             program
-                .run_fragment([0.0; 4], &uniforms)
+                .run_fragment_tex([0.0; 4], &uniforms, sampled.as_ref())
                 .map_err(|e| (ERR_BAD_SHADER, format!("fragment: {e:?}")))?;
-            for tri in positions.chunks_exact(3) {
+            for tri in vertices.chunks_exact(3) {
                 let mut verts = [Vertex::new(0.0, 0.0, 0.0, [1.0; 4]); 3];
-                for (i, p) in tri.iter().enumerate() {
-                    let out = program
-                        .run_vertex(*p, &uniforms)
+                for (i, (pos, attr)) in tri.iter().enumerate() {
+                    let (clip, varying) = program
+                        .run_vertex_full(*pos, *attr, &uniforms)
                         .map_err(|e| (ERR_BAD_SHADER, format!("vertex: {e:?}")))?;
-                    verts[i] = Vertex::new(out[0], out[1], out[2], [1.0; 4]);
+                    let wgt = if clip[3] == 0.0 { 1.0 } else { clip[3] };
+                    verts[i] = Vertex::new(clip[0] / wgt, clip[1] / wgt, clip[2] / wgt, varying);
                 }
-                fb.draw_triangle_with_fragment(&Triangle(verts), &|varying| {
-                    program
-                        .run_fragment(varying, &uniforms)
-                        .unwrap_or([0.0, 0.0, 0.0, 1.0])
-                });
+                fb.draw_triangle_with_state(
+                    &Triangle(verts),
+                    &|varying| {
+                        program
+                            .run_fragment_tex(varying, &uniforms, sampled.as_ref())
+                            .unwrap_or([0.0, 0.0, 0.0, 1.0])
+                    },
+                    blend,
+                    depth_state,
+                );
             }
         }
     }
-    tex.rgba = fb.pixels().to_vec();
+    let pixels = fb.pixels().to_vec();
+    let depths = fb.depth().to_vec();
+    if let Some(tex) = state.metal.textures.get_mut(&draw.texture) {
+        tex.rgba = pixels;
+    }
+    if let Some(did) = draw.depth_texture {
+        if let Some(dtex) = state.metal.textures.get_mut(&did) {
+            dtex.depth = depths;
+        }
+    }
     Ok(())
 }
+
+fn execute_compute(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    job: &ComputeJob,
+) -> Result<(), (u64, String)> {
+    let (kernel, bindings) = {
+        let state = cell.borrow();
+        let metal = &state.metal;
+        let cp = metal
+            .compute_pipelines
+            .get(&job.pipeline)
+            .ok_or((ERR_UNKNOWN_OBJECT, "compute pipeline vanished".to_string()))?;
+        let lib = metal
+            .libraries
+            .get(&cp.library)
+            .ok_or((ERR_UNKNOWN_OBJECT, "compute library vanished".to_string()))?;
+        let kernel = lib
+            .kernels
+            .iter()
+            .find(|k| k.name == cp.kernel_name)
+            .cloned()
+            .ok_or((ERR_UNKNOWN_OBJECT, "kernel vanished".to_string()))?;
+        let mut bindings = Vec::new();
+        for (binding, kb) in kernel.buffers.iter().enumerate() {
+            let (id, offset) = job.buffers[binding]
+                .ok_or((ERR_BAD_BLOCK, "kernel binding unbound".to_string()))?;
+            let buf = &metal.buffers[&id];
+            bindings.push((kb.name.clone(), kb.writable, buf.guest_ptr, offset, buf.length));
+        }
+        (kernel, bindings)
+    };
+    let mut inputs: std::collections::HashMap<String, Vec<f32>> = std::collections::HashMap::new();
+    for (name, _writable, ptr, offset, length) in &bindings {
+        let floats = (length - *offset as usize) / 4;
+        let raw = core
+            .read_bytes(ptr + offset, floats * 4)
+            .map_err(|_| (ERR_FAULT, "compute buffer read fault".to_string()))?;
+        let mut values = Vec::with_capacity(floats);
+        for i in 0..floats {
+            values.push(f32::from_le_bytes([
+                raw[i * 4],
+                raw[i * 4 + 1],
+                raw[i * 4 + 2],
+                raw[i * 4 + 3],
+            ]));
+        }
+        inputs.insert(name.clone(), values);
+    }
+    let out = kernel
+        .run(&inputs, job.count)
+        .map_err(|e| (ERR_BAD_SHADER, format!("kernel: {e:?}")))?;
+    // Write the target buffer back to guest memory.
+    for (name, writable, ptr, offset, _length) in &bindings {
+        if *writable && *name == kernel.assignment.target_buffer {
+            let mut bytes = Vec::with_capacity(out.len() * 4);
+            for v in &out {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            core.write_bytes(ptr + offset, &bytes)
+                .map_err(|_| (ERR_FAULT, "compute buffer write fault".to_string()))?;
+        }
+    }
+    Ok(())
+}
+
 
 fn present_drawable(cell: &Rc<RefCell<HleState>>, did: u64) {
     let mut state = cell.borrow_mut();
