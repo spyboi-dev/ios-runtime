@@ -30,7 +30,7 @@ pub mod round16;
 pub mod round17;
 pub mod spirv;
 pub mod states;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_os = "android"))]
 pub mod vulkan;
 
 pub use advanced::{

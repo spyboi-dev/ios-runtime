@@ -1,13 +1,20 @@
-//! Real Vulkan rendering on the host software device (lavapipe).
-//! x86_64 only: the qemu-aarch64 test target has no Vulkan loader.
-//! The device renders the same triangle the CPU rasterizer draws,
-//! into an offscreen image that is copied to a host-visible buffer
-//! and read back as RGBA8 pixels. This is software rendering on a
-//! CPU Vulkan driver, not GPU rendering.
+//! Real Vulkan rendering through the platform Vulkan loader.
+//! The loader (`libvulkan.so` on Android, `libvulkan.so.1` on
+//! Linux) is opened at runtime by ash, so there is no link-time
+//! Vulkan dependency: on a target with no loader (qemu-aarch64)
+//! device creation fails cleanly and callers fall back to the
+//! CPU rasterizer. On Android the device is the real GPU; on
+//! the x86_64 host it is lavapipe (llvmpipe), a CPU Vulkan
+//! driver. Either way the same command blocks render into an
+//! offscreen image copied to a host-visible buffer and read
+//! back as RGBA8 pixels plus depth.
 
 use ash::vk;
 use std::ffi::CString;
 use std::fmt;
+use std::sync::{Mutex, OnceLock};
+
+use crate::rasterizer::{BlendState, DepthState};
 
 const VERT_SPV: &[u8] = include_bytes!("../shaders/triangle.vert.spv");
 const FRAG_SPV: &[u8] = include_bytes!("../shaders/triangle.frag.spv");
@@ -65,8 +72,9 @@ fn find_memory_type(
     None
 }
 
-/// A Vulkan device backed by the host software driver. Picks a CPU
-/// device (llvmpipe) when one enumerates, otherwise the first device.
+/// A Vulkan device on the platform driver. Picks a real GPU
+/// (discrete, then integrated) when one enumerates, then a CPU
+/// device (llvmpipe on the host), otherwise the first device.
 pub struct VulkanSoftwareDevice {
     #[allow(dead_code)]
     entry: ash::Entry,
@@ -76,6 +84,20 @@ pub struct VulkanSoftwareDevice {
     queue_family: u32,
     queue: vk::Queue,
     device_name: String,
+    /// Serializes queue submissions: a Vulkan queue is
+    /// externally synchronized.
+    submit_lock: Mutex<()>,
+}
+
+/// The process-wide Vulkan device, created on first use.
+/// `None` when no loader or device is available (qemu, or
+/// `IOS_RUNTIME_METAL_GPU=off` handled by callers); callers
+/// fall back to the CPU rasterizer.
+pub fn shared_device() -> Option<&'static VulkanSoftwareDevice> {
+    static DEVICE: OnceLock<Option<VulkanSoftwareDevice>> = OnceLock::new();
+    DEVICE
+        .get_or_init(|| VulkanSoftwareDevice::new().ok())
+        .as_ref()
 }
 
 impl VulkanSoftwareDevice {
@@ -89,14 +111,22 @@ impl VulkanSoftwareDevice {
         let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
         let instance = unsafe { entry.create_instance(&create_info, None) }?;
         let physicals = unsafe { instance.enumerate_physical_devices() }?;
+        // Real GPUs first (Android), then CPU devices
+        // (lavapipe on the host), then anything else.
+        let rank = |p: vk::PhysicalDevice| {
+            let props = unsafe { instance.get_physical_device_properties(p) };
+            match props.device_type {
+                vk::PhysicalDeviceType::DISCRETE_GPU => 0,
+                vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
+                vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
+                vk::PhysicalDeviceType::CPU => 3,
+                _ => 4,
+            }
+        };
         let physical = physicals
             .iter()
             .copied()
-            .find(|&p| {
-                let props = unsafe { instance.get_physical_device_properties(p) };
-                props.device_type == vk::PhysicalDeviceType::CPU
-            })
-            .or_else(|| physicals.first().copied())
+            .min_by_key(|&p| rank(p))
             .ok_or(VulkanError::NoDevice)?;
         let props = unsafe { instance.get_physical_device_properties(physical) };
         let device_name = props
@@ -126,6 +156,7 @@ impl VulkanSoftwareDevice {
             queue_family,
             queue,
             device_name,
+            submit_lock: Mutex::new(()),
         })
     }
 
@@ -175,6 +206,7 @@ impl VulkanSoftwareDevice {
                 "push constants must be a multiple of 4 bytes".to_string(),
             ));
         }
+        let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let device = &self.device;
         let format = vk::Format::R8G8B8A8_UNORM;
         let extent = vk::Extent3D {
@@ -518,6 +550,22 @@ impl VulkanSoftwareDevice {
         self.dispatch_compute_inner(compute_spv, inputs, output_len, constants)
     }
 
+    /// Dispatch a compute module with every kernel buffer
+    /// uploaded at its binding: `buffers` in binding order,
+    /// `output_index` the writable buffer read back, `count`
+    /// the thread count. Buffers may be longer than `count`;
+    /// allocations pad up to a workgroup multiple so padded
+    /// threads stay in bounds.
+    pub fn dispatch_compute_buffers(
+        &self,
+        compute_spv: &[u32],
+        buffers: &[&[f32]],
+        output_index: usize,
+        count: usize,
+    ) -> Result<Vec<f32>, VulkanError> {
+        self.dispatch_compute_buffers_inner(compute_spv, buffers, output_index, count, &[])
+    }
+
     fn dispatch_compute_inner(
         &self,
         compute_spv: &[u32],
@@ -525,7 +573,6 @@ impl VulkanSoftwareDevice {
         output_len: usize,
         constants: &[(u32, f32)],
     ) -> Result<Vec<f32>, VulkanError> {
-        use crate::compute::COMPUTE_LOCAL_SIZE;
         if output_len == 0 {
             return Err(VulkanError::LoadFailed(
                 "compute dispatch needs at least one output element".to_string(),
@@ -539,11 +586,51 @@ impl VulkanSoftwareDevice {
                 )));
             }
         }
+        let zeros = vec![0.0f32; output_len];
+        let mut buffers: Vec<&[f32]> = inputs.to_vec();
+        buffers.push(&zeros);
+        self.dispatch_compute_buffers_inner(
+            compute_spv,
+            &buffers,
+            inputs.len(),
+            output_len,
+            constants,
+        )
+    }
+
+    fn dispatch_compute_buffers_inner(
+        &self,
+        compute_spv: &[u32],
+        inputs: &[&[f32]],
+        output_index: usize,
+        output_len: usize,
+        constants: &[(u32, f32)],
+    ) -> Result<Vec<f32>, VulkanError> {
+        use crate::compute::COMPUTE_LOCAL_SIZE;
+        if output_len == 0 {
+            return Err(VulkanError::LoadFailed(
+                "compute dispatch needs at least one output element".to_string(),
+            ));
+        }
+        if output_index >= inputs.len() {
+            return Err(VulkanError::LoadFailed(format!(
+                "compute output index {output_index} out of range"
+            )));
+        }
+        for input in inputs {
+            if input.len() < output_len {
+                return Err(VulkanError::LoadFailed(format!(
+                    "compute buffer has {} elements, expected at least {output_len}",
+                    input.len()
+                )));
+            }
+        }
+        let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let device = &self.device;
         let local = COMPUTE_LOCAL_SIZE as usize;
         let padded = output_len.div_ceil(local) * local;
         let groups = (padded / local) as u32;
-        let buffer_count = inputs.len() + 1;
+        let buffer_count = inputs.len();
         let mem_props = unsafe {
             self.instance
                 .get_physical_device_memory_properties(self.physical)
@@ -552,8 +639,12 @@ impl VulkanSoftwareDevice {
         // One host-visible storage buffer per binding, padded.
         let mut buffers = Vec::new();
         let mut memories = Vec::new();
-        for _ in 0..buffer_count {
-            let size = (padded * 4) as u64;
+        let capacities: Vec<usize> = inputs
+            .iter()
+            .map(|input| input.len().max(padded))
+            .collect();
+        for slot in 0..buffer_count {
+            let size = (capacities[slot] * 4) as u64;
             let buffer_info = vk::BufferCreateInfo::default()
                 .size(size)
                 .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
@@ -575,12 +666,13 @@ impl VulkanSoftwareDevice {
             buffers.push(buffer);
             memories.push(memory);
         }
-        // Fill the input buffers; the output buffer starts zeroed.
+        // Fill every buffer; capacity past the input length
+        // stays zero for padded threads.
         for (slot, input) in inputs.iter().enumerate() {
             let bytes: Vec<u8> = input
                 .iter()
                 .flat_map(|v| v.to_le_bytes())
-                .chain(std::iter::repeat(0u8).take((padded - input.len()) * 4))
+                .chain(std::iter::repeat(0u8).take((capacities[slot] - input.len()) * 4))
                 .collect();
             unsafe {
                 let ptr = device.map_memory(
@@ -619,11 +711,12 @@ impl VulkanSoftwareDevice {
         let set = unsafe { device.allocate_descriptor_sets(&alloc_info) }?[0];
         let buffer_infos: Vec<vk::DescriptorBufferInfo> = buffers
             .iter()
-            .map(|b| {
+            .enumerate()
+            .map(|(i, b)| {
                 vk::DescriptorBufferInfo::default()
                     .buffer(*b)
                     .offset(0)
-                    .range((padded * 4) as u64)
+                    .range((capacities[i] * 4) as u64)
             })
             .collect();
         let writes: Vec<vk::WriteDescriptorSet> = buffer_infos
@@ -714,7 +807,7 @@ impl VulkanSoftwareDevice {
             device.queue_submit(self.queue, std::slice::from_ref(&submit), fence)?;
             device.wait_for_fences(std::slice::from_ref(&fence), true, u64::MAX)?;
         }
-        let out_index = inputs.len();
+        let out_index = output_index;
         let out_bytes = (output_len * 4) as u64;
         let out = unsafe {
             let ptr = device.map_memory(
@@ -747,6 +840,952 @@ impl VulkanSoftwareDevice {
             }
         }
         Ok(out)
+    }
+}
+
+/// One guest-Metal draw, generalized: the framebuffer starts
+/// from `initial_rgba`/`initial_depth` (load action) or the
+/// clear values, draws `vertex_count` vertices (indices
+/// already expanded by the caller) with the compiled MSL
+/// SPIR-V, and reads back color and depth in Metal
+/// orientation (row 0 at the top, matching the CPU
+/// rasterizer).
+pub struct VulkanScene<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub initial_rgba: &'a [u8],
+    pub clear: Option<[f32; 4]>,
+    pub initial_depth: &'a [f32],
+    pub depth_clear: Option<f32>,
+    pub depth_state: DepthState,
+    pub blend: Option<BlendState>,
+    /// Packed vertices: `pos_components` floats of position,
+    /// then a float4 attribute when `has_attr`.
+    pub vertex_bytes: &'a [u8],
+    pub vertex_count: u32,
+    pub pos_components: u32,
+    pub has_attr: bool,
+    pub vert_spv: &'a [u32],
+    pub frag_spv: &'a [u32],
+    pub push_constants: &'a [u8],
+    /// Fragment texture (width, height, RGBA8), sampled with
+    /// nearest filtering and clamp-to-edge.
+    pub texture: Option<(u32, u32, &'a [u8])>,
+}
+
+/// Readback of a rendered scene.
+pub struct VulkanSceneOutput {
+    pub rgba: Vec<u8>,
+    pub depth: Vec<f32>,
+}
+
+fn vk_blend_factor(code: u32) -> vk::BlendFactor {
+    match code {
+        0 => vk::BlendFactor::ZERO,
+        2 => vk::BlendFactor::SRC_COLOR,
+        3 => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
+        4 => vk::BlendFactor::SRC_ALPHA,
+        5 => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+        6 => vk::BlendFactor::DST_COLOR,
+        7 => vk::BlendFactor::ONE_MINUS_DST_COLOR,
+        8 => vk::BlendFactor::DST_ALPHA,
+        9 => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
+        _ => vk::BlendFactor::ONE,
+    }
+}
+
+fn vk_compare_op(code: u32) -> vk::CompareOp {
+    match code {
+        0 => vk::CompareOp::NEVER,
+        1 => vk::CompareOp::LESS,
+        2 => vk::CompareOp::EQUAL,
+        3 => vk::CompareOp::LESS_OR_EQUAL,
+        4 => vk::CompareOp::GREATER,
+        5 => vk::CompareOp::NOT_EQUAL,
+        6 => vk::CompareOp::GREATER_OR_EQUAL,
+        _ => vk::CompareOp::ALWAYS,
+    }
+}
+
+struct HostBuffer {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+}
+
+impl VulkanSoftwareDevice {
+    fn host_buffer(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<HostBuffer, VulkanError> {
+        let device = &self.device;
+        let mem_props = unsafe {
+            self.instance
+                .get_physical_device_memory_properties(self.physical)
+        };
+        let info = vk::BufferCreateInfo::default()
+            .size(size.max(4))
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buffer = unsafe { device.create_buffer(&info, None) }?;
+        let req = unsafe { device.get_buffer_memory_requirements(buffer) };
+        let mem_type = find_memory_type(
+            &mem_props,
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )
+        .ok_or(VulkanError::NoMemoryType)?;
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_type);
+        let memory = unsafe { device.allocate_memory(&alloc, None) }?;
+        unsafe { device.bind_buffer_memory(buffer, memory, 0) }?;
+        Ok(HostBuffer { buffer, memory })
+    }
+
+    fn write_host_buffer(&self, hb: &HostBuffer, bytes: &[u8]) -> Result<(), VulkanError> {
+        unsafe {
+            let ptr = self.device.map_memory(
+                hb.memory,
+                0,
+                bytes.len() as u64,
+                vk::MemoryMapFlags::empty(),
+            )? as *mut u8;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            self.device.unmap_memory(hb.memory);
+        }
+        Ok(())
+    }
+
+    fn read_host_buffer(&self, hb: &HostBuffer, len: usize) -> Result<Vec<u8>, VulkanError> {
+        unsafe {
+            let ptr = self.device.map_memory(
+                hb.memory,
+                0,
+                len as u64,
+                vk::MemoryMapFlags::empty(),
+            )? as *const u8;
+            let mut out = vec![0u8; len];
+            std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), len);
+            self.device.unmap_memory(hb.memory);
+            Ok(out)
+        }
+    }
+
+    fn device_image(
+        &self,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<(vk::Image, vk::DeviceMemory), VulkanError> {
+        let device = &self.device;
+        let mem_props = unsafe {
+            self.instance
+                .get_physical_device_memory_properties(self.physical)
+        };
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let image = unsafe { device.create_image(&info, None) }?;
+        let req = unsafe { device.get_image_memory_requirements(image) };
+        let mem_type = find_memory_type(
+            &mem_props,
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )
+        .ok_or(VulkanError::NoMemoryType)?;
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_type);
+        let memory = unsafe { device.allocate_memory(&alloc, None) }?;
+        unsafe { device.bind_image_memory(image, memory, 0) }?;
+        Ok((image, memory))
+    }
+
+    fn image_view(
+        &self,
+        image: vk::Image,
+        format: vk::Format,
+        aspect: vk::ImageAspectFlags,
+    ) -> Result<vk::ImageView, VulkanError> {
+        let info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(aspect)
+                    .level_count(1)
+                    .layer_count(1),
+            );
+        Ok(unsafe { self.device.create_image_view(&info, None) }?)
+    }
+
+    /// Render one generalized scene (see `VulkanScene`) and
+    /// read back color and depth. Vulkan clip space is y-down
+    /// where Metal's is y-up, so the readback rows are flipped
+    /// to match the CPU rasterizer's orientation exactly.
+    pub fn render_scene(&self, scene: &VulkanScene) -> Result<VulkanSceneOutput, VulkanError> {
+        if !scene.push_constants.is_empty() && scene.push_constants.len() % 4 != 0 {
+            return Err(VulkanError::LoadFailed(
+                "push constants must be a multiple of 4 bytes".to_string(),
+            ));
+        }
+        let (width, height) = (scene.width.max(1), scene.height.max(1));
+        let pixel_count = (width as usize) * (height as usize);
+        if scene.initial_rgba.len() != pixel_count * 4
+            || scene.initial_depth.len() != pixel_count
+        {
+            return Err(VulkanError::LoadFailed(
+                "scene framebuffer sizes do not match dimensions".to_string(),
+            ));
+        }
+        // Depth format support: D32_SFLOAT as a depth
+        // attachment, or the scene falls back to the CPU.
+        let depth_format = vk::Format::D32_SFLOAT;
+        let fmt_props = unsafe {
+            self.instance
+                .get_physical_device_format_properties(self.physical, depth_format)
+        };
+        if !fmt_props
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
+        {
+            return Err(VulkanError::LoadFailed(
+                "D32_SFLOAT depth attachment unsupported".to_string(),
+            ));
+        }
+        let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let device = &self.device;
+        let color_format = vk::Format::R8G8B8A8_UNORM;
+
+        // --- Images -------------------------------------------------
+        let (color_image, color_mem) = self.device_image(
+            width,
+            height,
+            color_format,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST,
+        )?;
+        let color_view = self.image_view(color_image, color_format, vk::ImageAspectFlags::COLOR)?;
+        let (depth_image, depth_mem) = self.device_image(
+            width,
+            height,
+            depth_format,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST,
+        )?;
+        let depth_view = self.image_view(depth_image, depth_format, vk::ImageAspectFlags::DEPTH)?;
+
+        // Sampled texture, when bound.
+        let mut tex_resources: Option<(
+            vk::Image,
+            vk::DeviceMemory,
+            vk::ImageView,
+            vk::Sampler,
+            vk::DescriptorSetLayout,
+            vk::DescriptorPool,
+            vk::DescriptorSet,
+        )> = None;
+        if let Some((tw, th, _)) = scene.texture {
+            let (img, mem) = self.device_image(
+                tw.max(1),
+                th.max(1),
+                color_format,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            )?;
+            let view = self.image_view(img, color_format, vk::ImageAspectFlags::COLOR)?;
+            let sampler_info = vk::SamplerCreateInfo::default()
+                .mag_filter(vk::Filter::NEAREST)
+                .min_filter(vk::Filter::NEAREST)
+                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
+            let sampler = unsafe { device.create_sampler(&sampler_info, None) }?;
+            let binding = vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT);
+            let set_layout = unsafe {
+                device.create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default()
+                        .bindings(std::slice::from_ref(&binding)),
+                    None,
+                )
+            }?;
+            let pool_size = vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1);
+            let pool = unsafe {
+                device.create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(1)
+                        .pool_sizes(std::slice::from_ref(&pool_size)),
+                    None,
+                )
+            }?;
+            let set = unsafe {
+                device.allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(pool)
+                        .set_layouts(std::slice::from_ref(&set_layout)),
+                )
+            }?[0];
+            let image_info = vk::DescriptorImageInfo::default()
+                .sampler(sampler)
+                .image_view(view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            let write = vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(std::slice::from_ref(&image_info));
+            unsafe { device.update_descriptor_sets(std::slice::from_ref(&write), &[]) };
+            tex_resources = Some((img, mem, view, sampler, set_layout, pool, set));
+        }
+
+        // --- Render pass ---------------------------------------------
+        let color_load = if scene.clear.is_some() {
+            vk::AttachmentLoadOp::CLEAR
+        } else {
+            vk::AttachmentLoadOp::LOAD
+        };
+        let depth_load = if scene.depth_clear.is_some() {
+            vk::AttachmentLoadOp::CLEAR
+        } else {
+            vk::AttachmentLoadOp::LOAD
+        };
+        let color_attachment = vk::AttachmentDescription::default()
+            .format(color_format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(color_load)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        let depth_attachment = vk::AttachmentDescription::default()
+            .format(depth_format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(depth_load)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .initial_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        let attachments = [color_attachment, depth_attachment];
+        let color_ref = vk::AttachmentReference::default()
+            .attachment(0)
+            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        let depth_ref = vk::AttachmentReference::default()
+            .attachment(1)
+            .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        let subpass = vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(std::slice::from_ref(&color_ref))
+            .depth_stencil_attachment(&depth_ref);
+        let dependencies = [
+            vk::SubpassDependency::default()
+                .src_subpass(vk::SUBPASS_EXTERNAL)
+                .dst_subpass(0)
+                .src_stage_mask(
+                    vk::PipelineStageFlags::TRANSFER
+                        | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+                )
+                .dst_stage_mask(
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+                )
+                .src_access_mask(
+                    vk::AccessFlags::TRANSFER_WRITE
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                )
+                .dst_access_mask(
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                ),
+            vk::SubpassDependency::default()
+                .src_subpass(0)
+                .dst_subpass(vk::SUBPASS_EXTERNAL)
+                .src_stage_mask(
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                )
+                .dst_stage_mask(vk::PipelineStageFlags::TRANSFER)
+                .src_access_mask(
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                )
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
+        ];
+        let render_pass = unsafe {
+            device.create_render_pass(
+                &vk::RenderPassCreateInfo::default()
+                    .attachments(&attachments)
+                    .subpasses(std::slice::from_ref(&subpass))
+                    .dependencies(&dependencies),
+                None,
+            )
+        }?;
+        let fb_views = [color_view, depth_view];
+        let framebuffer = unsafe {
+            device.create_framebuffer(
+                &vk::FramebufferCreateInfo::default()
+                    .render_pass(render_pass)
+                    .attachments(&fb_views)
+                    .width(width)
+                    .height(height)
+                    .layers(1),
+                None,
+            )
+        }?;
+
+        // --- Pipeline -------------------------------------------------
+        let vert_module = unsafe {
+            device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(scene.vert_spv),
+                None,
+            )
+        }?;
+        let frag_module = unsafe {
+            device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(scene.frag_spv),
+                None,
+            )
+        }?;
+        let entry_name = CString::new("main").unwrap();
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vert_module)
+                .name(&entry_name),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(frag_module)
+                .name(&entry_name),
+        ];
+        let stride = (scene.pos_components + if scene.has_attr { 4 } else { 0 }) * 4;
+        let binding = vk::VertexInputBindingDescription::default()
+            .binding(0)
+            .stride(stride)
+            .input_rate(vk::VertexInputRate::VERTEX);
+        let pos_format = match scene.pos_components {
+            3 => vk::Format::R32G32B32_SFLOAT,
+            4 => vk::Format::R32G32B32A32_SFLOAT,
+            _ => vk::Format::R32G32_SFLOAT,
+        };
+        let mut attributes = vec![vk::VertexInputAttributeDescription::default()
+            .location(0)
+            .binding(0)
+            .format(pos_format)
+            .offset(0)];
+        if scene.has_attr {
+            attributes.push(
+                vk::VertexInputAttributeDescription::default()
+                    .location(1)
+                    .binding(0)
+                    .format(vk::Format::R32G32B32A32_SFLOAT)
+                    .offset(scene.pos_components * 4),
+            );
+        }
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(std::slice::from_ref(&binding))
+            .vertex_attribute_descriptions(&attributes);
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let viewport = vk::Viewport::default()
+            .width(width as f32)
+            .height(height as f32)
+            .max_depth(1.0);
+        let scissor = vk::Rect2D::default().extent(vk::Extent2D { width, height });
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewports(std::slice::from_ref(&viewport))
+            .scissors(std::slice::from_ref(&scissor));
+        let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(true)
+            .depth_write_enable(scene.depth_state.write)
+            .depth_compare_op(vk_compare_op(scene.depth_state.compare));
+        let blend_attachment = match scene.blend {
+            Some(b) => vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .src_color_blend_factor(vk_blend_factor(b.src_rgb))
+                .dst_color_blend_factor(vk_blend_factor(b.dst_rgb))
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk_blend_factor(b.src_alpha))
+                .dst_alpha_blend_factor(vk_blend_factor(b.dst_alpha))
+                .alpha_blend_op(vk::BlendOp::ADD)
+                .color_write_mask(vk::ColorComponentFlags::RGBA),
+            None => vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(vk::ColorComponentFlags::RGBA),
+        };
+        let blend = vk::PipelineColorBlendStateCreateInfo::default()
+            .attachments(std::slice::from_ref(&blend_attachment));
+        let push_range = vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+            .offset(0)
+            .size(scene.push_constants.len() as u32);
+        let mut layout_info = vk::PipelineLayoutCreateInfo::default();
+        if !scene.push_constants.is_empty() {
+            layout_info = layout_info.push_constant_ranges(std::slice::from_ref(&push_range));
+        }
+        if let Some((_, _, _, _, set_layout, _, _)) = &tex_resources {
+            layout_info = layout_info.set_layouts(std::slice::from_ref(set_layout));
+        }
+        let pipeline_layout = unsafe { device.create_pipeline_layout(&layout_info, None) }?;
+        let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&raster)
+            .multisample_state(&multisample)
+            .depth_stencil_state(&depth_stencil)
+            .color_blend_state(&blend)
+            .layout(pipeline_layout)
+            .render_pass(render_pass)
+            .subpass(0);
+        let pipelines = unsafe {
+            device.create_graphics_pipelines(
+                vk::PipelineCache::null(),
+                std::slice::from_ref(&pipeline_info),
+                None,
+            )
+        };
+        let pipeline = match pipelines {
+            Ok(p) => p.into_iter().next().unwrap(),
+            Err((_, e)) => return Err(VulkanError::Vulkan(e)),
+        };
+
+        // --- Buffers --------------------------------------------------
+        let vertex_buffer = self.host_buffer(
+            scene.vertex_bytes.len() as u64,
+            vk::BufferUsageFlags::VERTEX_BUFFER,
+        )?;
+        if !scene.vertex_bytes.is_empty() {
+            self.write_host_buffer(&vertex_buffer, scene.vertex_bytes)?;
+        }
+        let color_staging = self.host_buffer(
+            (pixel_count * 4) as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+        )?;
+        if scene.clear.is_none() {
+            // Upload in Vulkan row order (flipped), matching
+            // the readback flip, so loaded contents keep
+            // their Metal orientation.
+            let row = (width as usize) * 4;
+            let mut flipped = vec![0u8; scene.initial_rgba.len()];
+            for y in 0..height as usize {
+                let src = y * row;
+                let dst = (height as usize - 1 - y) * row;
+                flipped[dst..dst + row].copy_from_slice(&scene.initial_rgba[src..src + row]);
+            }
+            self.write_host_buffer(&color_staging, &flipped)?;
+        }
+        let depth_staging = self.host_buffer(
+            (pixel_count * 4) as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+        )?;
+        if scene.depth_clear.is_none() {
+            let mut depth_bytes = vec![0u8; pixel_count * 4];
+            for y in 0..height as usize {
+                for x in 0..width as usize {
+                    let src = y * width as usize + x;
+                    let dst = ((height as usize - 1 - y) * width as usize + x) * 4;
+                    depth_bytes[dst..dst + 4]
+                        .copy_from_slice(&scene.initial_depth[src].clamp(0.0, 1.0).to_le_bytes());
+                }
+            }
+            self.write_host_buffer(&depth_staging, &depth_bytes)?;
+        }
+        let tex_staging = match scene.texture {
+            Some((_, _, rgba)) => {
+                let hb = self.host_buffer(
+                    rgba.len() as u64,
+                    vk::BufferUsageFlags::TRANSFER_SRC,
+                )?;
+                self.write_host_buffer(&hb, rgba)?;
+                Some(hb)
+            }
+            None => None,
+        };
+
+        // --- Command buffer -------------------------------------------
+        let pool = unsafe {
+            device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(self.queue_family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
+        }?;
+        let cmd = unsafe {
+            device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+        }?[0];
+        let extent = vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        };
+        let color_range = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .level_count(1)
+            .layer_count(1);
+        let depth_range = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::DEPTH)
+            .level_count(1)
+            .layer_count(1);
+        let barrier = |image: vk::Image,
+                       range: vk::ImageSubresourceRange,
+                       old: vk::ImageLayout,
+                       new: vk::ImageLayout,
+                       src_access: vk::AccessFlags,
+                       dst_access: vk::AccessFlags| {
+            vk::ImageMemoryBarrier::default()
+                .image(image)
+                .subresource_range(range)
+                .old_layout(old)
+                .new_layout(new)
+                .src_access_mask(src_access)
+                .dst_access_mask(dst_access)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        };
+        unsafe {
+            device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
+            // Uploads: color and depth initial contents.
+            let mut pre_barriers = Vec::new();
+            if scene.clear.is_none() {
+                pre_barriers.push(barrier(
+                    color_image,
+                    color_range,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::TRANSFER_WRITE,
+                ));
+            } else {
+                pre_barriers.push(barrier(
+                    color_image,
+                    color_range,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                ));
+            }
+            if scene.depth_clear.is_none() {
+                pre_barriers.push(barrier(
+                    depth_image,
+                    depth_range,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::TRANSFER_WRITE,
+                ));
+            } else {
+                pre_barriers.push(barrier(
+                    depth_image,
+                    depth_range,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                ));
+            }
+            if let Some((img, _, _, _, _, _, _)) = &tex_resources {
+                pre_barriers.push(barrier(
+                    *img,
+                    color_range,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::TRANSFER_WRITE,
+                ));
+            }
+            device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER
+                    | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &pre_barriers,
+            );
+            if scene.clear.is_none() {
+                let region = vk::BufferImageCopy::default()
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .layer_count(1),
+                    )
+                    .image_extent(extent);
+                device.cmd_copy_buffer_to_image(
+                    cmd,
+                    color_staging.buffer,
+                    color_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    std::slice::from_ref(&region),
+                );
+            }
+            if scene.depth_clear.is_none() {
+                let region = vk::BufferImageCopy::default()
+                    .buffer_row_length(width)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::DEPTH)
+                            .layer_count(1),
+                    )
+                    .image_extent(extent);
+                device.cmd_copy_buffer_to_image(
+                    cmd,
+                    depth_staging.buffer,
+                    depth_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    std::slice::from_ref(&region),
+                );
+            }
+            if let (Some((img, _, _, _, _, _, _)), Some(staging), Some((tw, th, _))) =
+                (&tex_resources, &tex_staging, scene.texture)
+            {
+                let region = vk::BufferImageCopy::default()
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .layer_count(1),
+                    )
+                    .image_extent(vk::Extent3D {
+                        width: tw.max(1),
+                        height: th.max(1),
+                        depth: 1,
+                    });
+                device.cmd_copy_buffer_to_image(
+                    cmd,
+                    staging.buffer,
+                    *img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    std::slice::from_ref(&region),
+                );
+            }
+            let mut post_barriers = Vec::new();
+            if scene.clear.is_none() {
+                post_barriers.push(barrier(
+                    color_image,
+                    color_range,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                ));
+            }
+            if scene.depth_clear.is_none() {
+                post_barriers.push(barrier(
+                    depth_image,
+                    depth_range,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                ));
+            }
+            if let Some((img, _, _, _, _, _, _)) = &tex_resources {
+                post_barriers.push(barrier(
+                    *img,
+                    color_range,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::SHADER_READ,
+                ));
+            }
+            if !post_barriers.is_empty() {
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &post_barriers,
+                );
+            }
+            let clear_values = [
+                vk::ClearValue {
+                    color: vk::ClearColorValue {
+                        float32: scene.clear.unwrap_or([0.0, 0.0, 0.0, 0.0]),
+                    },
+                },
+                vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue {
+                        depth: scene.depth_clear.unwrap_or(1.0),
+                        stencil: 0,
+                    },
+                },
+            ];
+            device.cmd_begin_render_pass(
+                cmd,
+                &vk::RenderPassBeginInfo::default()
+                    .render_pass(render_pass)
+                    .framebuffer(framebuffer)
+                    .render_area(vk::Rect2D::default().extent(vk::Extent2D { width, height }))
+                    .clear_values(&clear_values),
+                vk::SubpassContents::INLINE,
+            );
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            if !scene.push_constants.is_empty() {
+                device.cmd_push_constants(
+                    cmd,
+                    pipeline_layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    scene.push_constants,
+                );
+            }
+            if let Some((_, _, _, _, _, _, set)) = &tex_resources {
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    pipeline_layout,
+                    0,
+                    std::slice::from_ref(set),
+                    &[],
+                );
+            }
+            if scene.vertex_count > 0 {
+                device.cmd_bind_vertex_buffers(cmd, 0, &[vertex_buffer.buffer], &[0]);
+                device.cmd_draw(cmd, scene.vertex_count, 1, 0, 0);
+            }
+            device.cmd_end_render_pass(cmd);
+            let color_region = vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .image_extent(extent);
+            device.cmd_copy_image_to_buffer(
+                cmd,
+                color_image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                color_staging.buffer,
+                std::slice::from_ref(&color_region),
+            );
+            let depth_region = vk::BufferImageCopy::default()
+                .buffer_row_length(width)
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::DEPTH)
+                        .layer_count(1),
+                )
+                .image_extent(extent);
+            device.cmd_copy_image_to_buffer(
+                cmd,
+                depth_image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                depth_staging.buffer,
+                std::slice::from_ref(&depth_region),
+            );
+            device.end_command_buffer(cmd)?;
+        }
+        let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }?;
+        unsafe {
+            device.queue_submit(
+                self.queue,
+                std::slice::from_ref(
+                    &vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd)),
+                ),
+                fence,
+            )?;
+            device.wait_for_fences(std::slice::from_ref(&fence), true, u64::MAX)?;
+        }
+        let raw_rgba = self.read_host_buffer(&color_staging, pixel_count * 4)?;
+        let raw_depth = self.read_host_buffer(&depth_staging, pixel_count * 4)?;
+
+        unsafe {
+            device.destroy_fence(fence, None);
+            device.free_command_buffers(pool, &[cmd]);
+            device.destroy_command_pool(pool, None);
+            device.destroy_pipeline(pipeline, None);
+            device.destroy_pipeline_layout(pipeline_layout, None);
+            device.destroy_shader_module(vert_module, None);
+            device.destroy_shader_module(frag_module, None);
+            device.destroy_framebuffer(framebuffer, None);
+            device.destroy_render_pass(render_pass, None);
+            device.destroy_image_view(color_view, None);
+            device.destroy_image(color_image, None);
+            device.free_memory(color_mem, None);
+            device.destroy_image_view(depth_view, None);
+            device.destroy_image(depth_image, None);
+            device.free_memory(depth_mem, None);
+            for hb in [&vertex_buffer, &color_staging, &depth_staging] {
+                device.destroy_buffer(hb.buffer, None);
+                device.free_memory(hb.memory, None);
+            }
+            if let Some(hb) = &tex_staging {
+                device.destroy_buffer(hb.buffer, None);
+                device.free_memory(hb.memory, None);
+            }
+            if let Some((img, mem, view, sampler, set_layout, pool, _)) = tex_resources {
+                device.destroy_descriptor_pool(pool, None);
+                device.destroy_descriptor_set_layout(set_layout, None);
+                device.destroy_sampler(sampler, None);
+                device.destroy_image_view(view, None);
+                device.destroy_image(img, None);
+                device.free_memory(mem, None);
+            }
+        }
+
+        // Flip rows into Metal orientation.
+        let row = (width as usize) * 4;
+        let mut rgba = vec![0u8; raw_rgba.len()];
+        for y in 0..height as usize {
+            let src = y * row;
+            let dst = (height as usize - 1 - y) * row;
+            rgba[dst..dst + row].copy_from_slice(&raw_rgba[src..src + row]);
+        }
+        let mut depth = vec![0.0f32; pixel_count];
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let src = (y * width as usize + x) * 4;
+                let v = f32::from_le_bytes([
+                    raw_depth[src],
+                    raw_depth[src + 1],
+                    raw_depth[src + 2],
+                    raw_depth[src + 3],
+                ]);
+                depth[(height as usize - 1 - y) * width as usize + x] = v;
+            }
+        }
+        Ok(VulkanSceneOutput { rgba, depth })
     }
 }
 
@@ -970,5 +2009,358 @@ mod tests {
             diff * 100 / cpu_red.max(1) < 5,
             "red pixel counts differ too much: vulkan {vk_red}, cpu {cpu_red}"
         );
+    }
+
+    // --- Generalized scene vs CPU rasterizer -------------------
+
+    use crate::msl::{MslProgram, SampledTexture, Uniforms};
+    use crate::rasterizer::{BlendState, DepthState, Framebuffer, Triangle, Vertex};
+    use crate::spirv::{compile_msl_to_spirv, push_constant_bytes};
+
+    const SCENE_W: u32 = 64;
+    const SCENE_H: u32 = 64;
+
+    /// Render one draw on the CPU rasterizer exactly the way
+    /// the guest bridge does, returning the framebuffer.
+    fn cpu_scene(
+        program: &MslProgram,
+        uniforms: &Uniforms,
+        verts: &[([f32; 4], [f32; 4])],
+        initial_rgba: &[u8],
+        clear: Option<[f32; 4]>,
+        initial_depth: &[f32],
+        depth_clear: Option<f32>,
+        depth_state: DepthState,
+        blend: Option<BlendState>,
+        texture: Option<(u32, u32, &[u8])>,
+    ) -> Framebuffer {
+        let mut fb = Framebuffer::from_rgba_depth(
+            SCENE_W,
+            SCENE_H,
+            initial_rgba.to_vec(),
+            initial_depth.to_vec(),
+        )
+        .unwrap();
+        if let Some(c) = clear {
+            let saved = fb.depth().to_vec();
+            fb.clear(c);
+            fb = Framebuffer::from_rgba_depth(SCENE_W, SCENE_H, fb.pixels().to_vec(), saved)
+                .unwrap();
+        }
+        if let Some(dc) = depth_clear {
+            fb.clear_depth(dc);
+        }
+        let sampled = texture.map(|(tw, th, rgba)| SampledTexture {
+            width: tw,
+            height: th,
+            rgba,
+        });
+        for tri in verts.chunks_exact(3) {
+            let mut out = [Vertex::new(0.0, 0.0, 0.0, [1.0; 4]); 3];
+            for (i, (pos, attr)) in tri.iter().enumerate() {
+                let (clip, varying) = program.run_vertex_full(*pos, *attr, uniforms).unwrap();
+                let w = if clip[3] == 0.0 { 1.0 } else { clip[3] };
+                out[i] = Vertex::new(clip[0] / w, clip[1] / w, clip[2] / w, varying);
+            }
+            fb.draw_triangle_with_state(
+                &Triangle(out),
+                &|varying| {
+                    program
+                        .run_fragment_tex(varying, uniforms, sampled.as_ref())
+                        .unwrap()
+                },
+                blend,
+                depth_state,
+            );
+        }
+        fb
+    }
+
+    /// Render the same draw through the Vulkan scene path.
+    fn vulkan_scene(
+        dev: &VulkanSoftwareDevice,
+        program: &MslProgram,
+        uniforms: &Uniforms,
+        verts: &[([f32; 4], [f32; 4])],
+        initial_rgba: &[u8],
+        clear: Option<[f32; 4]>,
+        initial_depth: &[f32],
+        depth_clear: Option<f32>,
+        depth_state: DepthState,
+        blend: Option<BlendState>,
+        texture: Option<(u32, u32, &[u8])>,
+    ) -> VulkanSceneOutput {
+        let shaders = compile_msl_to_spirv(program).unwrap();
+        let (pos_comp, has_attr) = program.vertex_layout();
+        let mut vertex_bytes = Vec::new();
+        for (pos, attr) in verts {
+            for i in 0..pos_comp {
+                vertex_bytes.extend_from_slice(&pos[i].to_le_bytes());
+            }
+            if has_attr {
+                for v in attr {
+                    vertex_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        dev.render_scene(&VulkanScene {
+            width: SCENE_W,
+            height: SCENE_H,
+            initial_rgba,
+            clear,
+            initial_depth,
+            depth_clear,
+            depth_state,
+            blend,
+            vertex_bytes: &vertex_bytes,
+            vertex_count: verts.len() as u32,
+            pos_components: pos_comp as u32,
+            has_attr,
+            vert_spv: &shaders.vertex,
+            frag_spv: &shaders.fragment,
+            push_constants: &push_constant_bytes(uniforms),
+            texture,
+        })
+        .expect("vulkan scene renders")
+    }
+
+    fn blank(clear: [f32; 4]) -> (Vec<u8>, Vec<f32>) {
+        let n = (SCENE_W * SCENE_H) as usize;
+        let rgba: [u8; 4] = clear.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+        (rgba.repeat(n), vec![1.0; n])
+    }
+
+    fn assert_scene_agrees(vk: &VulkanSceneOutput, cpu: &Framebuffer, points: &[(u32, u32)]) {
+        for &(x, y) in points {
+            let v = pixel(&vk.rgba, SCENE_W, x, y);
+            let c = cpu.pixel(x, y).unwrap();
+            for i in 0..4 {
+                assert!(
+                    (v[i] as i32 - c[i] as i32).abs() <= 2,
+                    "pixel ({x},{y}) channel {i}: vulkan {v:?} vs cpu {c:?}"
+                );
+            }
+        }
+        let agree = vk
+            .rgba
+            .chunks_exact(4)
+            .zip(cpu.pixels().chunks_exact(4))
+            .filter(|(v, c)| v.iter().zip(c.iter()).all(|(a, b)| (*a as i32 - *b as i32).abs() <= 2))
+            .count();
+        let total = (SCENE_W * SCENE_H) as usize;
+        if agree * 100 / total < 98 {
+            let mut shown = 0;
+            for y in 0..SCENE_H {
+                for x in 0..SCENE_W {
+                    let v = pixel(&vk.rgba, SCENE_W, x, y);
+                    let c = cpu.pixel(x, y).unwrap();
+                    if v.iter().zip(c.iter()).any(|(a, b)| (*a as i32 - *b as i32).abs() > 2)
+                        && shown < 12
+                    {
+                        eprintln!("mismatch ({x},{y}): vulkan {v:?} cpu {c:?}");
+                        shown += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            agree * 100 / total >= 98,
+            "only {agree}/{total} pixels agree"
+        );
+    }
+
+    #[test]
+    fn scene_triangle_matches_cpu() {
+        let dev = VulkanSoftwareDevice::new().expect("lavapipe device enumerates");
+        let program = MslProgram::parse(
+            "vertex float4 vmain(float2 position [[position]], constant float2 *scale [[buffer(0)]]) { \
+             return float4(position.x * scale.x, position.y * scale.y, 0.0, 1.0); } \
+             fragment float4 fmain(float4 in [[stage_in]], constant float4 *color [[buffer(0)]]) { return color; }",
+        )
+        .unwrap();
+        let uniforms = Uniforms {
+            scale: [1.0, 1.0],
+            color: [1.0, 0.0, 0.0, 1.0],
+            ..Uniforms::default()
+        };
+        let verts = [
+            ([-0.5, -0.5, 0.0, 1.0], [1.0; 4]),
+            ([0.5, -0.5, 0.0, 1.0], [1.0; 4]),
+            ([0.0, 0.5, 0.0, 1.0], [1.0; 4]),
+        ];
+        let (rgba, depth) = blank([0.0, 0.0, 0.0, 0.0]);
+        let vk = vulkan_scene(
+            &dev, &program, &uniforms, &verts, &rgba, Some([0.0, 0.0, 1.0, 1.0]), &depth,
+            Some(1.0), DepthState::LEGACY, None, None,
+        );
+        let cpu = cpu_scene(
+            &program, &uniforms, &verts, &rgba, Some([0.0, 0.0, 1.0, 1.0]), &depth, Some(1.0),
+            DepthState::LEGACY, None, None,
+        );
+        assert_eq!(pixel(&vk.rgba, SCENE_W, 32, 32), [255, 0, 0, 255]);
+        assert_eq!(pixel(&vk.rgba, SCENE_W, 0, 0), [0, 0, 255, 255]);
+        assert_scene_agrees(&vk, &cpu, &[(32, 32), (0, 0), (32, 20), (20, 40)]);
+    }
+
+    #[test]
+    fn scene_attribute_interpolation_matches_cpu() {
+        let dev = VulkanSoftwareDevice::new().expect("lavapipe device enumerates");
+        let program = MslProgram::parse(
+            "vertex float4 vmain(float3 position [[position]], float4 tint [[attribute(0)]]) { \
+             return float4(position.x, position.y, position.z, 1.0); } \
+             fragment float4 fmain(float4 in [[stage_in]]) { return in; }",
+        )
+        .unwrap();
+        let verts = [
+            ([-0.75, -0.75, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]),
+            ([0.75, -0.75, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]),
+            ([0.0, 0.75, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]),
+        ];
+        let (rgba, depth) = blank([0.0, 0.0, 0.0, 0.0]);
+        let vk = vulkan_scene(
+            &dev, &program, &Uniforms::default(), &verts, &rgba, Some([0.0, 0.0, 0.0, 1.0]),
+            &depth, Some(1.0), DepthState::LEGACY, None, None,
+        );
+        let cpu = cpu_scene(
+            &program, &Uniforms::default(), &verts, &rgba, Some([0.0, 0.0, 0.0, 1.0]), &depth,
+            Some(1.0), DepthState::LEGACY, None, None,
+        );
+        assert_scene_agrees(&vk, &cpu, &[(32, 32), (16, 48), (48, 48), (32, 16)]);
+        let center = pixel(&vk.rgba, SCENE_W, 32, 32);
+        assert!(center[0] > 40 && center[1] > 40 && center[2] > 40, "{center:?}");
+    }
+
+    #[test]
+    fn scene_texture_sampling_matches_cpu() {
+        let dev = VulkanSoftwareDevice::new().expect("lavapipe device enumerates");
+        let program = MslProgram::parse(
+            "vertex float4 vmain(float2 position [[position]], float4 uv [[attribute(0)]]) { \
+             return float4(position.x, position.y, 0.0, 1.0); } \
+             fragment float4 fmain(float4 in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]]) { \
+             return tex.sample(s, in.xy); }",
+        )
+        .unwrap();
+        // 2x2 texels: red, green / blue, white (row 0 first).
+        let tex_rgba: [u8; 16] = [
+            255, 0, 0, 255, 0, 255, 0, 255, //
+            0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        let quad = [
+            ([-1.0, -1.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]),
+            ([1.0, -1.0, 0.0, 1.0], [1.0, 1.0, 0.0, 1.0]),
+            ([1.0, 1.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]),
+            ([-1.0, -1.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]),
+            ([1.0, 1.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]),
+            ([-1.0, 1.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]),
+        ];
+        let (rgba, depth) = blank([0.0, 0.0, 0.0, 0.0]);
+        let tex = Some((2, 2, tex_rgba.as_slice()));
+        let vk = vulkan_scene(
+            &dev, &program, &Uniforms::default(), &quad, &rgba, Some([0.0, 0.0, 0.0, 1.0]),
+            &depth, Some(1.0), DepthState::LEGACY, None, tex,
+        );
+        let cpu = cpu_scene(
+            &program, &Uniforms::default(), &quad, &rgba, Some([0.0, 0.0, 0.0, 1.0]), &depth,
+            Some(1.0), DepthState::LEGACY, None, tex,
+        );
+        assert_eq!(pixel(&vk.rgba, SCENE_W, 16, 16), [255, 0, 0, 255]);
+        assert_eq!(pixel(&vk.rgba, SCENE_W, 48, 16), [0, 255, 0, 255]);
+        assert_eq!(pixel(&vk.rgba, SCENE_W, 16, 48), [0, 0, 255, 255]);
+        assert_eq!(pixel(&vk.rgba, SCENE_W, 48, 48), [255, 255, 255, 255]);
+        assert_scene_agrees(&vk, &cpu, &[(16, 16), (48, 16), (16, 48), (48, 48)]);
+    }
+
+    #[test]
+    fn scene_blend_and_depth_match_cpu() {
+        let dev = VulkanSoftwareDevice::new().expect("lavapipe device enumerates");
+        let program = MslProgram::parse(
+            "vertex float4 vmain(float3 position [[position]]) { \
+             return float4(position.x, position.y, position.z, 1.0); } \
+             fragment float4 fmain(float4 in [[stage_in]], constant float4 *color [[buffer(0)]]) { return color; }",
+        )
+        .unwrap();
+        let blend = BlendState {
+            src_rgb: 4,
+            dst_rgb: 5,
+            src_alpha: 1,
+            dst_alpha: 5,
+        };
+        let depth_state = DepthState {
+            compare: 1,
+            write: true,
+        };
+        let tri = |z: f32| {
+            [
+                ([-0.5, -0.5, z, 1.0], [1.0; 4]),
+                ([0.5, -0.5, z, 1.0], [1.0; 4]),
+                ([0.0, 0.5, z, 1.0], [1.0; 4]),
+            ]
+        };
+        let (rgba, depth) = blank([0.0, 0.0, 0.0, 0.0]);
+        // Pass 1: half-alpha red over blue clear, blended.
+        let red = Uniforms {
+            color: [1.0, 0.0, 0.0, 0.5],
+            ..Uniforms::default()
+        };
+        let vk1 = vulkan_scene(
+            &dev, &program, &red, &tri(0.5), &rgba, Some([0.0, 0.0, 1.0, 1.0]), &depth,
+            Some(1.0), depth_state, Some(blend), None,
+        );
+        let cpu1 = cpu_scene(
+            &program, &red, &tri(0.5), &rgba, Some([0.0, 0.0, 1.0, 1.0]), &depth, Some(1.0),
+            depth_state, Some(blend), None,
+        );
+        // Half-alpha red over blue: [128, 0, 128] up to
+        // UNORM rounding (lavapipe gives 127 on blue).
+        let blended = pixel(&vk1.rgba, SCENE_W, 32, 32);
+        assert!(
+            (blended[0] as i32 - 128).abs() <= 1
+                && blended[1] == 0
+                && (blended[2] as i32 - 128).abs() <= 1
+                && blended[3] == 255,
+            "{blended:?}"
+        );
+        assert_scene_agrees(&vk1, &cpu1, &[(32, 32), (0, 0)]);
+        // Pass 2: green farther (z 0.75) must lose the depth
+        // test against pass 1's depth; nearer (z 0.25) wins.
+        let green = Uniforms {
+            color: [0.0, 1.0, 0.0, 1.0],
+            ..Uniforms::default()
+        };
+        let vk_far = vulkan_scene(
+            &dev, &program, &green, &tri(0.75), &vk1.rgba, None, &vk1.depth, None,
+            depth_state, None, None,
+        );
+        assert_eq!(pixel(&vk_far.rgba, SCENE_W, 32, 32), blended);
+        let vk_near = vulkan_scene(
+            &dev, &program, &green, &tri(0.25), &vk1.rgba, None, &vk1.depth, None,
+            depth_state, None, None,
+        );
+        assert_eq!(pixel(&vk_near.rgba, SCENE_W, 32, 32), [0, 255, 0, 255]);
+        let cpu_near = cpu_scene(
+            &program, &green, &tri(0.25), cpu1.pixels(), None, cpu1.depth(), None,
+            depth_state, None, None,
+        );
+        assert_scene_agrees(&vk_near, &cpu_near, &[(32, 32), (0, 0), (32, 20)]);
+    }
+
+    #[test]
+    fn compute_buffers_dispatch_matches_cpu_kernel() {
+        use crate::compute::compile_kernel_to_spirv;
+        use crate::msl::MslKernel;
+        let source = "kernel void add_arrays(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]], device float *out [[buffer(2)]], uint gid [[thread_position_in_grid]]) { out[gid] = a[gid] + b[gid]; }";
+        let kernel = MslKernel::parse(source).unwrap();
+        let spv = compile_kernel_to_spirv(&kernel).unwrap();
+        let dev = VulkanSoftwareDevice::new().expect("lavapipe device enumerates");
+        let a: Vec<f32> = (0..100).map(|i| i as f32).collect();
+        let b: Vec<f32> = (0..100).map(|i| (i * 2) as f32).collect();
+        let out_init = vec![0.0f32; 128];
+        let out = dev
+            .dispatch_compute_buffers(&spv, &[&a, &b, &out_init], 2, 100)
+            .expect("vulkan compute dispatch");
+        assert_eq!(out.len(), 100);
+        for i in 0..100 {
+            assert_eq!(out[i], (i * 3) as f32, "index {i}");
+        }
     }
 }
