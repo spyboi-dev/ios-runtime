@@ -23,13 +23,14 @@
 //! apps fall back instead of dying mid-frame.
 //!
 //! Execution: MSL programs parse through metal-compat's
-//! MSL subset and compile to SPIR-V. On x86_64 hosts
-//! with a working lavapipe device, single-triangle
-//! draws run through Vulkan; everything else (and all
-//! aarch64/qemu runs) uses the CPU rasterizer with the
-//! MSL interpreter shading pixels. Presentation copies
-//! the drawable texture into the CAMetalLayer's host
-//! mirror layer contents.
+//! MSL subset and compile to SPIR-V. Draws and compute
+//! dispatches run through Vulkan when a device is
+//! available (the real GPU on Android via the runtime
+//! loader, lavapipe on x86_64 hosts); without one
+//! (qemu-aarch64, or `IOS_RUNTIME_METAL_BACKEND=cpu`)
+//! the CPU rasterizer runs the MSL interpreter.
+//! Presentation copies the drawable texture into the
+//! CAMetalLayer's host mirror layer contents.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -205,18 +206,40 @@ fn gpu_available() -> bool {
     )
 }
 
-/// Backend code for DEVICE_INFO: 1 when the Vulkan
-/// (lavapipe) path is usable on this host, else 0 (CPU
-/// rasterizer). Probed once per call; device creation
-/// itself is cheap to attempt.
+/// Backend code for DEVICE_INFO: 1 when the Vulkan path
+/// is usable on this host (real GPU on Android, lavapipe
+/// on x86_64), else 0 (CPU rasterizer). The device is
+/// created once and cached by metal-compat.
 fn backend_code() -> u64 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_os = "android"))]
     {
-        if metal_compat::vulkan::VulkanSoftwareDevice::new().is_ok() {
+        if metal_backend() != MetalBackend::Cpu
+            && metal_compat::vulkan::shared_device().is_some()
+        {
             return 1;
         }
     }
     0
+}
+
+/// Execution backend selection. `IOS_RUNTIME_METAL_BACKEND`
+/// accepts `cpu` (force the rasterizer) or `vulkan` (force
+/// a Vulkan attempt); anything else is automatic: Vulkan
+/// when a device is available, CPU otherwise. A Vulkan
+/// failure always falls back to the CPU path for that draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetalBackend {
+    Auto,
+    Cpu,
+    Vulkan,
+}
+
+fn metal_backend() -> MetalBackend {
+    match std::env::var("IOS_RUNTIME_METAL_BACKEND").as_deref() {
+        Ok("cpu") => MetalBackend::Cpu,
+        Ok("vulkan") => MetalBackend::Vulkan,
+        _ => MetalBackend::Auto,
+    }
 }
 
 fn read_guest_string(core: &BridgeCore, ptr: u64, len: u64) -> String {
@@ -1302,7 +1325,7 @@ fn execute_draw(
 ) -> Result<(), (u64, String)> {
     // Resolve vertices (position + attribute), uniforms,
     // program, blend, and the bound texture.
-    let (vertices, uniforms, program_shaders, blend, tex_data, legacy_shape) = {
+    let (vertices, uniforms, program_shaders, blend, tex_data, pos_comp, has_attr) = {
         let state = cell.borrow();
         let metal = &state.metal;
         let (program, shaders, blend) = if draw.pipeline != 0 {
@@ -1404,14 +1427,8 @@ fn execute_draw(
                 .get(&id)
                 .map(|t| (t.width, t.height, t.rgba.clone()))
         });
-        let legacy_shape = pos_comp == 2
-            && !has_attr
-            && draw.indices.is_none()
-            && draw.fragment_texture.is_none()
-            && blend.is_none()
-            && draw.depth_texture.is_none();
         let program_shaders = program.map(|p| (p, shaders));
-        (vertices, uniforms, program_shaders, blend, tex_data, legacy_shape)
+        (vertices, uniforms, program_shaders, blend, tex_data, pos_comp, has_attr)
     };
 
     // Depth state resolution: with a depth attachment,
@@ -1445,9 +1462,69 @@ fn execute_draw(
         };
         (tex.width, tex.height, tex.rgba.clone(), depth)
     };
-    let mut fb = Framebuffer::from_rgba_depth(w, h, rgba, depth)
-        .map_err(|e| (ERR_BAD_BLOCK, format!("framebuffer: {e:?}")))?;
-    if let Some(clear) = draw.clear {
+    // Vulkan path: every draw shape runs on the device when
+    // one is available (real GPU on Android, lavapipe on
+    // x86_64); any failure falls back to the CPU rasterizer
+    // below. The scene carries the pre-clear framebuffer, so
+    // load/clear semantics match the CPU path.
+    let mut vulkan_fb: Option<Framebuffer> = None;
+    if draw.vertex_count > 0 {
+        let (program, shaders) = program_shaders
+            .clone()
+            .ok_or((ERR_BAD_BLOCK, "draw with no program".to_string()))?;
+        let _ = program;
+        #[cfg(any(target_arch = "x86_64", target_os = "android"))]
+        {
+            if metal_backend() != MetalBackend::Cpu {
+                if let (Some(shaders), Some(device)) =
+                    (&shaders, metal_compat::vulkan::shared_device())
+                {
+                    let mut vertex_bytes =
+                        Vec::with_capacity(vertices.len() * (pos_comp + 4) * 4);
+                    for (pos, attr) in &vertices {
+                        for i in 0..pos_comp {
+                            vertex_bytes.extend_from_slice(&pos[i].to_le_bytes());
+                        }
+                        if has_attr {
+                            for v in attr {
+                                vertex_bytes.extend_from_slice(&v.to_le_bytes());
+                            }
+                        }
+                    }
+                    let scene = metal_compat::vulkan::VulkanScene {
+                        width: w,
+                        height: h,
+                        initial_rgba: &rgba,
+                        clear: draw.clear,
+                        initial_depth: &depth,
+                        depth_clear: draw.depth_clear,
+                        depth_state,
+                        blend,
+                        vertex_bytes: &vertex_bytes,
+                        vertex_count: vertices.len() as u32,
+                        pos_components: pos_comp as u32,
+                        has_attr,
+                        vert_spv: &shaders.vertex,
+                        frag_spv: &shaders.fragment,
+                        push_constants: &push_constant_bytes(&uniforms),
+                        texture: tex_data
+                            .as_ref()
+                            .map(|(tw, th, rgba)| (*tw, *th, rgba.as_slice())),
+                    };
+                    if let Ok(out) = device.render_scene(&scene) {
+                        vulkan_fb =
+                            Framebuffer::from_rgba_depth(w, h, out.rgba, out.depth).ok();
+                    }
+                }
+            }
+        }
+    }
+    let mut fb = match vulkan_fb {
+        Some(fb) => fb,
+        None => {
+            let mut fb = Framebuffer::from_rgba_depth(w, h, rgba, depth)
+                .map_err(|e| (ERR_BAD_BLOCK, format!("framebuffer: {e:?}")))?;
+            if let Some(clear) = draw.clear {
         // clear() also resets depth; restore attachment
         // depth semantics below via depth_clear.
         let saved_depth = fb.depth().to_vec();
@@ -1462,43 +1539,9 @@ fn execute_draw(
         fb.clear_depth(dc);
     }
     if draw.vertex_count > 0 {
-        let (program, shaders) = program_shaders
+        let (program, _shaders) = program_shaders
             .ok_or((ERR_BAD_BLOCK, "draw with no program".to_string()))?;
-        // Vulkan path: x86_64 + SPIR-V + legacy shape +
-        // single triangle.
-        let mut rendered = false;
-        #[cfg(target_arch = "x86_64")]
         {
-            if legacy_shape && vertices.len() == 3 {
-                if let Some(shaders) = &shaders {
-                    if let Ok(device) = metal_compat::vulkan::VulkanSoftwareDevice::new() {
-                        let verts = [
-                            [vertices[0].0[0], vertices[0].0[1]],
-                            [vertices[1].0[0], vertices[1].0[1]],
-                            [vertices[2].0[0], vertices[2].0[1]],
-                        ];
-                        let clear = draw.clear.unwrap_or([0.0, 0.0, 0.0, 0.0]);
-                        if let Ok(rgba) = device.render_with_spirv(
-                            w,
-                            h,
-                            clear,
-                            &verts,
-                            &shaders.vertex,
-                            &shaders.fragment,
-                            &push_constant_bytes(&uniforms),
-                        ) {
-                            if rgba.len() == (w as usize) * (h as usize) * 4 {
-                                let depth = fb.depth().to_vec();
-                                fb = Framebuffer::from_rgba_depth(w, h, rgba, depth)
-                                    .unwrap_or(fb);
-                                rendered = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if !rendered {
             // CPU path: vertex shader per vertex, then
             // rasterize with the fragment interpreter.
             let sampled = tex_data.as_ref().map(|(tw, th, rgba)| SampledTexture {
@@ -1531,6 +1574,9 @@ fn execute_draw(
             }
         }
     }
+            fb
+        }
+    };
     let pixels = fb.pixels().to_vec();
     let depths = fb.depth().to_vec();
     if let Some(tex) = state.metal.textures.get_mut(&draw.texture) {
@@ -1592,9 +1638,40 @@ fn execute_compute(
         }
         inputs.insert(name.clone(), values);
     }
-    let out = kernel
-        .run(&inputs, job.count)
-        .map_err(|e| (ERR_BAD_SHADER, format!("kernel: {e:?}")))?;
+    // Vulkan compute when a device is available; any
+    // failure falls back to the CPU kernel interpreter.
+    let mut vulkan_out: Option<Vec<f32>> = None;
+    #[cfg(any(target_arch = "x86_64", target_os = "android"))]
+    {
+        if metal_backend() != MetalBackend::Cpu {
+            if let (Ok(spv), Some(device)) = (
+                metal_compat::compute::compile_kernel_to_spirv(&kernel),
+                metal_compat::vulkan::shared_device(),
+            ) {
+                let ordered: Vec<&[f32]> = bindings
+                    .iter()
+                    .map(|(name, ..)| inputs[name].as_slice())
+                    .collect();
+                let output_index = bindings
+                    .iter()
+                    .position(|(name, writable, ..)| {
+                        *writable && *name == kernel.assignment.target_buffer
+                    })
+                    .unwrap_or(usize::MAX);
+                if output_index != usize::MAX {
+                    vulkan_out = device
+                        .dispatch_compute_buffers(&spv, &ordered, output_index, job.count)
+                        .ok();
+                }
+            }
+        }
+    }
+    let out = match vulkan_out {
+        Some(out) => out,
+        None => kernel
+            .run(&inputs, job.count)
+            .map_err(|e| (ERR_BAD_SHADER, format!("kernel: {e:?}")))?,
+    };
     // Write the target buffer back to guest memory.
     for (name, writable, ptr, offset, _length) in &bindings {
         if *writable && *name == kernel.assignment.target_buffer {
