@@ -159,7 +159,7 @@ static NSString *kComputeSource =
         att.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
         att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
         att.sourceAlphaBlendFactor = MTLBlendFactorOne;
-        att.destinationAlphaBlendFactor = MTLBlendFactorZero;
+        att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
     }
     return [_device newRenderPipelineStateWithDescriptor:desc error:&error];
 }
