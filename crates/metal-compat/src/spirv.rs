@@ -76,7 +76,15 @@ pub fn push_constant_bytes(uniforms: &Uniforms) -> Vec<u8> {
 }
 
 /// Compile an MSL program to SPIR-V vertex and fragment modules.
+/// Only the legacy shape compiles: float2 position, no
+/// second vertex attribute, no texture sampling. Other
+/// programs run on the CPU interpreter.
 pub fn compile_msl_to_spirv(program: &MslProgram) -> SpirvResult<CompiledShaders> {
+    if program.vertex_layout() != (2, false) || program.fragment_samples_texture() {
+        return Err(SpirvError::Type(
+            "program shape is not on the SPIR-V path".to_string(),
+        ));
+    }
     Ok(CompiledShaders {
         vertex: compile_vertex(program)?,
         fragment: compile_fragment(program)?,
@@ -103,16 +111,7 @@ fn components(ty: MslType) -> usize {
         MslType::Float2 => 2,
         MslType::Float3 => 3,
         MslType::Float4 => 4,
-    }
-}
-
-fn component_index(member: char) -> usize {
-    match member {
-        'x' | 'r' => 0,
-        'y' | 'g' => 1,
-        'z' | 'b' => 2,
-        'w' | 'a' => 3,
-        _ => 0,
+        MslType::Texture | MslType::Sampler => 0,
     }
 }
 
@@ -231,21 +230,50 @@ impl ModuleBuilder {
             Expr::Ident(name) => env.get(name).copied().ok_or_else(|| {
                 SpirvError::UnknownName(name.clone())
             }),
-            Expr::Member(inner, member) => {
+            Expr::Member(inner, indices) => {
                 let (id, ty) = self.expr(inner, env)?;
-                let index = component_index(*member);
-                if index >= components(ty) {
-                    return Err(SpirvError::Type(format!(
-                        "component .{member} does not exist on a {}-vector",
-                        components(ty)
-                    )));
+                for &index in indices {
+                    if index >= components(ty) {
+                        return Err(SpirvError::Type(format!(
+                            "component {index} does not exist on a {}-vector",
+                            components(ty)
+                        )));
+                    }
                 }
-                let out = build_err(
-                    self.b
-                        .composite_extract(self.float, None, id, vec![index as u32]),
-                )?;
-                Ok((out, MslType::Float))
+                if indices.len() == 1 {
+                    let out = build_err(self.b.composite_extract(
+                        self.float,
+                        None,
+                        id,
+                        vec![indices[0] as u32],
+                    ))?;
+                    return Ok((out, MslType::Float));
+                }
+                let out_ty = match indices.len() {
+                    2 => MslType::Float2,
+                    3 => MslType::Float3,
+                    _ => MslType::Float4,
+                };
+                let ty_id = match out_ty {
+                    MslType::Float2 => self.vec2,
+                    MslType::Float3 => self.vec3,
+                    _ => self.vec4,
+                };
+                let mut parts = Vec::new();
+                for &index in indices {
+                    parts.push(build_err(self.b.composite_extract(
+                        self.float,
+                        None,
+                        id,
+                        vec![index as u32],
+                    ))?);
+                }
+                let out = build_err(self.b.composite_construct(ty_id, None, parts))?;
+                Ok((out, out_ty))
             }
+            Expr::Sample(_, _) => Err(SpirvError::Type(
+                "texture sampling is not on the SPIR-V path".to_string(),
+            )),
             Expr::Constructor(ty, args) => {
                 let want = components(*ty);
                 let mut flat: Vec<spirv::Word> = Vec::new();

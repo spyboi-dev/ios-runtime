@@ -37,6 +37,72 @@ pub fn test_triangle() -> Triangle {
     ])
 }
 
+/// Blend factors, numbered as MTLBlendFactor:
+/// 0 Zero, 1 One, 2 SourceColor, 3 OneMinusSourceColor,
+/// 4 SourceAlpha, 5 OneMinusSourceAlpha,
+/// 6 DestinationColor, 7 OneMinusDestinationColor,
+/// 8 DestinationAlpha, 9 OneMinusDestinationAlpha.
+pub fn blend_factor(code: u32, src: [f32; 4], dst: [f32; 4], channel: usize) -> f32 {
+    match code {
+        0 => 0.0,
+        1 => 1.0,
+        2 => src[channel],
+        3 => 1.0 - src[channel],
+        4 => src[3],
+        5 => 1.0 - src[3],
+        6 => dst[channel],
+        7 => 1.0 - dst[channel],
+        8 => dst[3],
+        9 => 1.0 - dst[3],
+        _ => 1.0,
+    }
+}
+
+/// Fixed-function blend state (Add operation only):
+/// out = src * src_factor + dst * dst_factor, per
+/// channel group (RGB factors for channels 0-2, alpha
+/// factors for channel 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlendState {
+    pub src_rgb: u32,
+    pub dst_rgb: u32,
+    pub src_alpha: u32,
+    pub dst_alpha: u32,
+}
+
+/// Depth test state. `compare` is numbered as
+/// MTLCompareFunction: 0 Never, 1 Less, 2 Equal,
+/// 3 LessEqual, 4 Greater, 5 NotEqual,
+/// 6 GreaterEqual, 7 Always.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DepthState {
+    pub compare: u32,
+    pub write: bool,
+}
+
+impl DepthState {
+    /// The legacy guest-Metal default when a pass has
+    /// no depth attachment: nearer (smaller z) wins,
+    /// depth written, buffer cleared per draw.
+    pub const LEGACY: DepthState = DepthState {
+        compare: 1,
+        write: true,
+    };
+
+    fn passes(&self, z: f32, stored: f32) -> bool {
+        match self.compare {
+            0 => false,
+            1 => z < stored,
+            2 => z == stored,
+            3 => z <= stored,
+            4 => z > stored,
+            5 => z != stored,
+            6 => z >= stored,
+            _ => true,
+        }
+    }
+}
+
 /// RGBA8 framebuffer with a depth buffer.
 #[derive(Debug, Clone)]
 pub struct Framebuffer {
@@ -90,6 +156,40 @@ impl Framebuffer {
         }
     }
 
+    /// Wrap existing pixels plus an existing depth
+    /// buffer (a depth attachment's stored depths), so
+    /// depth persists across passes.
+    pub fn from_rgba_depth(
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        depth: Vec<f32>,
+    ) -> Result<Self, MetalError> {
+        let count = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or(MetalError::InvalidSize { length: 0 })?;
+        if width == 0 || height == 0 || rgba.len() != count * 4 || depth.len() != count {
+            return Err(MetalError::InvalidSize { length: rgba.len() });
+        }
+        Ok(Self {
+            width,
+            height,
+            pixels: rgba,
+            depth,
+        })
+    }
+
+    /// Clear only the depth buffer to `value`.
+    pub fn clear_depth(&mut self, value: f32) {
+        for d in self.depth.iter_mut() {
+            *d = value;
+        }
+    }
+
+    pub fn depth(&self) -> &[f32] {
+        &self.depth
+    }
+
     pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
         if x >= self.width || y >= self.height {
             return None;
@@ -116,6 +216,19 @@ impl Framebuffer {
         &mut self,
         triangle: &Triangle,
         fragment: &dyn Fn([f32; 4]) -> [f32; 4],
+    ) {
+        self.draw_triangle_with_state(triangle, fragment, None, DepthState::LEGACY);
+    }
+
+    /// Rasterize one triangle with explicit fixed-function
+    /// state: an optional blend state (None overwrites)
+    /// and a depth compare/write state.
+    pub fn draw_triangle_with_state(
+        &mut self,
+        triangle: &Triangle,
+        fragment: &dyn Fn([f32; 4]) -> [f32; 4],
+        blend: Option<BlendState>,
+        depth_state: DepthState,
     ) {
         let v = triangle.0;
         let to_px = |x: f32, y: f32| -> (f32, f32) {
@@ -146,17 +259,41 @@ impl Framebuffer {
                 }
                 let z = w0 * v[0].z + w1 * v[1].z + w2 * v[2].z;
                 let idx = (y * self.width + x) as usize;
-                if z >= self.depth[idx] {
+                if !depth_state.passes(z, self.depth[idx]) {
                     continue;
                 }
                 let mut varying = [0.0f32; 4];
                 for i in 0..4 {
                     varying[i] = w0 * v[0].color[i] + w1 * v[1].color[i] + w2 * v[2].color[i];
                 }
-                let color = fragment(varying);
-                self.depth[idx] = z;
-                let rgba = f32_to_rgba_u8(color);
+                let src = fragment(varying);
+                if depth_state.write {
+                    self.depth[idx] = z;
+                }
                 let off = idx * 4;
+                let color = match blend {
+                    Some(b) => {
+                        let dst = [
+                            self.pixels[off] as f32 / 255.0,
+                            self.pixels[off + 1] as f32 / 255.0,
+                            self.pixels[off + 2] as f32 / 255.0,
+                            self.pixels[off + 3] as f32 / 255.0,
+                        ];
+                        let mut out = [0.0f32; 4];
+                        for i in 0..4 {
+                            let (sf, df) = if i < 3 {
+                                (b.src_rgb, b.dst_rgb)
+                            } else {
+                                (b.src_alpha, b.dst_alpha)
+                            };
+                            out[i] = src[i] * blend_factor(sf, src, dst, i)
+                                + dst[i] * blend_factor(df, src, dst, i);
+                        }
+                        out
+                    }
+                    None => src,
+                };
+                let rgba = f32_to_rgba_u8(color);
                 self.pixels[off..off + 4].copy_from_slice(&rgba);
             }
         }
@@ -350,6 +487,69 @@ mod tests {
         assert!(center[0] > 40 && center[0] < 220);
         assert!(center[1] > 40 && center[1] < 220);
         assert!(center[2] > 40 && center[2] < 220);
+    }
+
+    #[test]
+    fn alpha_blend_mixes_over_clear_color() {
+        let mut fb = Framebuffer::new(16, 16).unwrap();
+        fb.clear(BLUE);
+        let tri = Triangle([
+            Vertex::new(-0.5, -0.5, 0.0, [1.0; 4]),
+            Vertex::new(0.5, -0.5, 0.0, [1.0; 4]),
+            Vertex::new(0.0, 0.5, 0.0, [1.0; 4]),
+        ]);
+        // src = (1,0,0,0.5); SrcAlpha / OneMinusSrcAlpha.
+        let blend = BlendState {
+            src_rgb: 4,
+            dst_rgb: 5,
+            src_alpha: 1,
+            dst_alpha: 0,
+        };
+        fb.draw_triangle_with_state(
+            &tri,
+            &|_| [1.0, 0.0, 0.0, 0.5],
+            Some(blend),
+            DepthState::LEGACY,
+        );
+        // 0.5*red + 0.5*blue = (128, 0, 128).
+        assert_eq!(fb.pixel(8, 8), Some([128, 0, 128, 128]));
+    }
+
+    #[test]
+    fn depth_state_greater_keeps_farther_and_nowrite_does_not_occlude() {
+        let mut fb = Framebuffer::new(16, 16).unwrap();
+        fb.clear(BLUE);
+        fb.clear_depth(0.5);
+        let near = Triangle([
+            Vertex::new(-0.5, -0.5, 0.25, [1.0; 4]),
+            Vertex::new(0.5, -0.5, 0.25, [1.0; 4]),
+            Vertex::new(0.0, 0.5, 0.25, [1.0; 4]),
+        ]);
+        let far = Triangle([
+            Vertex::new(-0.5, -0.5, 0.75, [1.0; 4]),
+            Vertex::new(0.5, -0.5, 0.75, [1.0; 4]),
+            Vertex::new(0.0, 0.5, 0.75, [1.0; 4]),
+        ]);
+        let greater = DepthState {
+            compare: 4,
+            write: true,
+        };
+        fb.draw_triangle_with_state(&near, &|_| [1.0, 0.0, 0.0, 1.0], None, greater);
+        assert_eq!(fb.pixel(8, 8), Some([0, 0, 255, 255]));
+        fb.draw_triangle_with_state(&far, &|_| [0.0, 1.0, 0.0, 1.0], None, greater);
+        assert_eq!(fb.pixel(8, 8), Some([0, 255, 0, 255]));
+        // Less with no write: near passes but does not
+        // store depth, so a later far Less draw still
+        // loses to the stored 0.75... near (0.25) wins
+        // visually, then far fails Less vs stored 0.75.
+        let less_nowrite = DepthState {
+            compare: 1,
+            write: false,
+        };
+        fb.draw_triangle_with_state(&near, &|_| [1.0, 0.0, 0.0, 1.0], None, less_nowrite);
+        assert_eq!(fb.pixel(8, 8), Some(RED));
+        fb.draw_triangle_with_state(&far, &|_| [0.0, 1.0, 0.0, 1.0], None, less_nowrite);
+        assert_eq!(fb.pixel(8, 8), Some(RED));
     }
 
     #[test]

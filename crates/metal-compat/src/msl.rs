@@ -64,6 +64,10 @@ pub enum MslType {
     Float4,
     Uint,
     Int,
+    /// `texture2d<float>` fragment parameter.
+    Texture,
+    /// `sampler` fragment parameter.
+    Sampler,
 }
 
 impl MslType {
@@ -73,6 +77,7 @@ impl MslType {
             MslType::Float2 => 2,
             MslType::Float3 => 3,
             MslType::Float4 => 4,
+            MslType::Texture | MslType::Sampler => 0,
         }
     }
 
@@ -84,6 +89,7 @@ impl MslType {
             "float4" => Some(MslType::Float4),
             "uint" => Some(MslType::Uint),
             "int" => Some(MslType::Int),
+            "sampler" => Some(MslType::Sampler),
             _ => None,
         }
     }
@@ -94,11 +100,16 @@ impl MslType {
 pub enum Expr {
     Number(f32),
     Ident(String),
-    Member(Box<Expr>, char),
+    /// Component access / swizzle: `.x`, `.xy`, `.rgba`.
+    Member(Box<Expr>, Vec<usize>),
     Constructor(MslType, Vec<Expr>),
     Binary(char, Box<Expr>, Box<Expr>),
     /// Buffer element access: `a[gid]`.
     Index(Box<Expr>, Box<Expr>),
+    /// Texture sample: `tex.sample(sampler, uv)`; the
+    /// sampler argument is parsed and ignored (nearest
+    /// filtering, clamp-to-edge).
+    Sample(Box<Expr>, Box<Expr>),
 }
 
 /// One function parameter: an optional `constant`, a type, an
@@ -192,11 +203,72 @@ impl MslProgram {
         position: [f32; 2],
         uniforms: &Uniforms,
     ) -> Result<[f32; 4], MslError> {
+        let (clip, _) = self.run_vertex_full(
+            [position[0], position[1], 0.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0],
+            uniforms,
+        )?;
+        Ok(clip)
+    }
+
+    /// Run the vertex shader for one vertex with full
+    /// attribute inputs. The first non-constant vertex
+    /// parameter receives `position` (truncated to its
+    /// component count: float2 xy, float3 xyz, float4
+    /// xyzw); the optional second non-constant parameter
+    /// receives `attribute` (the per-vertex float4
+    /// varying input, color or uv). Returns the
+    /// clip-space float4 and the varying passed to the
+    /// fragment stage (the attribute, passed through).
+    pub fn run_vertex_full(
+        &self,
+        position: [f32; 4],
+        attribute: [f32; 4],
+        uniforms: &Uniforms,
+    ) -> Result<([f32; 4], [f32; 4]), MslError> {
         let mut env = HashMap::new();
-        env.insert("position".to_string(), position.to_vec());
+        let mut attrs = self
+            .vertex
+            .params
+            .iter()
+            .filter(|p| !p.constant && p.ty.components() > 0);
+        if let Some(first) = attrs.next() {
+            let n = first.ty.components();
+            env.insert(first.name.clone(), position[..n].to_vec());
+        }
+        // Legacy binding: shaders that name the position
+        // parameter `position` keep working even when it
+        // is not the first parameter.
+        env.entry("position".to_string())
+            .or_insert_with(|| position[..2].to_vec());
+        if let Some(second) = attrs.next() {
+            let n = second.ty.components();
+            env.insert(second.name.clone(), attribute[..n].to_vec());
+        }
         add_uniforms(&mut env, uniforms);
-        let out = eval(&self.vertex.body, &env, &buffer_elements(&self.vertex))?;
-        vec4(out)
+        let out = eval(&self.vertex.body, &env, &buffer_elements(&self.vertex), None)?;
+        Ok((vec4(out)?, attribute))
+    }
+
+    /// Vertex attribute layout: (position components,
+    /// has second attribute). The position parameter is
+    /// the first non-constant vertex parameter.
+    pub fn vertex_layout(&self) -> (usize, bool) {
+        let mut attrs = self
+            .vertex
+            .params
+            .iter()
+            .filter(|p| !p.constant && p.ty.components() > 0);
+        let pos = attrs.next().map(|p| p.ty.components()).unwrap_or(2);
+        (pos, attrs.next().is_some())
+    }
+
+    /// Whether the fragment stage samples a texture.
+    pub fn fragment_samples_texture(&self) -> bool {
+        self.fragment
+            .params
+            .iter()
+            .any(|p| p.ty == MslType::Texture)
     }
 
     /// Run the fragment shader for one pixel. `varying` is the
@@ -206,11 +278,137 @@ impl MslProgram {
         varying: [f32; 4],
         uniforms: &Uniforms,
     ) -> Result<[f32; 4], MslError> {
+        self.run_fragment_tex(varying, uniforms, None)
+    }
+
+    /// Run the fragment shader with an optional bound
+    /// texture for `tex.sample(sampler, uv)`.
+    pub fn run_fragment_tex(
+        &self,
+        varying: [f32; 4],
+        uniforms: &Uniforms,
+        texture: Option<&SampledTexture>,
+    ) -> Result<[f32; 4], MslError> {
         let mut env = HashMap::new();
-        env.insert("in".to_string(), varying.to_vec());
+        // Bind the varying to the first non-constant,
+        // non-texture fragment parameter (any name), and
+        // to the legacy name `in`.
+        if let Some(first) = self
+            .fragment
+            .params
+            .iter()
+            .find(|p| !p.constant && p.ty.components() > 0)
+        {
+            env.insert(first.name.clone(), varying.to_vec());
+        }
+        env.entry("in".to_string())
+            .or_insert_with(|| varying.to_vec());
         add_uniforms(&mut env, uniforms);
-        let out = eval(&self.fragment.body, &env, &buffer_elements(&self.fragment))?;
+        let tex_name = self
+            .fragment
+            .params
+            .iter()
+            .find(|p| p.ty == MslType::Texture)
+            .map(|p| p.name.clone());
+        let tex = match (&tex_name, texture) {
+            (Some(name), Some(t)) => Some((name.as_str(), t)),
+            _ => None,
+        };
+        let out = eval(
+            &self.fragment.body,
+            &env,
+            &buffer_elements(&self.fragment),
+            tex,
+        )?;
         vec4(out)
+    }
+}
+
+/// A texture bound for fragment sampling: RGBA8 pixels,
+/// nearest filtering, clamp-to-edge addressing.
+#[derive(Debug, Clone, Copy)]
+pub struct SampledTexture<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: &'a [u8],
+}
+
+impl SampledTexture<'_> {
+    pub fn sample(&self, u: f32, v: f32) -> [f32; 4] {
+        if self.width == 0 || self.height == 0 || self.rgba.len() < 4 {
+            return [0.0, 0.0, 0.0, 1.0];
+        }
+        let x = ((u.clamp(0.0, 1.0) * self.width as f32) as u32).min(self.width - 1);
+        let y = ((v.clamp(0.0, 1.0) * self.height as f32) as u32).min(self.height - 1);
+        let off = ((y * self.width + x) * 4) as usize;
+        if off + 4 > self.rgba.len() {
+            return [0.0, 0.0, 0.0, 1.0];
+        }
+        [
+            self.rgba[off] as f32 / 255.0,
+            self.rgba[off + 1] as f32 / 255.0,
+            self.rgba[off + 2] as f32 / 255.0,
+            self.rgba[off + 3] as f32 / 255.0,
+        ]
+    }
+}
+
+/// A parsed MSL library: an optional render program
+/// (vertex + fragment) plus any compute kernels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MslLibrary {
+    pub program: Option<MslProgram>,
+    pub kernels: Vec<MslKernel>,
+}
+
+impl MslLibrary {
+    /// Parse library source mixing render functions and
+    /// kernels. A render program requires both a vertex
+    /// and a fragment function.
+    pub fn parse(source: &str) -> Result<Self, MslError> {
+        let stripped = strip_attributes(source);
+        let tokens = tokenize(&stripped)?;
+        let mut parser = Parser {
+            tokens,
+            pos: 0,
+        };
+        let mut vertex = None;
+        let mut fragment = None;
+        let mut kernels = Vec::new();
+        while parser.peek().is_some() {
+            if matches!(parser.peek(), Some(Token::Ident(n)) if n == "kernel") {
+                kernels.push(parser.parse_kernel()?);
+                continue;
+            }
+            let function = parser.parse_function()?;
+            match function.stage {
+                Stage::Vertex => {
+                    if vertex.is_some() {
+                        return Err(MslError::Parse("two vertex functions".to_string()));
+                    }
+                    vertex = Some(function);
+                }
+                Stage::Fragment => {
+                    if fragment.is_some() {
+                        return Err(MslError::Parse("two fragment functions".to_string()));
+                    }
+                    fragment = Some(function);
+                }
+            }
+        }
+        let program = match (vertex, fragment) {
+            (Some(vertex), Some(fragment)) => Some(MslProgram { vertex, fragment }),
+            (None, None) => None,
+            _ => {
+                return Err(MslError::Parse(
+                    "render program needs vertex and fragment".to_string(),
+                ))
+            }
+        };
+        if program.is_none() && kernels.is_empty() {
+            return Err(MslError::Parse("empty library".to_string()));
+        }
+        Ok(Self { program, kernels })
     }
 }
 
@@ -305,7 +503,7 @@ impl MslKernel {
         let mut out = Vec::with_capacity(count);
         for gid in 0..count {
             env.insert(self.index_param.clone(), vec![gid as f32]);
-            let value = eval(&self.assignment.value, &env, &HashMap::new())?;
+            let value = eval(&self.assignment.value, &env, &HashMap::new(), None)?;
             if value.len() != 1 {
                 return Err(MslError::Type(format!(
                     "kernel body must produce one float, got {} values",
@@ -421,7 +619,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>, MslError> {
                 .parse()
                 .map_err(|_| MslError::Parse(format!("bad number {text}")))?;
             tokens.push(Token::Number(value));
-        } else if "(){};,*+-/.=[]".contains(c) {
+        } else if "(){};,*+-/.=[]<>".contains(c) {
             tokens.push(Token::Sym(c));
             chars.next();
         } else {
@@ -501,8 +699,20 @@ impl Parser {
                     constant = true;
                 }
                 let ty_name = self.expect_ident("a parameter type")?;
-                let ty = MslType::parse(&ty_name)
-                    .ok_or_else(|| MslError::Parse(format!("unknown type {ty_name}")))?;
+                let ty = if ty_name == "texture2d" {
+                    self.expect_sym('<')?;
+                    let inner = self.expect_ident("a texture element type")?;
+                    if inner != "float" {
+                        return Err(MslError::Parse(format!(
+                            "unsupported texture element type {inner}"
+                        )));
+                    }
+                    self.expect_sym('>')?;
+                    MslType::Texture
+                } else {
+                    MslType::parse(&ty_name)
+                        .ok_or_else(|| MslError::Parse(format!("unknown type {ty_name}")))?
+                };
                 if self.peek_sym('*') {
                     self.next();
                 }
@@ -724,18 +934,26 @@ impl Parser {
                     while self.peek_sym('.') {
                         self.next();
                         let member = self.expect_ident("a component (.x/.y/.z/.w)")?;
-                        let mut chars = member.chars();
-                        let component = chars.next().ok_or_else(|| {
-                            MslError::Parse("empty component".to_string())
-                        })?;
-                        if chars.next().is_some()
-                            || !"xyzwrgba".contains(component)
+                        if member == "sample" && self.peek_sym('(') {
+                            self.next();
+                            let _sampler = self.parse_expr()?;
+                            self.expect_sym(',')?;
+                            let uv = self.parse_expr()?;
+                            self.expect_sym(')')?;
+                            expr = Expr::Sample(Box::new(expr), Box::new(uv));
+                            continue;
+                        }
+                        if member.is_empty()
+                            || member.len() > 4
+                            || !member.chars().all(|c| "xyzwrgba".contains(c))
                         {
                             return Err(MslError::Parse(format!(
                                 "bad component .{member}"
                             )));
                         }
-                        expr = Expr::Member(Box::new(expr), component);
+                        let indices: Vec<usize> =
+                            member.chars().map(component_index).collect();
+                        expr = Expr::Member(Box::new(expr), indices);
                     }
                     expr
                 };
@@ -787,6 +1005,7 @@ fn eval(
     expr: &Expr,
     env: &HashMap<String, Vec<f32>>,
     buffers: &HashMap<String, usize>,
+    texture: Option<(&str, &SampledTexture)>,
 ) -> Result<Vec<f32>, MslError> {
     match expr {
         Expr::Number(value) => Ok(vec![*value]),
@@ -794,19 +1013,42 @@ fn eval(
             .get(name)
             .cloned()
             .ok_or_else(|| MslError::UnknownName(name.clone())),
-        Expr::Member(inner, member) => {
-            let value = eval(inner, env, buffers)?;
-            let index = component_index(*member);
-            value.get(index).copied().map(|v| vec![v]).ok_or_else(|| {
-                MslError::Type(format!(
-                    "component .{member} does not exist on a {}-vector",
-                    value.len()
-                ))
-            })
+        Expr::Member(inner, indices) => {
+            let value = eval(inner, env, buffers, texture)?;
+            let mut out = Vec::with_capacity(indices.len());
+            for &index in indices {
+                out.push(value.get(index).copied().ok_or_else(|| {
+                    MslError::Type(format!(
+                        "component {index} does not exist on a {}-vector",
+                        value.len()
+                    ))
+                })?);
+            }
+            Ok(out)
+        }
+        Expr::Sample(base, uv) => {
+            let (name, tex) = texture.ok_or_else(|| {
+                MslError::Type("texture sample with no bound texture".to_string())
+            })?;
+            match base.as_ref() {
+                Expr::Ident(n) if n == name => {}
+                _ => {
+                    return Err(MslError::Type(
+                        "sample base is not the bound texture parameter".to_string(),
+                    ))
+                }
+            }
+            let uv = eval(uv, env, buffers, texture)?;
+            if uv.len() < 2 {
+                return Err(MslError::Type(
+                    "texture sample needs a float2 uv".to_string(),
+                ));
+            }
+            Ok(tex.sample(uv[0], uv[1]).to_vec())
         }
         Expr::Index(inner, index) => {
-            let values = eval(inner, env, buffers)?;
-            let at = eval(index, env, buffers)?;
+            let values = eval(inner, env, buffers, texture)?;
+            let at = eval(index, env, buffers, texture)?;
             let i = at.first().copied().ok_or_else(|| {
                 MslError::Type("empty index".to_string())
             })? as usize;
@@ -835,7 +1077,7 @@ fn eval(
         Expr::Constructor(ty, args) => {
             let mut flat = Vec::new();
             for arg in args {
-                flat.extend(eval(arg, env, buffers)?);
+                flat.extend(eval(arg, env, buffers, texture)?);
             }
             let want = ty.components();
             if args.len() == 1 && flat.len() == 1 && want > 1 {
@@ -850,8 +1092,8 @@ fn eval(
             Ok(flat)
         }
         Expr::Binary(op, left, right) => {
-            let l = eval(left, env, buffers)?;
-            let r = eval(right, env, buffers)?;
+            let l = eval(left, env, buffers, texture)?;
+            let r = eval(right, env, buffers, texture)?;
             let len = if l.len() == 1 {
                 r.len()
             } else if r.len() == 1 {
@@ -902,6 +1144,82 @@ mod tests {
              fragment float4 fmain(float4 in [[stage_in]], constant float4 *color [[buffer(0)]], constant float4 *color2 [[buffer(1)]]) {{ {body} }}"
         );
         MslProgram::parse(&source).unwrap()
+    }
+
+    #[test]
+    fn vertex_float3_position_and_color_attribute() {
+        let source = "vertex float4 vmain(float3 position [[position]], float4 color [[attribute(1)]]) { \
+            return float4(position, 1.0); } \
+            fragment float4 fmain(float4 in [[stage_in]]) { return in; }";
+        let program = MslProgram::parse(source).unwrap();
+        assert_eq!(program.vertex_layout(), (3, true));
+        let (clip, varying) = program
+            .run_vertex_full([0.5, -0.5, 0.25, 9.0], [1.0, 0.0, 0.0, 1.0], &Uniforms::default())
+            .unwrap();
+        assert_eq!(clip, [0.5, -0.5, 0.25, 1.0]);
+        assert_eq!(varying, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(
+            program.run_fragment(varying, &Uniforms::default()).unwrap(),
+            [1.0, 0.0, 0.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn fragment_samples_bound_texture() {
+        let source = "vertex float4 vmain(float2 position [[position]], float4 uv [[attribute(1)]]) { \
+            return float4(position, 0.0, 1.0); } \
+            fragment float4 fmain(float4 in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]]) { \
+            return tex.sample(s, in.xy); }";
+        let program = MslProgram::parse(source).unwrap();
+        assert!(program.fragment_samples_texture());
+        // 2x1 texture: red, green.
+        let rgba = [255u8, 0, 0, 255, 0, 255, 0, 255];
+        let tex = SampledTexture {
+            width: 2,
+            height: 1,
+            rgba: &rgba,
+        };
+        assert_eq!(
+            program
+                .run_fragment_tex([0.25, 0.5, 0.0, 0.0], &Uniforms::default(), Some(&tex))
+                .unwrap(),
+            [1.0, 0.0, 0.0, 1.0]
+        );
+        assert_eq!(
+            program
+                .run_fragment_tex([0.75, 0.5, 0.0, 0.0], &Uniforms::default(), Some(&tex))
+                .unwrap(),
+            [0.0, 1.0, 0.0, 1.0]
+        );
+        // No texture bound: sampling errors.
+        assert!(program
+            .run_fragment_tex([0.25, 0.5, 0.0, 0.0], &Uniforms::default(), None)
+            .is_err());
+    }
+
+    #[test]
+    fn library_parses_mixed_render_and_kernel() {
+        let source = "vertex float4 vmain(float2 position [[position]]) { \
+            return float4(position, 0.0, 1.0); } \
+            fragment float4 fmain(float4 in [[stage_in]]) { return in; } \
+            kernel void add(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]], device float *out [[buffer(2)]], uint gid [[thread_position_in_grid]]) { \
+            out[gid] = a[gid] + b[gid]; }";
+        let lib = MslLibrary::parse(source).unwrap();
+        assert!(lib.program.is_some());
+        assert_eq!(lib.kernels.len(), 1);
+        assert_eq!(lib.kernels[0].name, "add");
+        let mut inputs = HashMap::new();
+        inputs.insert("a".to_string(), vec![1.0, 2.0, 3.0]);
+        inputs.insert("b".to_string(), vec![10.0, 20.0, 30.0]);
+        assert_eq!(
+            lib.kernels[0].run(&inputs, 3).unwrap(),
+            vec![11.0, 22.0, 33.0]
+        );
+        let kernel_only = MslLibrary::parse(
+            "kernel void k(device float *out [[buffer(0)]], uint gid [[thread_position_in_grid]]) { out[gid] = 1.0; }",
+        )
+        .unwrap();
+        assert!(kernel_only.program.is_none());
     }
 
     #[test]
