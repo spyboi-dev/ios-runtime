@@ -85,7 +85,7 @@ jobs:
           mkdir -p .cargo
           printf '[target.aarch64-linux-android]\nlinker = "aarch64-linux-android34-clang"\nar = "llvm-ar"\n' > .cargo/config.toml
           export PATH="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
-          mkdir -p $HOME/workspace
+          sudo mkdir -p /home/hatch/workspace && sudo chown "$(whoami)" /home/hatch/workspace
           cargo test --release --target aarch64-linux-android -p android-bridge --test ${{ matrix.probe }} -- --nocapture 2>&1 | tee probe.log; test ${PIPESTATUS[0]} -eq 0
       - uses: actions/upload-artifact@v4
         if: always()
