@@ -9,9 +9,11 @@ description = "Metal API surface with Vulkan translation, CPU rasterizer, and la
 coregraphics = { path = "../coregraphics" }
 rspirv = "0.13"
 
-# ash only builds on the x86_64 host: the qemu-aarch64 test target
-# has no Vulkan loader.
-[target.'cfg(target_arch = "x86_64")'.dependencies]
+# ash loads the Vulkan loader at runtime (dlopen), so it
+# builds for Android too: on device it opens libvulkan.so
+# and reaches the real GPU; under qemu-aarch64 the load
+# fails cleanly and callers fall back to the CPU rasterizer.
+[target.'cfg(any(target_arch = "x86_64", target_os = "android"))'.dependencies]
 ash = "0.38"
 
 [dev-dependencies]
