@@ -202,3 +202,35 @@ Verified at the PRs and their diffs (merged 82b9a26, 51a400f,
    loads the previous cache. Our renderer adopts the same shape:
    growth-triggered writes, a quiesce path on app stop, atomic
    replace.
+
+## Round 6 update (2026-12-10): battery and registry versioning (#107)
+
+1. **IOKit registry regenerated at boot on version change.** The
+   registry was previously written once at install, so a newer
+   service description reached new installs only. The root now
+   keeps the device tree beside `registry.bin` with the generator
+   version that produced it; at every boot the registry is rebuilt
+   when the version differs. Our analog: stamp the prebound guest
+   image and generated registry artifacts with a generator version
+   and regenerate on mismatch instead of serving a stale artifact.
+2. **Android battery as AppleSmartBattery.** The registry describes
+   an `AppleSmartBattery` (IOPMPowerSource) that powerd matches and
+   reads. The host sends Android battery readings (percent,
+   charging status, plugs, temperature, voltage, current signed by
+   status, mAh remaining, cycles) over a host link served from the
+   start of boot — a process asks MobileGestalt once whether a
+   battery exists (`gas-gauge-battery` from `BatteryInstalled`), so
+   the first reading must arrive before that ask. The latest
+   reading lives in the shared arena, one copy for every process;
+   properties are written as powerd reads them (capacities in mAh,
+   temperature in hundredths of a degree), and interested clients
+   get `kIOPMMessageBatteryStatusHasChanged` per new reading.
+   Our analog: UIDevice battery state and IOPowerSources read one
+   host-fed power snapshot; battery monitoring notifications fire
+   on change, not on poll.
+3. **sysctl KERN_PROC_PID fills the fields programs read.** An
+   empty `kinfo_proc` (length 0) made every process name empty;
+   powerlogd runs only when its parent's name is launchd, so
+   battery-usage queries hung. Fill pid, name, parent, process
+   group, and ids. Our analog: process-table sysctls must answer
+   parent name and pgid, not just pid existence.
