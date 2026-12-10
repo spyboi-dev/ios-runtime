@@ -619,12 +619,20 @@ pub fn registry_membership(audit: &IpaAudit) -> RegistryMembership {
 /// `missing_by_use` order: highest count is the next real
 /// implementation to build.
 pub fn census_from_core(core: &BridgeCore) -> (Vec<CensusEntry>, Vec<(String, u64)>) {
-    let mut counts: HashMap<(String, String, bool), u64> = HashMap::new();
-    for (class, selector, ok) in &core.dispatch_log {
-        *counts
-            .entry((class.clone(), selector.clone(), *ok))
-            .or_insert(0) += 1;
-    }
+    let counts: HashMap<(String, String, bool), u64> = core
+        .dispatch_counts
+        .iter()
+        .map(|((class_id, selector_id, ok), count)| {
+            (
+                (
+                    core.intern_name(*class_id).to_string(),
+                    core.intern_name(*selector_id).to_string(),
+                    *ok,
+                ),
+                *count,
+            )
+        })
+        .collect();
     let mut census: Vec<CensusEntry> = counts
         .into_iter()
         .map(|((class, selector, implemented), count)| CensusEntry {

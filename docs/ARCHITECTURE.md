@@ -209,6 +209,16 @@ What matches this runtime: only the middle step of the slower path. This runtime
 
 `LC_MAIN` `entryoff` is an offset from the start of `__TEXT`. The entry state sets x0 to argc, x1 to argv, x2 to envp, x3 to the apple vector, x29 and x30 to 0, and the stack pointer 16-byte aligned. The executor refuses to enter on a non-ARM64 host.
 
+## Performance
+
+Launch phases and dispatch totals are measurable with `IOS_RUNTIME_TIMING=1`: the bridge prints `TIMING phase=<name> us=<n>` lines (parse_ipa, bridge_setup, discover_images, bind_map_images with fixup/map split, bind_map_main, register_classes, libsys_wiring, guest_run), a `launch_total_us` line with dispatch counts, and the top host selectors. The CI verify workflow runs the probes with timing on, so every run carries a before/after record. Qemu numbers are relative; they rank phases and compare changes, they are not device timings.
+
+Measured phase costs shaped four optimizations. Guest-memory access: `read_u64`/`write_u64` copy directly when the whole word sits in one mapped range, `read_cstr` scans the mapped span in place, and span resolution caches the last hit range (invalidated when ranges are added). Class registration writes each class/metaclass pair as one 224-byte block. Bind fixups resolve each import name once per image through a per-image cache keyed by (name, ordinal, weak), and bulk-stub membership is a hash set instead of a linear scan. Registry-only classes register lazily: launch registers the routed UIKit/Foundation classes, and the remaining 7,225 registry classes materialize on first lookup (`objc_getClass`, `objc_lookUpClass`, `objc_getMetaClass`, `NSClassFromString`, `superclass` dispatch) through `HleState::ensure_class`, which registers the superclass chain and still returns nil for unknown names.
+
+Dispatch: tallies (dispatch, guest-IMP, trap counts) key by interned class/selector ids, so a dispatch allocates no tally strings; selector names memoize by SEL pointer; and resolutions memoize per (start class, selector, class-method flag, bridge-receiver flag). A cached guest IMP runs directly; a cached host class is a hint that re-runs that class's routing and falls through to the full superclass walk when it stops applying. The cache is guarded by a method epoch bumped on class and category registration, dynamic class creation, `class_addMethod`, and IMP swaps; unknown selectors are never cached. The alloc/new path and the view-controller lifecycle special cases stay outside the cache.
+
+Reference numbers (CI, qemu-aarch64, guest_uikit_probe, 821 dispatches): launch total 4,047,797 µs before, 1,739,019 µs after; bridge_setup 1,510,683 µs → 454,681 µs; image fixups 1,104,820 µs → 519,177 µs; register_classes 417,572 µs → 54,045 µs. Gestures probe (24,171 dispatches): guest_run 3,424,241 µs → 2,861,674 µs. Dispatch counts and probe gates are identical before and after.
+
 ## Rules
 
 - Every parser read is bounds-checked; truncated or oversized input is an error

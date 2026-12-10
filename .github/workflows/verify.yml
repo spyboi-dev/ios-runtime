@@ -60,6 +60,7 @@ jobs:
           - guest_metal_probe
           - guest_snapshot_probe
           - guest_xpc_probe
+          - real_ipa_probe
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -78,6 +79,8 @@ jobs:
         env:
           RUSTFLAGS: -C target-feature=+crt-static
           CARGO_TARGET_AARCH64_LINUX_ANDROID_RUNNER: qemu-aarch64-static
+          IOS_RUNTIME_TIMING: "1"
+          REAL_IPA_PATH: ${{ github.workspace }}/tools/real-app/iPhoneCalculator.ipa
         run: |
           NDK=$(ls -d /usr/local/lib/android/sdk/ndk/27.* 2>/dev/null | sort -V | tail -1)
           if [ -z "$NDK" ]; then

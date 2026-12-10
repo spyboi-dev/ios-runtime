@@ -2,7 +2,9 @@
 
 Per-version history for ios-runtime. Newest first.
 
-## v0.140.0 (2026-12-10)
+## Unreleased
+
+Launch and dispatch speed: the runtime now measures its own launch phases (`IOS_RUNTIME_TIMING=1` prints per-phase microseconds, dispatch totals, and the top host selectors) and the hot paths those measurements named are optimized. Guest-memory word reads and writes take a direct-copy fast path inside one mapped range, C-string reads scan the mapped span in place, span resolution caches the last range, class registration writes each class/metaclass pair as one block, bind fixups resolve each import name once per image (bulk-stub membership is a hash set), registry-only classes (7,225) register lazily on first lookup instead of at launch, dispatch tallies key by interned class/selector ids, selector names memoize by SEL pointer, and dispatch resolutions memoize per (class, selector, kind, receiver kind) under a method epoch bumped on class/category registration and IMP swaps. Measured under qemu-aarch64 in CI (relative numbers; guest_uikit_probe, 8 images, 821 dispatches, identical dispatch split 552 guest IMP / 232 host before and after): launch total 4,047,797 µs → 1,739,019 µs (-57%); bridge_setup 1,510,683 µs → 454,681 µs; bind fixups 1,104,820 µs → 519,177 µs; register_classes 417,572 µs → 54,045 µs. On the gestures probe (24,171 dispatches) guest_run fell 3,424,241 µs → 2,861,674 µs (-16%) and launch total 8,288,121 µs → 4,257,992 µs. Behavior is unchanged: every probe keeps its dispatch counts, unknown list, and pixel gates.
 
 ## v0.140.0 (2026-12-10)
 

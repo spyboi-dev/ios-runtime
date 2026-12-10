@@ -39,10 +39,52 @@ use macho_loader::{
 use native_executor::{build_entry_state, enter_guest};
 use objc_runtime::bridge::{BridgeError, MsgSendArgs, MsgSendResult};
 use objc_runtime::direct::{
-    kind, stub_for_symbol, BridgeCore, CFnHandler, DirectBridge, DirectDispatcher, DirectGate,
-    GuestReturn, MsgCall,
+    kind, stub_for_symbol, BridgeCore, CFnHandler, CachedResolution, DirectBridge,
+    DirectDispatcher, DirectGate, GuestReturn, MsgCall,
 };
 use uikit::{DispatchArg, DispatchValue, UIKitError, UIKitRuntime};
+
+/// Whether `IOS_RUNTIME_TIMING=1` phase timing is on. Read
+/// once; timing output goes to stderr as `TIMING ...` lines
+/// and into `RealLaunchReport::timing_phases`.
+pub(crate) fn timing_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("IOS_RUNTIME_TIMING").is_some())
+}
+
+/// Launch phase timer: `mark(name)` records the microseconds
+/// since the previous mark under `name`. Cheap when timing
+/// is off (marks still record; the vec stays tiny).
+pub(crate) struct PhaseTimer {
+    start: std::time::Instant,
+    last: std::time::Instant,
+    phases: Vec<(String, u64)>,
+}
+
+impl PhaseTimer {
+    fn new() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            start: now,
+            last: now,
+            phases: Vec::new(),
+        }
+    }
+
+    fn mark(&mut self, name: &str) {
+        let now = std::time::Instant::now();
+        let us = now.duration_since(self.last).as_micros() as u64;
+        self.phases.push((name.to_string(), us));
+        if timing_enabled() {
+            eprintln!("TIMING phase={name} us={us}");
+        }
+        self.last = now;
+    }
+
+    fn total_us(&self) -> u64 {
+        self.start.elapsed().as_micros() as u64
+    }
+}
 
 /// Recorded by the `UIApplicationMain` C function.
 #[derive(Debug, Clone)]
@@ -138,6 +180,15 @@ pub struct RealLaunchReport {
     /// launch, in first-open order. The file-access census
     /// for guest code (ICU data, bundles, caches).
     pub guest_open_paths: Vec<String>,
+    /// Launch phase timings: (phase, microseconds), in
+    /// order. Always recorded; printed when
+    /// `IOS_RUNTIME_TIMING` is set.
+    pub timing_phases: Vec<(String, u64)>,
+    /// Wall microseconds from launch start to report build.
+    pub launch_total_us: u64,
+    /// Dispatches executed during initializers + guest main
+    /// (the `guest_run` phase), for dispatch-rate math.
+    pub guest_run_dispatches: u64,
 }
 
 pub(crate) struct GroupState {
@@ -451,6 +502,25 @@ impl HleState {
                 name,
                 "NSObject" | "UIResponder" | "UIApplication" | "NSUserDefaults" | "NSValue"
             )
+    }
+
+    /// Materialize a known class (routed or registry) on
+    /// first lookup, with its superclass chain. The registry
+    /// surface registers lazily through here instead of all
+    /// 7,225 classes at launch; unknown names stay unknown
+    /// so `objc_getClass` keeps returning nil for them.
+    fn ensure_class(&mut self, core: &mut BridgeCore, name: &str) -> u64 {
+        if let Some(addr) = core.class_object(name) {
+            return addr;
+        }
+        if !self.is_routed(name) && !api_registry::is_registered_class(name) {
+            return 0;
+        }
+        let addr = core.register_hle_class_chain(name, &|c| self.superclass_of(c));
+        if !self.is_routed(name) {
+            self.placeholders.insert(name.to_string());
+        }
+        addr
     }
 
     fn superclass_of(&self, name: &str) -> Option<String> {
@@ -946,6 +1016,10 @@ impl DirectDispatcher for HleDispatcher {
         // mapping is already dropped. Removing views from the
         // hierarchy on dealloc is R2 work.
     }
+
+    fn ensure_class(&mut self, core: &mut BridgeCore, name: &str) -> u64 {
+        self.state.borrow_mut().ensure_class(core, name)
+    }
 }
 
 /// Dispatch one message. The state borrow is taken per chain
@@ -1062,8 +1136,35 @@ pub(crate) fn dispatch_call(
     // only on guest receivers. A bridge object (host
     // NSString from currentTitle, say) keeps host routing
     // even when a guest dylib implements its class.
-    let bridge_receiver =
-        !call.is_class_method && core.lookup_object(call.object_addr).is_some();
+    let bridge_receiver = !call.is_class_method && core.lookup_object(call.object_addr).is_some();
+    // Memoized resolution: repeat (class, selector) pairs
+    // skip the chain walks below. The method epoch guards
+    // the cache against class/category/IMP changes; a host
+    // hint that stops applying falls through to the walk.
+    let cache_key = (
+        core.intern_id(&start),
+        core.intern_id(&call.selector),
+        call.is_class_method,
+        bridge_receiver,
+    );
+    if let Some(resolution) = core.dispatch_cache_get(cache_key) {
+        match resolution {
+            CachedResolution::GuestImp { imp, types, stub } => {
+                if stub {
+                    core.log_trap(&call.class, &call.selector);
+                }
+                return call_guest_imp(core, call, imp, &types);
+            }
+            CachedResolution::HostClass(class_id) => {
+                let class = core.intern_name(class_id).to_string();
+                match try_class(cell, core, &class, call) {
+                    Ok(result) => return Ok(result),
+                    Err(BridgeError::UnknownSelector { .. }) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
     // Phase 1: guest IMPs win over host routing for guest
     // receivers and class methods, walking the whole chain
     // first so a superclass IMP (UIView setFrame:) is not
@@ -1075,9 +1176,17 @@ pub(crate) fn dispatch_call(
                 .guest_imp_in_class(&class, &call.selector, call.is_class_method)
                 .map(|m| (m.imp, m.types.clone()))
             {
-                if cell.borrow().stub_classes.contains(&class) {
-                    core.trap_dispatches
-                        .push((call.class.clone(), call.selector.clone()));
+                let stub = cell.borrow().stub_classes.contains(&class);
+                core.dispatch_cache_put(
+                    cache_key,
+                    CachedResolution::GuestImp {
+                        imp,
+                        types: Rc::from(types.as_str()),
+                        stub,
+                    },
+                );
+                if stub {
+                    core.log_trap(&call.class, &call.selector);
                 }
                 return call_guest_imp(core, call, imp, &types);
             }
@@ -1097,7 +1206,11 @@ pub(crate) fn dispatch_call(
         for _ in 0..256 {
             let result = try_class(cell, core, &class, call);
             match result {
-                Ok(result) => return Ok(result),
+                Ok(result) => {
+                    let class_id = core.intern_id(&class);
+                    core.dispatch_cache_put(cache_key, CachedResolution::HostClass(class_id));
+                    return Ok(result);
+                }
                 Err(BridgeError::UnknownSelector { .. }) => {
                     match core.superclass_name(&class).map(|s| s.to_string()) {
                         Some(superclass) => class = superclass,
@@ -1118,9 +1231,17 @@ pub(crate) fn dispatch_call(
                 .guest_imp_in_class(&class, &call.selector, call.is_class_method)
                 .map(|m| (m.imp, m.types.clone()))
             {
-                if cell.borrow().stub_classes.contains(&class) {
-                    core.trap_dispatches
-                        .push((call.class.clone(), call.selector.clone()));
+                let stub = cell.borrow().stub_classes.contains(&class);
+                core.dispatch_cache_put(
+                    cache_key,
+                    CachedResolution::GuestImp {
+                        imp,
+                        types: Rc::from(types.as_str()),
+                        stub,
+                    },
+                );
+                if stub {
+                    core.log_trap(&call.class, &call.selector);
                 }
                 return call_guest_imp(core, call, imp, &types);
             }
@@ -1201,8 +1322,7 @@ fn call_guest_imp(
     imp: u64,
     types: &str,
 ) -> Result<MsgSendResult, BridgeError> {
-    core.guest_imp_dispatches
-        .push((call.class.clone(), call.selector.clone()));
+    core.log_guest_imp(&call.class, &call.selector);
     let sel = core.intern_selector(&call.selector);
     // x8 is a struct-return destination only for indirect
     // returns: non-HFA structs over 16 bytes (CMTime and
@@ -1364,8 +1484,7 @@ pub(crate) fn drive_guest_view_load(
         // Direct lifecycle IMP calls record their guest
         // route like call_guest_imp does, so dispatch
         // splits credit the guest code that ran.
-        core.guest_imp_dispatches
-            .push((class.clone(), "loadView".to_string()));
+        core.log_guest_imp(&class, "loadView");
         let sel = core.intern_selector("loadView");
         core.call_guest_method(imp, addr, sel, &empty, 0)?;
     }
@@ -1378,8 +1497,7 @@ pub(crate) fn drive_guest_view_load(
         let guest_view = match core.guest_imp(&class, "view", false) {
             Some(method) => {
                 let imp = method.imp;
-                core.guest_imp_dispatches
-                    .push((class.clone(), "view".to_string()));
+                core.log_guest_imp(&class, "view");
                 let sel = core.intern_selector("view");
                 core.call_guest_method(imp, addr, sel, &empty, 0)
                     .map(|ret| ret.x0)
@@ -1460,8 +1578,7 @@ pub(crate) fn drive_guest_view_load(
     }
     if let Some(method) = core.guest_imp(&class, "viewDidLoad", false) {
         let imp = method.imp;
-        core.guest_imp_dispatches
-            .push((class.clone(), "viewDidLoad".to_string()));
+        core.log_guest_imp(&class, "viewDidLoad");
         let sel = core.intern_selector("viewDidLoad");
         core.call_guest_method(imp, addr, sel, &empty, 0)?;
     }
@@ -1623,7 +1740,8 @@ fn basics(
             )),
             "superclass" => Ok(MsgSendResult::Value(
                 core.superclass_name(&call.class)
-                    .and_then(|name| core.class_object(name))
+                    .map(|name| name.to_string())
+                    .map(|name| state.ensure_class(core, &name))
                     .unwrap_or(0),
             )),
             "alloc" | "new" => Err(unknown_selector(&call.class, selector)),
@@ -11044,29 +11162,33 @@ fn call_c_fn(
     let mut state = cell.borrow_mut();
     match index {
         c_fn::NS_STRING_FROM_CLASS => {
-            let name = core
-                .name_from_class_struct(x[0])
-                .or_else(|_| {
-                    core.class_name(x[0])
-                        .map(|s| s.to_string())
-                        .ok_or(BridgeError::UnknownReceiver(x[0]))
-                })?;
+            let name = core.name_from_class_struct(x[0]).or_else(|_| {
+                core.class_name(x[0])
+                    .map(|s| s.to_string())
+                    .ok_or(BridgeError::UnknownReceiver(x[0]))
+            })?;
             let id = state.foundation.nsstring(&name);
             gate.x[0] = core.object_addr_for("NSString", id.0);
         }
         c_fn::NS_CLASS_FROM_STRING => {
             gate.x[0] = state
                 .nsstring_value_of(core, x[0])
-                .and_then(|name| core.class_object(&name))
+                .map(|name| state.ensure_class(core, &name))
                 .unwrap_or(0);
         }
         c_fn::CG_AFFINE_TRANSFORM_MAKE_SCALE => {
-            let (sx, sy) = (f64::from_bits(gate.v[0] as u64), f64::from_bits(gate.v[1] as u64));
+            let (sx, sy) = (
+                f64::from_bits(gate.v[0] as u64),
+                f64::from_bits(gate.v[1] as u64),
+            );
             write_transform(core, x[8], [sx, 0.0, 0.0, sy, 0.0, 0.0]);
             gate.x[0] = x[8];
         }
         c_fn::CG_AFFINE_TRANSFORM_MAKE_TRANSLATION => {
-            let (tx, ty) = (f64::from_bits(gate.v[0] as u64), f64::from_bits(gate.v[1] as u64));
+            let (tx, ty) = (
+                f64::from_bits(gate.v[0] as u64),
+                f64::from_bits(gate.v[1] as u64),
+            );
             write_transform(core, x[8], [1.0, 0.0, 0.0, 1.0, tx, ty]);
             gate.x[0] = x[8];
         }
@@ -15107,8 +15229,9 @@ fn resolve_hle_symbol(
     Some(slot)
 }
 
-/// Register every registry class (plus the hand-routed ones) in
-/// the bridge class table before binding.
+/// Register the hand-routed classes in the bridge class
+/// table before binding. Registry-only classes register
+/// lazily on first lookup (see `HleState::ensure_class`).
 fn pre_register_classes(core: &mut BridgeCore, state: &HleState) {
     let mut names: Vec<String> = Vec::new();
     for class in &state.uikit.objc.classes {
@@ -15127,13 +15250,13 @@ fn pre_register_classes(core: &mut BridgeCore, state: &HleState) {
     ] {
         names.push(extra.to_string());
     }
-    // The full SDK surface: every registry class exists as a
-    // placeholder before the guest runs, so class lookups by
-    // name (NSClassFromString, Swift runtime metadata) find
-    // the whole surface, not only what the binder referenced.
-    for (_, name, _) in api_registry::CLASSES {
-        names.push(name.to_string());
-    }
+    // The full SDK surface registers lazily: registry
+    // classes materialize on first lookup (`objc_getClass`,
+    // `NSClassFromString`, the binder's class symbols)
+    // through `HleState::ensure_class`, so launch pays only
+    // for the routed classes above plus what the app
+    // touches. Registering all 7,225 registry classes here
+    // cost most of the bridge_setup phase.
     names.sort();
     names.dedup();
     for name in names {
@@ -15361,30 +15484,47 @@ fn order_images(images: Vec<ShippedImage>) -> Vec<ShippedImage> {
 
 /// Split a run's dispatches by serving route: guest IMP
 /// dispatches, and host-routed dispatches (successful
-/// dispatch-log entries minus the guest-served ones). Both
+/// dispatch tally minus the guest-served ones). Both
 /// come back as (class, selector, count), most-used first.
 fn aggregate_dispatch_routes(
     core: &BridgeCore,
 ) -> (Vec<(String, String, u64)>, Vec<(String, String, u64)>) {
-    let mut guest_counts: HashMap<(String, String), u64> = HashMap::new();
-    for (class, selector) in &core.guest_imp_dispatches {
-        *guest_counts
-            .entry((class.clone(), selector.clone()))
-            .or_insert(0) += 1;
-    }
-    let mut host_counts: HashMap<(String, String), u64> = HashMap::new();
-    for (class, selector, ok) in &core.dispatch_log {
+    let guest_counts: HashMap<(String, String), u64> = core
+        .guest_imp_counts
+        .iter()
+        .map(|((class_id, selector_id), count)| {
+            (
+                (
+                    core.intern_name(*class_id).to_string(),
+                    core.intern_name(*selector_id).to_string(),
+                ),
+                *count,
+            )
+        })
+        .collect();
+    let mut host_counts: HashMap<(u32, u32), u64> = HashMap::new();
+    for ((class_id, selector_id, ok), count) in &core.dispatch_counts {
         if *ok {
-            *host_counts
-                .entry((class.clone(), selector.clone()))
-                .or_insert(0) += 1;
+            *host_counts.entry((*class_id, *selector_id)).or_insert(0) += count;
         }
     }
-    for (class, selector) in &core.guest_imp_dispatches {
-        if let Some(count) = host_counts.get_mut(&(class.clone(), selector.clone())) {
-            *count = count.saturating_sub(1);
+    for (pair, count) in &core.guest_imp_counts {
+        if let Some(host) = host_counts.get_mut(pair) {
+            *host = host.saturating_sub(*count);
         }
     }
+    let host_counts: HashMap<(String, String), u64> = host_counts
+        .into_iter()
+        .map(|((class_id, selector_id), count)| {
+            (
+                (
+                    core.intern_name(class_id).to_string(),
+                    core.intern_name(selector_id).to_string(),
+                ),
+                count,
+            )
+        })
+        .collect();
     let finish = |counts: HashMap<(String, String), u64>| {
         let mut out: Vec<(String, String, u64)> = counts
             .into_iter()
@@ -15456,6 +15596,7 @@ fn resolve_import(
     core: &mut BridgeCore,
     state: &mut HleState,
     bulk_bound: &mut Vec<String>,
+    bulk_seen: &mut HashSet<String>,
     shipped_bound: &mut HashSet<String>,
     system_bound: &mut HashSet<String>,
     system_names: &HashSet<String>,
@@ -15478,7 +15619,7 @@ fn resolve_import(
         return None;
     }
     None.or_else(|| {
-        if !bulk_bound.iter().any(|n| n == name) {
+        if bulk_seen.insert(name.to_string()) {
             bulk_bound.push(name.to_string());
         }
         // The registry says what the symbol is: a data
@@ -15508,30 +15649,54 @@ fn apply_image_fixups(
     core_cell: &RefCell<&mut BridgeCore>,
     state: &Rc<RefCell<HleState>>,
     bulk_cell: &RefCell<&mut Vec<String>>,
+    bulk_seen_cell: &RefCell<&mut HashSet<String>>,
     shipped_cell: &RefCell<&mut HashSet<String>>,
     system_cell: &RefCell<&mut HashSet<String>>,
     system_names: &HashSet<String>,
 ) -> Result<(Vec<u8>, usize, Vec<String>), BridgeError> {
+    // Bind slots repeat imports (every GOT entry and data
+    // bind for one symbol re-resolves it). Resolution is a
+    // pure function of (name, ordinal, weak) within one
+    // image's deps, and its side effects (bound sets, stub
+    // slots, class registration) are idempotent, so cache
+    // per image: name -> [(ordinal, weak, address)].
+    let cache: RefCell<HashMap<String, Vec<(i64, bool, Option<u64>)>>> =
+        RefCell::new(HashMap::new());
     let resolver = |name: &str, ordinal: i64, weak: bool| -> Option<u64> {
+        if let Some(entries) = cache.borrow().get(name) {
+            if let Some(&(_, _, address)) =
+                entries.iter().find(|(o, w, _)| *o == ordinal && *w == weak)
+            {
+                return address;
+            }
+        }
         let mut core = core_cell.borrow_mut();
         let mut state = state.borrow_mut();
         let mut bulk = bulk_cell.borrow_mut();
+        let mut bulk_seen = bulk_seen_cell.borrow_mut();
         let mut shipped = shipped_cell.borrow_mut();
         let mut system = system_cell.borrow_mut();
-        resolve_import(
+        let address = resolve_import(
             graph,
             deps,
             self_name,
             &mut core,
             &mut state,
             &mut bulk,
+            &mut bulk_seen,
             &mut shipped,
             &mut system,
             system_names,
             name,
             ordinal,
             weak,
-        )
+        );
+        cache
+            .borrow_mut()
+            .entry(name.to_string())
+            .or_default()
+            .push((ordinal, weak, address));
+        address
     };
     if image.chained_fixups.is_some() {
         let (patched, applied) = apply_fixups_to_file(image, file, slide, &resolver).map_err(|e| {
@@ -17966,7 +18131,9 @@ pub fn launch_real_ipa_session_with_system(
     ipa: &[u8],
     system_root: Option<&std::path::Path>,
 ) -> Result<RealAppSession, BridgeError> {
+    let mut timer = PhaseTimer::new();
     let parsed = parse_ipa(ipa).map_err(|e| BridgeError::Dispatch(format!("ipa: {e}")))?;
+    timer.mark("parse_ipa");
     let image = &parsed.executable_parsed;
     let file = &parsed.executable;
 
@@ -18036,6 +18203,7 @@ pub fn launch_real_ipa_session_with_system(
             .set_bundle(parsed.bundle_name.clone(), files.clone());
         state_ref.uikit.set_bundle_files(files);
     }
+    timer.mark("bridge_setup");
 
     // Shipped images (embedded frameworks and dylibs): the
     // export graph resolves imports against their real
@@ -18103,14 +18271,22 @@ pub fn launch_real_ipa_session_with_system(
         }
         graph.add_image(&shipped.install_name, exports);
     }
+    timer.mark("discover_images");
     let mut bulk_bound_symbols: Vec<String> = Vec::new();
+    let mut bulk_seen: HashSet<String> = HashSet::new();
     let mut shipped_bound: HashSet<String> = HashSet::new();
     let mut system_bound: HashSet<String> = HashSet::new();
     let mut shipped_reals: Vec<macho_loader::RealImage> = Vec::new();
+    // Bind split for the prebinding question: fixup work
+    // (symbol resolution + patching) vs map/materialize.
+    // A prebound system image would skip the fixup share.
+    let mut images_fixup_us = 0u64;
+    let mut images_map_us = 0u64;
     for shipped in &all_images {
         if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
             eprintln!("trace: bind {}", shipped.install_name);
         }
+        let fixup_start = std::time::Instant::now();
         let deps: Vec<String> = shipped
             .image
             .dependencies
@@ -18120,6 +18296,7 @@ pub fn launch_real_ipa_session_with_system(
         let (patched, _, _) = {
             let core_cell = RefCell::new(&mut bridge.core);
             let bulk_cell = RefCell::new(&mut bulk_bound_symbols);
+            let bulk_seen_cell = RefCell::new(&mut bulk_seen);
             let shipped_cell = RefCell::new(&mut shipped_bound);
             let system_cell = RefCell::new(&mut system_bound);
             apply_image_fixups(
@@ -18132,11 +18309,14 @@ pub fn launch_real_ipa_session_with_system(
                 &core_cell,
                 &state,
                 &bulk_cell,
+                &bulk_seen_cell,
                 &shipped_cell,
                 &system_cell,
                 &system_names,
             )?
         };
+        images_fixup_us += fixup_start.elapsed().as_micros() as u64;
+        let map_start = std::time::Instant::now();
         let mut loader = MachOLoader::with_slide(shipped.slide)
             .map_err(|e| BridgeError::Dispatch(format!("loader: {e}")))?;
         let loaded = loader.map_image(&shipped.image, &patched).map_err(|e| {
@@ -18159,7 +18339,15 @@ pub fn launch_real_ipa_session_with_system(
             }
         }
         shipped_reals.push(real);
+        images_map_us += map_start.elapsed().as_micros() as u64;
     }
+    if timing_enabled() {
+        eprintln!(
+            "TIMING images_fixup_us={images_fixup_us} images_map_us={images_map_us} images={}",
+            all_images.len()
+        );
+    }
+    timer.mark("bind_map_images");
     if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
         eprintln!("trace: all images bound+mapped, binding main");
     }
@@ -18174,10 +18362,14 @@ pub fn launch_real_ipa_session_with_system(
         .iter()
         .map(|dep| dep.name.clone())
         .collect();
+    let mut main_fixup_us = 0u64;
+    let mut main_map_us = 0u64;
     for slide in [0u64, 0x1000_0000, 0x2000_0000, 0x4000_0000] {
+        let fixup_start = std::time::Instant::now();
         let (patched, bound, unresolved) = {
             let core_cell = RefCell::new(&mut bridge.core);
             let bulk_cell = RefCell::new(&mut bulk_bound_symbols);
+            let bulk_seen_cell = RefCell::new(&mut bulk_seen);
             let shipped_cell = RefCell::new(&mut shipped_bound);
             let system_cell = RefCell::new(&mut system_bound);
             apply_image_fixups(
@@ -18190,17 +18382,22 @@ pub fn launch_real_ipa_session_with_system(
                 &core_cell,
                 &state,
                 &bulk_cell,
+                &bulk_seen_cell,
                 &shipped_cell,
                 &system_cell,
                 &system_names,
             )?
         };
+        main_fixup_us += fixup_start.elapsed().as_micros() as u64;
+        let map_start = std::time::Instant::now();
         let mut loader = MachOLoader::with_slide(slide)
             .map_err(|e| BridgeError::Dispatch(format!("loader: {e}")))?;
         let loaded = loader
             .map_image(image, &patched)
             .map_err(|e| BridgeError::Dispatch(format!("map_image: {e}")))?;
-        match materialize_fixed(&loaded, &loader.memory) {
+        let materialized = materialize_fixed(&loaded, &loader.memory);
+        main_map_us += map_start.elapsed().as_micros() as u64;
+        match materialized {
             Ok(real) => {
                 bound_symbols = bound;
                 unresolved_symbols = unresolved;
@@ -18223,6 +18420,10 @@ pub fn launch_real_ipa_session_with_system(
                 .add_writable_range(segment.guest_addr, segment.len as u64);
         }
     }
+    if timing_enabled() {
+        eprintln!("TIMING main_fixup_us={main_fixup_us} main_map_us={main_map_us}");
+    }
+    timer.mark("bind_map_main");
     // Guest classes from every image, dependencies first,
     // so a framework superclass is realized before the main
     // executable's subclasses.
@@ -18276,6 +18477,7 @@ pub fn launch_real_ipa_session_with_system(
     bridge.core.register_guest_classes(image, slide)?;
     bridge.core.register_guest_protocols(image, slide)?;
     categories_merged += bridge.core.register_guest_categories(image, slide)?;
+    timer.mark("register_classes");
 
     // libSystem bridge wiring: dyld image registry (main
     // executable first, then load order), dlopen/dlsym export
@@ -18513,6 +18715,8 @@ pub fn launch_real_ipa_session_with_system(
     }
     let (shim, _ret) = bridge.core.entry_shim(entry);
     entry_state.pc = shim;
+    timer.mark("libsys_wiring");
+    let dispatches_before_run = bridge.core.calls;
 
     let _guard = bridge.activate();
     let mut initializers_run = 0usize;
@@ -18578,6 +18782,8 @@ pub fn launch_real_ipa_session_with_system(
         let HleState { libsys, log_lines, .. } = &mut *state_ref;
         libsys.flush_partials(log_lines);
     }
+    timer.mark("guest_run");
+    let guest_run_dispatches = bridge.core.calls - dispatches_before_run;
 
     let state_ref = state.borrow();
     let main_record = state_ref.main_record.clone();
@@ -18682,7 +18888,22 @@ pub fn launch_real_ipa_session_with_system(
         guest_imp_dispatches: aggregate_dispatch_routes(&bridge.core).0,
         host_dispatches: aggregate_dispatch_routes(&bridge.core).1,
         guest_open_paths: state_ref.libsys.open_paths.clone(),
+        timing_phases: timer.phases.clone(),
+        launch_total_us: timer.total_us(),
+        guest_run_dispatches,
     };
+    if timing_enabled() {
+        let guest_total: u64 = report.guest_imp_dispatches.iter().map(|(_, _, n)| *n).sum();
+        let host_total: u64 = report.host_dispatches.iter().map(|(_, _, n)| *n).sum();
+        eprintln!(
+            "TIMING launch_total_us={} dispatches={} guest_run_dispatches={} guest_imp={} host={}",
+            report.launch_total_us, report.dispatch_count, report.guest_run_dispatches,
+            guest_total, host_total
+        );
+        for (class, selector, n) in report.host_dispatches.iter().take(20) {
+            eprintln!("TIMING host_top {class} {selector} {n}");
+        }
+    }
     drop(state_ref);
     Ok(RealAppSession {
         bridge,
@@ -18694,6 +18915,10 @@ pub fn launch_real_ipa_session_with_system(
         window_is_guest: guest_window_present,
         guest_presses: 0,
         report,
+        first_frame_us: 0,
+        frames_rendered: 0,
+        frame_total_us: 0,
+        frame_dispatches: 0,
     })
 }
 
@@ -20506,6 +20731,17 @@ pub struct RealAppSession {
     /// deliverable action does not.
     guest_presses: u64,
     report: RealLaunchReport,
+    /// Wall microseconds of the first successful
+    /// `render_frame` call; 0 until a frame renders.
+    first_frame_us: u64,
+    /// Frames rendered through `render_frame`.
+    frames_rendered: u64,
+    /// Total wall microseconds across `render_frame` calls.
+    frame_total_us: u64,
+    /// Dispatches executed inside `render_frame` calls
+    /// (display-link ticks, draw delivery, layout): the
+    /// per-frame dispatch cost.
+    frame_dispatches: u64,
 }
 
 impl RealAppSession {
@@ -20536,7 +20772,25 @@ impl RealAppSession {
 
     /// Render the guest window into a width-by-height RGBA
     /// frame, letterboxed on black at the window's aspect.
+    /// Wall microseconds of the first successful frame
+    /// render; 0 until a frame renders.
+    pub fn first_frame_us(&self) -> u64 {
+        self.first_frame_us
+    }
+
+    /// Frame cost stats: (frames, total frame microseconds,
+    /// dispatches executed inside frame renders).
+    pub fn frame_stats(&self) -> (u64, u64, u64) {
+        (
+            self.frames_rendered,
+            self.frame_total_us,
+            self.frame_dispatches,
+        )
+    }
+
     pub fn render_frame(&mut self, width: u32, height: u32) -> Option<(u32, u32, Vec<u8>)> {
+        let frame_start = std::time::Instant::now();
+        let frame_calls_before = self.bridge.core.calls;
         if self.window_handle == 0 || width == 0 || height == 0 {
             return None;
         }
@@ -20572,6 +20826,20 @@ impl RealAppSession {
             let dst = (((offset_y + y) * width + offset_x) * 4) as usize;
             canvas[dst..dst + (render_w * 4) as usize]
                 .copy_from_slice(&frame.rgba[src..src + (render_w * 4) as usize]);
+        }
+        let frame_us = frame_start.elapsed().as_micros() as u64;
+        let frame_calls = self.bridge.core.calls - frame_calls_before;
+        self.frames_rendered += 1;
+        self.frame_total_us += frame_us;
+        self.frame_dispatches += frame_calls;
+        if self.first_frame_us == 0 {
+            self.first_frame_us = frame_us;
+        }
+        if timing_enabled() {
+            eprintln!(
+                "TIMING frame={} frame_us={} frame_dispatches={}",
+                self.frames_rendered, frame_us, frame_calls
+            );
         }
         Some((width, height, canvas))
     }
@@ -20715,7 +20983,7 @@ impl RealAppSession {
 
     /// Message dispatches so far, live.
     pub fn dispatch_count(&self) -> usize {
-        self.bridge.core.dispatch_log.len()
+        self.bridge.core.dispatch_total as usize
     }
 
     /// Selectors no class implemented, live.
@@ -20743,12 +21011,20 @@ impl RealAppSession {
     /// most-used first. This is the port worklist: selectors
     /// no real implementation covers yet.
     pub fn trap_dispatches(&self) -> Vec<(String, String, u64)> {
-        let mut counts: HashMap<(String, String), u64> = HashMap::new();
-        for (class, selector) in &self.bridge.core.trap_dispatches {
-            *counts
-                .entry((class.clone(), selector.clone()))
-                .or_insert(0) += 1;
-        }
+        let core = &self.bridge.core;
+        let counts: HashMap<(String, String), u64> = core
+            .trap_counts
+            .iter()
+            .map(|((class_id, selector_id), count)| {
+                (
+                    (
+                        core.intern_name(*class_id).to_string(),
+                        core.intern_name(*selector_id).to_string(),
+                    ),
+                    *count,
+                )
+            })
+            .collect();
         let mut out: Vec<(String, String, u64)> = counts
             .into_iter()
             .map(|((class, selector), count)| (class, selector, count))
@@ -21499,21 +21775,9 @@ mod tests {
         assert_ne!(addr, 0);
         assert_eq!(bridge.core.bulk_stub_name(0), Some("_no_such_fn_xyz"));
 
-        bridge.core.dispatch_log.push((
-            "AVPlayer".to_string(),
-            "play".to_string(),
-            false,
-        ));
-        bridge.core.dispatch_log.push((
-            "AVPlayer".to_string(),
-            "play".to_string(),
-            false,
-        ));
-        bridge.core.dispatch_log.push((
-            "UILabel".to_string(),
-            "setText:".to_string(),
-            true,
-        ));
+        bridge.core.log_dispatch("AVPlayer", "play", false);
+        bridge.core.log_dispatch("AVPlayer", "play", false);
+        bridge.core.log_dispatch("UILabel", "setText:", true);
         *bridge
             .core
             .bulk_trap_hits
@@ -22132,26 +22396,17 @@ mod tests {
         let core = &mut bridge.core;
         // Two guest-served sends and one host-served send,
         // plus a failed send that must not count as host work.
-        core.dispatch_log
-            .push(("NSString".into(), "length".into(), true));
-        core.dispatch_log
-            .push(("NSString".into(), "length".into(), true));
-        core.dispatch_log
-            .push(("NSString".into(), "alloc".into(), true));
-        core.dispatch_log
-            .push(("NSString".into(), "missing".into(), false));
-        core.guest_imp_dispatches
-            .push(("NSString".into(), "length".into()));
-        core.guest_imp_dispatches
-            .push(("NSString".into(), "length".into()));
+        core.log_dispatch("NSString", "length", true);
+        core.log_dispatch("NSString", "length", true);
+        core.log_dispatch("NSString", "alloc", true);
+        core.log_dispatch("NSString", "missing", false);
+        core.log_guest_imp("NSString", "length");
+        core.log_guest_imp("NSString", "length");
         let (guest, host) = aggregate_dispatch_routes(core);
         assert_eq!(
             guest,
             vec![("NSString".to_string(), "length".to_string(), 2)]
         );
-        assert_eq!(
-            host,
-            vec![("NSString".to_string(), "alloc".to_string(), 1)]
-        );
+        assert_eq!(host, vec![("NSString".to_string(), "alloc".to_string(), 1)]);
     }
 }

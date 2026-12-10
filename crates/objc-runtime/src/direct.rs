@@ -33,6 +33,14 @@ use native_executor::{enter_guest, GuestState};
 
 use crate::bridge::{BridgeError, MsgSendArgs, MsgSendResult};
 
+/// Whether `IOS_RUNTIME_TRACE` tracing is on. Read once:
+/// the check sits on hot paths (every bulk trap, every
+/// large write), and `env::var_os` allocates per call.
+pub(crate) fn trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("IOS_RUNTIME_TRACE").is_some())
+}
+
 /// Gate kinds: which host implementation a stub calls.
 pub mod kind {
     pub const MSGSEND: u64 = 1;
@@ -255,7 +263,8 @@ pub fn stub_for_symbol(name: &str) -> Option<(u64, u64)> {
         "_objc_addLoadImageFunc" => (kind::RUNTIME_FN, rf::ADD_LOAD_IMAGE_FUNC),
         "_objc_constructInstance" => (kind::RUNTIME_FN, rf::CONSTRUCT_INSTANCE),
         "_objc_destructInstance" => (kind::RUNTIME_FN, rf::DESTRUCT_INSTANCE),
-        "_objc_setHook_getClass" | "_objc_setHook_getImageName"
+        "_objc_setHook_getClass"
+        | "_objc_setHook_getImageName"
         | "_objc_setHook_lazyClassNamer" => (kind::RUNTIME_FN, rf::SET_HOOK),
         "_class_respondsToSelector" => (kind::RUNTIME_FN, rf::CLASS_RESPONDS_TO_SELECTOR),
         "_object_getClassName" => (kind::RUNTIME_FN, rf::OBJECT_GET_CLASS_NAME),
@@ -506,10 +515,17 @@ pub struct BridgeCore {
     /// Resolver ranges (guest, host, len) for image memory the
     /// launch code materialized; core regions are added at setup.
     ranges: Vec<(u64, u64, u64)>,
+    /// Last range `resolve_span` matched: (guest, host, len).
+    /// Reads cluster in one image at a time (a method list, a
+    /// selector string, a stack frame), so the cached range
+    /// answers most resolves without the linear scan.
+    last_span: std::cell::Cell<Option<(u64, u64, u64)>>,
     /// Guest spans the host may write (image segments mapped
     /// writable plus the host regions). Writes outside these
     /// spans fail instead of faulting on a read-only mapping.
     writable_ranges: Vec<(u64, u64)>,
+    /// Last writable span `writable_room` matched.
+    last_writable: std::cell::Cell<Option<(u64, u64)>>,
     classes: HashMap<String, ClassInfo>,
     class_by_addr: HashMap<u64, String>,
     metaclass_addrs: HashSet<u64>,
@@ -544,18 +560,42 @@ pub struct BridgeCore {
     pub abort_lr: u64,
     /// Fatal error message once one occurs; the launch aborts.
     pub fatal: Option<String>,
-    /// Every dispatch: (class, selector, succeeded).
-    pub dispatch_log: Vec<(String, String, bool)>,
-    /// Dispatches that executed a guest IMP: (class, selector).
-    /// A (class, selector) present here was served by guest
-    /// code, not by host HLE routing; the launch report
-    /// subtracts these from the dispatch log to name the
-    /// host-routed remainder.
-    pub guest_imp_dispatches: Vec<(String, String)>,
+    /// Interned class/selector names for the dispatch
+    /// tallies and cache: id -> name, plus the reverse map.
+    /// Dispatches repeat the same names thousands of times;
+    /// tallies keyed by id avoid two String allocations per
+    /// dispatch.
+    intern_names: Vec<String>,
+    intern_ids: HashMap<String, u32>,
+    /// SEL pointer -> interned selector id. Selector strings
+    /// are immutable in guest memory (methname sections and
+    /// interned copies), so the name resolves once per SEL.
+    sel_cache: HashMap<u64, u32>,
+    /// Every dispatch tallied: (class id, selector id,
+    /// succeeded) -> count.
+    pub dispatch_counts: HashMap<(u32, u32, bool), u64>,
+    /// Total dispatches logged (the old dispatch-log length).
+    pub dispatch_total: u64,
+    /// Dispatches that executed a guest IMP, tallied by
+    /// (class id, selector id). A pair present here was
+    /// served by guest code, not host HLE routing; the
+    /// launch report subtracts these from the dispatch
+    /// tally to name the host-routed remainder.
+    pub guest_imp_counts: HashMap<(u32, u32), u64>,
     /// Dispatches served by survey trap IMPs (receiver
     /// class, selector), recorded by the dispatcher when
     /// the IMP's defining class is a stub class.
-    pub trap_dispatches: Vec<(String, String)>,
+    pub trap_counts: HashMap<(u32, u32), u64>,
+    /// Bumped whenever the method tables change (class or
+    /// category registration, class_addMethod, IMP swaps);
+    /// the dispatch resolution cache keys off it.
+    pub method_epoch: u64,
+    /// Memoized dispatch resolutions: (start class id,
+    /// selector id, is class method, bridge receiver) ->
+    /// resolution, valid for `dispatch_cache_epoch`.
+    pub dispatch_cache: HashMap<(u32, u32, bool, bool), CachedResolution>,
+    /// Epoch the dispatch cache was built under.
+    pub dispatch_cache_epoch: u64,
     /// Dispatches that found no implementation: (class, selector).
     pub unknown_dispatches: Vec<(String, String)>,
     /// Typed trap messages (stack check, stub binder, ...).
@@ -611,6 +651,26 @@ pub struct BridgeCore {
     pub dyld_images: Vec<DyldImageInfo>,
     /// Callbacks registered through objc_addLoadImageFunc.
     load_image_funcs: Vec<u64>,
+}
+
+/// A memoized dispatch resolution: where a (class,
+/// selector) pair routes, so repeat dispatches skip the
+/// superclass-chain walks. Valid until the method epoch
+/// moves (see `BridgeCore::method_epoch`).
+#[derive(Debug, Clone)]
+pub enum CachedResolution {
+    /// A guest IMP serves the pair. `stub` records that the
+    /// defining class is a survey stub, for the trap census.
+    GuestImp {
+        imp: u64,
+        types: std::rc::Rc<str>,
+        stub: bool,
+    },
+    /// Host HLE routing at this class (interned id) serves
+    /// the pair. A hint: the dispatcher re-runs that
+    /// class's routing and falls back to the full walk when
+    /// it no longer applies.
+    HostClass(u32),
 }
 
 /// One loaded image as the dyld image APIs report it.
@@ -736,7 +796,9 @@ impl BridgeCore {
             shim_addr,
             shim_slot,
             ranges: Vec::new(),
+            last_span: std::cell::Cell::new(None),
             writable_ranges: Vec::new(),
+            last_writable: std::cell::Cell::new(None),
             classes: HashMap::new(),
             class_by_addr: HashMap::new(),
             metaclass_addrs: HashSet::new(),
@@ -762,9 +824,16 @@ impl BridgeCore {
             rng_state: 0x9e37_79b9_7f4a_7c15,
             abort_lr: 0,
             fatal: None,
-            dispatch_log: Vec::new(),
-            guest_imp_dispatches: Vec::new(),
-            trap_dispatches: Vec::new(),
+            intern_names: Vec::new(),
+            intern_ids: HashMap::new(),
+            sel_cache: HashMap::new(),
+            dispatch_counts: HashMap::new(),
+            dispatch_total: 0,
+            guest_imp_counts: HashMap::new(),
+            trap_counts: HashMap::new(),
+            method_epoch: 0,
+            dispatch_cache: HashMap::new(),
+            dispatch_cache_epoch: 0,
             unknown_dispatches: Vec::new(),
             traps: Vec::new(),
             calls: 0,
@@ -833,11 +902,13 @@ impl BridgeCore {
     /// (the materialized image segments).
     pub fn add_range(&mut self, guest: u64, host: u64, len: u64) {
         self.ranges.push((guest, host, len));
+        self.last_span.set(None);
     }
 
     /// Mark a guest span writable for host writes.
     pub fn add_writable_range(&mut self, guest: u64, len: u64) {
         self.writable_ranges.push((guest, len));
+        self.last_writable.set(None);
     }
 
     /// Whether `guest` can be a struct-return buffer: writable
@@ -861,8 +932,14 @@ impl BridgeCore {
     /// Bytes writable at `guest` before the writable span ends
     /// (0 when the address is not writable).
     pub fn writable_room(&self, guest: u64) -> usize {
+        if let Some((g, len)) = self.last_writable.get() {
+            if guest >= g && guest < g + len {
+                return (g + len - guest) as usize;
+            }
+        }
         for &(g, len) in &self.writable_ranges {
             if guest >= g && guest < g + len {
+                self.last_writable.set(Some((g, len)));
                 return (g + len - guest) as usize;
             }
         }
@@ -870,12 +947,7 @@ impl BridgeCore {
     }
 
     fn resolve(&self, guest: u64) -> Option<u64> {
-        for &(g, h, len) in &self.ranges {
-            if guest >= g && guest < g + len {
-                return Some(h + (guest - g));
-            }
-        }
-        None
+        self.resolve_span(guest).map(|(host, _)| host)
     }
 
     /// Read `len` bytes of guest memory. Copies range by
@@ -907,7 +979,7 @@ impl BridgeCore {
     /// Write bytes into guest memory, range by range (see
     /// `read_bytes`).
     pub fn write_bytes(&self, guest: u64, bytes: &[u8]) -> Result<(), BridgeError> {
-        if bytes.len() >= 40 && std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+        if bytes.len() >= 40 && trace_enabled() {
             eprintln!("trace: write_bytes {guest:#x} len {}", bytes.len());
         }
         let mut done = 0usize;
@@ -938,8 +1010,14 @@ impl BridgeCore {
     /// Host address for `guest` plus the bytes remaining in
     /// its range.
     fn resolve_span(&self, guest: u64) -> Option<(u64, usize)> {
+        if let Some((g, h, len)) = self.last_span.get() {
+            if guest >= g && guest < g + len {
+                return Some((h + (guest - g), (g + len - guest) as usize));
+            }
+        }
         for &(g, h, len) in &self.ranges {
             if guest >= g && guest < g + len {
+                self.last_span.set(Some((g, h, len)));
                 return Some((h + (guest - g), (g + len - guest) as usize));
             }
         }
@@ -947,11 +1025,37 @@ impl BridgeCore {
     }
 
     pub fn read_u64(&self, guest: u64) -> Result<u64, BridgeError> {
+        // Fast path: the whole word sits in one range, so
+        // copy it straight out of the mapping instead of
+        // allocating a Vec through `read_bytes`. Words that
+        // straddle a range boundary take the slow path.
+        if let Some((host, room)) = self.resolve_span(guest) {
+            if room >= 8 {
+                let mut bytes = [0u8; 8];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(host as *const u8, bytes.as_mut_ptr(), 8);
+                }
+                return Ok(u64::from_le_bytes(bytes));
+            }
+        }
         let bytes = self.read_bytes(guest, 8)?;
         Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
     }
 
     pub fn write_u64(&self, guest: u64, value: u64) {
+        // Fast path: whole word in one writable range.
+        if let Some((host, room)) = self.resolve_span(guest) {
+            if room >= 8 && self.writable_room(guest) >= 8 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        value.to_le_bytes().as_ptr(),
+                        host as *mut u8,
+                        8,
+                    );
+                }
+                return;
+            }
+        }
         let _ = self.write_bytes(guest, &value.to_le_bytes());
     }
 
@@ -960,21 +1064,43 @@ impl BridgeCore {
     }
 
     /// Read a NUL-terminated string from guest memory.
+    /// Scans each range in place instead of copying 32-byte
+    /// chunks: selector strings sit in one range, so the
+    /// common case is one scan plus the returned String.
     pub fn read_cstr(&self, guest: u64) -> Result<String, BridgeError> {
-        let mut bytes = Vec::new();
+        let mut bytes: Vec<u8> = Vec::new();
         let mut addr = guest;
         loop {
-            let chunk = self.read_bytes(addr, 32)?;
-            for &b in &chunk {
-                if b == 0 {
-                    return String::from_utf8(bytes).map_err(|_| BridgeError::BadSelectorString);
+            let (host, room) = self
+                .resolve_span(addr)
+                .ok_or(BridgeError::UnknownReceiver(guest))?;
+            let span = unsafe { std::slice::from_raw_parts(host as *const u8, room) };
+            let take = span.iter().position(|&b| b == 0);
+            match take {
+                Some(end) => {
+                    if bytes.is_empty() {
+                        if end > 4096 {
+                            return Err(BridgeError::BadSelectorString);
+                        }
+                        return std::str::from_utf8(&span[..end])
+                            .map(|s| s.to_string())
+                            .map_err(|_| BridgeError::BadSelectorString);
+                    }
+                    bytes.extend_from_slice(&span[..end]);
+                    if bytes.len() > 4096 {
+                        return Err(BridgeError::BadSelectorString);
+                    }
+                    return String::from_utf8(bytes)
+                        .map_err(|_| BridgeError::BadSelectorString);
                 }
-                bytes.push(b);
-                if bytes.len() > 4096 {
-                    return Err(BridgeError::BadSelectorString);
+                None => {
+                    bytes.extend_from_slice(span);
+                    if bytes.len() > 4096 {
+                        return Err(BridgeError::BadSelectorString);
+                    }
+                    addr += room as u64;
                 }
             }
-            addr += 32;
         }
     }
 
@@ -1112,6 +1238,12 @@ impl BridgeCore {
         name: &str,
         superclass_of: &dyn Fn(&str) -> Option<String>,
     ) -> u64 {
+        // Already registered (the common case when the whole
+        // registry surface registers chain by chain): the
+        // chain walk would only rediscover the same parents.
+        if let Some(info) = self.classes.get(name) {
+            return info.addr;
+        }
         let mut chain: Vec<String> = vec![name.to_string()];
         let mut current = name.to_string();
         for _ in 0..32 {
@@ -1158,48 +1290,55 @@ impl BridgeCore {
             .get("NSObject")
             .map(|info| info.metaclass_addr);
 
-        let metaclass_addr = self.data_alloc(40, 8);
-        let class_addr = self.data_alloc(40, 8);
-        let meta_ro = self.data_alloc(72, 8);
-        let class_ro = self.data_alloc(72, 8);
+        // One contiguous block for metaclass, class, and both
+        // class_ro_t records, written in a single copy: the
+        // launch registers thousands of these, and eighteen
+        // separate word writes each pay the range resolution.
+        let block = self.data_alloc(224, 8);
+        let metaclass_addr = block;
+        let class_addr = block + 40;
+        let meta_ro = block + 80;
+        let class_ro = block + 152;
         let mut name_bytes = name.as_bytes().to_vec();
         name_bytes.push(0);
         let name_addr = self.data_slot(&name_bytes);
 
         let is_root = superclass.is_none();
-        // Class struct: isa, superclass, cache, vtable, data.
-        self.write_u64(class_addr, metaclass_addr);
-        self.write_u64(class_addr + 8, superclass_addr);
-        self.write_u64(class_addr + 16, self.empty_cache);
-        self.write_u64(class_addr + 24, 0);
-        self.write_u64(class_addr + 32, class_ro);
-        // Metaclass: isa = root metaclass (itself for the root),
-        // superclass = superclass's metaclass (the root class for
-        // the root metaclass).
-        self.write_u64(metaclass_addr, root_meta.unwrap_or(metaclass_addr));
-        self.write_u64(
-            metaclass_addr + 8,
-            if is_root {
-                class_addr
-            } else {
-                superclass_meta.unwrap_or(0)
-            },
-        );
-        self.write_u64(metaclass_addr + 16, self.empty_cache);
-        self.write_u64(metaclass_addr + 24, 0);
-        self.write_u64(metaclass_addr + 32, meta_ro);
-        // class_ro_t: flags, instanceStart, instanceSize,
-        // reserved, ivarLayout, name, baseMethods, baseProtocols,
-        // ivars, weakIvarLayout, baseProperties.
-        let write_ro = |core: &Self, ro: u64, flags: u32, instance_size: u32| {
-            core.write_u64(ro, flags as u64 | ((16u64) << 32));
-            core.write_u64(ro + 8, instance_size as u64);
-            core.write_u64(ro + 16, 0);
-            core.write_u64(ro + 24, name_addr);
-        };
         let layout_size = if name == "NSObject" { 8 } else { 16 };
-        write_ro(self, class_ro, if is_root { 2 } else { 0 }, layout_size);
-        write_ro(self, meta_ro, 1, 40);
+        // Words: metaclass (isa, superclass, cache, vtable,
+        // data), class (same), then each class_ro_t (flags |
+        // instanceStart<<32, instanceSize, reserved, name,
+        // rest zero).
+        let mut words = [0u64; 28];
+        // Metaclass: isa = root metaclass (itself for the
+        // root), superclass = superclass's metaclass (the
+        // root class for the root metaclass).
+        words[0] = root_meta.unwrap_or(metaclass_addr);
+        words[1] = if is_root {
+            class_addr
+        } else {
+            superclass_meta.unwrap_or(0)
+        };
+        words[2] = self.empty_cache;
+        words[4] = meta_ro;
+        // Class struct: isa, superclass, cache, vtable, data.
+        words[5] = metaclass_addr;
+        words[6] = superclass_addr;
+        words[7] = self.empty_cache;
+        words[9] = class_ro;
+        // Meta class_ro_t: flags 1, instanceSize 40.
+        words[10] = 1 | (16u64 << 32);
+        words[11] = 40;
+        words[13] = name_addr;
+        // Class class_ro_t: flags 2 for the root, layout size.
+        words[19] = (if is_root { 2u64 } else { 0 }) | (16u64 << 32);
+        words[20] = layout_size as u64;
+        words[22] = name_addr;
+        let mut bytes = [0u8; 224];
+        for (i, word) in words.iter().enumerate() {
+            bytes[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        let _ = self.write_bytes(block, &bytes);
 
         self.classes.insert(
             name.to_string(),
@@ -1214,6 +1353,7 @@ impl BridgeCore {
         self.class_by_addr.insert(class_addr, name.to_string());
         self.class_by_addr.insert(metaclass_addr, name.to_string());
         self.metaclass_addrs.insert(metaclass_addr);
+        self.bump_method_epoch();
         class_addr
     }
 
@@ -1346,7 +1486,7 @@ impl BridgeCore {
             let ro = data & !7;
             let instance_size = self.read_u64(ro + 8)? & 0xffff_ffff;
             let name = self.name_from_class_struct(class_addr)?;
-            if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+            if trace_enabled() {
                 eprintln!("trace: class {name} @{class_addr:#x}");
             }
             self.class_by_addr.insert(class_addr, name.clone());
@@ -1394,7 +1534,7 @@ impl BridgeCore {
                     ));
                     continue;
                 }
-                if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+                if trace_enabled() {
                     eprintln!("trace: realize {name}");
                 }
                 let instance_size =
@@ -1476,6 +1616,9 @@ impl BridgeCore {
                 break;
             }
         }
+        if registered > 0 {
+            self.bump_method_epoch();
+        }
         Ok(registered)
     }
 
@@ -1519,7 +1662,7 @@ impl BridgeCore {
         // superclass size.
         let instance_start = (self.read_u64(ro)? >> 32) as u32 as u64;
         let ivars = self.read_u64(ro + 48)?;
-        if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+        if trace_enabled() {
             eprintln!("trace: ivars @{ivars:#x} ro @{ro:#x}");
         }
         if ivars == 0 {
@@ -1576,7 +1719,7 @@ impl BridgeCore {
         let name = match self.name_from_class_struct(class_addr) {
             Ok(name) => name,
             Err(e) => {
-                if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+                if trace_enabled() {
                     let data = self.read_u64(class_addr + 32).unwrap_or(0);
                     let ro = data & !7;
                     let name_ptr = self.read_u64(ro + 24).unwrap_or(0);
@@ -1595,7 +1738,7 @@ impl BridgeCore {
             || name.len() > 512
             || !name.bytes().all(|b| (0x20..0x7f).contains(&b))
         {
-            if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+            if trace_enabled() {
                 eprintln!(
                     "trace: realize swift class @{class_addr:#x} rejected name {name:?}"
                 );
@@ -1622,13 +1765,13 @@ impl BridgeCore {
         } else {
             self.realize_swift_class_depth(superclass_addr, depth + 1).ok()
         };
-        if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+        if trace_enabled() {
             eprintln!("trace: realize swift class {name} @{class_addr:#x}");
         }
         let instance_size = match self.realize_ivars(class_addr, superclass_name.as_deref()) {
             Ok(size) => size,
             Err(e) => {
-                if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+                if trace_enabled() {
                     eprintln!(
                         "trace: realize swift class {name} @{class_addr:#x} ivars failed: {e:?}"
                     );
@@ -1714,6 +1857,9 @@ impl BridgeCore {
                 merge_methods(&mut entry.1, class_methods);
             }
             merged += 1;
+        }
+        if merged > 0 {
+            self.bump_method_epoch();
         }
         Ok(merged)
     }
@@ -1803,7 +1949,7 @@ impl BridgeCore {
         let header = self.read_u64(methods)?;
         let entsize_and_flags = (header & 0xffff_ffff) as u32;
         let count = (header >> 32) as u32;
-        if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+        if trace_enabled() {
             eprintln!(
                 "trace: methods @{methods:#x} entsize {entsize_and_flags:#x} count {count}"
             );
@@ -1964,6 +2110,7 @@ impl BridgeCore {
         self.class_by_addr.insert(metaclass_addr, name.to_string());
         self.metaclass_addrs.insert(metaclass_addr);
         self.dynamic_classes.insert(name.to_string());
+        self.bump_method_epoch();
         class_addr
     }
 
@@ -2008,6 +2155,7 @@ impl BridgeCore {
                 return false;
             }
             list.push(method);
+            self.bump_method_epoch();
             return true;
         }
         let entry = self.category_methods.entry(name).or_default();
@@ -2016,6 +2164,7 @@ impl BridgeCore {
             return false;
         }
         list.push(method);
+        self.bump_method_epoch();
         true
     }
 
@@ -2336,6 +2485,7 @@ impl BridgeCore {
             self.set_method_imp(&class, &selector, class_method, imp);
         }
         self.write_u64(slot + 16, imp);
+        self.bump_method_epoch();
         old
     }
 
@@ -2697,14 +2847,9 @@ impl BridgeCore {
         // metaclass, whose ro carries no name), so realize
         // the receiver first, then its isa.
         if !self.class_by_addr.contains_key(&isa) {
-            if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+            if trace_enabled() {
                 let words: Vec<String> = (0..6)
-                    .map(|i| {
-                        format!(
-                            "{:#x}",
-                            self.read_u64(addr + i * 8).unwrap_or(0)
-                        )
-                    })
+                    .map(|i| format!("{:#x}", self.read_u64(addr + i * 8).unwrap_or(0)))
                     .collect();
                 eprintln!(
                     "trace: lazy realize receiver {addr:#x} isa {isa:#x} words [{}]",
@@ -2915,6 +3060,95 @@ impl BridgeCore {
         self.read_cstr(sel)
     }
 
+    /// Intern a class or selector name for the dispatch
+    /// tallies and cache; returns its stable id.
+    pub fn intern_id(&mut self, name: &str) -> u32 {
+        if let Some(&id) = self.intern_ids.get(name) {
+            return id;
+        }
+        let id = self.intern_names.len() as u32;
+        self.intern_names.push(name.to_string());
+        self.intern_ids.insert(name.to_string(), id);
+        id
+    }
+
+    /// Name for an interned id.
+    pub fn intern_name(&self, id: u32) -> &str {
+        self.intern_names
+            .get(id as usize)
+            .map(|s| s.as_str())
+            .unwrap_or("")
+    }
+
+    /// Selector string for a SEL pointer, memoized by
+    /// pointer: msgSend resolves the same SELs repeatedly.
+    pub fn selector_name_cached(&mut self, sel: u64) -> Result<String, BridgeError> {
+        if let Some(&id) = self.sel_cache.get(&sel) {
+            return Ok(self.intern_name(id).to_string());
+        }
+        let name = self.read_cstr(sel)?;
+        let id = self.intern_id(&name);
+        self.sel_cache.insert(sel, id);
+        Ok(name)
+    }
+
+    /// Tally one dispatch.
+    pub fn log_dispatch(&mut self, class: &str, selector: &str, ok: bool) {
+        let class_id = self.intern_id(class);
+        let selector_id = self.intern_id(selector);
+        *self
+            .dispatch_counts
+            .entry((class_id, selector_id, ok))
+            .or_insert(0) += 1;
+        self.dispatch_total += 1;
+    }
+
+    /// Tally one guest-IMP dispatch.
+    pub fn log_guest_imp(&mut self, class: &str, selector: &str) {
+        let class_id = self.intern_id(class);
+        let selector_id = self.intern_id(selector);
+        *self
+            .guest_imp_counts
+            .entry((class_id, selector_id))
+            .or_insert(0) += 1;
+    }
+
+    /// Tally one survey-trap dispatch.
+    pub fn log_trap(&mut self, class: &str, selector: &str) {
+        let class_id = self.intern_id(class);
+        let selector_id = self.intern_id(selector);
+        *self.trap_counts.entry((class_id, selector_id)).or_insert(0) += 1;
+    }
+
+    /// Note a method-table change; memoized resolutions
+    /// from earlier epochs stop applying.
+    pub fn bump_method_epoch(&mut self) {
+        self.method_epoch += 1;
+    }
+
+    /// Memoized resolution for a dispatch key, when the
+    /// cache epoch is current.
+    pub fn dispatch_cache_get(&self, key: (u32, u32, bool, bool)) -> Option<CachedResolution> {
+        if self.dispatch_cache_epoch != self.method_epoch {
+            return None;
+        }
+        self.dispatch_cache.get(&key).cloned()
+    }
+
+    /// Memoize a dispatch resolution under the current
+    /// method epoch, clearing stale entries first.
+    pub fn dispatch_cache_put(
+        &mut self,
+        key: (u32, u32, bool, bool),
+        resolution: CachedResolution,
+    ) {
+        if self.dispatch_cache_epoch != self.method_epoch {
+            self.dispatch_cache.clear();
+            self.dispatch_cache_epoch = self.method_epoch;
+        }
+        self.dispatch_cache.insert(key, resolution);
+    }
+
     /// Intern a selector name: returns a stable SEL pointer.
     pub fn intern_selector(&mut self, name: &str) -> u64 {
         if let Some(&addr) = self.selectors.get(name) {
@@ -3004,7 +3238,7 @@ impl BridgeCore {
         }
         state.set_x(8, stret_dest);
         state.vregs = args.floats;
-        if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+        if trace_enabled() {
             eprintln!(
                 "trace: guest IMP {imp:#x} self {self_addr:#x} sel {}",
                 self.selector_name_of(sel_addr).unwrap_or_default()
@@ -3182,6 +3416,16 @@ pub trait DirectDispatcher {
 
     /// Host-side teardown when an object's refcount reaches zero.
     fn dealloc(&mut self, _core: &mut BridgeCore, _class: &str, _handle: u64) {}
+
+    /// Materialize a class by name on first lookup
+    /// (`objc_getClass` and friends): the full SDK surface
+    /// registers lazily instead of up front, so launch only
+    /// pays for classes the app touches. Returns the class
+    /// struct address, or 0 when the name is not a known
+    /// class.
+    fn ensure_class(&mut self, _core: &mut BridgeCore, _name: &str) -> u64 {
+        0
+    }
 }
 
 /// C-function implementations for `kind::C_FN` stubs. The handler
@@ -3293,7 +3537,7 @@ impl DirectBridge {
                     .to_string();
                 let hits = self.core.bulk_trap_hits.entry(name.clone()).or_insert(0);
                 *hits += 1;
-                if *hits == 1 && std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+                if *hits == 1 && trace_enabled() {
                     eprintln!("trace: bulk trap {name}");
                 }
                 let dest = gate.x[8];
@@ -3377,7 +3621,7 @@ impl DirectBridge {
             self.zero_result(gate, stret);
             return;
         }
-        let selector = match self.core.selector_name(gate.x[1]) {
+        let selector = match self.core.selector_name_cached(gate.x[1]) {
             Ok(s) => s,
             Err(e) => {
                 self.fatal(gate, format!("msgSend: {e}"));
@@ -3443,22 +3687,16 @@ impl DirectBridge {
         let result = dispatcher.dispatch(core, &call);
         match result {
             Ok(result) => {
-                self.core
-                    .dispatch_log
-                    .push((class, selector, true));
+                self.core.log_dispatch(&class, &selector, true);
                 self.apply_result(gate, result, stret);
             }
             Err(BridgeError::UnknownSelector { class, selector }) => {
-                self.core
-                    .dispatch_log
-                    .push((class.clone(), selector.clone(), false));
+                self.core.log_dispatch(&class, &selector, false);
                 self.core.unknown_dispatches.push((class, selector));
                 self.zero_result(gate, stret);
             }
             Err(BridgeError::UnknownClass(name)) => {
-                self.core
-                    .dispatch_log
-                    .push((class.clone(), selector.clone(), false));
+                self.core.log_dispatch(&class, &selector, false);
                 self.core.unknown_dispatches.push((name, selector));
                 self.zero_result(gate, stret);
             }
@@ -3467,14 +3705,14 @@ impl DirectBridge {
                 // this object or arguments. Bulk contract:
                 // record it and return zero so the guest
                 // keeps running; the census counts it.
-                self.core.dispatch_log.push((class, selector, false));
+                self.core.log_dispatch(&class, &selector, false);
                 self.core
                     .traps
                     .push(format!("dispatch failed, returned zero: {message}"));
                 self.zero_result(gate, stret);
             }
             Err(e) => {
-                self.core.dispatch_log.push((class, selector, false));
+                self.core.log_dispatch(&class, &selector, false);
                 self.fatal(gate, format!("dispatch: {e}"));
             }
         }
@@ -3844,13 +4082,30 @@ impl DirectBridge {
             rf::SYNC_EXIT => gate.x[0] = self.core.sync_exit(x0) as u64,
             rf::GET_CLASS | rf::LOOKUP_CLASS => {
                 gate.x[0] = match self.core.read_cstr(x0) {
-                    Ok(name) => self.core.class_object(&name).unwrap_or(0),
+                    Ok(name) => match self.core.class_object(&name) {
+                        Some(addr) => addr,
+                        None => {
+                            let Self {
+                                core, dispatcher, ..
+                            } = self;
+                            dispatcher.ensure_class(core, &name)
+                        }
+                    },
                     Err(_) => 0,
                 };
             }
             rf::GET_META_CLASS => {
                 gate.x[0] = match self.core.read_cstr(x0) {
-                    Ok(name) => self.core.metaclass_object(&name).unwrap_or(0),
+                    Ok(name) => match self.core.metaclass_object(&name) {
+                        Some(addr) => addr,
+                        None => {
+                            let Self {
+                                core, dispatcher, ..
+                            } = self;
+                            dispatcher.ensure_class(core, &name);
+                            core.metaclass_object(&name).unwrap_or(0)
+                        }
+                    },
                     Err(_) => 0,
                 };
             }
@@ -4048,7 +4303,7 @@ impl DirectBridge {
                                 .map(|g| g.instance_size)
                         })
                         .unwrap_or(16);
-                    if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+                    if trace_enabled() {
                         eprintln!(
                             "trace: constructInstance cls {x0:#x} ({:?}) bytes {x1:#x} size {size}",
                             self.core.class_name_of_addr(x0)
