@@ -68,6 +68,21 @@ Full-iOS boot routes, not a per-app compatibility layer:
    signing service, they install decrypted IPAs only. Our typed refusal of
    encrypted IPAs matches the state of the art; SAP signing does not change
    that.
+6. **Mapping-count budget** (asoft-hosted `f3af695`, 2026-12-09). Every
+   page the hosted kernel maps is one Linux mapping of the RAM memfd, and
+   an unrooted app cannot raise `vm.max_map_count` (65530). iOS 27 hit
+   the limit 1.5-10 minutes into a start: `mmap` and `clone` failed with
+   ENOMEM and the kernel panicked. The fix treats host mappings as a
+   cache of a mapping table: before the process nears the limit the
+   whole kernel range returns to the reservation, and a fault on an
+   allowed page remaps it in the signal handler with no kernel call. In
+   a task, the stub drops every mapping below its region at ENOMEM and
+   retries; the kernel refills what is touched. Verified on a Galaxy
+   S25 Ultra with the limit lowered to 60000 and 30000 mid-run. Our
+   loader maps guest segments and dylibs per process with no mapping
+   budget; multi-process guests multiply the count. Slice:
+   `verify/mapbudget` (budget accounting, coalescing, ENOMEM
+   drop-and-retry probe).
 
 ## What does not transfer
 
