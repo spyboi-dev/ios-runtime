@@ -623,6 +623,13 @@ pub fn call_layer_fn(
         }
         _ => {}
     }
+    // Every layer mutation above is a guest commit: post
+    // it to the pacer so the presenter can fire vsync on
+    // commit instead of waiting for a timer tick. The
+    // early-return arms (media time, display-link
+    // registration, image contexts) are not commits.
+    let now = state.now_ns();
+    state.pacer.post_commit(now, None);
     Ok(())
 }
 
@@ -636,11 +643,18 @@ fn filter_of(value: u64) -> coreanimation::LayerFilter {
 
 /// Fire every registered, unpaused guest display link
 /// once. Runs before each frame render so link callbacks
-/// mutate layer state ahead of the draw.
+/// mutate layer state ahead of the draw. The pacer caps
+/// link fires at one per 8 ms in commit-vsync mode, so
+/// renders issued faster than the refresh do not run
+/// guest link callbacks more often than vsync would.
 pub(crate) fn tick_display_links(cell: &Rc<RefCell<HleState>>, core: &mut BridgeCore) {
     let (links, timestamp) = {
-        let state = cell.borrow();
+        let mut state = cell.borrow_mut();
         if state.display_links.is_empty() {
+            return;
+        }
+        let now = state.now_ns();
+        if !state.pacer.link_fire_due(now) {
             return;
         }
         let links: Vec<u64> = state
