@@ -87,11 +87,13 @@ mod gate {
 
     // mov x0, #42; ret
     const ANSWER_FN: [u32; 2] = [0xd280_0540, 0xd65f_03c0];
-    // autia x1, x2; blr x1; ret
-    const AUTH_AND_CALL: [u32; 3] = [0xdac1_1041, 0xd63f_0020, 0xd65f_03c0];
-    // autia x1, x2; tbz x1, #63, +8; mov x0, #7; ret; blr x1; ret
-    const AUTH_CHECK_POISON: [u32; 6] = [
-        0xdac1_1041, 0xb6f8_0041, 0xd280_00e0, 0xd65f_03c0, 0xd63f_0020, 0xd65f_03c0,
+    // autia x1, x2; br x1 (tail call: the answer's ret
+    // returns through the trampoline's x30; blr would
+    // overwrite x30 with this sequence's own ret and loop)
+    const AUTH_AND_CALL: [u32; 2] = [0xdac1_1041, 0xd61f_0020];
+    // autia x1, x2; tbz x1, #63, +12; mov x0, #7; ret; br x1
+    const AUTH_CHECK_POISON: [u32; 5] = [
+        0xdac1_1041, 0xb6f8_0061, 0xd280_00e0, 0xd65f_03c0, 0xd61f_0020,
     ];
 
     fn run(code: &[u32], x1: u64, x2: u64) -> u64 {
