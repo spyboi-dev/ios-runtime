@@ -70,6 +70,12 @@ pub struct XpcState {
     proxies: HashMap<u64, u64>,
     /// Service side: exported object (addr, class).
     exported: Option<(u64, String)>,
+    /// Service side: reply-block addresses handed to the
+    /// exported object; invoking one captures the reply.
+    reply_blocks: std::collections::HashSet<u64>,
+    /// Service side: value captured by a reply block for
+    /// the request being served.
+    pending_reply: Option<u64>,
 }
 
 /// Service registry: name -> (service IPA, system image dir).
@@ -619,6 +625,15 @@ pub fn call_xpc_fn(
     core: &mut BridgeCore,
     gate: &mut DirectGate,
 ) -> Result<(), BridgeError> {
+    // Reply-block invocation: x0 is the block address the
+    // serve loop handed to the exported object, x1 the
+    // reply value. Capture it for the pending reply.
+    if cell.borrow().xpc.reply_blocks.contains(&gate.x[0]) {
+        let value = gate.x[1];
+        cell.borrow_mut().xpc.pending_reply = Some(value);
+        gate.x[0] = 0;
+        return Ok(());
+    }
     let op = gate.x[0];
     gate.x[0] = 0;
     match op {
@@ -732,6 +747,23 @@ fn serve(
         for (i, arg) in request.args.iter().take(6).enumerate() {
             ints[i] = *arg;
         }
+        // Reply-block form: hand the exported object a real
+        // block whose invoke captures the reply value. The
+        // block struct is {isa, flags, reserved, invoke,
+        // descriptor}; guest code loads invoke at +16.
+        let with_reply = request.selector.ends_with("withReply:");
+        if with_reply {
+            let block = core.data_alloc(32, 8);
+            let invoke = core.stub_addr(objc_runtime::direct::kind::C_FN, XPC_BRIDGE as u64);
+            let mut bytes = [0u8; 32];
+            bytes[0..8].copy_from_slice(&core.stack_block_isa().to_le_bytes());
+            bytes[16..24].copy_from_slice(&invoke.to_le_bytes());
+            core.write_bytes(block, &bytes)?;
+            let mut state = cell.borrow_mut();
+            state.xpc.reply_blocks.insert(block);
+            state.xpc.pending_reply = None;
+            ints[request.args.len().min(5)] = block;
+        }
         let call = MsgCall {
             class: exported_class.clone(),
             is_class_method: false,
@@ -748,7 +780,12 @@ fn serve(
         };
         let reply = match dispatch_call(cell, core, &call) {
             Ok(result) => {
-                let (value, text) = result_value_text(cell, core, &result);
+                let (mut value, text) = result_value_text(cell, core, &result);
+                if with_reply {
+                    if let Some(captured) = cell.borrow_mut().xpc.pending_reply.take() {
+                        value = captured;
+                    }
+                }
                 eprintln!(
                     "xpc serve {} args {:?} -> value {value} text {text:?}",
                     request.selector, request.args
