@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "Swift type metadata, protocol conformance, witness tables, and existential containers"
 
+[dependencies]
+guest-memory = { path = "../guest-memory" }
+
 [dev-dependencies]
 test-fixtures = { path = "../test-fixtures" }
 uikit = { path = "../uikit" }

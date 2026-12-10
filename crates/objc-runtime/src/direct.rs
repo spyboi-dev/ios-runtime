@@ -313,6 +313,23 @@ fn enc_ldr_literal(rt: u32, byte_off: i32) -> u32 {
 fn enc_blr(rn: u32) -> u32 {
     0xd63f_0000 | (rn << 5)
 }
+/// `xpaci rd`: strip PAC from a code pointer before a raw
+/// branch through it (FEAT_PAuth 1-source encoding).
+fn enc_xpaci(rd: u32) -> u32 {
+    0xdac1_43e0 | rd
+}
+
+/// Sign an IMP for hand-out to guest code: sign
+/// unauthenticated with IA and diversifier 0, so a guest
+/// indirect call through it authenticates under the process
+/// keys. Null stays null.
+fn sign_imp(imp: u64) -> u64 {
+    if imp == 0 {
+        0
+    } else {
+        guest_memory::pac::sign_unauthenticated(imp, guest_memory::pac::KEY_IA, 0)
+    }
+}
 fn enc_ret() -> u32 {
     0xd65f_03c0
 }
@@ -340,7 +357,7 @@ pub struct DirectGate {
 /// 8-mod-16, which is UB for `&mut DirectGate` and corrupted
 /// host results in release builds.
 const STUB_FRAME: u32 = 400;
-/// Bytes per stub slot: 60 instructions + 24 pool = 264,
+/// Bytes per stub slot: 61 instructions + 24 pool = 268,
 /// rounded up to a 16-byte slot.
 const STUB_SLOT: usize = 272;
 /// C-function stub slots pre-emitted for the caller's table.
@@ -375,8 +392,8 @@ fn emit_direct_stub(kind: u64, index: u64, host_fn: u64) -> [u8; STUB_SLOT] {
     words.push(enc_add_imm(9, 31, STUB_FRAME));
     words.push(enc_str_u64(9, 31, 224));
     words.push(enc_str_u64(30, 31, 232));
-    // Pool sits after 60 instructions = byte 240.
-    let pool = 240i32;
+    // Pool sits after 61 instructions = byte 244.
+    let pool = 244i32;
     let at = |words: &Vec<u32>| (words.len() * 4) as i32;
     words.push(enc_ldr_literal(9, pool - at(&words)));
     words.push(enc_str_u64(9, 31, 0));
@@ -384,6 +401,10 @@ fn emit_direct_stub(kind: u64, index: u64, host_fn: u64) -> [u8; STUB_SLOT] {
     words.push(enc_str_u64(9, 31, 8));
     words.push(enc_add_imm(0, 31, 0)); // mov x0, sp
     words.push(enc_ldr_literal(16, pool + 16 - at(&words)));
+    // The host entry address is embedded stripped; xpaci
+    // keeps the raw branch safe even if a future toolchain
+    // signs the function pointer it was taken from.
+    words.push(enc_xpaci(16));
     words.push(enc_blr(16));
     // Restore x0-x8: x8 (the indirect-result register) must
     // survive the stub because ___chkstk_darwin callers keep
@@ -405,14 +426,14 @@ fn emit_direct_stub(kind: u64, index: u64, host_fn: u64) -> [u8; STUB_SLOT] {
     words.push(enc_ldr_u64(30, 31, 232));
     words.push(enc_add_sp_imm(STUB_FRAME));
     words.push(enc_ret());
-    debug_assert_eq!(words.len(), 60);
+    debug_assert_eq!(words.len(), 61);
     let mut out = [0u8; STUB_SLOT];
     for (i, w) in words.iter().enumerate() {
         out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
     }
-    out[240..248].copy_from_slice(&kind.to_le_bytes());
-    out[248..256].copy_from_slice(&index.to_le_bytes());
-    out[256..264].copy_from_slice(&host_fn.to_le_bytes());
+    out[244..252].copy_from_slice(&kind.to_le_bytes());
+    out[252..260].copy_from_slice(&index.to_le_bytes());
+    out[260..268].copy_from_slice(&host_fn.to_le_bytes());
     out
 }
 
@@ -651,11 +672,14 @@ impl BridgeCore {
         // restore sequence is the abort target for fatal errors:
         // it works from any stack depth.
         //   ldr x16, pool; str x30, [x16, #8]; ldr x16, [x16]
-        //   blr x16
+        //   xpaci x16; blr x16
         //   ldr x16, pool; ldr x30, [x16, #8]; ret   <- abort target
         //   nop; pool: .quad shim_slot
         let shim_slot = data_base;
-        let host_fn = hle_direct_entry as *const () as u64;
+        // The host entry address is embedded in every stub's
+        // literal pool, where guest code branches through it
+        // as a raw integer: strip any PAC before embedding.
+        let host_fn = guest_memory::pac::strip_pac(hle_direct_entry as *const () as u64);
         let mut stub_bytes = Vec::with_capacity(STUB_REGION_BYTES);
         let mut emit = |kind: u64, index: u64| {
             stub_bytes.extend_from_slice(&emit_direct_stub(kind, index, host_fn));
@@ -680,11 +704,12 @@ impl BridgeCore {
         }
         let shim_addr = stub_bytes.len() as u64;
         let shim_words = [
-            enc_ldr_literal(16, 32),
+            enc_ldr_literal(16, 36),
             enc_str_u64(30, 16, 8),
             enc_ldr_u64(16, 16, 0),
+            enc_xpaci(16),
             enc_blr(16),
-            enc_ldr_literal(16, 16),
+            enc_ldr_literal(16, 20),
             enc_ldr_u64(30, 16, 8),
             enc_ret(),
             enc_nop(),
@@ -859,8 +884,11 @@ impl BridgeCore {
     }
 
     /// Bytes writable at `guest` before the writable span ends
-    /// (0 when the address is not writable).
+    /// (0 when the address is not writable). The address is
+    /// stripped first: a guest pointer carrying PAC bits
+    /// names the same writable span as its canonical form.
     pub fn writable_room(&self, guest: u64) -> usize {
+        let guest = guest_memory::pac::strip_pac(guest);
         for &(g, len) in &self.writable_ranges {
             if guest >= g && guest < g + len {
                 return (g + len - guest) as usize;
@@ -870,6 +898,7 @@ impl BridgeCore {
     }
 
     fn resolve(&self, guest: u64) -> Option<u64> {
+        let guest = guest_memory::pac::strip_pac(guest);
         for &(g, h, len) in &self.ranges {
             if guest >= g && guest < g + len {
                 return Some(h + (guest - g));
@@ -936,8 +965,12 @@ impl BridgeCore {
     }
 
     /// Host address for `guest` plus the bytes remaining in
-    /// its range.
+    /// its range. Guest addresses are stripped of PAC first:
+    /// arm64e guest code and signed fixups hand the host
+    /// pointers with PAC bits set, and they name the same
+    /// memory as their canonical form.
     fn resolve_span(&self, guest: u64) -> Option<(u64, usize)> {
+        let guest = guest_memory::pac::strip_pac(guest);
         for &(g, h, len) in &self.ranges {
             if guest >= g && guest < g + len {
                 return Some((h + (guest - g), (g + len - guest) as usize));
@@ -949,6 +982,17 @@ impl BridgeCore {
     pub fn read_u64(&self, guest: u64) -> Result<u64, BridgeError> {
         let bytes = self.read_bytes(guest, 8)?;
         Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
+    }
+
+    /// Read a pointer-valued field from guest memory,
+    /// stripped to its canonical address. Pointer fields in
+    /// arm64e guest images may carry PAC (signed fixups,
+    /// compiler-signed function pointers); every host use of
+    /// the value as an address, map key, or comparison wants
+    /// the canonical form. Non-pointer data (counts, flags,
+    /// doubles) keeps `read_u64`.
+    pub fn read_ptr(&self, guest: u64) -> Result<u64, BridgeError> {
+        Ok(guest_memory::pac::strip_pac(self.read_u64(guest)?))
     }
 
     pub fn write_u64(&self, guest: u64, value: u64) {
@@ -1014,7 +1058,10 @@ impl BridgeCore {
             }
             _ => 0,
         };
-        self.stub_base + (slot * STUB_SLOT) as u64
+        // Stub addresses are handed to guest code as callable
+        // pointers (GOT binds, block invokes): always the
+        // stripped canonical address.
+        guest_memory::pac::strip_pac(self.stub_base + (slot * STUB_SLOT) as u64)
     }
 
     /// Guest address of the bulk-trap stub for an unimplemented
@@ -1061,9 +1108,11 @@ impl BridgeCore {
     /// trampoline return label and returns control to the host
     /// with the fatal code in x0.
     pub fn entry_shim(&mut self, target: u64) -> (u64, u64) {
-        self.write_u64(self.shim_slot, target);
-        self.abort_lr = self.shim_addr + 16;
-        (self.shim_addr, self.shim_addr + 16)
+        // The shim branches through this slot raw; store the
+        // canonical target.
+        self.write_u64(self.shim_slot, guest_memory::pac::strip_pac(target));
+        self.abort_lr = self.shim_addr + 20;
+        (self.shim_addr, self.shim_addr + 20)
     }
 
     pub fn empty_cache_addr(&self) -> u64 {
@@ -1227,11 +1276,14 @@ impl BridgeCore {
 
     /// Class name for a class or metaclass struct address.
     pub fn class_name(&self, addr: u64) -> Option<&str> {
-        self.class_by_addr.get(&addr).map(|s| s.as_str())
+        self.class_by_addr
+            .get(&guest_memory::pac::strip_pac(addr))
+            .map(|s| s.as_str())
     }
 
     pub fn is_metaclass(&self, addr: u64) -> bool {
-        self.metaclass_addrs.contains(&addr)
+        self.metaclass_addrs
+            .contains(&guest_memory::pac::strip_pac(addr))
     }
 
     pub fn superclass_name(&self, name: &str) -> Option<&str> {
@@ -1259,7 +1311,7 @@ impl BridgeCore {
         if !info.is_guest {
             return None;
         }
-        let superclass_addr = self.read_u64(info.addr + 8).ok()?;
+        let superclass_addr = self.read_ptr(info.addr + 8).ok()?;
         if superclass_addr == 0 {
             return None;
         }
@@ -1281,9 +1333,9 @@ impl BridgeCore {
     /// Read a class name out of a class struct's class_ro_t (works
     /// for HLE and guest structs alike).
     pub fn name_from_class_struct(&self, class_addr: u64) -> Result<String, BridgeError> {
-        let data = self.read_u64(class_addr + 32)?;
+        let data = self.read_ptr(class_addr + 32)?;
         let ro = data & !7;
-        let name_ptr = self.read_u64(ro + 24)?;
+        let name_ptr = self.read_ptr(ro + 24)?;
         if name_ptr != 0 {
             if let Ok(name) = self.read_cstr(name_ptr) {
                 if !name.is_empty() {
@@ -1304,7 +1356,7 @@ impl BridgeCore {
     pub fn swift_nominal_name(&self, class_addr: u64) -> Result<String, BridgeError> {
         // Class metadata layout: description at +0x40,
         // ivarDestroyer at +0x48.
-        let description = self.read_u64(class_addr + 0x40)?;
+        let description = self.read_ptr(class_addr + 0x40)?;
         if description == 0 {
             return Err(BridgeError::UnknownReceiver(class_addr));
         }
@@ -1331,7 +1383,7 @@ impl BridgeCore {
                 if section.name == "__objc_classlist" {
                     let count = section.size / 8;
                     for i in 0..count {
-                        class_addrs.push(self.read_u64(section.addr + slide + i * 8)?);
+                        class_addrs.push(self.read_ptr(section.addr + slide + i * 8)?);
                     }
                 }
             }
@@ -1340,9 +1392,9 @@ impl BridgeCore {
         // pointers resolve in the second pass.
         let mut pending: Vec<(u64, u64, String, u64, u64)> = Vec::new();
         for &class_addr in &class_addrs {
-            let metaclass_addr = self.read_u64(class_addr)?;
-            let superclass_addr = self.read_u64(class_addr + 8)?;
-            let data = self.read_u64(class_addr + 32)?;
+            let metaclass_addr = self.read_ptr(class_addr)?;
+            let superclass_addr = self.read_ptr(class_addr + 8)?;
+            let data = self.read_ptr(class_addr + 32)?;
             let ro = data & !7;
             let instance_size = self.read_u64(ro + 8)? & 0xffff_ffff;
             let name = self.name_from_class_struct(class_addr)?;
@@ -1399,7 +1451,7 @@ impl BridgeCore {
                 }
                 let instance_size =
                     self.realize_ivars(class_addr, superclass_name.as_deref())?;
-                if let Ok(data) = self.read_u64(class_addr + 32) {
+                if let Ok(data) = self.read_ptr(class_addr + 32) {
                     self.record_ro_protocols(&name, data & !7);
                 }
                 let instance_methods = self.parse_method_list(class_addr)?;
@@ -1444,7 +1496,7 @@ impl BridgeCore {
                     };
                     let instance_size =
                         self.realize_ivars(class_addr, superclass_name.as_deref())?;
-                    if let Ok(data) = self.read_u64(class_addr + 32) {
+                    if let Ok(data) = self.read_ptr(class_addr + 32) {
                         self.record_ro_protocols(&name, data & !7);
                     }
                     let instance_methods = self.parse_method_list(class_addr)?;
@@ -1499,7 +1551,7 @@ impl BridgeCore {
                 .filter(|size| *size >= 8)
                 .unwrap_or(8),
         };
-        let data = self.read_u64(class_addr + 32)?;
+        let data = self.read_ptr(class_addr + 32)?;
         let ro = data & !7;
         // Swift classes (RO_IS_SWIFT, ro flags bit 7) carry
         // compile-time ivar offsets: their offset variables
@@ -1518,7 +1570,7 @@ impl BridgeCore {
         // it; realization shifts by the delta to the actual
         // superclass size.
         let instance_start = (self.read_u64(ro)? >> 32) as u32 as u64;
-        let ivars = self.read_u64(ro + 48)?;
+        let ivars = self.read_ptr(ro + 48)?;
         if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
             eprintln!("trace: ivars @{ivars:#x} ro @{ro:#x}");
         }
@@ -1532,7 +1584,7 @@ impl BridgeCore {
         let mut span = 0u64;
         for i in 0..count as u64 {
             let entry = ivars + 8 + i * entsize;
-            let offset_var = self.read_u64(entry)?;
+            let offset_var = self.read_ptr(entry)?;
             let size = u64::from((self.read_u64(entry + 24)? >> 32) as u32);
             if offset_var == 0 {
                 continue;
@@ -1571,15 +1623,15 @@ impl BridgeCore {
         if depth > 32 || class_addr == 0 {
             return Err(BridgeError::UnknownReceiver(class_addr));
         }
-        let metaclass_addr = self.read_u64(class_addr)?;
-        let superclass_addr = self.read_u64(class_addr + 8)?;
+        let metaclass_addr = self.read_ptr(class_addr)?;
+        let superclass_addr = self.read_ptr(class_addr + 8)?;
         let name = match self.name_from_class_struct(class_addr) {
             Ok(name) => name,
             Err(e) => {
                 if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
-                    let data = self.read_u64(class_addr + 32).unwrap_or(0);
+                    let data = self.read_ptr(class_addr + 32).unwrap_or(0);
                     let ro = data & !7;
-                    let name_ptr = self.read_u64(ro + 24).unwrap_or(0);
+                    let name_ptr = self.read_ptr(ro + 24).unwrap_or(0);
                     let words: Vec<String> = (0..14)
                         .map(|i| format!("{:#x}", self.read_u64(class_addr + i * 8).unwrap_or(0)))
                         .collect();
@@ -1636,7 +1688,7 @@ impl BridgeCore {
                 return Err(e);
             }
         };
-        if let Ok(data) = self.read_u64(class_addr + 32) {
+        if let Ok(data) = self.read_ptr(class_addr + 32) {
             self.record_ro_protocols(&name, data & !7);
         }
         let instance_methods = self.parse_method_list(class_addr).unwrap_or_default();
@@ -1687,7 +1739,7 @@ impl BridgeCore {
             for section in &segment.sections {
                 if section.name == "__objc_catlist" {
                     for i in 0..section.size / 8 {
-                        category_addrs.push(self.read_u64(section.addr + slide + i * 8)?);
+                        category_addrs.push(self.read_ptr(section.addr + slide + i * 8)?);
                     }
                 }
             }
@@ -1696,15 +1748,15 @@ impl BridgeCore {
         for category in category_addrs {
             // category_t: name, cls, instanceMethods,
             // classMethods, protocols, instanceProperties.
-            let cls = self.read_u64(category + 8)?;
+            let cls = self.read_ptr(category + 8)?;
             if cls == 0 {
                 continue;
             }
             let Ok(target) = self.name_from_class_struct(cls) else {
                 continue;
             };
-            let instance_methods = self.parse_method_list_at(self.read_u64(category + 16)?)?;
-            let class_methods = self.parse_method_list_at(self.read_u64(category + 24)?)?;
+            let instance_methods = self.parse_method_list_at(self.read_ptr(category + 16)?)?;
+            let class_methods = self.parse_method_list_at(self.read_ptr(category + 24)?)?;
             if let Some(guest) = self.guest_classes.get_mut(&target) {
                 merge_methods(&mut guest.instance_methods, instance_methods);
                 merge_methods(&mut guest.class_methods, class_methods);
@@ -1778,7 +1830,7 @@ impl BridgeCore {
         // Apple ld points the name offset at the selector
         // string; ld64.lld points it at the __objc_selrefs
         // slot holding the string. Accept both.
-        match self.read_u64(selref) {
+        match self.read_ptr(selref) {
             Ok(sel) if sel != 0 => match self.read_cstr(sel) {
                 Ok(name) if is_selector_name(&name) => Ok(name),
                 _ => self.read_cstr(selref),
@@ -1787,9 +1839,9 @@ impl BridgeCore {
         }
     }
     fn parse_method_list(&self, class_addr: u64) -> Result<Vec<GuestMethod>, BridgeError> {
-        let data = self.read_u64(class_addr + 32)?;
+        let data = self.read_ptr(class_addr + 32)?;
         let ro = data & !7;
-        let methods = self.read_u64(ro + 32)?;
+        let methods = self.read_ptr(ro + 32)?;
         self.parse_method_list_at(methods)
     }
 
@@ -1834,15 +1886,15 @@ impl BridgeCore {
                 let imp = (entry as i64 + 8 + imp_off) as u64;
                 GuestMethod { name, types, imp }
             } else {
-                let sel = self.read_u64(entry)?;
+                let sel = self.read_ptr(entry)?;
                 let name = self.read_cstr(sel)?;
-                let types_ptr = self.read_u64(entry + 8)?;
+                let types_ptr = self.read_ptr(entry + 8)?;
                 let types = if types_ptr == 0 {
                     String::new()
                 } else {
                     self.read_cstr(types_ptr).unwrap_or_default()
                 };
-                let imp = self.read_u64(entry + 16)?;
+                let imp = self.read_ptr(entry + 16)?;
                 GuestMethod { name, types, imp }
             };
             out.push(method);
@@ -1854,6 +1906,7 @@ impl BridgeCore {
 
     /// Class name for a class or metaclass address.
     pub fn class_name_of_addr(&self, addr: u64) -> Option<String> {
+        let addr = guest_memory::pac::strip_pac(addr);
         if let Some(name) = self.class_by_addr.get(&addr) {
             return Some(name.clone());
         }
@@ -1993,10 +2046,13 @@ impl BridgeCore {
             return false;
         };
         let is_class = self.metaclass_addrs.contains(&addr);
+        // Guest code hands IMPs in as function pointers,
+        // which arm64e code may have signed; the table stores
+        // the canonical address the host calls.
         let method = GuestMethod {
             name: selector.clone(),
             types: types.to_string(),
-            imp,
+            imp: guest_memory::pac::strip_pac(imp),
         };
         if let Some(guest) = self.guest_classes.get_mut(&name) {
             let list = if is_class {
@@ -2097,18 +2153,18 @@ impl BridgeCore {
     /// ivar_getOffset / ivar_getName / ivar_getTypeEncoding
     /// for handles from `get_instance_variable`.
     pub fn ivar_offset(&self, slot: u64) -> u64 {
-        self.read_u64(slot)
+        self.read_ptr(slot)
             .ok()
             .and_then(|var| self.read_u64(var).ok())
             .unwrap_or(0)
     }
 
     pub fn ivar_name_addr(&self, slot: u64) -> u64 {
-        self.read_u64(slot + 8).unwrap_or(0)
+        self.read_ptr(slot + 8).unwrap_or(0)
     }
 
     pub fn ivar_types_addr(&self, slot: u64) -> u64 {
-        self.read_u64(slot + 16).unwrap_or(0)
+        self.read_ptr(slot + 16).unwrap_or(0)
     }
 
     fn find_method(&self, class: &str, selector: &str, class_method: bool) -> Option<GuestMethod> {
@@ -2170,7 +2226,9 @@ impl BridgeCore {
         let slot = self.data_alloc(24, 8);
         self.write_u64(slot, sel);
         self.write_u64(slot + 8, types_cstr);
-        self.write_u64(slot + 16, method.imp);
+        // The slot is a guest-visible Method: its IMP is
+        // signed for guest indirect calls.
+        self.write_u64(slot + 16, sign_imp(method.imp));
         self.method_slots
             .insert(slot, (class, selector, class_method));
         slot
@@ -2192,9 +2250,9 @@ impl BridgeCore {
         }
         if let Some(guest) = self.guest_classes.get(&class) {
             let class_addr = guest.class_addr;
-            if let Ok(data) = self.read_u64(class_addr + 32) {
+            if let Ok(data) = self.read_ptr(class_addr + 32) {
                 let ro = data & !7;
-                if let Ok(ivars) = self.read_u64(ro + 48) {
+                if let Ok(ivars) = self.read_ptr(ro + 48) {
                     if ivars != 0 {
                         if let Ok(header) = self.read_u64(ivars) {
                             let entsize = u64::from((header as u32) & !3);
@@ -2202,7 +2260,7 @@ impl BridgeCore {
                             let count = (header >> 32) as u32;
                             for i in 0..count as u64 {
                                 let entry = ivars + 8 + i * entsize;
-                                if let Ok(name_ptr) = self.read_u64(entry + 8) {
+                                if let Ok(name_ptr) = self.read_ptr(entry + 8) {
                                     if let Ok(name) = self.read_cstr(name_ptr) {
                                         if !names.contains(&name) {
                                             names.push(name);
@@ -2279,7 +2337,7 @@ impl BridgeCore {
         }
         // Guest and fabricated protocols carry the name
         // pointer at +8.
-        self.read_u64(proto + 8).unwrap_or(0)
+        self.read_ptr(proto + 8).unwrap_or(0)
     }
 
     /// protocol_conformsToProtocol by protocol addresses.
@@ -2289,7 +2347,7 @@ impl BridgeCore {
                 .get(&addr)
                 .cloned()
                 .or_else(|| {
-                    self.read_u64(addr + 8)
+                    self.read_ptr(addr + 8)
                         .ok()
                         .and_then(|ptr| self.read_cstr(ptr).ok())
                 })
@@ -2301,6 +2359,7 @@ impl BridgeCore {
     }
 
     fn set_method_imp(&mut self, class: &str, selector: &str, class_method: bool, imp: u64) {
+        let imp = guest_memory::pac::strip_pac(imp);
         let mut current = Some(class.to_string());
         while let Some(cls) = current {
             if let Some(guest) = self.guest_classes.get_mut(&cls) {
@@ -2329,20 +2388,22 @@ impl BridgeCore {
     }
 
     /// method_setImplementation: swap the IMP behind a
-    /// method handle; returns the previous IMP.
+    /// method handle; returns the previous IMP. The slot is
+    /// guest-visible, so it holds the signed IMP guest code
+    /// can call; the table holds the stripped address.
     pub fn method_set_imp(&mut self, slot: u64, imp: u64) -> u64 {
-        let old = self.read_u64(slot + 16).unwrap_or(0);
+        let old = self.read_ptr(slot + 16).unwrap_or(0);
         if let Some((class, selector, class_method)) = self.method_slots.get(&slot).cloned() {
             self.set_method_imp(&class, &selector, class_method, imp);
         }
-        self.write_u64(slot + 16, imp);
-        old
+        self.write_u64(slot + 16, sign_imp(imp));
+        sign_imp(old)
     }
 
     /// method_exchangeImplementations.
     pub fn method_exchange(&mut self, a: u64, b: u64) {
-        let imp_a = self.read_u64(a + 16).unwrap_or(0);
-        let imp_b = self.read_u64(b + 16).unwrap_or(0);
+        let imp_a = self.read_ptr(a + 16).unwrap_or(0);
+        let imp_b = self.read_ptr(b + 16).unwrap_or(0);
         self.method_set_imp(a, imp_b);
         self.method_set_imp(b, imp_a);
     }
@@ -2503,7 +2564,7 @@ impl BridgeCore {
             for section in &segment.sections {
                 if section.name == "__objc_protolist" {
                     for i in 0..section.size / 8 {
-                        addrs.push(self.read_u64(section.addr + slide + i * 8)?);
+                        addrs.push(self.read_ptr(section.addr + slide + i * 8)?);
                     }
                 }
             }
@@ -2513,7 +2574,7 @@ impl BridgeCore {
             if addr == 0 {
                 continue;
             }
-            let Ok(name_ptr) = self.read_u64(addr + 8) else {
+            let Ok(name_ptr) = self.read_ptr(addr + 8) else {
                 continue;
             };
             let Ok(name) = self.read_cstr(name_ptr) else {
@@ -2524,13 +2585,13 @@ impl BridgeCore {
             }
             self.protocols.insert(name.clone(), addr);
             self.protocol_names.insert(addr, name.clone());
-            if let Ok(list) = self.read_u64(addr + 16) {
+            if let Ok(list) = self.read_ptr(addr + 16) {
                 if list != 0 {
                     if let Ok(count) = self.read_u64(list) {
                         let mut parents = Vec::new();
                         for i in 0..count.min(64) {
-                            if let Ok(parent) = self.read_u64(list + 8 + i * 8) {
-                                if let Ok(parent_name_ptr) = self.read_u64(parent + 8) {
+                            if let Ok(parent) = self.read_ptr(list + 8 + i * 8) {
+                                if let Ok(parent_name_ptr) = self.read_ptr(parent + 8) {
                                     if let Ok(parent_name) = self.read_cstr(parent_name_ptr) {
                                         parents.push(parent_name);
                                     }
@@ -2551,7 +2612,7 @@ impl BridgeCore {
     /// Record the protocols a guest class adopts from its ro
     /// baseProtocols list. Called during class registration.
     fn record_ro_protocols(&mut self, class: &str, ro: u64) {
-        let Ok(list) = self.read_u64(ro + 40) else {
+        let Ok(list) = self.read_ptr(ro + 40) else {
             return;
         };
         if list == 0 {
@@ -2562,8 +2623,8 @@ impl BridgeCore {
         };
         let mut names = Vec::new();
         for i in 0..count.min(128) {
-            if let Ok(proto) = self.read_u64(list + 8 + i * 8) {
-                if let Ok(name_ptr) = self.read_u64(proto + 8) {
+            if let Ok(proto) = self.read_ptr(list + 8 + i * 8) {
+                if let Ok(name_ptr) = self.read_ptr(proto + 8) {
                     if let Ok(name) = self.read_cstr(name_ptr) {
                         names.push(name);
                     }
@@ -2653,12 +2714,12 @@ impl BridgeCore {
         if let Some(value) = self.cfstrings.get(&addr) {
             return Some(value.clone());
         }
-        let isa = self.read_u64(addr).ok()?;
+        let isa = self.read_ptr(addr).ok()?;
         if isa != self.cfstring_isa {
             return None;
         }
         let flags = self.read_u64(addr + 8).ok()?;
-        let cstr = self.read_u64(addr + 16).ok()?;
+        let cstr = self.read_ptr(addr + 16).ok()?;
         let len = self.read_u64(addr + 24).ok()? as usize;
         // CFConstantString flags bit 4 (kCFStringIsUnicode):
         // 0x7d0 stores UTF-16 code units, 0x7c8 stores bytes.
@@ -2680,13 +2741,14 @@ impl BridgeCore {
 
     /// Resolve a message receiver to its class and identity.
     pub fn resolve_receiver(&mut self, addr: u64) -> Result<ResolvedReceiver, BridgeError> {
+        let addr = guest_memory::pac::strip_pac(addr);
         if let Some(name) = self.class_by_addr.get(&addr) {
             return Ok(ResolvedReceiver::Class {
                 name: name.clone(),
                 addr,
             });
         }
-        let isa = self.read_u64(addr)?;
+        let isa = self.read_ptr(addr)?;
         if isa == self.cfstring_isa {
             return Ok(ResolvedReceiver::CFString { addr });
         }
@@ -2748,7 +2810,7 @@ impl BridgeCore {
         if self.class_by_addr.contains_key(&addr) {
             return true;
         }
-        if let Ok(isa) = self.read_u64(addr) {
+        if let Ok(isa) = self.read_ptr(addr) {
             if isa == self.cfstring_isa {
                 return true;
             }
@@ -2853,7 +2915,7 @@ impl BridgeCore {
     }
 
     pub fn weak_load_retained(&mut self, slot: u64) -> u64 {
-        let obj = self.read_u64(slot).unwrap_or(0);
+        let obj = self.read_ptr(slot).unwrap_or(0);
         if obj == 0 || !self.is_live(obj) {
             self.write_u64(slot, 0);
             self.weak_slots.remove(&slot);
@@ -2863,7 +2925,7 @@ impl BridgeCore {
     }
 
     pub fn weak_copy(&mut self, dest: u64, src: u64) {
-        let obj = self.read_u64(src).unwrap_or(0);
+        let obj = self.read_ptr(src).unwrap_or(0);
         self.write_u64(dest, obj);
         if obj != 0 {
             self.weak_slots.insert(dest, obj);
@@ -2952,6 +3014,11 @@ impl BridgeCore {
         int_args: &[u64],
         float_args: &[f64],
     ) -> Result<u64, BridgeError> {
+        // Targets come from guest memory and registers
+        // (initializers, block helpers, atexit handlers),
+        // where arm64e code may have signed them. The host
+        // calls the canonical address.
+        let addr = guest_memory::pac::strip_pac(addr);
         let stack_top = self
             .callback_slice()
             .ok_or_else(|| BridgeError::InvalidState("callback stack exhausted".into()))?;
@@ -2983,6 +3050,7 @@ impl BridgeCore {
         args: &MsgSendArgs,
         stret_dest: u64,
     ) -> Result<GuestReturn, BridgeError> {
+        let imp = guest_memory::pac::strip_pac(imp);
         let stack_top = self
             .callback_slice()
             .ok_or_else(|| BridgeError::InvalidState("callback stack exhausted".into()))?;
@@ -3029,7 +3097,7 @@ impl BridgeCore {
         int_args: &[u64],
         float_args: &[f64],
     ) -> Result<u64, BridgeError> {
-        let invoke = self.read_u64(block + 16)?;
+        let invoke = self.read_ptr(block + 16)?;
         let mut args = vec![block];
         args.extend_from_slice(int_args);
         self.call_guest_fn(invoke, &args, float_args)
@@ -3043,12 +3111,12 @@ impl BridgeCore {
         if block == 0 {
             return Ok(0);
         }
-        let isa = self.read_u64(block)?;
+        let isa = self.read_ptr(block)?;
         if isa == self.global_block_isa || isa == self.malloc_block_isa {
             return Ok(self.retain(block));
         }
         let flags = self.read_u64(block + 8)? as u32;
-        let descriptor = self.read_u64(block + 24)?;
+        let descriptor = self.read_ptr(block + 24)?;
         let size = self.read_u64(descriptor + 8)? as usize;
         let size = (size.max(32) + 15) & !15;
         let aligned = (self.guest_object_next + 15) & !15;
@@ -3061,7 +3129,7 @@ impl BridgeCore {
         self.refcounts.insert(dst, 1);
         const BLOCK_HAS_COPY_DISPOSE: u32 = 1 << 25;
         if flags & BLOCK_HAS_COPY_DISPOSE != 0 {
-            let copy_helper = self.read_u64(descriptor + 16)?;
+            let copy_helper = self.read_ptr(descriptor + 16)?;
             if copy_helper != 0 {
                 self.call_guest_fn(copy_helper, &[dst, block], &[])?;
             }
@@ -3076,7 +3144,7 @@ impl BridgeCore {
         if block == 0 {
             return Ok(());
         }
-        let isa = self.read_u64(block)?;
+        let isa = self.read_ptr(block)?;
         if isa == self.global_block_isa {
             return Ok(());
         }
@@ -3095,8 +3163,8 @@ impl BridgeCore {
         let flags = self.read_u64(block + 8)? as u32;
         const BLOCK_HAS_COPY_DISPOSE: u32 = 1 << 25;
         if flags & BLOCK_HAS_COPY_DISPOSE != 0 {
-            let descriptor = self.read_u64(block + 24)?;
-            let dispose_helper = self.read_u64(descriptor + 24)?;
+            let descriptor = self.read_ptr(block + 24)?;
+            let dispose_helper = self.read_ptr(descriptor + 24)?;
             if dispose_helper != 0 {
                 self.call_guest_fn(dispose_helper, &[block], &[])?;
             }
@@ -3340,14 +3408,14 @@ impl DirectBridge {
         // Resolve receiver and super start class.
         let (receiver, super_start) = if is_super {
             let super_ptr = gate.x[0];
-            let receiver = match self.core.read_u64(super_ptr) {
+            let receiver = match self.core.read_ptr(super_ptr) {
                 Ok(r) => r,
                 Err(e) => {
                     self.fatal(gate, format!("msgSendSuper: {e}"));
                     return;
                 }
             };
-            let super_class_addr = self.core.read_u64(super_ptr + 8).unwrap_or(0);
+            let super_class_addr = self.core.read_ptr(super_ptr + 8).unwrap_or(0);
             let start = if super_class_addr == 0 {
                 None
             } else {
@@ -3387,7 +3455,7 @@ impl DirectBridge {
         let resolved = match self.core.resolve_receiver(receiver) {
             Ok(r) => r,
             Err(e) => {
-                let isa = self.core.read_u64(receiver).unwrap_or(0);
+                let isa = self.core.read_ptr(receiver).unwrap_or(0);
                 let isa_name = self.core.class_name(isa).map(|s| s.to_string());
                 self.fatal(
                     gate,
@@ -3738,7 +3806,7 @@ impl DirectBridge {
             rf::AUTORELEASE_RETURN_VALUE => gate.x[0] = self.core.autorelease(x0),
             rf::UNSAFE_CLAIM_AUTORELEASED_RETURN_VALUE => gate.x[0] = x0,
             rf::STORE_STRONG => {
-                let old = self.core.read_u64(x0).unwrap_or(0);
+                let old = self.core.read_ptr(x0).unwrap_or(0);
                 self.core.retain(x1);
                 self.core.write_u64(x0, x1);
                 self.release_and_teardown(old);
@@ -3801,7 +3869,7 @@ impl DirectBridge {
                 let copy = gate.index == rf::SET_PROPERTY_NONATOMIC_COPY
                     || gate.index == rf::SET_PROPERTY_ATOMIC_COPY;
                 let slot = x0 + x3;
-                let old = self.core.read_u64(slot).unwrap_or(0);
+                let old = self.core.read_ptr(slot).unwrap_or(0);
                 let stored = if copy && x2 != 0 {
                     match self.core.resolve_receiver(x2) {
                         Ok(ResolvedReceiver::Object { class, handle, .. }) => {
@@ -3865,7 +3933,7 @@ impl DirectBridge {
                 gate.x[0] = if x0 == 0 {
                     0
                 } else {
-                    match self.core.read_u64(x0) {
+                    match self.core.read_ptr(x0) {
                         Ok(isa) if isa == self.core.cfstring_isa => {
                             self.core.class_object("NSString").unwrap_or(0)
                         }
@@ -3881,7 +3949,7 @@ impl DirectBridge {
                 };
             }
             rf::CLASS_GET_SUPERCLASS => {
-                gate.x[0] = self.core.read_u64(x0 + 8).unwrap_or(0);
+                gate.x[0] = self.core.read_ptr(x0 + 8).unwrap_or(0);
             }
             rf::CLASS_IS_META_CLASS => {
                 gate.x[0] = u64::from(self.core.is_metaclass(x0));
@@ -3911,12 +3979,12 @@ impl DirectBridge {
                             self.core.class_object(&class).unwrap_or(0)
                         }
                         Ok(ResolvedReceiver::GuestObject { addr, .. }) => {
-                            self.core.read_u64(addr).unwrap_or(0)
+                            self.core.read_ptr(addr).unwrap_or(0)
                         }
                         Ok(ResolvedReceiver::CFString { .. }) => {
                             self.core.class_object("NSString").unwrap_or(0)
                         }
-                        Err(_) => self.core.read_u64(x0).unwrap_or(0),
+                        Err(_) => self.core.read_ptr(x0).unwrap_or(0),
                     }
                 };
             }
@@ -3967,10 +4035,10 @@ impl DirectBridge {
                 gate.x[0] = self.core.method_set_imp(x0, x1);
             }
             rf::METHOD_GET_NAME => {
-                gate.x[0] = self.core.read_u64(x0).unwrap_or(0);
+                gate.x[0] = self.core.read_ptr(x0).unwrap_or(0);
             }
             rf::METHOD_GET_TYPE_ENCODING => {
-                gate.x[0] = self.core.read_u64(x0 + 8).unwrap_or(0);
+                gate.x[0] = self.core.read_ptr(x0 + 8).unwrap_or(0);
             }
             rf::SEL_IS_EQUAL => {
                 let a = self.core.selector_name_of(x0);
@@ -4116,10 +4184,11 @@ impl DirectBridge {
                             .map(|m| m.imp)
                     })
                     .unwrap_or(0);
-                gate.x[0] = imp;
+                // Handed to guest code as a callable IMP.
+                gate.x[0] = sign_imp(imp);
             }
             rf::SET_SUPERCLASS => {
-                let old = self.core.read_u64(x0 + 8).unwrap_or(0);
+                let old = self.core.read_ptr(x0 + 8).unwrap_or(0);
                 if let Some(name) = self.core.class_name_of_addr(x0) {
                     let super_name = self.core.class_name_of_addr(x1);
                     if let Some(info) = self.core.classes.get_mut(&name) {
@@ -4133,7 +4202,7 @@ impl DirectBridge {
                 gate.x[0] = old;
             }
             rf::OBJECT_SET_CLASS => {
-                let old = self.core.read_u64(x0).unwrap_or(0);
+                let old = self.core.read_ptr(x0).unwrap_or(0);
                 if x0 != 0 {
                     self.core.write_u64(x0, x1);
                 }
@@ -4221,17 +4290,19 @@ mod tests {
     /// (kind/index/host pool values are the test constants). The
     /// three `ldr` literal words (27, 29, 32) differ from the raw
     /// assembler output by one word of offset: the emitted stub
-    /// pads the pool to an 8-byte boundary at byte 240.
-    const ASSEMBLER_WORDS: [u32; 60] = [
+    /// pads the pool to an 8-byte boundary at byte 244. Word 33
+    /// is `xpaci x16`, stripping PAC from the host entry address
+    /// before the raw branch.
+    const ASSEMBLER_WORDS: [u32; 61] = [
         0xd10643ff, 0xa90f53f3, 0xa9105bf5, 0xa91163f7, 0xa9126bf9, 0xa91373fb, 0xa9147bfd,
         0xa9152be9, 0xa91633eb, 0xa9173bed, 0xf900c3ef, 0xf9000be0, 0xf9000fe1, 0xf90013e2,
         0xf90017e3, 0xf9001be4, 0xf9001fe5, 0xf90023e6, 0xf90027e7, 0xf9002be8, 0xad0307e0,
-        0xad040fe2, 0xad0517e4, 0xad061fe6, 0x910643e9, 0xf90073e9, 0xf90077fe, 0x58000429,
-        0xf90003e9, 0x58000429, 0xf90007e9, 0x910003e0, 0x58000410, 0xd63f0200, 0xf9400be0,
-        0xf9400fe1, 0xf94013e2, 0xf94017e3, 0xf9401be4, 0xf9401fe5, 0xf94023e6, 0xf94027e7,
-        0xf9402be8, 0xad4307e0, 0xad440fe2, 0xad4517e4, 0xad461fe6, 0xa9552be9, 0xa95633eb,
-        0xa9573bed, 0xf940c3ef, 0xa94f53f3, 0xa9505bf5, 0xa95163f7, 0xa9526bf9, 0xa95373fb,
-        0xf940a3fd, 0xf94077fe, 0x910643ff, 0xd65f03c0,
+        0xad040fe2, 0xad0517e4, 0xad061fe6, 0x910643e9, 0xf90073e9, 0xf90077fe, 0x58000449,
+        0xf90003e9, 0x58000449, 0xf90007e9, 0x910003e0, 0x58000430, 0xdac143f0, 0xd63f0200,
+        0xf9400be0, 0xf9400fe1, 0xf94013e2, 0xf94017e3, 0xf9401be4, 0xf9401fe5, 0xf94023e6,
+        0xf94027e7, 0xf9402be8, 0xad4307e0, 0xad440fe2, 0xad4517e4, 0xad461fe6, 0xa9552be9,
+        0xa95633eb, 0xa9573bed, 0xf940c3ef, 0xa94f53f3, 0xa9505bf5, 0xa95163f7, 0xa9526bf9,
+        0xa95373fb, 0xf940a3fd, 0xf94077fe, 0x910643ff, 0xd65f03c0,
     ];
 
     #[test]
@@ -4246,15 +4317,15 @@ mod tests {
             assert_eq!(got, *want, "word {i}");
         }
         assert_eq!(
-            u64::from_le_bytes(stub[240..248].try_into().unwrap()),
+            u64::from_le_bytes(stub[244..252].try_into().unwrap()),
             0x1122_3344_5566_7788
         );
         assert_eq!(
-            u64::from_le_bytes(stub[248..256].try_into().unwrap()),
+            u64::from_le_bytes(stub[252..260].try_into().unwrap()),
             0x99aa_bbcc_ddee_ff00
         );
         assert_eq!(
-            u64::from_le_bytes(stub[256..264].try_into().unwrap()),
+            u64::from_le_bytes(stub[260..268].try_into().unwrap()),
             0x0102_0304_0506_0708
         );
     }
@@ -4369,6 +4440,45 @@ mod tests {
         let mut bytes = text.as_bytes().to_vec();
         bytes.push(0);
         core.data_slot(&bytes)
+    }
+
+    /// PAC probe: code pointers crossing the host/guest
+    /// boundary are stripped before the host stores or calls
+    /// them. Synthetic PAC bits sit above the 48-bit VA.
+    /// Covers the entry-shim slot (host writes the guest
+    /// entry target into a guest-visible slot the shim
+    /// branches through), an absolute method list IMP read
+    /// from guest memory, and a `class_addMethod` IMP handed
+    /// in by guest code.
+    #[test]
+    fn pac_probe_boundary_strips_guest_code_pointers() {
+        const VA_MASK: u64 = (1u64 << 48) - 1;
+        let pac = |addr: u64| addr | (0xabu64 << 48);
+        let mut core = BridgeCore::new().unwrap();
+
+        // Entry shim: the slot the shim loads and branches
+        // through holds the canonical target.
+        core.entry_shim(pac(0x1_0000_2000));
+        assert_eq!(core.read_u64(core.shim_slot).unwrap(), 0x1_0000_2000);
+
+        // Absolute method list: the parsed IMP is canonical.
+        let name = slot_cstr(&mut core, "answer");
+        let types = slot_cstr(&mut core, "i@:");
+        let list = core.data_alloc(8 + 24, 8);
+        core.write_u64(list, 24 | (1u64 << 32));
+        core.write_u64(list + 8, name);
+        core.write_u64(list + 16, types);
+        core.write_u64(list + 24, pac(0x1_0000_3000));
+        let methods = core.parse_method_list_at(list).unwrap();
+        assert_eq!(methods[0].imp, 0x1_0000_3000);
+
+        // class_addMethod intake: the stored IMP is canonical.
+        let class_addr = core.register_hle_class("PacProbe", Some("NSObject"));
+        let sel = core.intern_selector("answer");
+        assert!(core.class_add_method(class_addr, sel, pac(0x1_0000_4000), "i@:"));
+        let imp = core.guest_imp("PacProbe", "answer", false).unwrap().imp;
+        assert_eq!(imp & VA_MASK, 0x1_0000_4000);
+        assert_eq!(imp, 0x1_0000_4000, "stored IMP must be stripped");
     }
 
     #[test]

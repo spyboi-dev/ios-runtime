@@ -437,7 +437,15 @@ impl WitnessTable {
     pub fn parse(data: &[u8], offset: usize, count: usize) -> Result<Self, SwiftError> {
         let mut entries = Vec::with_capacity(count);
         for i in 0..count {
-            entries.push(read_u64(data, offset + i * 8, "witness entry")?);
+            // Witness entries are function pointers; in an
+            // arm64e image they may carry PAC from signed
+            // fixups. The host model holds canonical
+            // addresses.
+            entries.push(guest_memory::pac::strip_pac(read_u64(
+                data,
+                offset + i * 8,
+                "witness entry",
+            )?));
         }
         Ok(Self { entries })
     }
@@ -497,10 +505,18 @@ impl ExistentialContainer {
                 value: value_size as u64,
             });
         }
-        let type_metadata = read_u64(data, offset, "existential type metadata")?;
+        let type_metadata = guest_memory::pac::strip_pac(read_u64(
+            data,
+            offset,
+            "existential type metadata",
+        )?);
         let mut witness_tables = Vec::with_capacity(num_witness_tables);
         for i in 0..num_witness_tables {
-            witness_tables.push(read_u64(data, offset + 8 + i * 8, "existential witness")?);
+            witness_tables.push(guest_memory::pac::strip_pac(read_u64(
+                data,
+                offset + 8 + i * 8,
+                "existential witness",
+            )?));
         }
         let value_off = offset + 8 + num_witness_tables * 8;
         let value = data

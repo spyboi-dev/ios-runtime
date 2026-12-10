@@ -194,7 +194,13 @@ impl GuestState {
         self.regs[30]
     }
 
-    /// Validate entry invariants: 16-byte aligned SP, non-zero PC.
+    /// Validate entry invariants: 16-byte aligned SP, non-zero
+    /// PC, and a canonical PC. A pc carrying PAC bits is a
+    /// boundary bug: the trampoline branches to it raw, and
+    /// a PAC signed under a different key context faults.
+    /// Callers handing over guest pointers strip them first
+    /// (`enter_guest` does); validation catches the sites
+    /// that forget.
     pub fn validate_entry(&self) -> Result<(), ExecutorError> {
         if self.sp % 16 != 0 {
             return Err(ExecutorError::InvalidStackAlignment(self.sp));
@@ -203,6 +209,12 @@ impl GuestState {
             return Err(ExecutorError::InvalidState(
                 "guest program counter is 0".to_string(),
             ));
+        }
+        if !guest_memory::pac::is_canonical(self.pc) {
+            return Err(ExecutorError::InvalidState(format!(
+                "guest program counter 0x{:x} carries PAC bits; strip it at the boundary",
+                self.pc
+            )));
         }
         Ok(())
     }
@@ -604,6 +616,11 @@ guest_trampoline:
     ldr x20, [sp, #0]
     ldr x19, [sp, #16]
     add sp, sp, #32
+    // Strip any PAC from the guest pc before branching to it
+    // raw: enter_guest strips in Rust, and xpaci here keeps
+    // the trampoline safe for any state that reaches it.
+    // xpaci x18 = 0xdac143f2 (FEAT_PAuth 1-source group).
+    .inst 0xdac143f2
     // Enter the guest. blr sets x30 to the return label, which is
     // what the guest `ret` jumps back to.
     blr x18
@@ -737,6 +754,13 @@ extern "C" {
 /// (a double return is `state.f64(0)`). AArch64 only; other hosts
 /// return `UnsupportedHost`.
 pub fn enter_guest(state: &mut GuestState) -> Result<u64, ExecutorError> {
+    // Guest code pointers (block invokes, IMPs, handlers)
+    // arrive here from guest memory and registers, where
+    // arm64e code may have signed them. Strip before entry:
+    // the trampoline branches to the pc raw, and a pointer
+    // signed under the guest's key context is not callable
+    // as a raw integer.
+    state.pc = guest_memory::pac::strip_pac(state.pc);
     state.validate_entry()?;
     #[cfg(target_arch = "aarch64")]
     {
@@ -1016,6 +1040,38 @@ mod tests {
         ));
     }
 
+    /// PAC probe: a guest pc carrying PAC bits (here synthetic
+    /// bits above the 48-bit VA) must never reach the
+    /// trampoline raw. Entry validation rejects it, and
+    /// `enter_guest` strips it before validation so the
+    /// boundary call sites that hand over guest pointers
+    /// (block invokes, IMPs) enter at the canonical address.
+    #[test]
+    fn pac_probe_entry_rejects_and_strips_pac_pc() {
+        const VA_MASK: u64 = (1u64 << 48) - 1;
+        let signed_pc = 0x2000u64 | (0xabu64 << 48);
+        let mut state = GuestState {
+            regs: [0; 31],
+            sp: 0x1000,
+            pc: signed_pc,
+            tpidrro_el0: 0,
+            vregs: [0; 8],
+        };
+        assert!(
+            matches!(state.validate_entry(), Err(ExecutorError::InvalidState(_))),
+            "validate_entry must reject a pc carrying PAC bits"
+        );
+        // On this host enter_guest stops at UnsupportedHost,
+        // but the strip happens before that check, so the
+        // state must carry the canonical pc afterwards.
+        let _ = enter_guest(&mut state);
+        assert_eq!(
+            state.pc,
+            signed_pc & VA_MASK,
+            "enter_guest must strip PAC from the guest pc"
+        );
+    }
+
     /// Guest execution proof. AArch64 only: the trampoline is compiled
     /// out on x86_64, and these tests are excluded there. Under
     /// qemu-aarch64 the ARM64 CPU is provided by QEMU translation on
@@ -1051,6 +1107,37 @@ mod tests {
             drop(stack);
             drop(exec);
             ret
+        }
+
+        /// PAC probe on real hardware semantics: enter at a
+        /// PAC-signed pc (the shape a guest block invoke or
+        /// IMP takes after arm64e guest code signs it). The
+        /// boundary strip in `enter_guest` and the `xpaci`
+        /// in the trampoline make the raw branch land on the
+        /// canonical address.
+        #[test]
+        fn pac_signed_pc_enters_and_returns_42() {
+            // mov x0, #42; ret
+            let code: [u8; 8] = [0x40, 0x05, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6];
+            let exec = RealMapping::new_exec(&code).unwrap();
+            let (stack, top) = real_stack();
+            let signed = guest_memory::pac::sign_unauthenticated(
+                exec.as_ptr() as u64,
+                guest_memory::pac::KEY_IA,
+                0,
+            );
+            let mut state = GuestState {
+                regs: [0; 31],
+                sp: top,
+                pc: signed,
+                tpidrro_el0: 0,
+                vregs: [0; 8],
+            };
+            let ret = enter_guest(&mut state).expect("signed-pc guest code runs");
+            assert_eq!(ret, 42);
+            assert_eq!(state.pc, exec.as_ptr() as u64, "pc stripped at entry");
+            drop(stack);
+            drop(exec);
         }
 
         #[test]
@@ -1163,7 +1250,7 @@ mod tests {
                 &mut exec_file,
                 test_fixtures::TEXT_BASE,
                 exec_slide,
-                &|name| {
+                &|name, _, _| {
                     if name == "_get_answer" {
                         Some(answer_guest)
                     } else {
@@ -1417,7 +1504,7 @@ mod tests {
                     .load_dependency(&image, file, slide)
                     .expect("dylib loads into graph");
                 let (patched, applied) =
-                    apply_fixups_to_file(&image, file, slide, &|name| {
+                    apply_fixups_to_file(&image, file, slide, &|name, _, _| {
                         graph.resolve_symbol(name).ok()
                     })
                     .expect("fixups apply");
@@ -1473,7 +1560,7 @@ mod tests {
                     .load_dependency(&image, file, slide)
                     .expect("dylib loads into graph");
                 let (patched, _) =
-                    apply_fixups_to_file(&image, file, slide, &|name| {
+                    apply_fixups_to_file(&image, file, slide, &|name, _, _| {
                         graph.resolve_symbol(name).ok()
                     })
                     .expect("fixups apply");
@@ -1535,7 +1622,7 @@ mod tests {
                     .load_dependency(&image, file, slide)
                     .expect("dylib loads into graph");
                 let (patched, _) =
-                    apply_fixups_to_file(&image, file, slide, &|name| {
+                    apply_fixups_to_file(&image, file, slide, &|name, _, _| {
                         graph.resolve_symbol(name).ok()
                     })
                     .expect("fixups apply");

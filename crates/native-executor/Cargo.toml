@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "Native ARM64 guest execution state and ABI bridge"
 
+[dependencies]
+guest-memory = { path = "../guest-memory" }
+
 [dev-dependencies]
 macho-parser = { path = "../macho-parser" }
 macho-loader = { path = "../macho-loader" }

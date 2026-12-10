@@ -18423,7 +18423,10 @@ pub fn launch_real_ipa_session_with_system(
                 }
                 if section.name == "__mod_init_func" {
                     for i in 0..section.size / 8 {
-                        if let Ok(addr) = core.read_u64(section.addr + img_slide + i * 8) {
+                        // Initializer pointers may carry PAC
+                        // from signed fixups; the host calls
+                        // the canonical address.
+                        if let Ok(addr) = core.read_ptr(section.addr + img_slide + i * 8) {
                             initializers.push(addr);
                         }
                     }
