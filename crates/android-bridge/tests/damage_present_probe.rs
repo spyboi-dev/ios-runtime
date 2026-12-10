@@ -98,13 +98,13 @@ fn damage_present_copies_only_damage() {
         );
         // The tick label region may change; the border row
         // must not.
-        let row = |f: &[u8], y: u32| -> &[u8] {
+        fn row<'a>(f: &'a [u8], width: u32, y: u32) -> &'a [u8] {
             let start = (y * width * 4) as usize;
             &f[start..start + (width * 4) as usize]
-        };
+        }
         assert_eq!(
-            row(&frame_a, 244),
-            row(&frame_b, 244),
+            row(&frame_a, width, 244),
+            row(&frame_b, width, 244),
             "border row unchanged"
         );
 
@@ -152,8 +152,8 @@ fn damage_present_copies_only_damage() {
             "border still red after animation, got {border:?}"
         );
         assert_eq!(
-            row(&frame_b, 244),
-            row(&frame_c, 244),
+            row(&frame_b, width, 244),
+            row(&frame_c, width, 244),
             "border row byte-identical"
         );
         // Shape centroid untouched by the animation.
