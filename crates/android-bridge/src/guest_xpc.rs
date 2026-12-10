@@ -405,7 +405,23 @@ fn spawn_helper(name: &str) -> Result<(UnixStream, u32), BridgeError> {
         child.as_raw_fd()
     };
     let exe_display = exe.display().to_string();
-    let mut cmd = std::process::Command::new(exe);
+    // Under qemu-user (CI probes), exec'ing the guest
+    // binary directly fails with ENOENT: spawn through
+    // the runner instead. On device there is no runner
+    // and the bridge binary execs itself.
+    let runner = std::env::var("IOS_RUNTIME_XPC_RUNNER")
+        .or_else(|_| std::env::var("CARGO_TARGET_AARCH64_LINUX_ANDROID_RUNNER"))
+        .ok()
+        .filter(|r| !r.is_empty());
+    let mut cmd = match &runner {
+        Some(runner) => {
+            let mut cmd = std::process::Command::new(runner);
+            cmd.arg(&exe);
+            cmd
+        }
+        None => std::process::Command::new(&exe),
+    };
+    eprintln!("xpc spawn_helper {name}: exe {exe_display} runner {runner:?}");
     if !helper_args.is_empty() {
         cmd.args(helper_args.split_whitespace());
     }
