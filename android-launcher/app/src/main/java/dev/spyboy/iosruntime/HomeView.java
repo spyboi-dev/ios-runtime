@@ -94,6 +94,10 @@ public class HomeView extends FrameLayout {
         void onRemove(Item item);
 
         void onOrderChanged(List<String> gridIds, List<String> dockIds);
+
+        /** The GPU status card was tapped: re-run the GPU check. */
+        default void onGpuRecheck() {
+        }
     }
 
     private final Listener listener;
@@ -111,6 +115,9 @@ public class HomeView extends FrameLayout {
     private TextView batteryText;
     private StatusGlyphs statusGlyphs;
     private TextView noticeText;
+    private LinearLayout gpuCard;
+    private View gpuDot;
+    private TextView gpuText;
     private LinearLayout emptyState;
     private TextView donePill;
     private TextView plusPill;
@@ -220,6 +227,32 @@ public class HomeView extends FrameLayout {
         dotsParams.gravity = Gravity.BOTTOM;
         dotsParams.bottomMargin = dp(108 + 12);
         addView(dotsView, dotsParams);
+
+        // GPU status: one verdict line in a glass capsule above the
+        // dots. Tap re-runs the check.
+        gpuCard = new LinearLayout(getContext());
+        gpuCard.setOrientation(LinearLayout.HORIZONTAL);
+        gpuCard.setGravity(Gravity.CENTER_VERTICAL);
+        gpuCard.setBackground(new Design.GlassDrawable(dp(Design.RADIUS_CHIP), true));
+        gpuCard.setPadding(dp(14), dp(8), dp(14), dp(8));
+        gpuDot = new View(getContext());
+        gpuCard.addView(gpuDot, new LinearLayout.LayoutParams(dp(8), dp(8)));
+        gpuText = new TextView(getContext());
+        Design.text(gpuText, 13, Color.WHITE, true);
+        LinearLayout.LayoutParams gpuTextParams = new LinearLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+        gpuTextParams.leftMargin = dp(8);
+        gpuCard.addView(gpuText, gpuTextParams);
+        gpuCard.setOnClickListener(v -> listener.onGpuRecheck());
+        if (!Design.reducedMotion(getContext())) {
+            Design.addPressFeedback(gpuCard, Design.PRESS_SCALE_SOFT);
+        }
+        setGpuResult(GpuCheck.parse(null));
+        LayoutParams gpuParams = new LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+        gpuParams.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        gpuParams.bottomMargin = dp(108 + 12 + 14 + 8);
+        addView(gpuCard, gpuParams);
 
         // Glass dock: layered translucency with a bright rim.
         dockView = new FrameLayout(getContext());
@@ -477,6 +510,28 @@ public class HomeView extends FrameLayout {
         }
         placeholder.iconSource = icon;
         pageAdapter.notifyDataSetChanged();
+    }
+
+    /** Paints the GPU status card from a check result. */
+    public void setGpuResult(GpuCheck.Result result) {
+        gpuText.setText(result.verdictLine());
+        int dotColor;
+        switch (result.verdict) {
+            case READY:
+                dotColor = 0xFF34C759;
+                break;
+            case LIMITED:
+                dotColor = 0xFFFF9F0A;
+                break;
+            default:
+                dotColor = 0xFFAEAEB2;
+                break;
+        }
+        GradientDrawable dot = new GradientDrawable();
+        dot.setShape(GradientDrawable.OVAL);
+        dot.setColor(dotColor);
+        gpuDot.setBackground(dot);
+        gpuCard.setContentDescription(result.verdictLine());
     }
 
     public void showNotice(String text) {

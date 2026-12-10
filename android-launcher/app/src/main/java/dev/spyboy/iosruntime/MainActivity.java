@@ -99,6 +99,7 @@ public class MainActivity extends AppCompatActivity {
     private volatile boolean ipaLoaded;
     private volatile boolean runnerVisible;
     private volatile String runtimeStatus = "Runtime starting";
+    private volatile GpuCheck.Result gpuResult = GpuCheck.parse(null);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -140,6 +141,16 @@ public class MainActivity extends AppCompatActivity {
             }
         });
 
+        GpuCheck.Result cachedGpu = GpuCheck.cached(this);
+        if (cachedGpu != null) {
+            gpuResult = cachedGpu;
+            homeView.setGpuResult(cachedGpu);
+        }
+        worker.execute(() -> {
+            GpuCheck.Result result = GpuCheck.run(this, false);
+            gpuResult = result;
+            runOnUiThread(() -> homeView.setGpuResult(result));
+        });
         worker.execute(this::prepare);
         handleIntent(getIntent());
     }
@@ -445,8 +456,21 @@ public class MainActivity extends AppCompatActivity {
             if (item.entry != null) {
                 lastIconBounds = iconBounds;
                 lastIconBitmap = item.iconSource;
+                if (item.entry.usesMetal()
+                        && gpuResult.verdict == GpuCheck.Verdict.LIMITED) {
+                    homeView.showNotice("Metal app: CPU rendering on this GPU");
+                }
                 launchEntry(item.entry);
             }
+        }
+
+        @Override
+        public void onGpuRecheck() {
+            worker.execute(() -> {
+                GpuCheck.Result result = GpuCheck.run(MainActivity.this, true);
+                gpuResult = result;
+                runOnUiThread(() -> homeView.setGpuResult(result));
+            });
         }
 
         @Override
@@ -667,6 +691,9 @@ public class MainActivity extends AppCompatActivity {
             pane.addView(aboutRow("Guest system", guestValue, false));
             pane.addView(aboutRow("Apps installed",
                     String.valueOf(library.list().size()), false));
+            pane.addView(aboutRow("GPU", gpuResult.deviceName.isEmpty()
+                    ? gpuResult.verdictLine()
+                    : gpuResult.deviceName + " · " + gpuResult.verdictLine(), false));
 
             TextView hint = new TextView(this);
             hint.setText("Tap Install to add an .ipa file. Long-press an icon to "
@@ -1359,8 +1386,9 @@ public class MainActivity extends AppCompatActivity {
         ipaLoaded = true;
         runOnUiThread(() -> homeView.setInstallProgress("installing", 0.7f));
         String[] info = parseAppInfo(bridge.nativeLastAppInfo());
+        AppLibrary.Entry added;
         try {
-            library.add(bytes, info[0], info[1], info[2]);
+            added = library.add(bytes, info[0], info[1], info[2]);
         } catch (IOException e) {
             runOnUiThread(() -> homeView.setInstalling(false));
             showError("Import failed", "Could not store the IPA: " + e.getMessage());
@@ -1368,9 +1396,13 @@ public class MainActivity extends AppCompatActivity {
         }
         runOnUiThread(() -> homeView.setInstallProgress("installing", 1f));
         refreshHome();
+        boolean metalLimited = added.usesMetal()
+                && gpuResult.verdict == GpuCheck.Verdict.LIMITED;
         runOnUiThread(() -> {
             homeView.setInstalling(false);
-            homeView.showNotice("App installed.");
+            homeView.showNotice(metalLimited
+                    ? "App installed. Metal apps use CPU rendering on this GPU."
+                    : "App installed.");
         });
         runtimeStatus = "Runtime ready. Guest proof program returned 42.";
     }
