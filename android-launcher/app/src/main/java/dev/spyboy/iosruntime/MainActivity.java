@@ -470,6 +470,13 @@ public class MainActivity extends AppCompatActivity {
         }
 
         @Override
+        public void onSnapshots(HomeView.Item item) {
+            if (item.entry != null) {
+                showSnapshots(item.entry);
+            }
+        }
+
+        @Override
         public void onOrderChanged(List<String> gridIds, List<String> dockIds) {
             SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
             prefs.edit()
@@ -1179,8 +1186,65 @@ public class MainActivity extends AppCompatActivity {
                 showError("Could not read " + entry.name, e.getMessage());
                 return;
             }
+            bridge.nativeSetSandboxDir(entry.sandboxDir().getAbsolutePath());
             loadAndShow(bytes, entry.name);
         });
+    }
+
+    private void showSnapshots(AppLibrary.Entry entry) {
+        worker.execute(() -> {
+            String listed = bridge.nativeSnapshotList(
+                    entry.bundleId, entry.snapshotsDir().getAbsolutePath());
+            runOnUiThread(() -> showSnapshotSheet(entry, listed));
+        });
+    }
+
+    private void showSnapshotSheet(AppLibrary.Entry entry, String listed) {
+        java.util.List<String[]> rows = new java.util.ArrayList<>();
+        if (listed != null && !listed.isEmpty()) {
+            for (String line : listed.split("\n")) {
+                String[] parts = line.split("\t");
+                if (parts.length == 3) {
+                    rows.add(parts);
+                }
+            }
+        }
+        String[] buttons = new String[rows.size() * 2 + 2];
+        boolean[] destructive = new boolean[buttons.length];
+        Runnable[] actions = new Runnable[buttons.length];
+        buttons[0] = "Save snapshot";
+        actions[0] = () -> worker.execute(() -> {
+            String name = "snapshot-" + new java.text.SimpleDateFormat(
+                    "yyyyMMdd-HHmmss", java.util.Locale.US).format(new java.util.Date());
+            int code = bridge.nativeSnapshotCreate(entry.bundleId, name,
+                    entry.snapshotsDir().getAbsolutePath());
+            runOnUiThread(() -> homeView.showNotice(
+                    code == 0 ? "Snapshot saved." : "Snapshot failed (" + code + ")."));
+        });
+        for (int i = 0; i < rows.size(); i++) {
+            String[] row = rows.get(i);
+            String when = new java.text.SimpleDateFormat("MMM d, HH:mm", java.util.Locale.US)
+                    .format(new java.util.Date(Long.parseLong(row[1]) * 1000L));
+            buttons[1 + i * 2] = "Restore " + row[0] + " · " + when;
+            actions[1 + i * 2] = () -> worker.execute(() -> {
+                int code = bridge.nativeSnapshotRestore(entry.bundleId, row[0],
+                        entry.snapshotsDir().getAbsolutePath());
+                runOnUiThread(() -> homeView.showNotice(
+                        code == 0 ? "Snapshot restored." : "Restore failed (" + code + ")."));
+            });
+            buttons[2 + i * 2] = "Delete " + row[0];
+            destructive[2 + i * 2] = true;
+            actions[2 + i * 2] = () -> worker.execute(() -> {
+                int code = bridge.nativeSnapshotDelete(entry.bundleId, row[0],
+                        entry.snapshotsDir().getAbsolutePath());
+                runOnUiThread(() -> homeView.showNotice(
+                        code == 0 ? "Snapshot deleted." : "Delete failed (" + code + ")."));
+            });
+        }
+        buttons[buttons.length - 1] = "Cancel";
+        showGlassAlert(entry.name + " snapshots",
+                rows.isEmpty() ? "No snapshots yet." : rows.size() + " saved.",
+                buttons, destructive, actions);
     }
 
     private void loadAndShow(byte[] bytes, String fallbackName) {

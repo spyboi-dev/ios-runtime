@@ -38,6 +38,7 @@ pub mod guest_nib;
 pub mod nib;
 pub mod guest_media;
 pub mod guest_metal;
+pub mod snapshot;
 pub mod guest_uikit;
 pub mod hle_dispatch;
 pub mod round2;
@@ -127,6 +128,8 @@ pub const ERR_NO_WINDOW: c_int = -6;
 pub const ERR_INVALID_ARG: c_int = -7;
 pub const ERR_RENDER_FAILED: c_int = -8;
 pub const ERR_IPA_FAILED: c_int = -9;
+pub const ERR_SNAPSHOT_LIVE: c_int = -10;
+pub const ERR_SNAPSHOT_FAILED: c_int = -11;
 
 fn read_config_file() -> Option<GuestApplication> {
     // The launcher writes this file; the bridge reads it so the
@@ -773,6 +776,176 @@ pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeLoadFailure<'lo
 ) -> jni::objects::JString<'local> {
     env.new_string(load_failure())
         .unwrap_or_else(|_| jni::objects::JString::from(jni::objects::JObject::null()))
+}
+
+/// Point later launches at a per-app sandbox directory
+/// (the launcher's files dir), so app state persists
+/// across processes and can be snapshotted. An empty path
+/// restores the default sandbox resolution.
+pub fn set_sandbox_dir(path: &str) {
+    if path.is_empty() {
+        guest_libsystem::set_sandbox_override(None);
+    } else {
+        guest_libsystem::set_sandbox_override(Some(std::path::PathBuf::from(path)));
+    }
+}
+
+/// Whether a guest session for `app_id` is live right now.
+/// Snapshot create/restore refuse while it is: the sandbox
+/// is being written by the running app.
+fn session_live_for(app_id: &str) -> bool {
+    let state = STATE.lock().unwrap();
+    state.real_session.is_some()
+        && state
+            .loaded_ipa
+            .as_ref()
+            .map(|loaded| loaded.bundle_id == app_id)
+            .unwrap_or(false)
+}
+
+fn snapshot_code(result: Result<snapshot::SnapshotInfo, snapshot::SnapshotError>) -> c_int {
+    match result {
+        Ok(_) => 0,
+        Err(snapshot::SnapshotError::InvalidName(_)) => ERR_INVALID_ARG,
+        Err(_) => ERR_SNAPSHOT_FAILED,
+    }
+}
+
+/// Save a named snapshot of the app's sandbox state.
+pub fn snapshot_create(app_id: &str, name: &str, snapshots_dir: &str) -> c_int {
+    if session_live_for(app_id) {
+        return ERR_SNAPSHOT_LIVE;
+    }
+    snapshot_code(snapshot::snapshot_create(
+        &guest_libsystem::sandbox_base(),
+        std::path::Path::new(snapshots_dir),
+        app_id,
+        name,
+        VERSION,
+    ))
+}
+
+/// Restore a named snapshot into the app's sandbox. The
+/// next launch reads the restored state.
+pub fn snapshot_restore(app_id: &str, name: &str, snapshots_dir: &str) -> c_int {
+    if session_live_for(app_id) {
+        return ERR_SNAPSHOT_LIVE;
+    }
+    snapshot_code(snapshot::snapshot_restore(
+        &guest_libsystem::sandbox_base(),
+        std::path::Path::new(snapshots_dir),
+        app_id,
+        name,
+    ))
+}
+
+/// Snapshots for the app, one per line:
+/// `name\tcreated_unix\ttotal_bytes`.
+pub fn snapshot_list(app_id: &str, snapshots_dir: &str) -> String {
+    match snapshot::snapshot_list(std::path::Path::new(snapshots_dir), app_id) {
+        Ok(list) => list
+            .iter()
+            .map(|s| format!("{}\t{}\t{}", s.name, s.created_unix, s.total_bytes))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(_) => String::new(),
+    }
+}
+
+pub fn snapshot_delete(app_id: &str, name: &str, snapshots_dir: &str) -> c_int {
+    match snapshot::snapshot_delete(std::path::Path::new(snapshots_dir), app_id, name) {
+        Ok(()) => 0,
+        Err(snapshot::SnapshotError::InvalidName(_)) => ERR_INVALID_ARG,
+        Err(_) => ERR_SNAPSHOT_FAILED,
+    }
+}
+
+fn jni_string(env: &mut jni::JNIEnv, s: &jni::objects::JString) -> Option<String> {
+    env.get_string(s).ok().map(String::from)
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeSetSandboxDir<'local>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+    path: jni::objects::JString<'local>,
+) -> jni::sys::jint {
+    match jni_string(&mut env, &path) {
+        Some(path) => {
+            set_sandbox_dir(&path);
+            0
+        }
+        None => ERR_INVALID_ARG,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeSnapshotCreate<'local>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+    app_id: jni::objects::JString<'local>,
+    name: jni::objects::JString<'local>,
+    snapshots_dir: jni::objects::JString<'local>,
+) -> jni::sys::jint {
+    match (
+        jni_string(&mut env, &app_id),
+        jni_string(&mut env, &name),
+        jni_string(&mut env, &snapshots_dir),
+    ) {
+        (Some(app_id), Some(name), Some(dir)) => snapshot_create(&app_id, &name, &dir),
+        _ => ERR_INVALID_ARG,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeSnapshotRestore<'local>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+    app_id: jni::objects::JString<'local>,
+    name: jni::objects::JString<'local>,
+    snapshots_dir: jni::objects::JString<'local>,
+) -> jni::sys::jint {
+    match (
+        jni_string(&mut env, &app_id),
+        jni_string(&mut env, &name),
+        jni_string(&mut env, &snapshots_dir),
+    ) {
+        (Some(app_id), Some(name), Some(dir)) => snapshot_restore(&app_id, &name, &dir),
+        _ => ERR_INVALID_ARG,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeSnapshotList<'local>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+    app_id: jni::objects::JString<'local>,
+    snapshots_dir: jni::objects::JString<'local>,
+) -> jni::objects::JString<'local> {
+    let text = match (jni_string(&mut env, &app_id), jni_string(&mut env, &snapshots_dir)) {
+        (Some(app_id), Some(dir)) => snapshot_list(&app_id, &dir),
+        _ => String::new(),
+    };
+    env.new_string(text)
+        .unwrap_or_else(|_| jni::objects::JString::from(jni::objects::JObject::null()))
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeSnapshotDelete<'local>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+    app_id: jni::objects::JString<'local>,
+    name: jni::objects::JString<'local>,
+    snapshots_dir: jni::objects::JString<'local>,
+) -> jni::sys::jint {
+    match (
+        jni_string(&mut env, &app_id),
+        jni_string(&mut env, &name),
+        jni_string(&mut env, &snapshots_dir),
+    ) {
+        (Some(app_id), Some(name), Some(dir)) => snapshot_delete(&app_id, &name, &dir),
+        _ => ERR_INVALID_ARG,
+    }
 }
 
 #[no_mangle]
