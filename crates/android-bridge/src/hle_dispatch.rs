@@ -571,7 +571,7 @@ impl HleState {
     /// stand-ins return their guest address (identity holds);
     /// addr-0 externals are class objects; unarchived guest
     /// placeholders return the guest object built for them.
-    fn object_result(&mut self, core: &mut BridgeCore, id: ObjectId) -> MsgSendResult {
+    pub(crate) fn object_result(&mut self, core: &mut BridgeCore, id: ObjectId) -> MsgSendResult {
         if let Some(&addr) = self.unarchived_guest.get(&id) {
             return MsgSendResult::Value(addr);
         }
