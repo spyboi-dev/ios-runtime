@@ -51,12 +51,88 @@ public class AppLibrary {
             return new File(dir, "icon.png");
         }
 
+        /** The app's guest sandbox: Documents, Library, tmp. */
+        public File sandboxDir() {
+            return new File(dir, "sandbox");
+        }
+
+        /** Named snapshots of the sandbox state. */
+        public File snapshotsDir() {
+            return new File(dir, "snapshots");
+        }
+
         public String subtitle() {
             if (version == null || version.isEmpty()) {
                 return bundleId;
             }
             return "Version " + version + "  ·  " + bundleId;
         }
+
+        /** True when the app's executable links Metal.framework. */
+        public boolean usesMetal() {
+            File flag = new File(dir, "metal.flag");
+            try {
+                if (flag.isFile()) {
+                    return new String(Files.readAllBytes(flag.toPath()),
+                            StandardCharsets.UTF_8).trim().equals("1");
+                }
+                boolean metal = ipaUsesMetal(Files.readAllBytes(ipaFile().toPath()));
+                Files.write(flag.toPath(),
+                        (metal ? "1" : "0").getBytes(StandardCharsets.UTF_8));
+                return metal;
+            } catch (IOException e) {
+                return false;
+            }
+        }
+    }
+
+    /**
+     * True when the IPA's main executable names Metal.framework in its
+     * load commands (the install name string is in the Mach-O bytes).
+     */
+    public static boolean ipaUsesMetal(byte[] ipaBytes) {
+        byte[] needle = "Metal.framework".getBytes(StandardCharsets.US_ASCII);
+        try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(ipaBytes))) {
+            ZipEntry entry;
+            while ((entry = zip.getNextEntry()) != null) {
+                String name = entry.getName();
+                if (!name.startsWith("Payload/") || !name.contains(".app/")) {
+                    continue;
+                }
+                String leaf = name.substring(name.lastIndexOf('/') + 1);
+                // The main executable is the extensionless file named
+                // after the .app bundle; frameworks and dylibs sit in
+                // subdirectories or carry extensions.
+                String appName = name.substring("Payload/".length(),
+                        name.indexOf(".app/"));
+                if (!leaf.equals(appName)) {
+                    continue;
+                }
+                ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+                byte[] chunk = new byte[8192];
+                int read;
+                while ((read = zip.read(chunk)) != -1) {
+                    buffer.write(chunk, 0, read);
+                }
+                return contains(buffer.toByteArray(), needle);
+            }
+        } catch (IOException e) {
+            return false;
+        }
+        return false;
+    }
+
+    private static boolean contains(byte[] haystack, byte[] needle) {
+        outer:
+        for (int i = 0; i + needle.length <= haystack.length; i++) {
+            for (int j = 0; j < needle.length; j++) {
+                if (haystack[i + j] != needle[j]) {
+                    continue outer;
+                }
+            }
+            return true;
+        }
+        return false;
     }
 
     private final File root;
@@ -109,6 +185,8 @@ public class AppLibrary {
             throw new IOException("could not create " + dir);
         }
         Files.write(new File(dir, "app.ipa").toPath(), ipaBytes);
+        Files.write(new File(dir, "metal.flag").toPath(),
+                (ipaUsesMetal(ipaBytes) ? "1" : "0").getBytes(StandardCharsets.UTF_8));
 
         Properties meta = new Properties();
         meta.setProperty("bundleId", bundleId);

@@ -254,7 +254,7 @@ pub fn gpu_capability_string() -> String {
     }
     #[cfg(not(any(target_arch = "x86_64", target_os = "android")))]
     {
-        "|0.0|none|unavailable".to_string()
+        "device=;vulkan=none;d32=0;verdict=limited;depth=none;detail=unavailable".to_string()
     }
 }
 

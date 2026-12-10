@@ -293,4 +293,29 @@ final class IconFactory {
         canvas.drawLine(size * 0.30f, c, size * 0.70f, c, minus);
         return out;
     }
+
+    /** Edit-mode snapshot badge: light disc, clock hands. */
+    static Bitmap snapshotBadge(int size) {
+        Bitmap out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(out);
+        float c = size / 2f;
+        Paint shadow = new Paint(Paint.ANTI_ALIAS_FLAG);
+        shadow.setColor(0x40000000);
+        canvas.drawCircle(c, c + size * 0.03f, c * 0.94f, shadow);
+        Paint disc = new Paint(Paint.ANTI_ALIAS_FLAG);
+        disc.setColor(0xF2E9E9EE);
+        canvas.drawCircle(c, c, c * 0.94f, disc);
+        Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
+        ring.setStyle(Paint.Style.STROKE);
+        ring.setStrokeWidth(Math.max(1f, size * 0.03f));
+        ring.setColor(0x33000000);
+        canvas.drawCircle(c, c, c * 0.94f, ring);
+        Paint hands = new Paint(Paint.ANTI_ALIAS_FLAG);
+        hands.setColor(0xFF3A3A3C);
+        hands.setStrokeWidth(size * 0.08f);
+        hands.setStrokeCap(Paint.Cap.ROUND);
+        canvas.drawLine(c, c, c, size * 0.30f, hands);
+        canvas.drawLine(c, c, size * 0.66f, c, hands);
+        return out;
+    }
 }

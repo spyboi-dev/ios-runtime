@@ -74,6 +74,7 @@ static void write_media_file(const char *path) {
     AVPlayer *_player;
     UILabel *_timeLabel;
     UILabel *_readLabel;
+    UILabel *_volLabel;
     id _observer;
 }
 @end
@@ -131,6 +132,16 @@ static void write_media_file(const char *path) {
     }
 }
 
+- (void)volTapped:(id)sender {
+    // outputVolume is read-only in the public API; the
+    // fixture drives the host session volume through the
+    // bridge op so the probe can watch it land.
+    IOSGuestMediaBridge(69, NULL, 0, 0, 0.5);
+    _volLabel.text = [NSString
+        stringWithFormat:@"V: %.1f",
+                         (double)[[AVAudioSession sharedInstance] outputVolume]];
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"Player";
@@ -156,8 +167,13 @@ static void write_media_file(const char *path) {
     layer.videoGravity = AVLayerVideoGravityResizeAspect;
     [video.layer addSublayer:layer];
 
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    [session setCategory:AVAudioSessionCategoryPlayback error:nil];
+    [session setActive:YES error:nil];
+
     _timeLabel = [self labelAt:CGRectMake(35, 340, 320, 30) text:@"T: 0.0"];
     _readLabel = [self labelAt:CGRectMake(35, 380, 320, 30) text:@""];
+    _volLabel = [self labelAt:CGRectMake(35, 550, 320, 30) text:@"V: 1.0"];
     [self updateRead];
 
     [self buttonAt:CGRectMake(35, 430, 70, 44) title:@"Play"
@@ -170,6 +186,8 @@ static void write_media_file(const char *path) {
             action:@selector(readTapped:)];
     [self buttonAt:CGRectMake(35, 490, 90, 44) title:@"NoObs"
             action:@selector(noObsTapped:)];
+    [self buttonAt:CGRectMake(135, 490, 70, 44) title:@"Vol"
+            action:@selector(volTapped:)];
 
     _observer = [_player
         addPeriodicTimeObserverForInterval:CMTimeMakeWithSeconds(0.25, 600)

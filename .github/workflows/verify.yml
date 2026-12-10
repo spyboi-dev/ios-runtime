@@ -10,6 +10,7 @@ on:
       - 'tests/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'android-launcher/**'
       - '.github/workflows/verify.yml'
 
 concurrency:
@@ -54,8 +55,10 @@ jobs:
           - storyboard_probe
           - nib_probe
           - guest_player_probe
+          - guest_audio_probe
           - guest_webview_probe
           - guest_metal_probe
+          - guest_snapshot_probe
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -93,3 +96,32 @@ jobs:
         with:
           name: probe-${{ matrix.probe }}-log
           path: probe.log
+
+  launcher-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install SDK platform 36
+        run: |
+          SDKMANAGER=$(find /usr/local/lib/android/sdk/cmdline-tools -name sdkmanager -type f | sort | tail -1)
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0"
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+      - name: Launcher unit tests (Robolectric)
+        env:
+          ANDROID_HOME: /usr/local/lib/android/sdk
+          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+        run: gradle -p android-launcher testDebugUnitTest --stacktrace 2>&1 | tee launcher-tests.log; test ${PIPESTATUS[0]} -eq 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: launcher-tests-log
+          path: launcher-tests.log

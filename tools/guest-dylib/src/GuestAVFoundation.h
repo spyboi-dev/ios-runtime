@@ -180,4 +180,30 @@ enum {
 - (BOOL)isReadyForDisplay;
 @end
 
+// --- AVAudioSession ----------------------------------------------
+
+@class NSError;
+
+typedef NSString *AVAudioSessionCategory;
+typedef NSUInteger AVAudioSessionCategoryOptions;
+
+extern AVAudioSessionCategory const AVAudioSessionCategoryPlayback;
+extern AVAudioSessionCategory const AVAudioSessionCategorySoloAmbient;
+extern AVAudioSessionCategory const AVAudioSessionCategoryAmbient;
+
+@interface AVAudioSession : NSObject {
+@public
+    AVAudioSessionCategory _category;
+    BOOL _active;
+}
++ (AVAudioSession *)sharedInstance;
+- (BOOL)setCategory:(AVAudioSessionCategory)category error:(NSError **)error;
+- (BOOL)setCategory:(AVAudioSessionCategory)category
+        withOptions:(AVAudioSessionCategoryOptions)options
+              error:(NSError **)error;
+- (AVAudioSessionCategory)category;
+- (BOOL)setActive:(BOOL)active error:(NSError **)error;
+- (float)outputVolume;
+@end
+
 #endif

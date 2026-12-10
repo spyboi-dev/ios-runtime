@@ -77,6 +77,7 @@ public class MainActivity extends AppCompatActivity {
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final RuntimeBridge bridge = new RuntimeBridge();
+    private final AudioOutput audio = new AudioOutput(bridge);
 
     private AppLibrary library;
     private FrameLayout rootView;
@@ -99,6 +100,7 @@ public class MainActivity extends AppCompatActivity {
     private volatile boolean ipaLoaded;
     private volatile boolean runnerVisible;
     private volatile String runtimeStatus = "Runtime starting";
+    private volatile GpuCheck.Result gpuResult = GpuCheck.parse(null);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -140,6 +142,16 @@ public class MainActivity extends AppCompatActivity {
             }
         });
 
+        GpuCheck.Result cachedGpu = GpuCheck.cached(this);
+        if (cachedGpu != null) {
+            gpuResult = cachedGpu;
+            homeView.setGpuResult(cachedGpu);
+        }
+        worker.execute(() -> {
+            GpuCheck.Result result = GpuCheck.run(this, false);
+            gpuResult = result;
+            runOnUiThread(() -> homeView.setGpuResult(result));
+        });
         worker.execute(this::prepare);
         handleIntent(getIntent());
     }
@@ -445,8 +457,21 @@ public class MainActivity extends AppCompatActivity {
             if (item.entry != null) {
                 lastIconBounds = iconBounds;
                 lastIconBitmap = item.iconSource;
+                if (item.entry.usesMetal()
+                        && gpuResult.verdict == GpuCheck.Verdict.LIMITED) {
+                    homeView.showNotice("Metal app: CPU rendering on this GPU");
+                }
                 launchEntry(item.entry);
             }
+        }
+
+        @Override
+        public void onGpuRecheck() {
+            worker.execute(() -> {
+                GpuCheck.Result result = GpuCheck.run(MainActivity.this, true);
+                gpuResult = result;
+                runOnUiThread(() -> homeView.setGpuResult(result));
+            });
         }
 
         @Override
@@ -466,6 +491,13 @@ public class MainActivity extends AppCompatActivity {
         public void onRemove(HomeView.Item item) {
             if (item.entry != null) {
                 confirmRemove(item.entry);
+            }
+        }
+
+        @Override
+        public void onSnapshots(HomeView.Item item) {
+            if (item.entry != null) {
+                showSnapshots(item.entry);
             }
         }
 
@@ -667,6 +699,9 @@ public class MainActivity extends AppCompatActivity {
             pane.addView(aboutRow("Guest system", guestValue, false));
             pane.addView(aboutRow("Apps installed",
                     String.valueOf(library.list().size()), false));
+            pane.addView(aboutRow("GPU", gpuResult.deviceName.isEmpty()
+                    ? gpuResult.verdictLine()
+                    : gpuResult.deviceName + " · " + gpuResult.verdictLine(), false));
 
             TextView hint = new TextView(this);
             hint.setText("Tap Install to add an .ipa file. Long-press an icon to "
@@ -1179,8 +1214,65 @@ public class MainActivity extends AppCompatActivity {
                 showError("Could not read " + entry.name, e.getMessage());
                 return;
             }
+            bridge.nativeSetSandboxDir(entry.sandboxDir().getAbsolutePath());
             loadAndShow(bytes, entry.name);
         });
+    }
+
+    private void showSnapshots(AppLibrary.Entry entry) {
+        worker.execute(() -> {
+            String listed = bridge.nativeSnapshotList(
+                    entry.bundleId, entry.snapshotsDir().getAbsolutePath());
+            runOnUiThread(() -> showSnapshotSheet(entry, listed));
+        });
+    }
+
+    private void showSnapshotSheet(AppLibrary.Entry entry, String listed) {
+        java.util.List<String[]> rows = new java.util.ArrayList<>();
+        if (listed != null && !listed.isEmpty()) {
+            for (String line : listed.split("\n")) {
+                String[] parts = line.split("\t");
+                if (parts.length == 3) {
+                    rows.add(parts);
+                }
+            }
+        }
+        String[] buttons = new String[rows.size() * 2 + 2];
+        boolean[] destructive = new boolean[buttons.length];
+        Runnable[] actions = new Runnable[buttons.length];
+        buttons[0] = "Save snapshot";
+        actions[0] = () -> worker.execute(() -> {
+            String name = "snapshot-" + new java.text.SimpleDateFormat(
+                    "yyyyMMdd-HHmmss", java.util.Locale.US).format(new java.util.Date());
+            int code = bridge.nativeSnapshotCreate(entry.bundleId, name,
+                    entry.snapshotsDir().getAbsolutePath());
+            runOnUiThread(() -> homeView.showNotice(
+                    code == 0 ? "Snapshot saved." : "Snapshot failed (" + code + ")."));
+        });
+        for (int i = 0; i < rows.size(); i++) {
+            String[] row = rows.get(i);
+            String when = new java.text.SimpleDateFormat("MMM d, HH:mm", java.util.Locale.US)
+                    .format(new java.util.Date(Long.parseLong(row[1]) * 1000L));
+            buttons[1 + i * 2] = "Restore " + row[0] + " · " + when;
+            actions[1 + i * 2] = () -> worker.execute(() -> {
+                int code = bridge.nativeSnapshotRestore(entry.bundleId, row[0],
+                        entry.snapshotsDir().getAbsolutePath());
+                runOnUiThread(() -> homeView.showNotice(
+                        code == 0 ? "Snapshot restored." : "Restore failed (" + code + ")."));
+            });
+            buttons[2 + i * 2] = "Delete " + row[0];
+            destructive[2 + i * 2] = true;
+            actions[2 + i * 2] = () -> worker.execute(() -> {
+                int code = bridge.nativeSnapshotDelete(entry.bundleId, row[0],
+                        entry.snapshotsDir().getAbsolutePath());
+                runOnUiThread(() -> homeView.showNotice(
+                        code == 0 ? "Snapshot deleted." : "Delete failed (" + code + ")."));
+            });
+        }
+        buttons[buttons.length - 1] = "Cancel";
+        showGlassAlert(entry.name + " snapshots",
+                rows.isEmpty() ? "No snapshots yet." : rows.size() + " saved.",
+                buttons, destructive, actions);
     }
 
     private void loadAndShow(byte[] bytes, String fallbackName) {
@@ -1190,6 +1282,7 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         ipaLoaded = true;
+        audio.start();
         String[] info = parseAppInfo(bridge.nativeLastAppInfo());
         String name = info[0].isEmpty() ? fallbackName : info[0];
         boolean guestWindow = bridge.nativeWindowIsGuest() != 0;
@@ -1357,10 +1450,12 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         ipaLoaded = true;
+        audio.start();
         runOnUiThread(() -> homeView.setInstallProgress("installing", 0.7f));
         String[] info = parseAppInfo(bridge.nativeLastAppInfo());
+        AppLibrary.Entry added;
         try {
-            library.add(bytes, info[0], info[1], info[2]);
+            added = library.add(bytes, info[0], info[1], info[2]);
         } catch (IOException e) {
             runOnUiThread(() -> homeView.setInstalling(false));
             showError("Import failed", "Could not store the IPA: " + e.getMessage());
@@ -1368,9 +1463,13 @@ public class MainActivity extends AppCompatActivity {
         }
         runOnUiThread(() -> homeView.setInstallProgress("installing", 1f));
         refreshHome();
+        boolean metalLimited = added.usesMetal()
+                && gpuResult.verdict == GpuCheck.Verdict.LIMITED;
         runOnUiThread(() -> {
             homeView.setInstalling(false);
-            homeView.showNotice("App installed.");
+            homeView.showNotice(metalLimited
+                    ? "App installed. Metal apps use CPU rendering on this GPU."
+                    : "App installed.");
         });
         runtimeStatus = "Runtime ready. Guest proof program returned 42.";
     }
@@ -1441,6 +1540,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        audio.stop();
         worker.execute(bridge::nativeShutdown);
         worker.shutdown();
         super.onDestroy();

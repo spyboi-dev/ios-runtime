@@ -29,6 +29,7 @@ use runtime_core::{GuestApplication, RuntimeConfig, RuntimeError};
 use std::ffi::{CStr, CString};
 
 pub mod aaudio;
+pub mod audio_out;
 pub mod audit;
 pub mod frame;
 pub mod guest_image;
@@ -38,6 +39,7 @@ pub mod guest_nib;
 pub mod nib;
 pub mod guest_media;
 pub mod guest_metal;
+pub mod snapshot;
 pub mod guest_uikit;
 pub mod hle_dispatch;
 pub mod round2;
@@ -127,6 +129,8 @@ pub const ERR_NO_WINDOW: c_int = -6;
 pub const ERR_INVALID_ARG: c_int = -7;
 pub const ERR_RENDER_FAILED: c_int = -8;
 pub const ERR_IPA_FAILED: c_int = -9;
+pub const ERR_SNAPSHOT_LIVE: c_int = -10;
+pub const ERR_SNAPSHOT_FAILED: c_int = -11;
 
 fn read_config_file() -> Option<GuestApplication> {
     // The launcher writes this file; the bridge reads it so the
@@ -272,6 +276,7 @@ fn load_ipa_bytes_inner(bytes: &[u8]) -> c_int {
     if STATE.lock().unwrap().config.is_none() {
         return ERR_NOT_INITIALIZED;
     }
+    crate::audio_out::reset();
     let failure = match crate::hle_dispatch::launch_real_ipa_session(bytes) {
         Ok(session) if session.window_is_guest() => {
             let report = session.report();
@@ -608,7 +613,38 @@ pub extern "C" fn ios_runtime_shutdown() -> c_int {
     state.real_session = None;
     state.window_is_guest = false;
     state.load_failure.clear();
+    drop(state);
+    crate::audio_out::reset();
     0
+}
+
+/// Pull mixed guest audio (44.1 kHz stereo PCM16, little
+/// endian) into `out`. The buffer is always filled: ring
+/// shortfalls pad with silence. Returns bytes written, or
+/// `ERR_INVALID_ARG` for a null buffer or odd capacity.
+#[no_mangle]
+pub extern "C" fn ios_runtime_pull_audio(out: *mut u8, capacity: usize) -> c_int {
+    if out.is_null() || capacity % 2 != 0 {
+        return ERR_INVALID_ARG;
+    }
+    let frames = capacity / 4;
+    if frames == 0 {
+        return 0;
+    }
+    let mut pcm = vec![0i16; frames * 2];
+    crate::audio_out::pull_pcm(&mut pcm);
+    let bytes = unsafe { std::slice::from_raw_parts_mut(out, frames * 4) };
+    for (i, sample) in pcm.iter().enumerate() {
+        bytes[i * 2..i * 2 + 2].copy_from_slice(&sample.to_le_bytes());
+    }
+    (frames * 4) as c_int
+}
+
+/// Guest AVAudioSession output volume in thousandths
+/// (0..=1000). The launcher applies it as AudioTrack volume.
+#[no_mangle]
+pub extern "C" fn ios_runtime_audio_volume_milli() -> c_int {
+    (crate::audio_out::session_volume() * 1000.0).round() as c_int
 }
 
 /// Nul-terminated version string. The caller must not free it.
@@ -776,14 +812,185 @@ pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeLoadFailure<'lo
 }
 
 /// GPU capability for the launcher's pre-flight check:
-/// `name|apiVersion|depthFormat|verdict`.
+/// `device=<name>;vulkan=<major.minor>;d32=<0|1>;verdict=<ready|limited>`,
+/// the line `GpuCheck.parse` reads.
 #[no_mangle]
-pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeGpuCapability<'local>(
+pub extern "C" fn Java_dev_spyboy_iosruntime_GpuCheck_nativeGpuCapability<'local>(
     env: jni::JNIEnv<'local>,
-    _class: jni::objects::JObject<'local>,
+    _class: jni::objects::JClass<'local>,
 ) -> jni::objects::JString<'local> {
     env.new_string(guest_metal::gpu_capability_string())
         .unwrap_or_else(|_| jni::objects::JString::from(jni::objects::JObject::null()))
+}
+
+/// Point later launches at a per-app sandbox directory
+/// (the launcher's files dir), so app state persists
+/// across processes and can be snapshotted. An empty path
+/// restores the default sandbox resolution.
+pub fn set_sandbox_dir(path: &str) {
+    if path.is_empty() {
+        guest_libsystem::set_sandbox_override(None);
+    } else {
+        guest_libsystem::set_sandbox_override(Some(std::path::PathBuf::from(path)));
+    }
+}
+
+/// Whether a guest session for `app_id` is live right now.
+/// Snapshot create/restore refuse while it is: the sandbox
+/// is being written by the running app.
+fn session_live_for(app_id: &str) -> bool {
+    let state = STATE.lock().unwrap();
+    state.real_session.is_some()
+        && state
+            .loaded_ipa
+            .as_ref()
+            .map(|loaded| loaded.bundle_id == app_id)
+            .unwrap_or(false)
+}
+
+fn snapshot_code(result: Result<snapshot::SnapshotInfo, snapshot::SnapshotError>) -> c_int {
+    match result {
+        Ok(_) => 0,
+        Err(snapshot::SnapshotError::InvalidName(_)) => ERR_INVALID_ARG,
+        Err(_) => ERR_SNAPSHOT_FAILED,
+    }
+}
+
+/// Save a named snapshot of the app's sandbox state.
+pub fn snapshot_create(app_id: &str, name: &str, snapshots_dir: &str) -> c_int {
+    if session_live_for(app_id) {
+        return ERR_SNAPSHOT_LIVE;
+    }
+    snapshot_code(snapshot::snapshot_create(
+        &guest_libsystem::sandbox_base(),
+        std::path::Path::new(snapshots_dir),
+        app_id,
+        name,
+        VERSION,
+    ))
+}
+
+/// Restore a named snapshot into the app's sandbox. The
+/// next launch reads the restored state.
+pub fn snapshot_restore(app_id: &str, name: &str, snapshots_dir: &str) -> c_int {
+    if session_live_for(app_id) {
+        return ERR_SNAPSHOT_LIVE;
+    }
+    snapshot_code(snapshot::snapshot_restore(
+        &guest_libsystem::sandbox_base(),
+        std::path::Path::new(snapshots_dir),
+        app_id,
+        name,
+    ))
+}
+
+/// Snapshots for the app, one per line:
+/// `name\tcreated_unix\ttotal_bytes`.
+pub fn snapshot_list(app_id: &str, snapshots_dir: &str) -> String {
+    match snapshot::snapshot_list(std::path::Path::new(snapshots_dir), app_id) {
+        Ok(list) => list
+            .iter()
+            .map(|s| format!("{}\t{}\t{}", s.name, s.created_unix, s.total_bytes))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(_) => String::new(),
+    }
+}
+
+pub fn snapshot_delete(app_id: &str, name: &str, snapshots_dir: &str) -> c_int {
+    match snapshot::snapshot_delete(std::path::Path::new(snapshots_dir), app_id, name) {
+        Ok(()) => 0,
+        Err(snapshot::SnapshotError::InvalidName(_)) => ERR_INVALID_ARG,
+        Err(_) => ERR_SNAPSHOT_FAILED,
+    }
+}
+
+fn jni_string(env: &mut jni::JNIEnv, s: &jni::objects::JString) -> Option<String> {
+    env.get_string(s).ok().map(String::from)
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeSetSandboxDir<'local>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+    path: jni::objects::JString<'local>,
+) -> jni::sys::jint {
+    match jni_string(&mut env, &path) {
+        Some(path) => {
+            set_sandbox_dir(&path);
+            0
+        }
+        None => ERR_INVALID_ARG,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeSnapshotCreate<'local>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+    app_id: jni::objects::JString<'local>,
+    name: jni::objects::JString<'local>,
+    snapshots_dir: jni::objects::JString<'local>,
+) -> jni::sys::jint {
+    match (
+        jni_string(&mut env, &app_id),
+        jni_string(&mut env, &name),
+        jni_string(&mut env, &snapshots_dir),
+    ) {
+        (Some(app_id), Some(name), Some(dir)) => snapshot_create(&app_id, &name, &dir),
+        _ => ERR_INVALID_ARG,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeSnapshotRestore<'local>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+    app_id: jni::objects::JString<'local>,
+    name: jni::objects::JString<'local>,
+    snapshots_dir: jni::objects::JString<'local>,
+) -> jni::sys::jint {
+    match (
+        jni_string(&mut env, &app_id),
+        jni_string(&mut env, &name),
+        jni_string(&mut env, &snapshots_dir),
+    ) {
+        (Some(app_id), Some(name), Some(dir)) => snapshot_restore(&app_id, &name, &dir),
+        _ => ERR_INVALID_ARG,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeSnapshotList<'local>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+    app_id: jni::objects::JString<'local>,
+    snapshots_dir: jni::objects::JString<'local>,
+) -> jni::objects::JString<'local> {
+    let text = match (jni_string(&mut env, &app_id), jni_string(&mut env, &snapshots_dir)) {
+        (Some(app_id), Some(dir)) => snapshot_list(&app_id, &dir),
+        _ => String::new(),
+    };
+    env.new_string(text)
+        .unwrap_or_else(|_| jni::objects::JString::from(jni::objects::JObject::null()))
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeSnapshotDelete<'local>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+    app_id: jni::objects::JString<'local>,
+    name: jni::objects::JString<'local>,
+    snapshots_dir: jni::objects::JString<'local>,
+) -> jni::sys::jint {
+    match (
+        jni_string(&mut env, &app_id),
+        jni_string(&mut env, &name),
+        jni_string(&mut env, &snapshots_dir),
+    ) {
+        (Some(app_id), Some(name), Some(dir)) => snapshot_delete(&app_id, &name, &dir),
+        _ => ERR_INVALID_ARG,
+    }
 }
 
 #[no_mangle]
@@ -879,6 +1086,35 @@ pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativePullFrame<'loca
     let mut width = 0u32;
     let mut height = 0u32;
     ios_runtime_pull_frame(addr, capacity, &mut width, &mut height)
+}
+
+/// Pull mixed guest audio into a direct ByteBuffer (44.1 kHz
+/// stereo PCM16). Returns bytes written; the buffer is always
+/// filled, with silence padding ring shortfalls.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativePullAudio<'local>(
+    env: jni::JNIEnv<'local>,
+    _this: jni::objects::JObject<'local>,
+    buffer: jni::objects::JByteBuffer<'local>,
+) -> jni::sys::jint {
+    let addr = match env.get_direct_buffer_address(&buffer) {
+        Ok(a) => a,
+        Err(_) => return ERR_INVALID_ARG,
+    };
+    let capacity = match env.get_direct_buffer_capacity(&buffer) {
+        Ok(c) => c,
+        Err(_) => return ERR_INVALID_ARG,
+    };
+    ios_runtime_pull_audio(addr, capacity)
+}
+
+/// Guest AVAudioSession output volume in thousandths.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeAudioVolumeMilli(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) -> c_int {
+    ios_runtime_audio_volume_milli()
 }
 
 #[cfg(test)]

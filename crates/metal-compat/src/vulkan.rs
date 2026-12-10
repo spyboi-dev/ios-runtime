@@ -225,7 +225,7 @@ pub enum GpuVerdict {
 }
 
 impl GpuVerdict {
-    fn compact(&self) -> String {
+    fn detail(&self) -> String {
         match self {
             Self::Full => "full".to_string(),
             Self::Limited(reason) => format!("limited:{reason}"),
@@ -280,16 +280,36 @@ impl GpuCapabilityReport {
         }
     }
 
-    /// `name|apiVersion|depthFormat|verdict` for the
-    /// launcher bridge.
+    /// The launcher's capability line, parsed by
+    /// `GpuCheck.parse`:
+    /// `device=<name>;vulkan=<major.minor>;d32=<0|1>;verdict=<ready|limited>`.
+    /// The verdict derives from Vulkan presence plus the
+    /// chosen depth format: ready when a depth format is
+    /// selected (the GPU renders depth, reduced precision
+    /// included), limited when depth passes or everything
+    /// falls back to the CPU. Extra `depth=` and `detail=`
+    /// fields ride along for logs; the parser ignores
+    /// unknown keys.
     pub fn compact(&self) -> String {
-        let name = self.device_name.replace('|', "/");
+        let name = self.device_name.replace([';', '='], "/");
+        let vulkan = match self.verdict {
+            GpuVerdict::Unavailable => "none".to_string(),
+            _ => format!("{}.{}", self.api_version.0, self.api_version.1),
+        };
+        let d32 = matches!(
+            self.depth_format,
+            Some(DepthFormat::D32Sfloat | DepthFormat::D32SfloatS8Uint)
+        );
+        let verdict = if self.depth_format.is_some() {
+            "ready"
+        } else {
+            "limited"
+        };
         let format = self.depth_format.map(|f| f.name()).unwrap_or("none");
         format!(
-            "{name}|{}.{}|{format}|{}",
-            self.api_version.0,
-            self.api_version.1,
-            self.verdict.compact()
+            "device={name};vulkan={vulkan};d32={};verdict={verdict};depth={format};detail={}",
+            u8::from(d32),
+            self.verdict.detail()
         )
     }
 }
@@ -2694,7 +2714,10 @@ mod tests {
             },
         );
         assert_eq!(full.verdict, GpuVerdict::Full);
-        assert_eq!(full.compact(), "Test GPU|1.3|D32_SFLOAT|full");
+        assert_eq!(
+            full.compact(),
+            "device=Test GPU;vulkan=1.3;d32=1;verdict=ready;depth=D32_SFLOAT;detail=full"
+        );
 
         let packed = GpuCapabilityReport::from_device(
             "Test GPU".to_string(),
@@ -2706,10 +2729,11 @@ mod tests {
         );
         assert!(matches!(packed.verdict, GpuVerdict::Limited(_)));
         let packed_compact = packed.compact();
-        let fields: Vec<&str> = packed_compact.split('|').collect();
-        assert_eq!(fields.len(), 4);
-        assert_eq!(fields[2], "D24_UNORM_S8_UINT");
-        assert!(fields[3].starts_with("limited:"));
+        // Reduced depth precision still renders on the GPU:
+        // the launcher verdict is ready, d32 reads 0.
+        assert!(packed_compact.contains("vulkan=1.1;d32=0;verdict=ready;"));
+        assert!(packed_compact.contains("depth=D24_UNORM_S8_UINT;"));
+        assert!(packed_compact.contains("detail=limited:depth precision reduced"));
 
         let none = GpuCapabilityReport::from_device(
             "Test GPU".to_string(),
@@ -2717,11 +2741,15 @@ mod tests {
             DepthFormatSupport::default(),
         );
         assert_eq!(none.depth_format, None);
-        assert!(none.compact().contains("|none|limited:"));
+        assert!(none
+            .compact()
+            .contains("vulkan=1.0;d32=0;verdict=limited;depth=none;"));
 
         let unavailable = GpuCapabilityReport::unavailable();
         assert_eq!(unavailable.verdict, GpuVerdict::Unavailable);
-        assert!(unavailable.compact().ends_with("|unavailable"));
+        assert!(unavailable
+            .compact()
+            .contains("vulkan=none;d32=0;verdict=limited;depth=none;detail=unavailable"));
     }
 
     #[test]

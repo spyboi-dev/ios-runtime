@@ -1,0 +1,51 @@
+# SwiftOpenUI — reference notes
+
+Checked 2026-12-10 at
+[codelynx/SwiftOpenUI](https://github.com/codelynx/SwiftOpenUI)
+(MIT, 58 stars, default branch `develop`, pushed 2026-12-10).
+
+A source-compatible SwiftUI reimplementation: apps recompile against
+its API and render natively per platform (GTK4, Win32+D2D, Wasm+DOM,
+Android via Jetpack Compose). Not binary-compatible, so it cannot
+replace our guest SwiftUI dylib (OpenSwiftUI). Its value to us is
+method, on our SwiftUI rendering gap:
+
+1. **Layout parity against recorded reference geometry.**
+   `Tests/LayoutParityTests/` runs 53 scenarios and compares each
+   backend's output against JSON fixtures captured from real macOS
+   SwiftUI (50 recorded; 3 ScrollView sizing scenarios defined and
+   skipped until recorded). A fixture is a node tree with `x`, `y`,
+   `width`, `height` per node plus root size and scenario name —
+   geometry diffing, not screenshots. Our SwiftUI frame work has no
+   equivalent gate today: "renders a frame" is binary, with no
+   measured layout correctness. Adopted as slice
+   `verify/swiftui-layout-parity`: own scenarios (stacks, frames,
+   padding, alignment, scroll sizing) with expected-geometry JSON,
+   diffed against our layout output with a tolerance, run in the
+   probe set. Scenarios and fixtures are ours; the shape is the
+   oracle's.
+2. **Android measurement without host round-trips.** The Android
+   backend cannot call Android's measurement APIs during the Swift
+   render pass, so it measures with an estimator built from measured
+   constants (text at 17pt metrics; Material 3 button label at
+   9dp/character — Compose measured 6.1–8.8dp — plus 48dp padding,
+   58dp minimum width, 48dp height; wide-character doubling for
+   CJK/emoji), and admits only text-label buttons to its precision
+   layout path. Our guest SwiftUI layout faces the same problem
+   whenever a size depends on host text metrics: measure guest-side
+   with recorded constants and a stated error bound, or pay a bridge
+   round-trip per node. Folded into the parity slice's expectations.
+3. **Logical points, one conversion chokepoint.** Every API dimension
+   is a logical point; the Win32 backend converts points to pixels at
+   a single chokepoint and re-lays out on scale change. Our guest
+   points-to-canvas scaling should keep the same single-chokepoint
+   shape so density changes never leak per-view factors.
+4. **Two-level parity tracking.** A per-backend behavior matrix plus
+   an API-surface tracker (implemented / partial / missing by feature
+   family). Mirrors our registry real/stub/missing discipline; the
+   per-backend behavior notes are the part our registry lacks.
+
+Backend coverage at check time: Linux 44/45 views, Windows 43/45,
+Web 42/45, Android 27/45 views and 23/40 modifiers ("Functional").
+Android is their weakest backend, so its view mapping is a floor,
+not a target.

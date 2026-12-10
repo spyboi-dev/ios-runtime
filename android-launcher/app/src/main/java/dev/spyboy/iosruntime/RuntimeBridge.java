@@ -22,6 +22,12 @@ public class RuntimeBridge {
     /** Copies the latest RGBA frame into a direct ByteBuffer. Returns bytes copied. */
     public native int nativePullFrame(java.nio.ByteBuffer buffer);
 
+    /** Copies mixed guest audio (44.1 kHz stereo PCM16) into a direct ByteBuffer. Returns bytes copied. */
+    public native int nativePullAudio(java.nio.ByteBuffer buffer);
+
+    /** Guest AVAudioSession output volume in thousandths (0..1000). */
+    public native int nativeAudioVolumeMilli();
+
     public native int nativeTouchDown(float x, float y);
 
     public native int nativeTouchMove(float x, float y);
@@ -41,13 +47,24 @@ public class RuntimeBridge {
     /** Why the real launch fell back to the placeholder window. */
     public native String nativeLoadFailure();
 
-    /** GPU capability: "name|apiVersion|depthFormat|verdict". */
-    public native String nativeGpuCapability();
-
     public native int nativeDemoButtonId();
 
     public native int nativeButtonTapCount(int viewId);
 
     /** Presses delivered to a guest handler; negative when no guest app runs. */
     public native int nativeGuestPressCount();
+
+    /** Per-app sandbox directory for later launches. */
+    public native int nativeSetSandboxDir(String path);
+
+    /** Saves a named snapshot of the app's sandbox state. */
+    public native int nativeSnapshotCreate(String appId, String name, String snapshotsDir);
+
+    /** Restores a named snapshot into the app's sandbox. */
+    public native int nativeSnapshotRestore(String appId, String name, String snapshotsDir);
+
+    /** One snapshot per line: name, created time, bytes. */
+    public native String nativeSnapshotList(String appId, String snapshotsDir);
+
+    public native int nativeSnapshotDelete(String appId, String name, String snapshotsDir);
 }
