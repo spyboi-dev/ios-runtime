@@ -1061,15 +1061,30 @@ mod tests {
             matches!(state.validate_entry(), Err(ExecutorError::InvalidState(_))),
             "validate_entry must reject a pc carrying PAC bits"
         );
-        // On this host enter_guest stops at UnsupportedHost,
-        // but the strip happens before that check, so the
-        // state must carry the canonical pc afterwards.
-        let _ = enter_guest(&mut state);
-        assert_eq!(
-            state.pc,
-            signed_pc & VA_MASK,
-            "enter_guest must strip PAC from the guest pc"
-        );
+        // The strip happens before validation in enter_guest.
+        // Off AArch64 enter_guest then stops at
+        // UnsupportedHost, so the state carries the canonical
+        // pc afterwards. On AArch64 enter_guest would branch
+        // to the stripped pc (0x2000, unmapped), so assert
+        // the strip directly there; the signed-pc entry gate
+        // below covers the real trampoline path.
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = enter_guest(&mut state);
+            assert_eq!(
+                state.pc,
+                signed_pc & VA_MASK,
+                "enter_guest must strip PAC from the guest pc"
+            );
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert_eq!(
+                guest_memory::pac::strip_pac(state.pc),
+                signed_pc & VA_MASK,
+                "boundary strip must canonicalize the guest pc"
+            );
+        }
     }
 
     /// Guest execution proof. AArch64 only: the trampoline is compiled

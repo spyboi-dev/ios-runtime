@@ -64,15 +64,38 @@ public class GpuCheckTest {
     }
 
     @Test
-    public void runWithoutNativeLibraryIsUnknownAndCaches() {
+    public void runWithoutNativeLibraryIsUnknownAndCaches() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         assertNull(GpuCheck.cached(context));
-        GpuCheck.Result r = GpuCheck.run(context, false);
+        GpuCheck.Result r = runPumpingLooper(context, false);
         assertEquals(GpuCheck.Verdict.UNKNOWN, r.verdict);
         GpuCheck.Result cached = GpuCheck.cached(context);
         assertNotNull(cached);
         assertEquals(GpuCheck.Verdict.UNKNOWN, cached.verdict);
         // Forced re-run still answers instead of throwing.
-        assertEquals(GpuCheck.Verdict.UNKNOWN, GpuCheck.run(context, true).verdict);
+        assertEquals(GpuCheck.Verdict.UNKNOWN, runPumpingLooper(context, true).verdict);
+    }
+
+    /**
+     * GpuCheck.run queries the :gpucheck service and waits for
+     * the reply; service-connection callbacks land on the main
+     * looper, which Robolectric pauses. Run the query on a
+     * worker thread (as the launcher does) and pump the main
+     * looper until it answers.
+     */
+    private static GpuCheck.Result runPumpingLooper(Context context, boolean force)
+            throws Exception {
+        java.util.concurrent.atomic.AtomicReference<GpuCheck.Result> out =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        Thread worker = new Thread(() -> out.set(GpuCheck.run(context, force)));
+        worker.start();
+        long deadline = System.currentTimeMillis() + 15000;
+        while (worker.isAlive() && System.currentTimeMillis() < deadline) {
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+            Thread.sleep(10);
+        }
+        worker.join(1000);
+        assertNotNull(out.get());
+        return out.get();
     }
 }
