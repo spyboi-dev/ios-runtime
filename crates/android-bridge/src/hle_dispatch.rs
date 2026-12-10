@@ -28,7 +28,7 @@ use std::rc::Rc;
 
 use app_environment::{ApplicationState, UIApplication};
 use coregraphics::CGRect;
-use dyld_compat::{apply_dyld_info_fixups, apply_fixups_to_file};
+use dyld_compat::{apply_dyld_info_fixups, nopauth, prepare_image_for_host};
 use foundation::{FoundationRuntime, FoundationValue, ObjectId};
 use guest_memory::RealMapping;
 use ipa_loader::parse_ipa;
@@ -15519,13 +15519,25 @@ fn apply_image_fixups(
         )
     };
     if image.chained_fixups.is_some() {
-        let (patched, applied) = apply_fixups_to_file(image, file, slide, &resolver).map_err(|e| {
+        // prepare_image_for_host signs authenticated fixups
+        // on a PAuth host; on a host without FEAT_PAuth it
+        // stores them unsigned and rewrites the PAC
+        // instructions in the staged bytes to plain forms.
+        let prepared = prepare_image_for_host(image, file, slide, &resolver).map_err(|e| {
             BridgeError::Dispatch(format!("chained fixups in {self_name}: {e}"))
         })?;
-        Ok((patched, applied.len(), Vec::new()))
+        Ok((prepared.bytes, prepared.fixups.len(), Vec::new()))
     } else {
-        let (patched, report) = apply_dyld_info_fixups(image, file, slide, &resolver)
+        let (mut patched, report) = apply_dyld_info_fixups(image, file, slide, &resolver)
             .map_err(|e| BridgeError::Dispatch(format!("dyld bind: {e}")))?;
+        // Classic fixups carry no authentication, but arm64e
+        // code still holds PAC instructions; rewrite them on
+        // a no-PAuth host the same way.
+        if !guest_memory::pac::host_has_pauth() {
+            nopauth::rewrite_image_nopauth(image, &mut patched).map_err(|e| {
+                BridgeError::Dispatch(format!("no-PAuth rewrite in {self_name}: {e}"))
+            })?;
+        }
         Ok((patched, report.bound_symbols.len(), report.unresolved.clone()))
     }
 }

@@ -40,6 +40,59 @@ pub const KEY_IB: u8 = 1;
 pub const KEY_DA: u8 = 2;
 pub const KEY_DB: u8 = 3;
 
+/// `AT_HWCAP` bits for pointer authentication on AArch64
+/// Linux/Android (`asm/hwcap.h`): `HWCAP_PACA` (FEAT_PAuth
+/// address authentication) and `HWCAP_PACG` (generic
+/// authentication). Either one means the CPU executes the
+/// PAC instruction group instead of trapping it as
+/// unallocated.
+const HWCAP_PACA: u64 = 1 << 30;
+const HWCAP_PACG: u64 = 1 << 31;
+
+/// Whether this host executes FEAT_PAuth instructions.
+///
+/// On AArch64 Linux/Android this reads `AT_HWCAP` through
+/// `getauxval` and checks `HWCAP_PACA | HWCAP_PACG`. The
+/// check must come from the aux vector, never from executing
+/// a PAC instruction as a probe: on a CPU without FEAT_PAuth
+/// the PAC encodings are unallocated and trap, so a probe
+/// instruction would fault in the loader itself.
+///
+/// On every other host the software model below is the PAC
+/// implementation, so PAuth counts as present and the
+/// signed-pointer behavior is unchanged. A process whose PAC
+/// keys are disabled (`PR_PAC_ENABLED_KEYS`) also counts as
+/// present: signing and authentication are then both NOPs,
+/// which stays consistent with storing signed pointers.
+///
+/// When this returns false, the functions in this module
+/// never emit a PAC instruction: `strip_pac` canonicalizes
+/// in software, signing is the identity on the canonical
+/// address, and authentication accepts the plain pointer.
+/// Guest code on such a host is made runnable by the
+/// no-PAuth instruction rewrites in `dyld-compat`
+/// (`nopauth` module), which pair with unsigned fixups.
+pub fn host_has_pauth() -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
+        #[cfg(all(
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android")
+        ))]
+        {
+            let hwcap = unsafe { libc::getauxval(libc::AT_HWCAP) } as u64;
+            hwcap & (HWCAP_PACA | HWCAP_PACG) != 0
+        }
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android")
+        )))]
+        {
+            true
+        }
+    })
+}
+
 /// Strip any PAC from `ptr`, returning the canonical address.
 /// Key-independent: XPAC removes the PAC field whatever key
 /// signed it. The result is canonicalized to the 48-bit VA
@@ -48,7 +101,7 @@ pub const KEY_DB: u8 = 3;
 /// shape would otherwise keep garbage above the VA.
 pub fn strip_pac(ptr: u64) -> u64 {
     #[cfg(target_arch = "aarch64")]
-    let ptr = {
+    let ptr = if host_has_pauth() {
         let mut out = ptr;
         // xpaci x0 (0xdac143e0) with the operand in x0.
         unsafe {
@@ -59,6 +112,11 @@ pub fn strip_pac(ptr: u64) -> u64 {
             );
         }
         out
+    } else {
+        // No FEAT_PAuth: xpaci would trap. Pointers on this
+        // host carry no PAC, so the software canonicalization
+        // below is the whole strip.
+        ptr
     };
     // Sign-extend from bit 47 so kernel-style addresses keep
     // their top bits; user addresses zero them.
@@ -90,6 +148,14 @@ pub fn diversifier_for(diversity: u16, addr_div: bool, slot_addr: u64) -> u64 {
 /// produce a PAC no authentication can verify).
 pub fn sign_unauthenticated(ptr: u64, key: u8, diversifier: u64) -> u64 {
     let stripped = strip_pac(ptr);
+    #[cfg(target_arch = "aarch64")]
+    if !host_has_pauth() {
+        // No FEAT_PAuth: pacia and friends would trap, and
+        // guest code runs with its PAC instructions rewritten
+        // to plain forms, so the stored pointer is the plain
+        // canonical address.
+        return stripped;
+    }
     #[cfg(target_arch = "aarch64")]
     {
         let mut out = stripped;
@@ -127,6 +193,14 @@ pub fn sign_unauthenticated(ptr: u64, key: u8, diversifier: u64) -> u64 {
 /// pointer is poisoned (bit 63 set), so any later use
 /// faults instead of silently calling through a bad PAC.
 pub fn authenticate(ptr: u64, key: u8, diversifier: u64) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    if !host_has_pauth() {
+        // No FEAT_PAuth: autia and friends would trap, and
+        // every pointer in the process is plain, so
+        // authentication is the identity on the canonical
+        // address.
+        return strip_pac(ptr);
+    }
     #[cfg(target_arch = "aarch64")]
     {
         let mut out = ptr;
@@ -243,6 +317,22 @@ mod tests {
         } else {
             assert_eq!(checked, 0x2000, "PAC disabled: instructions are NOPs");
         }
+    }
+
+    #[test]
+    fn host_detection_agrees_with_signing_behavior() {
+        // On hosts where the software model runs, PAuth is
+        // reported present and signing changes the pointer.
+        // On an AArch64 host without FEAT_PAuth, signing must
+        // be the identity and must not trap.
+        let signed = sign_unauthenticated(0x2000, KEY_IA, 0x1234);
+        if host_has_pauth() {
+            assert_eq!(authenticate(signed, KEY_IA, 0x1234), 0x2000);
+        } else {
+            assert_eq!(signed, 0x2000);
+            assert_eq!(authenticate(signed, KEY_IA, 0x9999), 0x2000);
+        }
+        assert_eq!(strip_pac(signed), 0x2000);
     }
 
     #[test]
