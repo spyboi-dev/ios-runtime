@@ -77,6 +77,7 @@ public class MainActivity extends AppCompatActivity {
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final RuntimeBridge bridge = new RuntimeBridge();
+    private final AudioOutput audio = new AudioOutput(bridge);
 
     private AppLibrary library;
     private FrameLayout rootView;
@@ -1190,6 +1191,7 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         ipaLoaded = true;
+        audio.start();
         String[] info = parseAppInfo(bridge.nativeLastAppInfo());
         String name = info[0].isEmpty() ? fallbackName : info[0];
         boolean guestWindow = bridge.nativeWindowIsGuest() != 0;
@@ -1357,6 +1359,7 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         ipaLoaded = true;
+        audio.start();
         runOnUiThread(() -> homeView.setInstallProgress("installing", 0.7f));
         String[] info = parseAppInfo(bridge.nativeLastAppInfo());
         try {
@@ -1441,6 +1444,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        audio.stop();
         worker.execute(bridge::nativeShutdown);
         worker.shutdown();
         super.onDestroy();

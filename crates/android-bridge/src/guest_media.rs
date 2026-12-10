@@ -1355,17 +1355,19 @@ fn update_layer_contents(state: &mut HleState, addr: u64) {
 }
 
 /// Feed the audio span (old, new] into the sink, scaled by
-/// volume (silence while muted, timeline preserved).
-fn feed_audio(player: &mut PlayerState, old: f64, new: f64) {
+/// volume (silence while muted, timeline preserved). The
+/// WAV sink records the span unchanged; the returned span
+/// feeds the host audio channel (device sink) for mixing.
+fn feed_audio(player: &mut PlayerState, old: f64, new: f64) -> Option<crate::audio_out::AudioSpan> {
     if new <= old || player.audio_rate == 0 || player.audio_samples.is_empty() {
-        return;
+        return None;
     }
     let channels = player.audio_channels.max(1) as usize;
     let total_frames = player.audio_samples.len() / channels;
     let start = ((old * player.audio_rate as f64).round() as usize).min(total_frames);
     let end = ((new * player.audio_rate as f64).round() as usize).min(total_frames);
     if end <= start {
-        return;
+        return None;
     }
     let gain = if player.muted { 0.0 } else { player.volume.clamp(0.0, 1.0) };
     let mut out = Vec::with_capacity((end - start) * channels);
@@ -1374,6 +1376,12 @@ fn feed_audio(player: &mut PlayerState, old: f64, new: f64) {
     }
     let _ = player.sink.write(&out);
     player.audio_played = player.sink.samples().len();
+    Some(crate::audio_out::AudioSpan {
+        player: 0, // filled in by the caller, which knows the address
+        samples: out,
+        channels: player.audio_channels.max(1),
+        rate: player.audio_rate,
+    })
 }
 
 /// Advance one player's clock by dt. Returns the periodic
@@ -1381,10 +1389,13 @@ fn feed_audio(player: &mut PlayerState, old: f64, new: f64) {
 /// and audio are updated here; block invocation happens in
 /// fire_observers after the state borrow drops, because a
 /// block can call back into the bridge.
-fn tick_player_state(player: &mut PlayerState, dt: f64) -> Vec<(u64, f64)> {
+fn tick_player_state(
+    player: &mut PlayerState,
+    dt: f64,
+) -> (Vec<(u64, f64)>, Option<crate::audio_out::AudioSpan>) {
     let mut firings = Vec::new();
     if !player.playing || player.ended || dt <= 0.0 || player.rate == 0.0 {
-        return firings;
+        return (firings, None);
     }
     let old = player.current_time;
     let mut new = old + dt * player.rate;
@@ -1395,7 +1406,7 @@ fn tick_player_state(player: &mut PlayerState, dt: f64) -> Vec<(u64, f64)> {
         new = 0.0;
     }
     player.current_time = new;
-    feed_audio(player, old, new);
+    let span = feed_audio(player, old, new);
     for observer in player.observers.iter_mut() {
         if observer.interval > 0.0 {
             let crossed = (new / observer.interval).floor()
@@ -1411,7 +1422,7 @@ fn tick_player_state(player: &mut PlayerState, dt: f64) -> Vec<(u64, f64)> {
         player.playing = false;
         player.rate = 0.0;
     }
-    firings
+    (firings, span)
 }
 
 fn ensure_cmtime_buf(state: &mut HleState, core: &mut BridgeCore, addr: u64) -> u64 {
@@ -1442,21 +1453,30 @@ fn fire_observers(core: &mut BridgeCore, buf: u64, firings: &[(u64, f64)]) {
     }
 }
 
-/// Tick one player and fire its observers. Returns ended.
-fn tick_one(cell: &Rc<RefCell<HleState>>, core: &mut BridgeCore, addr: u64, dt: f64) -> bool {
-    let (firings, ended, buf) = {
+/// Tick one player and fire its observers. Returns ended
+/// plus the audio span the tick produced, for mixing.
+fn tick_one(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    addr: u64,
+    dt: f64,
+) -> (bool, Option<crate::audio_out::AudioSpan>) {
+    let (firings, ended, buf, span) = {
         let mut state = cell.borrow_mut();
-        let firings = {
+        let (firings, mut span) = {
             let player = player_state(&mut state, addr);
             tick_player_state(player, dt)
         };
+        if let Some(span) = span.as_mut() {
+            span.player = addr;
+        }
         update_layer_contents(&mut state, addr);
         let ended = player_state(&mut state, addr).ended;
         let buf = ensure_cmtime_buf(&mut state, core, addr);
-        (firings, ended, buf)
+        (firings, ended, buf, span)
     };
     fire_observers(core, buf, &firings);
-    ended
+    (ended, span)
 }
 
 /// Tick every playing player by a fixed 1/60 s. Called
@@ -1476,9 +1496,14 @@ pub(crate) fn tick_players(cell: &Rc<RefCell<HleState>>, core: &mut BridgeCore) 
     if trace {
         eprintln!("trace: tick_players {addrs:?}");
     }
+    let mut spans = Vec::new();
     for addr in addrs {
-        tick_one(cell, core, addr, 1.0 / 60.0);
+        let (_, span) = tick_one(cell, core, addr, 1.0 / 60.0);
+        if let Some(span) = span {
+            spans.push(span);
+        }
     }
+    crate::audio_out::mix_tick(&spans);
     if trace {
         eprintln!("trace: tick_players done");
     }
@@ -1642,7 +1667,11 @@ fn call_player_op(
             }
         }
         62 => {
-            gate.x[0] = tick_one(cell, core, player_addr, v0) as u64;
+            let (ended, span) = tick_one(cell, core, player_addr, v0);
+            if let Some(span) = span {
+                crate::audio_out::mix_tick(&[span]);
+            }
+            gate.x[0] = ended as u64;
         }
         63 => {
             let state = cell.borrow();
@@ -1682,6 +1711,14 @@ fn call_player_op(
                 .and_then(|m| m.frames.into_iter().next())
                 .map(|f| ((f.width as u64) << 32) | f.height as u64)
                 .unwrap_or(0);
+        }
+        // 69 setSessionVolume: v0 = AVAudioSession outputVolume.
+        69 => {
+            crate::audio_out::set_session_volume(v0 as f32);
+        }
+        // 70 sessionVolume: returns the outputVolume double.
+        70 => {
+            set_double(gate, 0, crate::audio_out::session_volume() as f64);
         }
         _ => {}
     }
@@ -1764,8 +1801,11 @@ mod player_tests {
             last_fired: 0.0,
             id: 1,
         });
-        let firings = tick_player_state(&mut player, 0.3);
+        let (firings, span) = tick_player_state(&mut player, 0.3);
         assert_eq!(firings.len(), 1);
+        let span = span.expect("tick produces an audio span");
+        assert_eq!(span.samples.len(), 2400);
+        assert_eq!(span.rate, 8000);
         assert!((player.current_time - 0.3).abs() < 1e-9);
         assert_eq!(player.sink.samples().len(), 2400);
         player.volume = 0.5;

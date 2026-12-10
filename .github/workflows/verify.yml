@@ -54,6 +54,7 @@ jobs:
           - storyboard_probe
           - nib_probe
           - guest_player_probe
+          - guest_audio_probe
           - guest_webview_probe
           - guest_metal_probe
     steps:
