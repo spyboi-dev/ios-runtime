@@ -30,9 +30,15 @@ Full-iOS boot routes, not a per-app compatibility layer:
   APK. Setup takes 1-16 hours depending on phone; iOS 27 needs ~25 GB free
   during install, keeps ~18 GB.
 - **sapd:** OneiOS's Rust port of ipatool's SAP engine signs App Store
-  requests on the phone (Unicorn 2.1.4 linked, GPL-2.0 built program). The
-  App Store can be browsed without an Apple ID; sign-in, downloads and
-  purchases do not work.
+  requests on the phone (Unicorn 2.1.4 linked, GPL-2.0 built program). Its
+  whole surface is `POST /sign`: hakios's Mescal hook library is injected
+  into the store daemons and, since patch 0087, the App Store app itself, so
+  catalog requests carry a valid SAP signature. Shown on a phone 2026-12-07:
+  Today and Search load without an Apple ID; their record states sign-in,
+  download and purchase were not tried, and the app README lists downloads
+  and purchases as not working. Signing is the first gate to App Store
+  installs; Apple ID auth and FairPlay provisioning are the remaining gates
+  (HakiOS, the hooks' origin, has shown downloads starting).
 - **Limits they state:** decrypted .ipa files only (App Store downloads are
   encrypted and do not run); Apple ID sign-in not working; iOS 16/26/watchOS
   slow next to a real iPhone; kernel build from a clean clone untested (kits
