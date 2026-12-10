@@ -93,6 +93,8 @@ public class HomeView extends FrameLayout {
 
         void onRemove(Item item);
 
+        void onSnapshots(Item item);
+
         void onOrderChanged(List<String> gridIds, List<String> dockIds);
 
         /** The GPU status card was tapped: re-run the GPU check. */
@@ -707,6 +709,19 @@ public class HomeView extends FrameLayout {
             badgeParams.leftMargin = Math.max(0, (cellWidth - iconPx) / 2 - badgePx / 2);
             badgeParams.topMargin = -badgePx / 3;
             badge.setOnClickListener(v -> listener.onRemove(item));
+            cell.addView(badge, badgeParams);
+        }
+
+        if (editing && item.kind == Kind.APP) {
+            ImageView badge = new ImageView(getContext());
+            int badgePx = Math.round(22 * unit);
+            badge.setImageBitmap(IconFactory.snapshotBadge(Math.max(24, badgePx * 2)));
+            LayoutParams badgeParams = new LayoutParams(badgePx, badgePx);
+            badgeParams.gravity = Gravity.TOP | Gravity.RIGHT;
+            badgeParams.rightMargin = Math.max(0, (cellWidth - iconPx) / 2 - badgePx / 2);
+            badgeParams.topMargin = -badgePx / 3;
+            badge.setContentDescription("Snapshots");
+            badge.setOnClickListener(v -> listener.onSnapshots(item));
             cell.addView(badge, badgeParams);
         }
 

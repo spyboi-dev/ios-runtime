@@ -1214,6 +1214,44 @@ enum CxxVtableKind {
     LengthError,
 }
 
+/// Host directory holding the guest sandbox tree. The
+/// launcher sets a per-app directory (its files dir) so app
+/// state survives across processes and can be snapshotted;
+/// probes set `IOS_RUNTIME_SANDBOX_DIR`; otherwise the
+/// per-process temp directory used since the first launch.
+pub fn sandbox_base() -> PathBuf {
+    if let Some(dir) = SANDBOX_OVERRIDE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .unwrap()
+        .clone()
+    {
+        return dir;
+    }
+    if let Some(dir) = std::env::var_os("IOS_RUNTIME_SANDBOX_DIR") {
+        return PathBuf::from(dir);
+    }
+    // Android's temp_dir falls back to /data/local/tmp,
+    // which does not exist off-device; the sandbox must
+    // land somewhere writable on every host.
+    let tmp = std::env::var_os("TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    tmp.join(format!("ios-runtime-guest-{}", std::process::id()))
+}
+
+static SANDBOX_OVERRIDE: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
+    std::sync::OnceLock::new();
+
+/// Point the sandbox at `dir` for later launches in this
+/// process. `None` restores the default resolution.
+pub fn set_sandbox_override(dir: Option<PathBuf>) {
+    *SANDBOX_OVERRIDE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .unwrap() = dir;
+}
+
 impl LibSysState {
     pub fn new() -> Self {
         let mut env = HashMap::new();
@@ -1529,13 +1567,7 @@ impl LibSysState {
         if let Some(dir) = &self.sandbox_dir {
             return dir.clone();
         }
-        // Android's temp_dir falls back to /data/local/tmp,
-        // which does not exist off-device; the sandbox must
-        // land somewhere writable on every host.
-        let tmp = std::env::var_os("TMPDIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
-        let base = tmp.join(format!("ios-runtime-guest-{}", std::process::id()));
+        let base = sandbox_base();
         let _ = std::fs::create_dir_all(&base);
         // App container skeleton, as installd creates it:
         // HOME/Documents, Library/Preferences, tmp.

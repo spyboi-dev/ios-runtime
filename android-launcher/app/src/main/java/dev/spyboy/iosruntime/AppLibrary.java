@@ -51,6 +51,16 @@ public class AppLibrary {
             return new File(dir, "icon.png");
         }
 
+        /** The app's guest sandbox: Documents, Library, tmp. */
+        public File sandboxDir() {
+            return new File(dir, "sandbox");
+        }
+
+        /** Named snapshots of the sandbox state. */
+        public File snapshotsDir() {
+            return new File(dir, "snapshots");
+        }
+
         public String subtitle() {
             if (version == null || version.isEmpty()) {
                 return bundleId;

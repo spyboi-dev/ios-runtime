@@ -47,4 +47,18 @@ public class RuntimeBridge {
 
     /** Presses delivered to a guest handler; negative when no guest app runs. */
     public native int nativeGuestPressCount();
+
+    /** Per-app sandbox directory for later launches. */
+    public native int nativeSetSandboxDir(String path);
+
+    /** Saves a named snapshot of the app's sandbox state. */
+    public native int nativeSnapshotCreate(String appId, String name, String snapshotsDir);
+
+    /** Restores a named snapshot into the app's sandbox. */
+    public native int nativeSnapshotRestore(String appId, String name, String snapshotsDir);
+
+    /** One snapshot per line: name, created time, bytes. */
+    public native String nativeSnapshotList(String appId, String snapshotsDir);
+
+    public native int nativeSnapshotDelete(String appId, String name, String snapshotsDir);
 }
