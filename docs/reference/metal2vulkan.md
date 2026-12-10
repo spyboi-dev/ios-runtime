@@ -121,3 +121,46 @@ lock across a blocking present call — release, present, reacquire,
 or budget the hold and record it as a known gap with figures, as
 they do. Folded into `verify/metal-depth` and `verify/vulkancap`
 expectations; no separate slice.
+
+## Update 2026-12-10 (round 8): quiet time from the event, two-plane refusals (cb5e11a, 3f8b4ad)
+
+**Quiet time runs from the event's own timestamp.** The idle
+give-back rule frees memory once the device has been quiet for a
+second. The earlier shape stamped the quiet start when the
+block-maker pass first observed the event count change, at that
+pass's clock. An event that wakes no one — a staging-region copy
+from `getBytes`/`replaceRegion` on a texture without named bytes,
+which submits through the work's own submission and produces no
+pool-ended signal — was then stamped up to a sleep cycle late, and
+the give-back landed later than the contract ("within a second of
+the program's last call"). The fix: each event raises a
+`last_event` atomic to its own time with a fetch_max before the
+count's add, so any pass reading the count reads a time no older
+than its events; the pass takes the quiet time from the later of
+that time and the last command buffer's end. No wake is added — a
+pass waking at an old timer recomputes and sleeps to the quiet
+time from the later event. Semantics for our renderer: any idle
+pool, staging pool, or deferred-write timer stamps activity at the
+event, never at observation. Our pipeline cache is
+growth-triggered and carries no quiet timer, so no bug shape
+exists there today; the rule binds the staging pool in
+`verify/texture-storage-modes`.
+
+**Two-plane surfaces refuse CPU access typed.** Four conformance
+cases — 420v luma R8, 420v chroma RG8, x420 luma R16, x420 chroma
+RG16 — on a venue whose surfaces are dma-bufs created without
+`VK_EXT_image_drm_format_modifier`: the surface takes the copy
+form, whose plane is a texture over a buffer in the Private
+exported block, and `replaceRegion` there fails with the typed
+refusal "the CPU reaches no Private or Memoryless texture". The
+biplanar luma/chroma plane pair is the decoded-video frame shape,
+so this is the storage-mode contract our MP4 path will meet:
+Private and Memoryless textures are GPU-only, CPU writes go
+through staging on Shared textures, and a surface without format
+modifiers degrades to a copy form rather than failing creation.
+Our metal-compat has no surface textures, no `replaceRegion`, and
+no storage-mode refusals yet. Adopted as
+`verify/texture-storage-modes`: storage-mode CPU-access semantics
+with typed refusals, the staging readback/write path, and
+biplanar plane descriptors (per-plane format, offset, row pitch)
+as groundwork for video frames.
