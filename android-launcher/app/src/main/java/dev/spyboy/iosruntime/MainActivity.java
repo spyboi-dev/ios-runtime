@@ -100,6 +100,16 @@ public class MainActivity extends AppCompatActivity {
     private volatile boolean runnerVisible;
     private volatile String runtimeStatus = "Runtime starting";
 
+    // Frame loop state. The worker renders into
+    // pendingFrame when the runtime pacer fires; the
+    // Choreographer callback swaps it into frameView at
+    // vsync, so the bitmap swap composites in the same
+    // refresh instead of queueing behind UI work.
+    private volatile Bitmap pendingFrame;
+    private final java.util.concurrent.atomic.AtomicBoolean presentQueued =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private boolean frameLoopRunning;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -1200,6 +1210,9 @@ public class MainActivity extends AppCompatActivity {
             frameView.requestLayout();
             showRunner(name);
             placeholderCaption.setVisibility(guestWindow ? View.GONE : View.VISIBLE);
+            if (guestWindow) {
+                startFrameLoop();
+            }
         });
         renderAndShow();
         runtimeStatus = guestWindow
@@ -1223,10 +1236,22 @@ public class MainActivity extends AppCompatActivity {
         if (bridge.nativeRenderFrame(width, height) != 0) {
             return;
         }
+        Bitmap bitmap = pullFrameBitmap(width, height);
+        if (bitmap == null) {
+            return;
+        }
+        runOnUiThread(() -> {
+            frameView.setImageBitmap(bitmap);
+            adaptIndicator(bitmap);
+        });
+    }
+
+    /** Pulls the latest delivered frame into a Bitmap. Worker thread only. */
+    private Bitmap pullFrameBitmap(int width, int height) {
         ByteBuffer buffer = ByteBuffer.allocateDirect(width * height * 4);
         int copied = bridge.nativePullFrame(buffer);
         if (copied <= 0) {
-            return;
+            return null;
         }
         Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
         buffer.rewind();
@@ -1242,9 +1267,61 @@ public class MainActivity extends AppCompatActivity {
                 guestBounds = bounds;
             }
         }
-        runOnUiThread(() -> {
-            frameView.setImageBitmap(bitmap);
-            adaptIndicator(bitmap);
+        return bitmap;
+    }
+
+    /**
+     * Asks the runtime pacer for a frame and stages it for
+     * the next vsync swap. Worker thread only. The pacer
+     * fires on guest commits (touch delivery and layer
+     * mutations post them), so renders start at commit
+     * time; when nothing is due this returns at once.
+     * Coalescing is the pacer's: a staged bitmap replaced
+     * before the swap never reaches the screen.
+     */
+    private void presentAttempt() {
+        if (!guestFrameMode) {
+            return;
+        }
+        if (bridge.nativePresentIfDue(GUEST_CANVAS_W, GUEST_CANVAS_H) != 1) {
+            return;
+        }
+        Bitmap bitmap = pullFrameBitmap(GUEST_CANVAS_W, GUEST_CANVAS_H);
+        if (bitmap != null) {
+            pendingFrame = bitmap;
+        }
+    }
+
+    /** Starts the vsync frame loop. UI thread only. */
+    private void startFrameLoop() {
+        if (frameLoopRunning) {
+            return;
+        }
+        frameLoopRunning = true;
+        android.view.Choreographer.getInstance().postFrameCallback(new android.view.Choreographer.FrameCallback() {
+            @Override
+            public void doFrame(long frameTimeNanos) {
+                if (!runnerVisible || !guestFrameMode) {
+                    frameLoopRunning = false;
+                    return;
+                }
+                Bitmap frame = pendingFrame;
+                if (frame != null) {
+                    pendingFrame = null;
+                    frameView.setImageBitmap(frame);
+                    adaptIndicator(frame);
+                }
+                if (presentQueued.compareAndSet(false, true)) {
+                    worker.execute(() -> {
+                        try {
+                            presentAttempt();
+                        } finally {
+                            presentQueued.set(false);
+                        }
+                    });
+                }
+                android.view.Choreographer.getInstance().postFrameCallback(this);
+            }
         });
     }
 
@@ -1274,10 +1351,19 @@ public class MainActivity extends AppCompatActivity {
         }
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
-                worker.execute(() -> bridge.nativeTouchDown(x, y));
+                worker.execute(() -> {
+                    bridge.nativeTouchDown(x, y);
+                    presentAttempt();
+                });
                 return true;
             case MotionEvent.ACTION_MOVE:
-                worker.execute(() -> bridge.nativeTouchMove(x, y));
+                // Drags present moving frames: the touch
+                // posts a commit and the pacer fires on it,
+                // instead of waiting for the lift.
+                worker.execute(() -> {
+                    bridge.nativeTouchMove(x, y);
+                    presentAttempt();
+                });
                 return true;
             case MotionEvent.ACTION_UP:
                 worker.execute(() -> {
@@ -1299,7 +1385,10 @@ public class MainActivity extends AppCompatActivity {
                 });
                 return true;
             case MotionEvent.ACTION_CANCEL:
-                worker.execute(() -> bridge.nativeTouchCancel(x, y));
+                worker.execute(() -> {
+                    bridge.nativeTouchCancel(x, y);
+                    presentAttempt();
+                });
                 return true;
             default:
                 return false;

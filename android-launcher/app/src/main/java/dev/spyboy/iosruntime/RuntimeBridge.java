@@ -19,6 +19,14 @@ public class RuntimeBridge {
 
     public native int nativeRenderFrame(int width, int height);
 
+    /**
+     * Presents a frame only when the runtime's pacer fires
+     * (a guest commit is due, or a display-link tick is
+     * due). Returns 1 when a frame was delivered and can
+     * be pulled, 0 when the presenter should wait.
+     */
+    public native int nativePresentIfDue(int width, int height);
+
     /** Copies the latest RGBA frame into a direct ByteBuffer. Returns bytes copied. */
     public native int nativePullFrame(java.nio.ByteBuffer buffer);
 
