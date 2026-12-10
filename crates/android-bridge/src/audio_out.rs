@@ -20,6 +20,23 @@
 //! here and applied by the launcher through AudioTrack volume;
 //! per-player volume/mute gain is already applied to spans by
 //! the media bridge before mixing.
+//!
+//! Clock drift: the guest tick clock and the AudioTrack DAC
+//! clock differ by up to a few thousand ppm, and an uncorrected
+//! ring absorbs that difference until it underruns or drops
+//! (a 2 s ring lasts ~8 minutes from half-full at 2000 ppm).
+//! The DAC is the nominal-rate reference and is never trimmed;
+//! drift correction applies once, on the guest/producer side,
+//! as a ring-level resample-ratio trim: the effective resample
+//! step scales by (1 + trim_ppm/1e6), so a fast guest produces
+//! proportionally fewer output frames. Drift is estimated over
+//! 1 s windows of DAC demand from the conservation identity
+//! (slip + fill change + drops - underruns) / demand, plus a
+//! slow fill-centering term toward the half-full target. The
+//! applied trim slews toward its target at 200 ppm/s so ratio
+//! changes are inaudible, and clamps at ±4000 ppm. At zero
+//! trim the step factor is exactly 1.0 and output is
+//! byte-identical to the untrimmed path.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -31,6 +48,29 @@ pub const OUTPUT_CHANNELS: u16 = 2;
 /// Spans arrive per render tick (1/60 s), so two seconds
 /// absorbs render hitches without dropping samples.
 const RING_FRAMES: usize = OUTPUT_RATE as usize * 2;
+
+/// Drift trim clamp, in ppm. Real guest/DAC clock mismatch
+/// is far smaller; the clamp only bounds a bad estimate.
+pub const MAX_TRIM_PPM: f64 = 4000.0;
+
+/// How fast the applied trim may move toward its target,
+/// in ppm per second of output audio. 200 ppm/s reaches a
+/// 2000 ppm correction in 10 s, during which the ring fill
+/// moves by under 500 frames, and the ratio change per tick
+/// (~3.3 ppm at 60 Hz) is inaudible.
+const TRIM_SLEW_PPM_PER_SEC: f64 = 200.0;
+
+/// Ring fill the drift controller centers on: half the ring,
+/// one second of audio, leaving a second of headroom each way.
+pub const TARGET_FILL_FRAMES: usize = RING_FRAMES / 2;
+
+/// DAC demand (frames) per drift-estimate window: one second.
+const DRIFT_WINDOW_FRAMES: u64 = OUTPUT_RATE as u64;
+
+/// Fill-centering correction clamp, in ppm. Centering only
+/// removes residual fill offset; the drift estimate does the
+/// rate matching.
+const CENTERING_MAX_PPM: f64 = 500.0;
 
 /// One player's gained PCM span for a tick, as produced by
 /// the media bridge.
@@ -53,6 +93,19 @@ pub struct AudioStats {
     pub peak: i32,
     pub rms: f64,
     pub session_volume: f32,
+    /// Applied resample-ratio trim, ppm (guest side only;
+    /// positive means the guest clock runs fast and the trim
+    /// drops frames).
+    pub trim_ppm: f64,
+    /// Trim target from the last drift window, ppm.
+    pub target_trim_ppm: f64,
+    /// Guest-vs-DAC drift estimate from the last completed
+    /// window, ppm.
+    pub drift_estimate_ppm: f64,
+    /// Cumulative signed slip: frames the trim has dropped
+    /// (positive) or inserted (negative) relative to the
+    /// untrimmed resample.
+    pub slip_frames: f64,
 }
 
 pub struct AudioChannel {
@@ -70,6 +123,22 @@ pub struct AudioChannel {
     sum_sq: f64,
     peak: i32,
     session_volume: f32,
+    /// Applied trim, ppm. Scales every resample step by
+    /// (1 + trim_ppm/1e6); exactly 0.0 leaves the step
+    /// bit-identical to the untrimmed path.
+    trim_ppm: f64,
+    target_trim_ppm: f64,
+    drift_estimate_ppm: f64,
+    slip_frames: f64,
+    /// Drift-estimate window state. The window opens at the
+    /// first pull (so prefill pushes never read as drift)
+    /// and reopens immediately when it closes.
+    window_active: bool,
+    window_fill_start: i64,
+    window_demand: u64,
+    window_slip: f64,
+    window_dropped_start: u64,
+    window_underrun_start: u64,
 }
 
 impl AudioChannel {
@@ -87,6 +156,16 @@ impl AudioChannel {
             sum_sq: 0.0,
             peak: 0,
             session_volume: 1.0,
+            trim_ppm: 0.0,
+            target_trim_ppm: 0.0,
+            drift_estimate_ppm: 0.0,
+            slip_frames: 0.0,
+            window_active: false,
+            window_fill_start: 0,
+            window_demand: 0,
+            window_slip: 0.0,
+            window_dropped_start: 0,
+            window_underrun_start: 0,
         }
     }
 
@@ -102,6 +181,63 @@ impl AudioChannel {
         self.sum_sq = 0.0;
         self.peak = 0;
         self.session_volume = 1.0;
+        self.trim_ppm = 0.0;
+        self.target_trim_ppm = 0.0;
+        self.drift_estimate_ppm = 0.0;
+        self.slip_frames = 0.0;
+        self.window_active = false;
+        self.window_fill_start = 0;
+        self.window_demand = 0;
+        self.window_slip = 0.0;
+        self.window_dropped_start = 0;
+        self.window_underrun_start = 0;
+    }
+
+    /// Applied drift trim in ppm (guest side only; the DAC
+    /// side is never trimmed).
+    pub fn trim_ppm(&self) -> f64 {
+        self.trim_ppm
+    }
+
+    /// Move the applied trim toward its target, slew-limited
+    /// by the tick's audio duration so the ratio never steps.
+    fn slew_trim(&mut self, tick_seconds: f64) {
+        let max_delta = TRIM_SLEW_PPM_PER_SEC * tick_seconds.max(0.0);
+        let delta = (self.target_trim_ppm - self.trim_ppm).clamp(-max_delta, max_delta);
+        self.trim_ppm = (self.trim_ppm + delta).clamp(-MAX_TRIM_PPM, MAX_TRIM_PPM);
+    }
+
+    /// Close a drift window: estimate guest-vs-DAC drift from
+    /// frame conservation over the window and retarget the
+    /// trim. Untrimmed production minus DAC demand equals
+    /// slip + fill change + drops - underruns, all measured
+    /// in output frames, so the estimate is exact up to
+    /// resample phase quantization (±1 frame per window).
+    fn close_drift_window(&mut self) {
+        let demand = self.window_demand as f64;
+        if demand > 0.0 {
+            let fill_change = self.len_frames as i64 - self.window_fill_start;
+            let dropped = (self.dropped_frames - self.window_dropped_start) as i64;
+            let underrun = (self.underrun_frames - self.window_underrun_start) as i64;
+            let excess = self.window_slip + (fill_change + dropped - underrun) as f64;
+            self.drift_estimate_ppm = excess / demand * 1.0e6;
+            // Center the fill on the half-full target over
+            // ~60 s: enough to remove residual offset without
+            // fighting the rate estimate.
+            let offset = self.len_frames as f64 - TARGET_FILL_FRAMES as f64;
+            let centering = (offset / (OUTPUT_RATE as f64 * 60.0) * 1.0e6)
+                .clamp(-CENTERING_MAX_PPM, CENTERING_MAX_PPM);
+            self.target_trim_ppm =
+                (self.drift_estimate_ppm + centering).clamp(-MAX_TRIM_PPM, MAX_TRIM_PPM);
+        }
+        // Reopen immediately so pushes before the next pull
+        // belong to the new window.
+        self.window_fill_start = self.len_frames as i64;
+        self.window_demand = 0;
+        self.window_slip = 0.0;
+        self.window_dropped_start = self.dropped_frames;
+        self.window_underrun_start = self.underrun_frames;
+        self.window_active = true;
     }
 
     pub fn set_session_volume(&mut self, volume: f32) {
@@ -114,13 +250,17 @@ impl AudioChannel {
 
     /// Resample one span to output-format stereo f32 frames
     /// (values in i16 range), advancing the source phase.
+    /// The step carries the ring-level drift trim (guest side
+    /// only): step = nominal * (1 + trim_ppm/1e6). At zero
+    /// trim the factor is exactly 1.0 and the output is
+    /// byte-identical to the untrimmed resample.
     fn resample_span(&mut self, span: &AudioSpan) -> Vec<f32> {
         let channels = span.channels.max(1) as usize;
         let in_frames = span.samples.len() / channels;
         if in_frames == 0 || span.rate == 0 {
             return Vec::new();
         }
-        let step = span.rate as f64 / OUTPUT_RATE as f64;
+        let step = span.rate as f64 / OUTPUT_RATE as f64 * (1.0 + self.trim_ppm / 1.0e6);
         let mut pos = *self.phase.get(&span.player).unwrap_or(&0.0);
         let mut out = Vec::new();
         while pos < in_frames as f64 {
@@ -136,6 +276,15 @@ impl AudioChannel {
             pos += step;
         }
         self.phase.insert(span.player, pos - in_frames as f64);
+        // Slip: each output frame consumes trim/1e6 extra
+        // output-frames worth of input versus the nominal
+        // step, so the trim drops (positive) or inserts
+        // (negative) that many frames in total.
+        let slip = (out.len() / OUTPUT_CHANNELS as usize) as f64 * self.trim_ppm / 1.0e6;
+        self.slip_frames += slip;
+        if self.window_active {
+            self.window_slip += slip;
+        }
         out
     }
 
@@ -147,6 +296,14 @@ impl AudioChannel {
         if spans.is_empty() {
             return;
         }
+        // Slew the drift trim by this tick's audio duration
+        // before resampling, so the ratio moves smoothly.
+        let tick_seconds = spans
+            .iter()
+            .filter(|s| s.rate > 0)
+            .map(|s| (s.samples.len() / s.channels.max(1) as usize) as f64 / s.rate as f64)
+            .fold(0.0f64, f64::max);
+        self.slew_trim(tick_seconds);
         let blocks: Vec<Vec<f32>> = spans.iter().map(|s| self.resample_span(s)).collect();
         let frames = blocks.iter().map(|b| b.len() / 2).max().unwrap_or(0);
         if frames == 0 {
@@ -207,6 +364,23 @@ impl AudioChannel {
         }
         self.underrun_frames += (want - take) as u64;
         self.frames_pulled += want as u64;
+        if !self.window_active {
+            // First pull opens the drift window from the
+            // post-pull state: pushes made before it
+            // (prefill) and this pull itself are not drift,
+            // so neither enters the estimate.
+            self.window_fill_start = self.len_frames as i64;
+            self.window_demand = 0;
+            self.window_slip = 0.0;
+            self.window_dropped_start = self.dropped_frames;
+            self.window_underrun_start = self.underrun_frames;
+            self.window_active = true;
+        } else {
+            self.window_demand += want as u64;
+            if self.window_demand >= DRIFT_WINDOW_FRAMES {
+                self.close_drift_window();
+            }
+        }
         want
     }
 
@@ -221,6 +395,10 @@ impl AudioChannel {
             peak: self.peak,
             rms: (self.sum_sq / samples).sqrt(),
             session_volume: self.session_volume,
+            trim_ppm: self.trim_ppm,
+            target_trim_ppm: self.target_trim_ppm,
+            drift_estimate_ppm: self.drift_estimate_ppm,
+            slip_frames: self.slip_frames,
         }
     }
 }
@@ -334,6 +512,39 @@ mod tests {
         let stats = ch.stats();
         assert_eq!(stats.buffered_frames, RING_FRAMES as u64);
         assert_eq!(stats.dropped_frames, 100);
+    }
+
+    #[test]
+    fn trim_target_clamps_and_applied_trim_slews() {
+        let mut ch = AudioChannel::new();
+        // Prefill to target, then a guest running 20,000 ppm
+        // fast (750 frames per 735-frame tick): the estimate
+        // must clamp the target at MAX_TRIM_PPM and the
+        // applied trim must slew at 200 ppm/s, not step.
+        ch.mix_tick(&[span(1, vec![100; TARGET_FILL_FRAMES], 1, 44100)]);
+        let mut out = vec![0i16; 735 * 2];
+        // The window opens at the first pull, so 61 ticks
+        // accumulate the first 44,100 frames of demand.
+        for _ in 0..61 {
+            ch.mix_tick(&[span(1, vec![100; 750], 1, 44100)]);
+            ch.pull(&mut out);
+        }
+        // First 1 s window just closed.
+        assert_eq!(ch.stats().target_trim_ppm, MAX_TRIM_PPM);
+        assert_eq!(ch.trim_ppm(), 0.0);
+        for _ in 0..60 {
+            ch.mix_tick(&[span(1, vec![100; 750], 1, 44100)]);
+            ch.pull(&mut out);
+        }
+        // One more second of slewing at 200 ppm/s (60 ticks
+        // of 750 input frames is 1.02 s of guest audio).
+        let trim = ch.trim_ppm();
+        assert!(trim > 190.0 && trim < 210.0, "trim {trim}");
+        assert!(ch.stats().slip_frames > 0.0);
+        ch.reset();
+        assert_eq!(ch.trim_ppm(), 0.0);
+        assert_eq!(ch.stats().slip_frames, 0.0);
+        assert_eq!(ch.stats().target_trim_ppm, 0.0);
     }
 
     #[test]
