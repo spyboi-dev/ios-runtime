@@ -566,6 +566,7 @@ dependencies = [
 name = "dyld-compat"
 version = "0.138.0"
 dependencies = [
+ "guest-memory",
  "macho-parser",
  "test-fixtures",
 ]
@@ -1933,6 +1934,7 @@ version = "0.138.0"
 dependencies = [
  "app-environment",
  "coregraphics",
+ "guest-memory",
  "networking",
  "test-fixtures",
  "uikit",

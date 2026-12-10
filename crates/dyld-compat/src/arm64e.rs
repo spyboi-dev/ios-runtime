@@ -20,13 +20,15 @@
 //!   key:2, next:11, bind:1, auth:1. The addend lives in the
 //!   imports table for authenticated binds.
 //!
-//! Keys: 0 IA, 1 IB, 2 DA, 3 DB. The runtime holds no signing
-//! keys, so it cannot re-sign an authenticated pointer: applying
-//! an authenticated fixup strips the authentication (the written
-//! value is the plain resolved pointer) and records the auth
-//! metadata in the returned record. A `PtrauthPolicy` decides
-//! which keys may be stripped; a key outside the policy is a
-//! typed `DyldError::UnsupportedAuthKey` error, not a silent
+//! Keys: 0 IA, 1 IB, 2 DA, 3 DB. Guest code runs in this
+//! process under the host's PAC keys, so applying an
+//! authenticated fixup signs the resolved pointer with the
+//! entry's key and diversifier, the way dyld does (see
+//! `guest_memory::pac`); guest `autia`/`blraa` then verify
+//! under the same keys. The auth metadata is recorded in the
+//! returned record. A `PtrauthPolicy` decides which keys may
+//! be signed; a key outside the policy is a typed
+//! `DyldError::UnsupportedAuthKey` error, not a silent
 //! pass-through.
 
 use crate::DyldError;
@@ -77,9 +79,10 @@ pub struct PtrauthInfo {
     pub addr_div: bool,
 }
 
-/// Which authentication keys a load is willing to strip. The
-/// runtime holds no signing keys, so stripping is the only
-/// operation it can perform; the policy is the gate.
+/// Which authentication keys a load is willing to sign.
+/// Signing uses the process PAC keys through
+/// `guest_memory::pac`; the policy is the gate on which keys
+/// a load accepts.
 #[derive(Debug, Clone, Copy)]
 pub struct PtrauthPolicy {
     allowed: [bool; 4],

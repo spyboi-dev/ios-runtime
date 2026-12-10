@@ -63,6 +63,7 @@ jobs:
           - guest_xpc_probe
           - real_ipa_probe
           - commit_vsync_probe
+          - arm64e_pac_probe
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

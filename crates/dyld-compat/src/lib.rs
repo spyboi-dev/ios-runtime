@@ -561,9 +561,11 @@ pub struct AppliedFixup {
     pub kind: FixupKind,
     /// Value written at that offset.
     pub value: u64,
-    /// Authentication stripped from an arm64e entry, if any.
-    /// `None` for plain `DYLD_CHAINED_PTR_64` fixups and for
-    /// unauthenticated arm64e entries.
+    /// Authentication applied to an arm64e entry, if any:
+    /// the written value is signed with this key and
+    /// diversifier. `None` for plain `DYLD_CHAINED_PTR_64`
+    /// fixups and for unauthenticated arm64e entries, whose
+    /// written values are stripped canonical pointers.
     pub auth: Option<PtrauthInfo>,
 }
 
@@ -599,9 +601,12 @@ pub fn apply_chained_fixups(
 /// Same as `apply_chained_fixups`, with an explicit ptrauth
 /// policy. Authenticated arm64e entries whose key the policy
 /// does not allow fail with `DyldError::UnsupportedAuthKey`.
-/// Authenticated entries that the policy allows are stripped:
-/// the written value is the plain resolved pointer and the
-/// auth data is recorded on the returned `AppliedFixup`.
+/// Authenticated entries that the policy allows are signed
+/// with the entry's key and diversifier (address-blended
+/// when the entry is address-diversified), the way dyld
+/// signs them; the auth data is recorded on the returned
+/// `AppliedFixup`. Unauthenticated entries write the
+/// stripped canonical pointer.
 pub fn apply_chained_fixups_with_policy(
     fixups_data: &[u8],
     image: &mut [u8],
@@ -781,7 +786,12 @@ pub fn apply_chained_fixups_with_policy(
                                         target.checked_add(slide)
                                     }
                                     .ok_or(invalid(raw))?;
-                                (FixupKind::Rebase, resolved, next, None)
+                                (
+                                    FixupKind::Rebase,
+                                    guest_memory::pac::strip_pac(resolved),
+                                    next,
+                                    None,
+                                )
                             }
                             Arm64eFixup::AuthRebase {
                                 target,
@@ -799,7 +809,25 @@ pub fn apply_chained_fixups_with_policy(
                                     .checked_add(slide)
                                     .and_then(|b| b.checked_add(target))
                                     .ok_or(invalid(raw))?;
-                                (FixupKind::Rebase, resolved, next, Some(auth))
+                                // Sign the way dyld does: guest
+                                // arm64e code authenticates this
+                                // pointer, and a plain value fails
+                                // authentication under the process
+                                // PAC keys.
+                                let slot_addr = preferred_base
+                                    .checked_add(slide)
+                                    .and_then(|b| b.checked_add(image_off))
+                                    .ok_or(invalid(raw))?;
+                                let signed = guest_memory::pac::sign_unauthenticated(
+                                    resolved,
+                                    auth.key.bits() as u8,
+                                    guest_memory::pac::diversifier_for(
+                                        auth.diversity,
+                                        auth.addr_div,
+                                        slot_addr,
+                                    ),
+                                );
+                                (FixupKind::Rebase, signed, next, Some(auth))
                             }
                             Arm64eFixup::Bind {
                                 ordinal,
@@ -807,7 +835,9 @@ pub fn apply_chained_fixups_with_policy(
                                 next,
                             } => (
                                 FixupKind::Bind,
-                                resolve_bind(ordinal as usize, addend)?,
+                                guest_memory::pac::strip_pac(
+                                    resolve_bind(ordinal as usize, addend)?,
+                                ),
                                 next,
                                 None,
                             ),
@@ -823,12 +853,21 @@ pub fn apply_chained_fixups_with_policy(
                                 }
                                 // The addend lives in the imports
                                 // table for authenticated binds.
-                                (
-                                    FixupKind::Bind,
-                                    resolve_bind(ordinal as usize, 0)?,
-                                    next,
-                                    Some(auth),
-                                )
+                                let resolved = resolve_bind(ordinal as usize, 0)?;
+                                let slot_addr = preferred_base
+                                    .checked_add(slide)
+                                    .and_then(|b| b.checked_add(image_off))
+                                    .ok_or(invalid(raw))?;
+                                let signed = guest_memory::pac::sign_unauthenticated(
+                                    resolved,
+                                    auth.key.bits() as u8,
+                                    guest_memory::pac::diversifier_for(
+                                        auth.diversity,
+                                        auth.addr_div,
+                                        slot_addr,
+                                    ),
+                                );
+                                (FixupKind::Bind, signed, next, Some(auth))
                             }
                         }
                     } else {
@@ -837,7 +876,10 @@ pub fn apply_chained_fixups_with_policy(
                         let (kind, value) = if is_bind {
                             let ordinal = (raw & 0xffff) as usize;
                             let addend = ((raw >> 24) & 0xff) as i64;
-                            (FixupKind::Bind, resolve_bind(ordinal, addend)?)
+                            (
+                                FixupKind::Bind,
+                                guest_memory::pac::strip_pac(resolve_bind(ordinal, addend)?),
+                            )
                         } else {
                             let target = raw & 0xf_ffff_ffff;
                             let high8 = (raw >> 36) & 0xff;
@@ -853,7 +895,7 @@ pub fn apply_chained_fixups_with_policy(
                                     .and_then(|b| b.checked_add(addr))
                                     .ok_or(invalid(raw))?
                             };
-                            (FixupKind::Rebase, resolved)
+                            (FixupKind::Rebase, guest_memory::pac::strip_pac(resolved))
                         };
                         (kind, value, next, None)
                     };
@@ -2032,7 +2074,7 @@ mod tests {
     }
 
     #[test]
-    fn chained_fixups_arm64e_auth_rebase_strips_and_records() {
+    fn chained_fixups_arm64e_auth_rebase_signs_and_records() {
         let first = arm64e::encode_auth_rebase(0x200, arm64e::PtrauthKey::Ib, 0x1234, true, 0);
         let (fixups, mut image) = build_fixups_fixture(
             arm64e::DYLD_CHAINED_PTR_ARM64E,
@@ -2043,7 +2085,6 @@ mod tests {
         let applied =
             apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0x2000, &|_, _, _| None).unwrap();
         assert_eq!(applied.len(), 1);
-        assert_eq!(applied[0].value, 0x1000_0000 + 0x2000 + 0x200);
         assert_eq!(
             applied[0].auth,
             Some(arm64e::PtrauthInfo {
@@ -2052,16 +2093,23 @@ mod tests {
                 addr_div: true,
             })
         );
-        // The written pointer is the plain resolved address: no
-        // auth bits survive.
+        // The written pointer is signed for IB with the
+        // address-blended diversifier (slot at base+slide+
+        // 0x100): authentication recovers the resolved
+        // address, and the plain address would not verify.
+        let written = u64::from_le_bytes(image[0x100..0x108].try_into().unwrap());
+        assert_eq!(applied[0].value, written);
+        let diversifier =
+            guest_memory::pac::diversifier_for(0x1234, true, 0x1000_0000 + 0x2000 + 0x100);
         assert_eq!(
-            u64::from_le_bytes(image[0x100..0x108].try_into().unwrap()),
+            guest_memory::pac::authenticate(written, arm64e::PtrauthKey::Ib.bits() as u8, diversifier),
             0x1000_2200
         );
+        assert_eq!(guest_memory::pac::strip_pac(written), 0x1000_2200);
     }
 
     #[test]
-    fn chained_fixups_arm64e_auth_bind_strips_and_records() {
+    fn chained_fixups_arm64e_auth_bind_signs_and_records() {
         let first = arm64e::encode_auth_bind(0, arm64e::PtrauthKey::Da, 0x00ff, false, 0);
         let (fixups, mut image) = build_fixups_fixture(
             arm64e::DYLD_CHAINED_PTR_ARM64E,
@@ -2079,7 +2127,6 @@ mod tests {
         .unwrap();
         assert_eq!(applied.len(), 1);
         assert_eq!(applied[0].kind, FixupKind::Bind);
-        assert_eq!(applied[0].value, 0x5000);
         assert_eq!(
             applied[0].auth,
             Some(arm64e::PtrauthInfo {
@@ -2087,6 +2134,60 @@ mod tests {
                 diversity: 0x00ff,
                 addr_div: false,
             })
+        );
+        // Signed for DA with the plain diversity (no address
+        // blending): authentication recovers the bound target.
+        assert_eq!(
+            guest_memory::pac::authenticate(
+                applied[0].value,
+                arm64e::PtrauthKey::Da.bits() as u8,
+                0x00ff
+            ),
+            0x5000
+        );
+        assert_eq!(guest_memory::pac::strip_pac(applied[0].value), 0x5000);
+    }
+
+    /// PAC probe: an authenticated arm64e fixup must write a
+    /// pointer signed for the fixup's key and diversifier, the
+    /// way dyld does. Guest arm64e code authenticates these
+    /// pointers (`autia`/`blraa`); a plain stripped pointer
+    /// fails authentication under a PAC-enabled process and
+    /// the CPU poisons it. The written value therefore
+    /// differs from the plain resolved address in the PAC
+    /// field above the 48-bit VA, and stripping that field
+    /// recovers the resolved address.
+    #[test]
+    fn pac_probe_auth_fixup_writes_signed_pointer() {
+        const VA_MASK: u64 = (1u64 << 48) - 1;
+        let first = arm64e::encode_auth_rebase(0x200, arm64e::PtrauthKey::Ib, 0x1234, true, 0);
+        let (fixups, mut image) = build_fixups_fixture(
+            arm64e::DYLD_CHAINED_PTR_ARM64E,
+            first,
+            0,
+            &[],
+        );
+        let applied =
+            apply_chained_fixups(&fixups, &mut image, 0x1000_0000, 0x2000, &|_, _, _| None).unwrap();
+        let written = u64::from_le_bytes(image[0x100..0x108].try_into().unwrap());
+        assert_eq!(applied[0].value, written);
+        assert_eq!(written & VA_MASK, 0x1000_2200, "stripped value resolves");
+        assert_ne!(
+            written, 0x1000_2200,
+            "authenticated fixup must write a signed pointer, not the plain address"
+        );
+        // And it verifies under the fixup's key and
+        // address-blended diversifier, as guest `autib` will
+        // check it.
+        let diversifier =
+            guest_memory::pac::diversifier_for(0x1234, true, 0x1000_0000 + 0x2000 + 0x100);
+        assert_eq!(
+            guest_memory::pac::authenticate(
+                written,
+                arm64e::PtrauthKey::Ib.bits() as u8,
+                diversifier
+            ),
+            0x1000_2200
         );
     }
 
@@ -2120,7 +2221,15 @@ mod tests {
             &PtrauthPolicy::permissive(),
         )
         .unwrap();
-        assert_eq!(applied[0].value, 0x1000_2200);
+        assert_eq!(guest_memory::pac::strip_pac(applied[0].value), 0x1000_2200);
+        assert_eq!(
+            guest_memory::pac::authenticate(
+                applied[0].value,
+                arm64e::PtrauthKey::Db.bits() as u8,
+                0
+            ),
+            0x1000_2200
+        );
     }
 
     #[test]
