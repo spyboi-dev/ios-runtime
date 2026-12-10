@@ -676,6 +676,7 @@ pub fn call_xpc_fn(
             let class = core
                 .class_name_of_addr(gate.x[1])
                 .unwrap_or_else(|| "NSObject".to_string());
+            eprintln!("xpc listen: exported {:#x} class {class}", gate.x[1]);
             cell.borrow_mut().xpc.exported = Some((gate.x[1], class));
             gate.x[0] = 1;
         }
@@ -753,7 +754,13 @@ fn serve(
                 );
                 encode_reply(&request.header, true, value, &text)
             }
-            Err(e) => encode_reply(&request.header, false, 0, &format!("{e}")),
+            Err(e) => {
+                eprintln!(
+                    "xpc serve {} args {:?} -> error {e}",
+                    request.selector, request.args
+                );
+                encode_reply(&request.header, false, 0, &format!("{e}"))
+            }
         };
         if write_frame(&mut stream, &reply).is_err() {
             break;
