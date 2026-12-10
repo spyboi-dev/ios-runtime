@@ -84,3 +84,24 @@ FramebufferFetch path, timeline-semaphore fallback.
 2. Lease discipline for descriptor indices and texture backing, held to
    GPU retirement, when our renderer grows argument buffers.
 3. The Mali capability floor above, recorded for the device run.
+
+## Update 2026-12-10: lost-wakeup and retirement-round discipline
+
+Two runtime commits (3f38cb1, a26e576) record threading semantics
+worth matching in our renderer:
+
+1. **Lost wakeup across a dropped lock.** Their block-maker thread
+   counts each wake under the pool lock and passes again before
+   sleeping if a wake arrived while a pass had the lock dropped — a
+   stop, an allocation ask, a command-buffer end, or a give-back in
+   that window is met by the next pass, not the next unrelated wake.
+   Any of our worker threads that drop a lock mid-pass needs the same
+   count-and-repass shape.
+2. **Retirement rounds.** A pass that holds a free sleeps through no
+   retirement round it has not seen: frees are applied only against
+   GPU retirement rounds the freeing pass has observed. This is the
+   lease-to-retirement discipline from the AdrenoMetal notes, stated
+   as a scheduling rule.
+
+Folded into `verify/metal-depth` probe expectations; no separate
+slice.
