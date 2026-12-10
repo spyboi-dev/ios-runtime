@@ -1379,13 +1379,31 @@ impl DarwinLayer {
                 )
             })
             .collect();
-        Ok(self
+        // EVFILT_MACHPORT readiness: a port ident answers with
+        // its queued count; a port-set ident answers with the
+        // members' counts together.
+        let machport_ready: std::collections::HashMap<u64, i64> = self
             .kqueues
-            .get_mut(&kq)
+            .get(&kq)
             .unwrap()
-            .pending(now_ms, &|ident| readiness.get(&ident).map(|r| r.0).unwrap_or(false), &|ident| {
-                readiness.get(&ident).map(|r| r.1).unwrap_or(false)
-            }))
+            .registrations()
+            .iter()
+            .filter(|(_, filter)| *filter == events::EVFILT_MACHPORT)
+            .filter_map(|(ident, _)| {
+                let queued = self.mach_port_set_queued(MachPort(*ident as u32))?;
+                if queued > 0 {
+                    Some((*ident, queued as i64))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        Ok(self.kqueues.get_mut(&kq).unwrap().pending_machport(
+            now_ms,
+            &|ident| readiness.get(&ident).map(|r| r.0).unwrap_or(false),
+            &|ident| readiness.get(&ident).map(|r| r.1).unwrap_or(false),
+            &|ident| machport_ready.get(&ident).copied(),
+        ))
     }
 
     /// Latch a user event on a queue: the next `kevent` reports it.
@@ -1949,6 +1967,21 @@ impl DarwinLayer {
         self.ports.get(&port).map(|q| q.len())
     }
 
+    /// Messages queued on a port, or across every member when
+    /// `port` names a port set. None when the name is neither
+    /// a queued port nor a set.
+    pub fn mach_port_set_queued(&self, port: MachPort) -> Option<usize> {
+        if let Some(members) = self.port_rights.set_members(port.0) {
+            return Some(
+                members
+                    .iter()
+                    .map(|m| self.ports.get(&MachPort(*m)).map(|q| q.len()).unwrap_or(0))
+                    .sum(),
+            );
+        }
+        self.mach_port_queued(port)
+    }
+
     /// Send a Mach message with an empty body to `header.remote_port`.
     pub fn mach_msg_send(&mut self, header: &MachMsgHeader) -> Result<(), DarwinError> {
         self.mach_msg_send_data(header, &[])
@@ -1980,10 +2013,23 @@ impl DarwinLayer {
     /// header is filled with the received header and the body is
     /// returned. Non-blocking: an empty queue is an invalid
     /// argument, the caller polls or waits on its own queue.
+    ///
+    /// When `local_port` names a port set, the receive serves
+    /// the first member (in the set's current service order)
+    /// with a queued message, fills `local_port` with that
+    /// member, and rotates the served member to the back of
+    /// the set: port sets are fair round-robin under load, so
+    /// a busy port cannot starve its set-mates. The kernel's
+    /// machport kevent filter receives by this same routine,
+    /// which is why a kevent-driven receive rotates too.
+    /// Oracle: docs/reference/ipswrun.md, round 10 update.
     pub fn mach_msg_receive(
         &mut self,
         header: &mut MachMsgHeader,
     ) -> Result<Vec<u8>, DarwinError> {
+        if self.port_rights.is_set(header.local_port.0) {
+            return self.mach_msg_receive_from_set(header);
+        }
         let queue = self
             .ports
             .get_mut(&header.local_port)
@@ -1997,6 +2043,37 @@ impl DarwinLayer {
         })?;
         *header = msg.header;
         Ok(msg.body)
+    }
+
+    /// Set receive: serve the first member with a queued
+    /// message, rotate it to the back, and report it in
+    /// `local_port`. An all-empty set is the same empty-queue
+    /// refusal as a single port, valued with the set's name.
+    fn mach_msg_receive_from_set(
+        &mut self,
+        header: &mut MachMsgHeader,
+    ) -> Result<Vec<u8>, DarwinError> {
+        let set = header.local_port;
+        let members = self.port_rights.set_members(set.0).unwrap_or_default();
+        for member in members {
+            let port = MachPort(member);
+            let msg = match self.ports.get_mut(&port) {
+                Some(queue) => queue.pop_front(),
+                None => None,
+            };
+            if let Some(msg) = msg {
+                // The member came from the set's own member
+                // list, so rotation cannot fail.
+                let _ = self.port_rights.rotate_to_back(set.0, member);
+                *header = msg.header;
+                header.local_port = port;
+                return Ok(msg.body);
+            }
+        }
+        Err(DarwinError::InvalidArgument {
+            call: "mach_msg_receive empty queue",
+            value: set.0 as u64,
+        })
     }
 
     fn queue_sender(&self, queue: &DispatchQueue) -> Result<Sender<DispatchJob>, DarwinError> {
@@ -3587,6 +3664,121 @@ mod tests {
             layer.mach_msg_send_data(&bad, b"x"),
             Err(DarwinError::InvalidArgument { .. })
         ));
+    }
+
+    #[test]
+    fn probe_port_set_receive_rotates_fairly() {
+        // Probe gate (verify/mach-portset-rotation): receiving
+        // through a set serves members round-robin. Two ports,
+        // two messages each: set receives must yield a1,b1,a2,b2
+        // (never a1,a2 pinning), local_port names the served
+        // member, and the served member moves to the back.
+        let mut layer = DarwinLayer::new();
+        let a = layer.mach_port_allocate().unwrap();
+        let b = layer.mach_port_allocate().unwrap();
+        let set = layer.make_port_set().unwrap();
+        layer.mach_port_move_member(a, set).unwrap();
+        layer.mach_port_move_member(b, set).unwrap();
+        let send = |layer: &mut DarwinLayer, to: MachPort, body: &[u8]| {
+            let header = MachMsgHeader {
+                bits: 0,
+                size: 0,
+                remote_port: to,
+                local_port: MachPort(0),
+                reserved: 0,
+                id: 1,
+            };
+            layer.mach_msg_send_data(&header, body).unwrap();
+        };
+        send(&mut layer, a, b"a1");
+        send(&mut layer, a, b"a2");
+        send(&mut layer, b, b"b1");
+        send(&mut layer, b, b"b2");
+        assert_eq!(layer.mach_port_set_queued(set), Some(4));
+        let recv_on_set = |layer: &mut DarwinLayer| {
+            let mut header = MachMsgHeader {
+                bits: 0,
+                size: 0,
+                remote_port: MachPort(0),
+                local_port: set,
+                reserved: 0,
+                id: 0,
+            };
+            let body = layer.mach_msg_receive(&mut header).unwrap();
+            (header.local_port, body)
+        };
+        let (port, body) = recv_on_set(&mut layer);
+        assert_eq!((port, body.as_slice()), (a, b"a1".as_slice()));
+        // Served member rotated to the back.
+        assert_eq!(layer.port_rights().set_members(set.0).unwrap(), vec![b.0, a.0]);
+        let (port, body) = recv_on_set(&mut layer);
+        assert_eq!((port, body.as_slice()), (b, b"b1".as_slice()));
+        let (port, body) = recv_on_set(&mut layer);
+        assert_eq!((port, body.as_slice()), (a, b"a2".as_slice()));
+        let (port, body) = recv_on_set(&mut layer);
+        assert_eq!((port, body.as_slice()), (b, b"b2".as_slice()));
+        // Drained set: same empty-queue refusal as a port.
+        let mut header = MachMsgHeader {
+            bits: 0,
+            size: 0,
+            remote_port: MachPort(0),
+            local_port: set,
+            reserved: 0,
+            id: 0,
+        };
+        assert!(matches!(
+            layer.mach_msg_receive(&mut header),
+            Err(DarwinError::InvalidArgument { .. })
+        ));
+        // Direct receive on a member still works and does not
+        // rotate the set.
+        send(&mut layer, a, b"a3");
+        send(&mut layer, b, b"b3");
+        let order_before = layer.port_rights().set_members(set.0).unwrap();
+        let mut direct = MachMsgHeader {
+            bits: 0,
+            size: 0,
+            remote_port: MachPort(0),
+            local_port: a,
+            reserved: 0,
+            id: 0,
+        };
+        assert_eq!(layer.mach_msg_receive(&mut direct).unwrap(), b"a3");
+        assert_eq!(
+            layer.port_rights().set_members(set.0).unwrap(),
+            order_before
+        );
+    }
+
+    #[test]
+    fn probe_kevent_machport_reports_set_readiness() {
+        // EVFILT_MACHPORT on a set ident fires with the members'
+        // queued count together; the receive that follows is
+        // the rotating routine probed above.
+        let mut layer = DarwinLayer::new();
+        let a = layer.mach_port_allocate().unwrap();
+        let b = layer.mach_port_allocate().unwrap();
+        let set = layer.make_port_set().unwrap();
+        layer.mach_port_move_member(a, set).unwrap();
+        layer.mach_port_move_member(b, set).unwrap();
+        let kq = layer.kqueue_create();
+        let change = events::Kevent::new(set.0 as u64, events::EVFILT_MACHPORT, events::EV_ADD);
+        assert!(layer.kevent(kq, &[change]).unwrap().is_empty());
+        let header = MachMsgHeader {
+            bits: 0,
+            size: 0,
+            remote_port: b,
+            local_port: MachPort(0),
+            reserved: 0,
+            id: 1,
+        };
+        layer.mach_msg_send_data(&header, b"x").unwrap();
+        layer.mach_msg_send_data(&header, b"y").unwrap();
+        let fired = layer.kevent(kq, &[]).unwrap();
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].filter, events::EVFILT_MACHPORT);
+        assert_eq!(fired[0].ident, set.0 as u64);
+        assert_eq!(fired[0].data, 2);
     }
 
     #[test]

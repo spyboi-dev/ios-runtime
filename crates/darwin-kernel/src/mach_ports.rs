@@ -229,9 +229,40 @@ impl MachPortRegistry {
         self.ports.get(&port).and_then(|r| r.set)
     }
 
-    /// Members of a port set, in insertion order.
+    /// Members of a port set, in current service order.
+    /// Receiving through the set rotates the served member to
+    /// the back (see `rotate_to_back`), so this is not pure
+    /// insertion order once receives happen.
     pub fn set_members(&self, set: u32) -> Option<Vec<u32>> {
         self.sets.get(&set).cloned()
+    }
+
+    /// Whether `port` names a port set.
+    pub fn is_set(&self, port: u32) -> bool {
+        self.sets.contains_key(&port)
+    }
+
+    /// Move a set member to the back of the set's service
+    /// order. A receive through a port set serves the first
+    /// member with a queued message, then that member goes to
+    /// the back of the line: the kernel's machport filter
+    /// receives by the same routine as a direct receive
+    /// (`filt_machportprocess`), so a busy port cannot starve
+    /// its set-mates. Oracle: docs/reference/ipswrun.md,
+    /// round 10 update.
+    pub fn rotate_to_back(&mut self, set: u32, port: u32) -> Result<(), MachPortError> {
+        let members = self
+            .sets
+            .get_mut(&set)
+            .ok_or(MachPortError::NotAPortSet(set))?;
+        let pos = members
+            .iter()
+            .position(|m| *m == port)
+            .ok_or(MachPortError::InvalidRight(set))?;
+        let member = members.remove(pos);
+        members.push(member);
+        self.log.push(format!("rotate_to_back {port} in set {set}"));
+        Ok(())
     }
 
     /// Context value stored on a port by `construct`.

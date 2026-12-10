@@ -227,6 +227,24 @@ impl Kqueue {
         readable: &dyn Fn(u64) -> bool,
         writable: &dyn Fn(u64) -> bool,
     ) -> Vec<Kevent> {
+        self.pending_machport(now_ms, readable, writable, &|_| None)
+    }
+
+    /// `pending` plus `EVFILT_MACHPORT`: `machport` answers for
+    /// a Mach port ident (a port, or a port set whose members
+    /// count together) with `Some(queued)` when messages are
+    /// waiting; the queued count rides in the event's `data`.
+    /// This filter is readiness only here — the layer's kevent
+    /// carries no message buffer — and the receive that follows
+    /// (through the port or its set) is the routine that
+    /// rotates a served set member to the back of its set.
+    pub fn pending_machport(
+        &mut self,
+        now_ms: u64,
+        readable: &dyn Fn(u64) -> bool,
+        writable: &dyn Fn(u64) -> bool,
+        machport: &dyn Fn(u64) -> Option<i64>,
+    ) -> Vec<Kevent> {
         let mut out = Vec::new();
         let mut remove: Vec<(u64, i16)> = Vec::new();
         for reg in self.registrations.iter_mut() {
@@ -258,6 +276,7 @@ impl Kqueue {
                     }
                 }
                 EVFILT_USER | EVFILT_SIGNAL => reg.triggered.take(),
+                EVFILT_MACHPORT => machport(reg.ident),
                 _ => None,
             };
             if let Some(data) = fired {
