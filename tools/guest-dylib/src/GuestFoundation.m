@@ -2387,3 +2387,119 @@ extern int gs_off_val_type __asm__("_OBJC_IVAR_$_NSValue._type");
 }
 
 @end
+
+// ---- NSXPC slice ----
+
+static long gx_strlen(const char *text) {
+    long length = 0;
+    while (text[length]) {
+        length++;
+    }
+    return length;
+}
+
+@implementation IOSXPCProxy
+
+- (id)initWithConnection:(long)conn {
+    self = [super init];
+    if (self) {
+        _conn = conn;
+        IOSGuestXPCBridge(5, conn, (long)self, 0, 0, 0, 0, 0, 0);
+    }
+    return self;
+}
+
+@end
+
+@implementation NSXPCInterface
+
++ (NSXPCInterface *)interfaceWithProtocol:(void *)protocol {
+    NSXPCInterface *interface = [[NSXPCInterface alloc] init];
+    interface->_protocol = protocol;
+    return interface;
+}
+
+@end
+
+@implementation NSXPCConnection
+
+- (id)initWithServiceName:(NSString *)serviceName {
+    self = [super init];
+    if (self) {
+        _serviceName = serviceName;
+        _conn = 0;
+    }
+    return self;
+}
+
+- (void)setRemoteObjectInterface:(NSXPCInterface *)interface {
+    _remoteInterface = interface;
+}
+
+- (void)setExportedObject:(id)object {
+    _exportedObject = object;
+}
+
+- (void)setExportedInterface:(NSXPCInterface *)interface {
+    _exportedInterface = interface;
+}
+
+- (void)resume {
+    if (_conn == 0 && _serviceName) {
+        const char *name = [_serviceName UTF8String];
+        _conn = IOSGuestXPCBridge(2, (long)name, gx_strlen(name), 0, 0, 0, 0, 0, 0);
+    }
+}
+
+- (void)invalidate {
+    _conn = 0;
+}
+
+- (id)remoteObjectProxyWithErrorHandler:(void (^)(id error))handler {
+    (void)handler;
+    [self resume];
+    if (!_proxy) {
+        _proxy = [[IOSXPCProxy alloc] initWithConnection:_conn];
+    }
+    return _proxy;
+}
+
+- (id)synchronousRemoteObjectProxyWithErrorHandler:(void (^)(id error))handler {
+    return [self remoteObjectProxyWithErrorHandler:handler];
+}
+
++ (void)prewarmServiceNamed:(NSString *)serviceName {
+    const char *name = [serviceName UTF8String];
+    IOSGuestXPCBridge(1, (long)name, gx_strlen(name), 0, 0, 0, 0, 0, 0);
+}
+
++ (long)processIdentifier {
+    return IOSGuestXPCBridge(8, 0, 0, 0, 0, 0, 0, 0, 0);
+}
+
+@end
+
+@implementation NSXPCListener
+
+- (id)initWithMachServiceName:(NSString *)serviceName {
+    self = [super init];
+    if (self) {
+        _serviceName = serviceName;
+    }
+    return self;
+}
+
+- (void)setExportedObject:(id)object {
+    _exportedObject = object;
+}
+
+- (void)setExportedInterface:(NSXPCInterface *)interface {
+    _exportedInterface = interface;
+}
+
+- (void)resume {
+    IOSGuestXPCBridge(6, (long)_exportedObject, 0, 0, 0, 0, 0, 0, 0);
+    IOSGuestXPCBridge(7, 0, 0, 0, 0, 0, 0, 0, 0);
+}
+
+@end

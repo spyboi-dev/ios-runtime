@@ -39,6 +39,7 @@ pub mod nib;
 pub mod guest_media;
 pub mod guest_metal;
 pub mod guest_uikit;
+pub mod guest_xpc;
 pub mod hle_dispatch;
 pub mod round2;
 pub mod touch;

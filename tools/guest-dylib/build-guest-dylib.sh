@@ -29,7 +29,7 @@ mkdir -p "$WORK/stub-libs/GuestFoundation.framework" \
 cp "$DIR/stub-libs/GuestFoundation.tbd" "$WORK/stub-libs/GuestFoundation.framework/GuestFoundation.tbd"
 cp "$DIR/../build-calculator/stub-libs/CoreFoundation.tbd" "$WORK/stub-libs/CoreFoundation.framework/CoreFoundation.tbd"
 cp "$DIR/stub-libs/libobjc.tbd" "$WORK/stub-libs/libobjc.tbd"
-cp "$DIR/../build-calculator/stub-libs/libSystem.tbd" "$WORK/stub-libs/libSystem.tbd"
+cp "$DIR/stub-libs/libSystem-bridge.tbd" "$WORK/stub-libs/libSystem.tbd"
 
 # Guest dylib: NSString/NSMutableString/NSNumber in guest
 # code. Depends only on libobjc + libSystem (host bridges)
