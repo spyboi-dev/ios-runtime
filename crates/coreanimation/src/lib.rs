@@ -6,6 +6,7 @@ use coregraphics::{CGColor, CGImage, CGPath, CGPoint, CGRect, CGSize};
 use std::collections::HashMap;
 use std::fmt;
 
+pub mod animation_identity;
 pub mod display_link;
 pub mod emitter;
 pub mod gradient;
@@ -35,6 +36,10 @@ pub mod text;
 pub mod tiled;
 pub mod transition;
 
+pub use animation_identity::{
+    pair_rebuild, snapshot_old_values, AnimatableValues, AnimationEngine, AnimationSpec,
+    IdentityKey, PairedAnimation, PairingResult, StructuralPath, ViewNode,
+};
 pub use display_link::CADisplayLink;
 pub use emitter::{CAEmitterCell, CAEmitterLayer, Particle};
 pub use gradient::{CAGradientLayer, GradientType};

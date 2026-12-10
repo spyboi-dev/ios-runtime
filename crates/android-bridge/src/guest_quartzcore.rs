@@ -145,6 +145,26 @@ fn layer_id(state: &mut HleState, addr: u64) -> Option<u32> {
     Some(id)
 }
 
+/// Pair one SwiftUI-style view rebuild against the host
+/// layer tree and run phase one of the two-phase apply:
+/// paired animations are armed and the old values are
+/// committed into the tree, so the next rendered frame shows
+/// the old state and interpolation then runs toward the new
+/// values. Pairing keys are `role@<structural index path>`
+/// (see `coreanimation::animation_identity`); duplicate
+/// identities skip only their own pairing. The caller ticks
+/// the returned engine per frame and re-applies it.
+pub fn pair_view_rebuild(
+    old: &coreanimation::ViewNode,
+    new: &coreanimation::ViewNode,
+    root: &mut coreanimation::CALayer,
+) -> (coreanimation::AnimationEngine, coreanimation::PairingResult) {
+    let pairing = coreanimation::pair_rebuild(old, new);
+    let engine = coreanimation::AnimationEngine::begin(pairing.clone());
+    engine.apply_to_layer_tree(root);
+    (engine, pairing)
+}
+
 /// Mutable host layer for a guest layer address.
 fn host_layer<'a>(state: &'a mut HleState, addr: u64) -> Option<&'a mut coreanimation::CALayer> {
     let id = layer_id(state, addr)?;
