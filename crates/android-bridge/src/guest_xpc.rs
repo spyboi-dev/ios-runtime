@@ -673,8 +673,9 @@ pub fn call_xpc_fn(
         }
         // listen: x1 exported object addr.
         6 => {
+            let isa = core.read_u64(gate.x[1]).unwrap_or(0);
             let class = core
-                .class_name_of_addr(gate.x[1])
+                .class_name_of_addr(isa)
                 .unwrap_or_else(|| "NSObject".to_string());
             eprintln!("xpc listen: exported {:#x} class {class}", gate.x[1]);
             cell.borrow_mut().xpc.exported = Some((gate.x[1], class));
@@ -781,7 +782,8 @@ fn result_value_text(
         MsgSendResult::Value(v) => {
             // A guest NSString address: read its bytes.
             if *v != 0 {
-                if let Some(class) = core.class_name_of_addr(*v) {
+                let isa = core.read_u64(*v).unwrap_or(0);
+                if let Some(class) = core.class_name_of_addr(isa) {
                     if class.contains("String") {
                         let call = MsgCall {
                             class,
