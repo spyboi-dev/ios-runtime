@@ -545,6 +545,10 @@ pub struct DarwinLayer {
     stderr_capture: Vec<u8>,
     /// The IOKit device registry.
     io_registry: iokit::IORegistry,
+    /// configd's interface configuration.
+    configd: configd::Configd,
+    /// The SCDynamicStore backing store.
+    dynamic_store: round2::DynamicStore,
     /// The guest file descriptor table.
     fds: files::GuestFdTable,
     /// The rights side of the Mach port namespace: rights with
@@ -562,6 +566,16 @@ pub struct DarwinLayer {
 
 impl DarwinLayer {
     pub fn new() -> Self {
+        // Boot: publish IONetworkStack so InterfaceNamer can
+        // name interfaces at once, seed configd with the
+        // interfaces this runtime provides, and publish the
+        // InterfaceNamer key as *COMPLETE* so
+        // SCNetworkInterfaceCopyAll returns promptly.
+        let mut io_registry = iokit::IORegistry::new();
+        io_registry.publish_network_stack();
+        let configd = configd::Configd::boot();
+        let mut dynamic_store = round2::DynamicStore::new();
+        configd.publish_interface_namer(&mut dynamic_store);
         Self {
             mappings: HashMap::new(),
             next_port: 1,
@@ -584,7 +598,9 @@ impl DarwinLayer {
             fd_sources: HashMap::new(),
             stdout_capture: Vec::new(),
             stderr_capture: Vec::new(),
-            io_registry: iokit::IORegistry::new(),
+            io_registry,
+            configd,
+            dynamic_store,
             fds: files::GuestFdTable::new(),
             port_rights: mach_ports::MachPortRegistry::new(),
             heap_break: 0,
