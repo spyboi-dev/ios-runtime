@@ -88,3 +88,32 @@ modern apps.
 Real find. CPU route not applicable; presentation-latency semantics
 adopted (commit-vsync slice), differential-check pattern and
 frame-coalescing recorded for the speed and QuartzCore work.
+
+## Round 11 update (2026-12-10): POSIX named semaphores (#54, v0.5.30)
+
+`sem_t` is a descriptor naming a Mach semaphore. Semantics worth
+matching: name longer than 31 chars returns ENAMETOOLONG
+(PSEMNAMLEN is 31); O_CREAT|O_EXCL on an existing name returns
+EEXIST; open without O_CREAT on a missing name returns ENOENT;
+`sem_unlink` removes the name and open descriptors keep the
+semaphore alive; closing the descriptor releases the handle.
+
+Audit against our darwin-kernel round5 `sem_open` found three
+divergences, all guest-visible:
+
+- Flag values: round5 tests SysV `IPC_EXCL` (0o2000 = 0x400);
+  Darwin guests pass `O_EXCL` (0x800), so O_CREAT|O_EXCL on an
+  existing name never raises EEXIST. `IPC_CREAT` (0o1000) equals
+  Darwin `O_CREAT` (0x200) by coincidence.
+- Unlink/reopen: round5 marks the semaphore unlinked but keeps
+  it in the name map, so reopening the name returns the unlinked
+  semaphore. POSIX: after unlink the name is gone — open without
+  O_CREAT returns ENOENT, with O_CREAT creates a fresh semaphore
+  while old handles keep the old one.
+- Missing refusals: no ENAMETOOLONG past 31 chars, no EOVERFLOW
+  when `sem_post` would exceed SEM_VALUE_MAX.
+
+Adopted: verify/posix-semaphores slice — Darwin flag values,
+unlink/reopen semantics, name limit, overflow refusal, and a
+probe that a semaphore opened in one guest process is the same
+semaphore in another (named semaphores are cross-process sync).

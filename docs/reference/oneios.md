@@ -22,3 +22,56 @@ is a `VK_ERROR_DEVICE_LOST` path that names the fault, drops the
 device, and rebuilds pipelines from the cache instead of exiting.
 Folded into the `verify/metal-depth` probe expectations; no separate
 slice, since the recovery code lives in the same renderer.
+
+## Round 11 update (2026-12-10): speaker clock drift applied once (#226)
+
+Test-only change, transferable probe discipline. Their mock DAC
+and fake guest both applied ±2000 ppm drift, so the exercised
+mismatch was ~4000 ppm against assertions written for 2000 ppm,
+producing one underrun. Fix: the DAC stays the nominal-rate
+reference and drift applies to the guest side only.
+
+Our audio channel resamples each source without drift and the
+AudioTrack clock paces playback, but nothing corrects the rate
+difference between the guest tick clock and the DAC clock: the
+2 s ring absorbs roughly 16 minutes at 2000 ppm before underrun
+or drops. Deferred to an audio-drift slice: ring-level
+resample-ratio trim clamped in ppm, probe simulating ±2000 ppm
+producer/DAC mismatch with drift applied once, asserting no
+underrun and bounded slip over simulated minutes.
+
+## Round 12 update (2026-12-11): damage tiles (#227)
+
+Commit `00792d1`, MIT. The DRM copy path stops trusting the
+guest's flush rectangle: SurfaceFlinger flushes the whole
+scanout for a moving clock, so the rectangle is only a hint.
+The copy thread hashes the frame in tiles from one copy to
+the next and copies what actually changed; an unchanged frame
+skips entirely. Two disciplines carry the design:
+
+- Per-buffer damage accumulation. With rotating KMS buffers,
+  each buffer keeps the union of damage since it was last
+  written, because a frame must also copy what its buffer
+  missed while the others were on the panel. Rectangles merge
+  when they overlap or touch (a diagonal corner counts), and
+  the set caps at 8 rectangles before folding into one
+  bounding box: the copy path pays a fan-out per rectangle, so
+  a frame changed in more places is cheaper as one box.
+- Epoch revalidation. The damage epoch is checked again after
+  tile hashing; a concurrent SETCRTC-to-DIRTYFB fallback
+  during hashing forces a full repair instead of skipping a
+  frame that only looked identical.
+
+Our `verify/damage-present` diffs rows against one retained
+frame (memcmp per row, per-pixel column scan on changed
+rows), coalesces touching rects, copies nothing for an
+unchanged frame, and holds completion-before-reuse. It has
+no tile hashing, no per-buffer accumulation for rotating
+buffers, no epoch guard on the diff itself, and no rectangle
+cap. Slice: `verify/damage-tiles`, stacked on
+`verify/damage-present` (tile hashes with a bounded compare,
+per-buffer damage sets for a rotating chain, epoch recheck
+after diffing, 8-rect cap with bbox fold; probe: two-buffer
+rotation where buffer B must receive frame 1's damage plus
+frame 2's, epoch bump mid-diff forces full copy, unchanged
+frame copies zero bytes).

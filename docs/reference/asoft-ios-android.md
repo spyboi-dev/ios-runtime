@@ -94,3 +94,39 @@ Full-iOS boot routes, not a per-app compatibility layer:
   SPIR-V compiler stays the route.
 - Kernel patches target xnu-12377 (Darwin 27); our guest surface is iOS 15-18
   userspace. Oracle value only.
+
+## Round 12 update (2026-12-11): life line and data lock (asoft-hosted af739c6)
+
+MIT. The engine holds two ties to the app that started it:
+
+- Life line (`ASOFT_LIFE_FD`): a pipe descriptor whose write
+  end the app process holds. A watcher thread polls it,
+  drains and drops any bytes, and treats EOF/HUP/error as
+  "the app is gone": it requests the clean stop (storage
+  synced) and hard-exits the process if it is still alive
+  after a bounded limit. The descriptor is validated (above
+  2, actually open) and set CLOEXEC; forked task children
+  close their copy, since a child holding the write end
+  would keep the line alive forever; on in-place exec restart
+  every descriptor from 3 up closes except the life line,
+  which survives so the new image re-reads it.
+- Data lock: `flock` on the data folder retries for up to
+  15 s while an earlier engine tree is going away, instead
+  of failing the start. The refusal after the wait names the
+  holder from the pid in the lock file and separates "pid
+  alive" from "pid gone, its task processes still hold the
+  lock" — the second case is the one a plain pid check
+  misdiagnoses.
+
+Our `verify/multiproc` helpers receive a socketpair on fd 3
+and notice parent death only when they next read it; a
+helper busy in guest code lingers, holding guest state, and
+the next launch has no data-dir lock to wait on. Slice:
+`verify/lifeline`, stacked on `verify/multiproc` (watcher
+thread on a dedicated life pipe, bounded clean stop then
+hard exit, child-copy close on spawn, data-dir flock with
+bounded wait and pid-alive/pid-gone diagnosis; probe: parent
+closes the pipe while the helper is mid-guest-work and the
+helper exits inside the limit, second starter waits out a
+dying holder and starts, live holder refuses with the alive
+diagnosis).

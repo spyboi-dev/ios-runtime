@@ -124,3 +124,27 @@ adopted: arm64e PAC strip/sign discipline (new slice), per-CPU re-read
 rule and no-poll wake channels (folded into multiproc expectations),
 in-memory shader-cache fallback (folded into metal-depth/vulkancap
 expectations).
+
+## Round 11 update (2026-12-10): GPU bridge on 16 KB VM pages (#197)
+
+With 16 KB VM pages over a 4 KB host granule, one VM page is four
+host frames that need not be contiguous. Their alias pages are
+page numbers above all memory standing for the four frames of one
+VM page: the VM layer and IOKit see one physical page while pmap
+maps each entry to its own frame.
+
+The transferable principle is granule independence: guest page
+size and host granule are separate values, and every host mapping
+operation rounds to the host granule, never a hard-coded 4096.
+Our runtime reports 16384 to guests consistently (`vm_page_size`,
+`getpagesize`, sysctl), but guest-memory `PAGE_SIZE` is 0x1000
+and `RealMapping` rounds host operations to it. On 16 KB-page
+Android devices, `mprotect`/`munmap` at 4 KB boundaries fail
+EINVAL, so the rounding constant is a launch failure on those
+devices, not a detail.
+
+Adopted: verify/host-page-granule slice — host granule from
+`sysconf(_SC_PAGESIZE)` at runtime, granule-rounded
+mmap/mprotect/munmap in RealMapping, guest-visible page size
+unchanged at 16384, probe matrix over forced 4096 and 16384
+granules.
