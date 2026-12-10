@@ -385,8 +385,15 @@ fn decode_reply(payload: &[u8]) -> Option<(MachHeader, bool, u64, String)> {
 /// stream and child pid once the helper signals ready
 /// (its serve loop is listening: a zero-length frame).
 fn spawn_helper(name: &str) -> Result<(UnixStream, u32), BridgeError> {
-    let (ipa_path, system_root) = service_entry(name)
-        .ok_or_else(|| BridgeError::Dispatch(format!("xpc unknown service {name}")))?;
+    let Some((ipa_path, system_root)) = service_entry(name) else {
+        eprintln!("xpc spawn_helper {name}: service not registered");
+        return Err(BridgeError::Dispatch(format!("xpc unknown service {name}")));
+    };
+    eprintln!(
+        "xpc spawn_helper {name}: ipa {} root {:?}",
+        ipa_path.display(),
+        system_root
+    );
     let started = Instant::now();
     let (mut parent, child) =
         UnixStream::pair().map_err(|e| BridgeError::Dispatch(format!("xpc socketpair: {e}")))?;
@@ -425,9 +432,13 @@ fn spawn_helper(name: &str) -> Result<(UnixStream, u32), BridgeError> {
             Ok(())
         });
     }
-    let mut child_proc = cmd
-        .spawn()
-        .map_err(|e| BridgeError::Dispatch(format!("xpc spawn: {e}")))?;
+    let mut child_proc = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("xpc spawn_helper {name}: spawn failed: {e}");
+            return Err(BridgeError::Dispatch(format!("xpc spawn: {e}")));
+        }
+    };
     drop(child);
     // Ready signal: the helper writes an empty frame once
     // its guest service main reaches the serve loop.
