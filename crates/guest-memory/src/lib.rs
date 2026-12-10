@@ -148,7 +148,113 @@ pub fn parse_mmap_flags(flags: u32) -> Result<MmapFlags, MemoryError> {
     })
 }
 
+/// Granularity of the guest address-space model (`GuestMemory`
+/// mappings, guard pages, model slide checks). This is a model
+/// constant, not a host constant: host mapping operations must
+/// never round to it. Host rounding uses [`host_granule`].
 pub const PAGE_SIZE: u64 = 0x1000;
+
+/// Guest-visible page size: the value reported to guest code
+/// (`vm_page_size`, `getpagesize`, sysctl) and the alignment
+/// dyld requires of image slides. Guest semantics only; it
+/// governs no host call.
+pub const GUEST_PAGE_SIZE: u64 = 16384;
+
+/// Host granule used when `sysconf(_SC_PAGESIZE)` fails or
+/// returns a value that is not a positive power of two.
+pub const FALLBACK_HOST_GRANULE: usize = 4096;
+
+/// The host mapping granule: the host page size from
+/// `sysconf(_SC_PAGESIZE)`, read once and cached. Every host
+/// `mmap` length, `mprotect` address and length, and `munmap`
+/// address and length is rounded to this granule, so the
+/// runtime works on 16 KB-page Android devices where 4 KB
+/// boundaries fail with EINVAL. Falls back to
+/// [`FALLBACK_HOST_GRANULE`] when sysconf fails or returns a
+/// non-power-of-two.
+pub fn host_granule() -> usize {
+    static GRANULE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GRANULE.get_or_init(|| {
+        let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        sanitize_host_granule(raw as i64)
+    })
+}
+
+/// Map a raw `sysconf(_SC_PAGESIZE)` result to a usable
+/// granule: the value itself when it is a positive power of
+/// two, otherwise [`FALLBACK_HOST_GRANULE`].
+fn sanitize_host_granule(raw: i64) -> usize {
+    if raw > 0 && (raw as u64).is_power_of_two() {
+        raw as usize
+    } else {
+        FALLBACK_HOST_GRANULE
+    }
+}
+
+/// Map an injected granule to a usable one, with the same
+/// rule as [`sanitize_host_granule`].
+fn valid_granule(granule: usize) -> usize {
+    if granule > 0 && granule.is_power_of_two() {
+        granule
+    } else {
+        FALLBACK_HOST_GRANULE
+    }
+}
+
+/// Round `v` up to a multiple of `granule` (a power of two).
+/// `None` on overflow.
+pub fn granule_align_up(v: usize, granule: usize) -> Option<usize> {
+    let g = valid_granule(granule);
+    v.checked_add(g - 1).map(|x| x & !(g - 1))
+}
+
+/// Round `v` down to a multiple of `granule` (a power of two).
+pub fn granule_align_down(v: usize, granule: usize) -> usize {
+    let g = valid_granule(granule);
+    v & !(g - 1)
+}
+
+/// Round the byte range `[addr, addr + len)` outward to
+/// granule boundaries: the start rounds down, the end rounds
+/// up. Returns `(addr, len)` of the rounded range, which is
+/// the only shape host `mprotect`/`munmap` calls may take.
+/// `None` when `len` is zero or the range overflows.
+pub fn round_host_range(addr: usize, len: usize, granule: usize) -> Option<(usize, usize)> {
+    if len == 0 {
+        return None;
+    }
+    let start = granule_align_down(addr, granule);
+    let end = granule_align_up(addr.checked_add(len)?, granule)?;
+    Some((start, end - start))
+}
+
+/// The host range for a guest range `[start, start + len)`
+/// inside a host mapping `[base, base + host_len)`: rounded
+/// outward to granule boundaries, then clamped to the mapping
+/// so a host call never touches memory outside it. In
+/// production `base` is granule aligned (an `mmap` result at
+/// the sysconf granule) and the clamp never engages; it exists
+/// for forced-granule tests on hosts whose page size is
+/// smaller than the forced granule. This is the argument seam
+/// every `mprotect` and `munmap` in `RealMapping` goes
+/// through. `None` when the range is empty or outside the
+/// mapping.
+pub fn host_range_within(
+    base: usize,
+    host_len: usize,
+    start: usize,
+    len: usize,
+    granule: usize,
+) -> Option<(usize, usize)> {
+    let (rounded_start, rounded_len) = round_host_range(start, len, granule)?;
+    let map_end = base.checked_add(host_len)?;
+    let clamped_start = rounded_start.max(base);
+    let clamped_end = (rounded_start + rounded_len).min(map_end);
+    if clamped_end <= clamped_start {
+        return None;
+    }
+    Some((clamped_start, clamped_end - clamped_start))
+}
 
 /// Linux `MAP_FIXED_NOREPLACE` (0x100000). Not exposed by the libc
 /// crate on the Android target, so it is defined here; the value is
@@ -380,7 +486,10 @@ impl GuestMemory {
 
     /// Map a segment at `vmaddr + slide`, copying its file bytes from
     /// `file` into the backing store and zero-filling the rest of the
-    /// segment (bss). `slide` must be page aligned.
+    /// segment (bss). `slide` must be aligned to the model page
+    /// ([`PAGE_SIZE`]); the loader additionally enforces guest
+    /// slide alignment ([`GUEST_PAGE_SIZE`]) before an image
+    /// reaches the model.
     pub fn map_segment_at(
         &mut self,
         segment: &Segment,
@@ -1319,9 +1428,29 @@ impl GuestMemory {
 /// is created RW, bytes are copied in, then it is switched to its final
 /// protections, which are never RWX. An executable mapping ends RX.
 /// The mapping is unmapped on drop.
+///
+/// Host independence: every host call rounds to the mapping's
+/// host granule ([`host_granule`] in production), never to the
+/// model [`PAGE_SIZE`]. The exposed length (`len`) keeps model
+/// granularity — `page_align_up` at 4096 — while the host
+/// mapping (`host_len`) is the granule-rounded length actually
+/// passed to `mmap`/`mprotect`/`munmap`. On a 16 KB-page
+/// device a 4096-byte model mapping occupies one 16384-byte
+/// host granule; the padding past `len` is host slack, never
+/// exposed as guest bytes.
 pub struct RealMapping {
+    /// Base of the host `mmap` region (the `munmap` address).
+    base: *mut u8,
+    /// Granule-rounded host mapping length.
+    host_len: usize,
+    /// Exposed start: `base`, except file-backed mappings
+    /// whose file offset falls inside a granule, where it is
+    /// `base + (offset % granule)`.
     ptr: *mut u8,
+    /// Exposed length at model granularity.
     len: usize,
+    /// Host granule this mapping rounds to.
+    granule: usize,
     /// Final protections, in guest PROT_* bits.
     prot: u32,
 }
@@ -1341,14 +1470,18 @@ fn guest_prot_to_host(prot: u32) -> i32 {
 }
 
 impl RealMapping {
-    fn mmap_rw(len: usize) -> Result<*mut u8, MemoryError> {
-        if len == 0 {
+    /// `mmap` an anonymous RW region of `host_len` bytes.
+    /// `host_len` must already be granule rounded by the
+    /// caller; the debug assertion keeps that contract.
+    fn mmap_rw(host_len: usize, granule: usize) -> Result<*mut u8, MemoryError> {
+        if host_len == 0 {
             return Err(MemoryError::InvalidRange { addr: 0, size: 0 });
         }
+        debug_assert_eq!(host_len % valid_granule(granule), 0);
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                len,
+                host_len,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
                 -1,
@@ -1373,11 +1506,23 @@ impl RealMapping {
     /// copy, which real ARM64 hardware needs before executing code
     /// that was just written.
     pub fn new_with_prot(bytes: &[u8], final_prot: u32) -> Result<Self, MemoryError> {
+        Self::new_with_prot_granule(bytes, final_prot, host_granule())
+    }
+
+    /// [`Self::new_with_prot`] with an explicit host granule.
+    /// Production paths pass [`host_granule`]; tests force
+    /// 4096 and 16384 to prove granule independence.
+    pub fn new_with_prot_granule(
+        bytes: &[u8],
+        final_prot: u32,
+        granule: usize,
+    ) -> Result<Self, MemoryError> {
         if final_prot & PROT_WRITE != 0 && final_prot & PROT_EXEC != 0 {
             return Err(MemoryError::WritableExecutable {
                 segment: "real mapping".to_string(),
             });
         }
+        let granule = valid_granule(granule);
         let len = page_align_up(bytes.len() as u64);
         if len == 0 || len == u64::MAX {
             return Err(MemoryError::InvalidRange {
@@ -1386,25 +1531,32 @@ impl RealMapping {
             });
         }
         let len = len as usize;
-        let ptr = Self::mmap_rw(len)?;
+        let host_len = granule_align_up(len, granule).ok_or(MemoryError::InvalidRange {
+            addr: 0,
+            size: bytes.len() as u64,
+        })?;
+        let ptr = Self::mmap_rw(host_len, granule)?;
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-            std::ptr::write_bytes(ptr.add(bytes.len()), 0, len - bytes.len());
+            std::ptr::write_bytes(ptr.add(bytes.len()), 0, host_len - bytes.len());
         }
         if final_prot & PROT_EXEC != 0 {
             #[cfg(target_arch = "aarch64")]
             unsafe {
-                clear_instruction_cache(ptr, ptr.add(len));
+                clear_instruction_cache(ptr, ptr.add(host_len));
             }
         }
         let host_prot = guest_prot_to_host(final_prot);
-        let rc = unsafe { libc::mprotect(ptr as *mut libc::c_void, len, host_prot) };
+        let (maddr, mlen) =
+            host_range_within(ptr as usize, host_len, ptr as usize, host_len, granule)
+                .expect("whole-mapping range is inside the mapping");
+        let rc = unsafe { libc::mprotect(maddr as *mut libc::c_void, mlen, host_prot) };
         if rc != 0 {
             let errno = std::io::Error::last_os_error()
                 .raw_os_error()
                 .unwrap_or(-1);
             unsafe {
-                libc::munmap(ptr as *mut libc::c_void, len);
+                libc::munmap(maddr as *mut libc::c_void, mlen);
             }
             return Err(MemoryError::SystemCall {
                 call: "mprotect",
@@ -1412,8 +1564,11 @@ impl RealMapping {
             });
         }
         Ok(Self {
+            base: ptr,
+            host_len,
             ptr,
             len,
+            granule,
             prot: final_prot,
         })
     }
@@ -1425,12 +1580,29 @@ impl RealMapping {
     /// address needs: the segment must live at its guest address in
     /// the host process, not at an arbitrary mmap address.
     pub fn new_fixed(bytes: &[u8], addr: u64, final_prot: u32) -> Result<Self, MemoryError> {
+        Self::new_fixed_granule(bytes, addr, final_prot, host_granule())
+    }
+
+    /// [`Self::new_fixed`] with an explicit host granule.
+    /// A fixed host mapping cannot round its address — guest
+    /// code needs the exact address — so `addr` must be
+    /// aligned to the host granule as well as to the model
+    /// page; a sub-granule address is `Misaligned`, never a
+    /// sub-granule `mmap`. Real arm64 iOS segment addresses
+    /// are 16384 aligned, so this holds on 16 KB-page devices.
+    pub fn new_fixed_granule(
+        bytes: &[u8],
+        addr: u64,
+        final_prot: u32,
+        granule: usize,
+    ) -> Result<Self, MemoryError> {
         if final_prot & PROT_WRITE != 0 && final_prot & PROT_EXEC != 0 {
             return Err(MemoryError::WritableExecutable {
                 segment: "fixed mapping".to_string(),
             });
         }
-        if addr % PAGE_SIZE != 0 {
+        let granule = valid_granule(granule);
+        if addr % PAGE_SIZE != 0 || addr % granule as u64 != 0 {
             return Err(MemoryError::Misaligned { addr });
         }
         let len = page_align_up(bytes.len() as u64);
@@ -1441,10 +1613,14 @@ impl RealMapping {
             });
         }
         let len = len as usize;
+        let host_len = granule_align_up(len, granule).ok_or(MemoryError::InvalidRange {
+            addr,
+            size: bytes.len() as u64,
+        })?;
         let ptr = unsafe {
             libc::mmap(
                 addr as *mut libc::c_void,
-                len,
+                host_len,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
                 -1,
@@ -1460,20 +1636,23 @@ impl RealMapping {
         let ptr = ptr as *mut u8;
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-            std::ptr::write_bytes(ptr.add(bytes.len()), 0, len - bytes.len());
+            std::ptr::write_bytes(ptr.add(bytes.len()), 0, host_len - bytes.len());
         }
         if final_prot & PROT_EXEC != 0 {
             #[cfg(target_arch = "aarch64")]
             unsafe {
-                clear_instruction_cache(ptr, ptr.add(len));
+                clear_instruction_cache(ptr, ptr.add(host_len));
             }
         }
         let host_prot = guest_prot_to_host(final_prot);
-        let rc = unsafe { libc::mprotect(ptr as *mut libc::c_void, len, host_prot) };
+        let (maddr, mlen) =
+            host_range_within(ptr as usize, host_len, ptr as usize, host_len, granule)
+                .expect("whole-mapping range is inside the mapping");
+        let rc = unsafe { libc::mprotect(maddr as *mut libc::c_void, mlen, host_prot) };
         if rc != 0 {
             let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
             unsafe {
-                libc::munmap(ptr as *mut libc::c_void, len);
+                libc::munmap(maddr as *mut libc::c_void, mlen);
             }
             return Err(MemoryError::SystemCall {
                 call: "mprotect",
@@ -1481,8 +1660,11 @@ impl RealMapping {
             });
         }
         Ok(Self {
+            base: ptr,
+            host_len,
             ptr,
             len,
+            granule,
             prot: final_prot,
         })
     }
@@ -1492,8 +1674,22 @@ impl RealMapping {
         Self::new_with_prot(code, PROT_READ | PROT_EXEC)
     }
 
+    /// [`Self::new_exec`] with an explicit host granule.
+    pub fn new_exec_granule(code: &[u8], granule: usize) -> Result<Self, MemoryError> {
+        Self::new_with_prot_granule(code, PROT_READ | PROT_EXEC, granule)
+    }
+
     /// Map a writable stack region of `size` bytes (page aligned up).
     pub fn new_stack(size: usize) -> Result<Self, MemoryError> {
+        Self::new_stack_granule(size, host_granule())
+    }
+
+    /// [`Self::new_stack`] with an explicit host granule. The
+    /// exposed length stays the model page rounding of
+    /// `size`, so stack-top arithmetic (`ptr + len`) is
+    /// unchanged on any host granule.
+    pub fn new_stack_granule(size: usize, granule: usize) -> Result<Self, MemoryError> {
+        let granule = valid_granule(granule);
         let len = page_align_up(size as u64);
         if len == 0 || len == u64::MAX {
             return Err(MemoryError::InvalidRange {
@@ -1502,10 +1698,17 @@ impl RealMapping {
             });
         }
         let len = len as usize;
-        let ptr = Self::mmap_rw(len)?;
+        let host_len = granule_align_up(len, granule).ok_or(MemoryError::InvalidRange {
+            addr: 0,
+            size: size as u64,
+        })?;
+        let ptr = Self::mmap_rw(host_len, granule)?;
         Ok(Self {
+            base: ptr,
+            host_len,
             ptr,
             len,
+            granule,
             prot: PROT_READ | PROT_WRITE,
         })
     }
@@ -1524,12 +1727,33 @@ impl RealMapping {
         prot: u32,
         shared: bool,
     ) -> Result<Self, MemoryError> {
+        Self::new_file_backed_granule(file, offset, len, prot, shared, host_granule())
+    }
+
+    /// [`Self::new_file_backed`] with an explicit host
+    /// granule. The kernel requires a file `mmap` offset at a
+    /// host granule boundary, so a model-page-aligned offset
+    /// inside a granule maps from the granule floor: the host
+    /// mapping starts at `offset - (offset % granule)`, the
+    /// exposed pointer sits `offset % granule` bytes into it,
+    /// and `munmap` still gets the true base. File bytes
+    /// before `offset` inside the first granule are mapped
+    /// but never exposed.
+    pub fn new_file_backed_granule(
+        file: &std::fs::File,
+        offset: u64,
+        len: usize,
+        prot: u32,
+        shared: bool,
+        granule: usize,
+    ) -> Result<Self, MemoryError> {
         use std::os::unix::io::AsRawFd;
         if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 {
             return Err(MemoryError::WritableExecutable {
                 segment: "file-backed mapping".to_string(),
             });
         }
+        let granule = valid_granule(granule);
         if offset % PAGE_SIZE != 0 {
             return Err(MemoryError::Misaligned { addr: offset });
         }
@@ -1541,29 +1765,37 @@ impl RealMapping {
             });
         }
         let mapped_len = mapped_len as usize;
+        let delta = (offset % granule as u64) as usize;
+        let map_offset = offset - delta as u64;
+        let host_len =
+            granule_align_up(delta + mapped_len, granule).ok_or(MemoryError::InvalidRange {
+                addr: offset,
+                size: len as u64,
+            })?;
         let host_prot = guest_prot_to_host(prot);
         let flags = if shared {
             libc::MAP_SHARED
         } else {
             libc::MAP_PRIVATE
         };
-        let ptr = unsafe {
+        let base = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                mapped_len,
+                host_len,
                 host_prot,
                 flags,
                 file.as_raw_fd(),
-                offset as libc::off_t,
+                map_offset as libc::off_t,
             )
         };
-        if ptr == libc::MAP_FAILED {
+        if base == libc::MAP_FAILED {
             return Err(MemoryError::SystemCall {
                 call: "mmap",
                 errno: std::io::Error::last_os_error().raw_os_error().unwrap_or(-1),
             });
         }
-        let ptr = ptr as *mut u8;
+        let base = base as *mut u8;
+        let ptr = unsafe { base.add(delta) };
         if prot & PROT_EXEC != 0 {
             #[cfg(target_arch = "aarch64")]
             unsafe {
@@ -1571,8 +1803,11 @@ impl RealMapping {
             }
         }
         Ok(Self {
+            base,
+            host_len,
             ptr,
             len: mapped_len,
+            granule,
             prot,
         })
     }
@@ -1598,8 +1833,19 @@ impl RealMapping {
                 clear_instruction_cache(self.ptr, self.ptr.add(self.len));
             }
         }
+        // Whole-mapping protect covers the full host mapping,
+        // granule padding included: the host range is the
+        // granule-rounded mapping, never the model length.
         let host_prot = guest_prot_to_host(prot);
-        let rc = unsafe { libc::mprotect(self.ptr as *mut libc::c_void, self.len, host_prot) };
+        let (maddr, mlen) = host_range_within(
+            self.base as usize,
+            self.host_len,
+            self.base as usize,
+            self.host_len,
+            self.granule,
+        )
+        .expect("whole-mapping range is inside the mapping");
+        let rc = unsafe { libc::mprotect(maddr as *mut libc::c_void, mlen, host_prot) };
         if rc != 0 {
             return Err(MemoryError::SystemCall {
                 call: "mprotect",
@@ -1612,10 +1858,19 @@ impl RealMapping {
 
     /// Change protections on `[offset, offset + len)` inside the
     /// mapping, the way `mprotect` on a subrange does. Offset and
-    /// length must be page aligned and inside the mapping. W+X is
-    /// rejected. `prot()` still reports the whole-mapping
-    /// protections from construction; it does not track subrange
-    /// changes.
+    /// length must be model-page aligned and inside the exposed
+    /// mapping. W+X is rejected. `prot()` still reports the
+    /// whole-mapping protections from construction; it does not
+    /// track subrange changes.
+    ///
+    /// Host reality: the host `mprotect` range rounds outward
+    /// to host granule boundaries ([`host_range_within`]), so
+    /// a guest protection change covering part of a host
+    /// granule applies to the whole granule — model pages
+    /// sharing that granule take the new protection too. The
+    /// guest model (`GuestMemory`) still tracks protections
+    /// per model page; only the host enforcement is coarser,
+    /// exactly as on a 16 KB-page device under a 4 KB model.
     pub fn protect_range(&mut self, offset: usize, len: usize, prot: u32) -> Result<(), MemoryError> {
         if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 {
             return Err(MemoryError::WritableExecutable {
@@ -1644,13 +1899,22 @@ impl RealMapping {
             }
         }
         let host_prot = guest_prot_to_host(prot);
-        let rc = unsafe {
-            libc::mprotect(
-                self.ptr.add(offset) as *mut libc::c_void,
-                len,
-                host_prot,
-            )
-        };
+        // Round the guest subrange outward to host granule
+        // boundaries, clamped to this mapping: the host call
+        // never passes a sub-granule boundary and never
+        // touches a neighboring mapping.
+        let (maddr, mlen) = host_range_within(
+            self.base as usize,
+            self.host_len,
+            self.ptr as usize + offset,
+            len,
+            self.granule,
+        )
+        .ok_or(MemoryError::OutOfBounds {
+            addr: self.ptr as u64 + offset as u64,
+            size: len as u64,
+        })?;
+        let rc = unsafe { libc::mprotect(maddr as *mut libc::c_void, mlen, host_prot) };
         if rc != 0 {
             return Err(MemoryError::SystemCall {
                 call: "mprotect",
@@ -1666,6 +1930,25 @@ impl RealMapping {
 
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    /// Host granule this mapping rounds its host calls to.
+    pub fn granule(&self) -> usize {
+        self.granule
+    }
+
+    /// Granule-rounded host mapping length: the length passed
+    /// to `mmap`/`munmap`, as opposed to the model-granularity
+    /// exposed [`Self::len`].
+    pub fn host_len(&self) -> usize {
+        self.host_len
+    }
+
+    /// Base of the host mapping (the `munmap` address).
+    /// Equals [`Self::as_ptr`] except for file-backed
+    /// mappings whose offset falls inside a granule.
+    pub fn base_ptr(&self) -> *mut u8 {
+        self.base
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1689,9 +1972,22 @@ impl RealMapping {
 
 impl Drop for RealMapping {
     fn drop(&mut self) {
-        if !self.ptr.is_null() && self.len > 0 {
-            unsafe {
-                libc::munmap(self.ptr as *mut libc::c_void, self.len);
+        if !self.base.is_null() && self.host_len > 0 {
+            // Unmap exactly the host mapping: the seam rounds
+            // to the granule and clamps to [base, base +
+            // host_len), so drop never unmaps outside the
+            // rounded range and never leaves a granule tail
+            // mapped.
+            if let Some((maddr, mlen)) = host_range_within(
+                self.base as usize,
+                self.host_len,
+                self.base as usize,
+                self.host_len,
+                self.granule,
+            ) {
+                unsafe {
+                    libc::munmap(maddr as *mut libc::c_void, mlen);
+                }
             }
         }
     }
@@ -2080,6 +2376,201 @@ mod tests {
             mapping.protect_range(8192, 4096, PROT_READ),
             Err(MemoryError::OutOfBounds { .. })
         ));
+    }
+
+    #[test]
+    fn host_granule_sanitizes_sysconf_values() {
+        assert_eq!(sanitize_host_granule(4096), 4096);
+        assert_eq!(sanitize_host_granule(16384), 16384);
+        assert_eq!(sanitize_host_granule(8192), 8192);
+        assert_eq!(sanitize_host_granule(0), FALLBACK_HOST_GRANULE);
+        assert_eq!(sanitize_host_granule(-1), FALLBACK_HOST_GRANULE);
+        assert_eq!(sanitize_host_granule(5000), FALLBACK_HOST_GRANULE);
+        assert_eq!(valid_granule(0), FALLBACK_HOST_GRANULE);
+        assert_eq!(valid_granule(12288), FALLBACK_HOST_GRANULE);
+    }
+
+    #[test]
+    fn production_host_granule_equals_sysconf() {
+        let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        assert_eq!(host_granule(), sanitize_host_granule(raw as i64));
+        assert!(host_granule().is_power_of_two());
+    }
+
+    #[test]
+    fn granule_rounding_matrix_4096_and_16384() {
+        // mmap lengths round up to the granule.
+        assert_eq!(granule_align_up(1, 4096), Some(4096));
+        assert_eq!(granule_align_up(4096, 4096), Some(4096));
+        assert_eq!(granule_align_up(4097, 4096), Some(8192));
+        assert_eq!(granule_align_up(1, 16384), Some(16384));
+        assert_eq!(granule_align_up(4096, 16384), Some(16384));
+        assert_eq!(granule_align_up(16384, 16384), Some(16384));
+        assert_eq!(granule_align_up(16385, 16384), Some(32768));
+        assert_eq!(granule_align_up(usize::MAX, 16384), None);
+        // Sub-granule ranges round outward to granule
+        // boundaries: the exact mprotect/munmap arguments.
+        let base = 0x1_0000_0000usize;
+        assert_eq!(round_host_range(base + 4096, 4096, 16384), Some((base, 16384)));
+        assert_eq!(round_host_range(base + 8192, 8192, 16384), Some((base, 16384)));
+        assert_eq!(
+            round_host_range(base + 16384, 4096, 16384),
+            Some((base + 16384, 16384))
+        );
+        assert_eq!(round_host_range(base, 16384, 16384), Some((base, 16384)));
+        assert_eq!(
+            round_host_range(base + 4096, 4096, 4096),
+            Some((base + 4096, 4096))
+        );
+        assert_eq!(round_host_range(base, 0, 16384), None);
+        // The clamped seam never unmaps or protects outside
+        // the rounded range: a partial-granule range in the
+        // second granule rounds to that granule exactly, and
+        // a range at the mapping tail stops at the mapping
+        // end.
+        assert_eq!(
+            host_range_within(base, 32768, base + 20000, 4096, 16384),
+            Some((base + 16384, 16384))
+        );
+        assert_eq!(
+            host_range_within(base, 16384, base + 4096, 4096, 16384),
+            Some((base, 16384))
+        );
+        assert_eq!(
+            host_range_within(base, 32768, base + 28672, 4096, 16384),
+            Some((base + 16384, 16384))
+        );
+        // Whole-mapping range is the identity (the drop path).
+        assert_eq!(
+            host_range_within(base, 32768, base, 32768, 16384),
+            Some((base, 32768))
+        );
+        assert_eq!(
+            host_range_within(base, 8192, base, 8192, 4096),
+            Some((base, 8192))
+        );
+    }
+
+    #[test]
+    fn forced_granule_mappings_round_host_lengths() {
+        for (granule, want_host_len) in [(4096usize, 4096usize), (16384, 16384)] {
+            let mapping =
+                RealMapping::new_with_prot_granule(&[1, 2, 3], PROT_READ | PROT_WRITE, granule)
+                    .unwrap();
+            assert_eq!(mapping.granule(), granule);
+            // Exposed length keeps model granularity; the host
+            // length rounds to the granule.
+            assert_eq!(mapping.len(), 4096);
+            assert_eq!(mapping.host_len(), want_host_len);
+            assert_eq!(mapping.host_len() % granule, 0);
+            assert_eq!(&mapping.as_slice()[..3], &[1, 2, 3]);
+            assert_eq!(mapping.base_ptr(), mapping.as_ptr());
+        }
+        // A two-model-page stack under a 16384 granule: host
+        // length one granule, exposed length unchanged.
+        let stack = RealMapping::new_stack_granule(8192, 16384).unwrap();
+        assert_eq!(stack.len(), 8192);
+        assert_eq!(stack.host_len(), 16384);
+    }
+
+    #[test]
+    fn forced_granule_protect_range_applies_to_whole_granule() {
+        // Granule 16384 over an 8192-byte model mapping: a
+        // protect of the second model page rounds outward to
+        // the whole granule. Assert the exact seam arguments,
+        // then run the real call and restore writability.
+        let mut mapping = RealMapping::new_stack_granule(8192, 16384).unwrap();
+        mapping.as_mut_slice()[0] = 0x11;
+        mapping.as_mut_slice()[4096] = 0x22;
+        let base = mapping.base_ptr() as usize;
+        let (maddr, mlen) =
+            host_range_within(base, mapping.host_len(), base + 4096, 4096, 16384).unwrap();
+        // Base may be only host-page aligned under a forced
+        // granule; the seam clamps to the mapping, so the
+        // rounded range starts at the mapping base and ends
+        // at or before the granule end inside the mapping.
+        assert_eq!(maddr, base);
+        assert!(mlen >= 8192 && maddr + mlen <= base + mapping.host_len());
+        mapping.protect_range(4096, 4096, PROT_READ).unwrap();
+        assert_eq!(mapping.as_slice()[0], 0x11);
+        assert_eq!(mapping.as_slice()[4096], 0x22);
+        mapping.protect(PROT_READ | PROT_WRITE).unwrap();
+        mapping.as_mut_slice()[4096] = 0x33;
+        assert_eq!(mapping.as_slice()[4096], 0x33);
+        // Granule 4096 keeps subrange precision.
+        let mut mapping4k = RealMapping::new_stack_granule(8192, 4096).unwrap();
+        mapping4k.protect_range(4096, 4096, PROT_READ).unwrap();
+        mapping4k.as_mut_slice()[0] = 0x44;
+        assert_eq!(mapping4k.as_slice()[0], 0x44);
+    }
+
+    #[test]
+    fn forced_granule_fixed_rejects_sub_granule_address() {
+        let bytes = [0x40u8, 0x05, 0x80, 0xd2];
+        // 4096-aligned but not 16384-aligned: rejected under
+        // a 16384 granule before any host call.
+        assert!(matches!(
+            RealMapping::new_fixed_granule(&bytes, 0x0000_7100_0000_1000, PROT_READ, 16384),
+            Err(MemoryError::Misaligned { .. })
+        ));
+        // The same address is model aligned, so a 4096
+        // granule accepts it as far as alignment goes; it
+        // then maps for real at a free high address.
+        let mapping =
+            RealMapping::new_fixed_granule(&bytes, 0x0000_7100_0000_1000, PROT_READ, 4096)
+                .unwrap();
+        assert_eq!(mapping.as_ptr() as u64, 0x0000_7100_0000_1000);
+        assert_eq!(&mapping.as_slice()[..4], &bytes);
+        drop(mapping);
+    }
+
+    #[test]
+    fn forced_granule_file_backed_maps_from_granule_floor() {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = tempfile_file();
+        let mut data = vec![0u8; 32768];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i / 4096) as u8;
+        }
+        file.write_all(&data).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        // Offset 4096 is inside the first 16384 granule: the
+        // host mapping starts at file offset 0 and the
+        // exposed pointer sits 4096 bytes in.
+        let mapping = RealMapping::new_file_backed_granule(
+            &file,
+            4096,
+            4096,
+            PROT_READ,
+            false,
+            16384,
+        )
+        .unwrap();
+        assert_eq!(mapping.len(), 4096);
+        assert_eq!(mapping.host_len(), 16384);
+        assert_eq!(mapping.as_ptr() as usize - mapping.base_ptr() as usize, 4096);
+        assert!(mapping.as_slice().iter().all(|&b| b == 1));
+        // Granule 4096 maps the offset directly.
+        let mapping4k =
+            RealMapping::new_file_backed_granule(&file, 4096, 4096, PROT_READ, false, 4096)
+                .unwrap();
+        assert_eq!(mapping4k.host_len(), 4096);
+        assert_eq!(mapping4k.as_ptr(), mapping4k.base_ptr());
+        assert!(mapping4k.as_slice().iter().all(|&b| b == 1));
+    }
+
+    fn tempfile_file() -> std::fs::File {
+        let path = std::env::temp_dir().join(format!(
+            "guest-memory-granule-test-{}.bin",
+            std::process::id()
+        ));
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .unwrap()
     }
 
     #[test]

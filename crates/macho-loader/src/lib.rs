@@ -34,7 +34,7 @@ pub use round4::{
     BIND_SPECIAL_DYLIB_WEAK_LOOKUP,
 };
 
-use guest_memory::{GuestAddr, GuestMemory, MemoryError, RealMapping, PAGE_SIZE};
+use guest_memory::{GuestAddr, GuestMemory, MemoryError, RealMapping, GUEST_PAGE_SIZE, PAGE_SIZE};
 use macho_parser::{FileType, MachOImage};
 use std::fmt;
 
@@ -278,7 +278,11 @@ impl MachOLoader {
     }
 
     pub fn with_slide(slide: u64) -> Result<Self, LoaderError> {
-        if slide % PAGE_SIZE != 0 {
+        // Slide alignment is guest dyld semantics: a slide is
+        // a multiple of the guest page size (16384), whatever
+        // the host granule is. Host rounding is a separate
+        // concern, owned by RealMapping's host granule.
+        if slide % GUEST_PAGE_SIZE != 0 {
             return Err(LoaderError::InvalidSlide(slide));
         }
         Ok(Self {
@@ -300,7 +304,7 @@ impl ImageLoader for MachOLoader {
         image: &MachOImage,
         file: &[u8],
     ) -> Result<LoadedImage, LoaderError> {
-        if self.slide % PAGE_SIZE != 0 {
+        if self.slide % GUEST_PAGE_SIZE != 0 {
             return Err(LoaderError::InvalidSlide(self.slide));
         }
         let file_type_raw = match image.file_type {
@@ -346,6 +350,9 @@ impl ImageLoader for MachOLoader {
         let base = base.ok_or(LoaderError::MissingTextSegment)?;
 
         // Guard page immediately after the last mapped segment.
+        // The guard is a model mapping, so its address and size
+        // follow the model page (PAGE_SIZE), not the guest
+        // page and not the host granule.
         let mut guard_pages = Vec::new();
         let guard_addr = end.div_ceil(PAGE_SIZE) * PAGE_SIZE;
         if let Ok(guard) = self.memory.reserve_guard(guard_addr) {
@@ -451,11 +458,11 @@ mod tests {
         let file = synthetic_exec_fixture();
         let image = Parser::parse(&file).expect("fixture should parse");
         assert_eq!(image.entry_offset, Some(208));
-        let mut loader = MachOLoader::with_slide(0x2000).unwrap();
+        let mut loader = MachOLoader::with_slide(0x4000).unwrap();
         let loaded = loader.map_image(&image, &file).expect("fixture should map");
-        assert_eq!(loaded.base.0, 0x1_0000_2000);
-        assert_eq!(loaded.slide, 0x2000);
-        assert_eq!(loaded.entry.0, 0x1_0000_2000 + 208);
+        assert_eq!(loaded.base.0, 0x1_0000_4000);
+        assert_eq!(loaded.slide, 0x4000);
+        assert_eq!(loaded.entry.0, 0x1_0000_4000 + 208);
         assert_eq!(loaded.segments.len(), 1);
         assert_eq!(loaded.segments[0].prot, 5);
         assert_eq!(loaded.guard_pages.len(), 1);
@@ -472,6 +479,13 @@ mod tests {
             MachOLoader::with_slide(0x100),
             Err(LoaderError::InvalidSlide(_))
         ));
+        // 4096-aligned is not enough: slides follow the guest
+        // page size (16384), independent of the host granule.
+        assert!(matches!(
+            MachOLoader::with_slide(0x2000),
+            Err(LoaderError::InvalidSlide(_))
+        ));
+        assert!(MachOLoader::with_slide(0x4000).is_ok());
     }
 
     #[test]
