@@ -2705,7 +2705,8 @@ mod tests {
             },
         );
         assert!(matches!(packed.verdict, GpuVerdict::Limited(_)));
-        let fields: Vec<&str> = packed.compact().split('|').collect();
+        let packed_compact = packed.compact();
+        let fields: Vec<&str> = packed_compact.split('|').collect();
         assert_eq!(fields.len(), 4);
         assert_eq!(fields[2], "D24_UNORM_S8_UINT");
         assert!(fields[3].starts_with("limited:"));
