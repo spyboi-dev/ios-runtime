@@ -6,6 +6,7 @@
 //! compares pixels. No GPU is involved anywhere here.
 
 pub mod advanced;
+pub mod argument_encoder;
 pub mod capture;
 pub mod compute;
 pub mod encoders;
@@ -37,6 +38,13 @@ pub use advanced::{
     tessellate_triangle, AdvancedMetalError, FunctionConstantValues,
     MTLAccelerationStructure, MTLArgumentBuffer, MTLIndirectCommandBuffer,
     MTLTessellationState, RayHit, TessellationPatchType,
+};
+pub use argument_encoder::{
+    gpu_address, layout_argument_buffer, ArgumentBufferLayout, ArgumentDataType,
+    ArgumentEncoderError, ArgumentEncoderResult, ArgumentResourceRef,
+    MTLArgumentBuffersTier, MTLArgumentDescriptor, MTLArgumentEncoder,
+    MTLResourceUsage, ResidentResource, ARGUMENT_BUFFER_ALIGNMENT,
+    ARGUMENT_BUFFER_OFFSET_ALIGNMENT, GPU_ADDRESS_SIZE,
 };
 pub use capture::{
     CapturedFrame, HeapAllocation, HeapAllocationKind, MTLCaptureManager,
@@ -244,6 +252,25 @@ impl MTLDevice {
 
     pub fn supports_family(&self, family: u32) -> bool {
         family <= self.supports_family
+    }
+
+    /// The argument-buffer tier this device advertises
+    /// (`argumentBuffersSupport`). Tier 1: the encoder layout
+    /// is fully implemented, including the tier 2 nested
+    /// pointer slots, but the shader path does not chase
+    /// GPU-side argument-buffer pointers yet, so the device
+    /// does not claim tier 2. See `argument_encoder`.
+    pub fn argument_buffers_support(&self) -> MTLArgumentBuffersTier {
+        MTLArgumentBuffersTier::Tier1
+    }
+
+    /// An argument encoder at this device's tier
+    /// (`newArgumentEncoderWithArguments:` shape).
+    pub fn new_argument_encoder(
+        &self,
+        descriptors: &[MTLArgumentDescriptor],
+    ) -> ArgumentEncoderResult<MTLArgumentEncoder> {
+        MTLArgumentEncoder::new(self.argument_buffers_support(), descriptors)
     }
 
     pub fn new_buffer(&self, id: u32, length: usize) -> Result<MTLBuffer, MetalError> {
@@ -508,6 +535,7 @@ impl MTLCommandQueue {
         MTLCommandBuffer {
             backend: RecordingBackend::new(),
             committed: false,
+            resident: Vec::new(),
         }
     }
 }
@@ -517,6 +545,7 @@ impl MTLCommandQueue {
 pub struct MTLCommandBuffer {
     backend: RecordingBackend,
     committed: bool,
+    resident: Vec<ResidentResource>,
 }
 
 impl MTLCommandBuffer {
@@ -591,6 +620,31 @@ impl MTLCommandBuffer {
 
     pub fn is_committed(&self) -> bool {
         self.committed
+    }
+
+    /// Declare a resource resident for this command buffer
+    /// (the record behind `useResource:usage:`). Declaring
+    /// the same resource twice keeps the wider usage:
+    /// ReadWrite wins over Read or Write.
+    pub fn use_resource(&mut self, resource: ArgumentResourceRef, usage: MTLResourceUsage) {
+        match self.resident.iter_mut().find(|r| r.resource == resource) {
+            Some(existing) => {
+                if existing.usage != usage {
+                    existing.usage = MTLResourceUsage::ReadWrite;
+                }
+            }
+            None => self.resident.push(ResidentResource { resource, usage }),
+        }
+    }
+
+    /// Every residency declaration recorded on this buffer,
+    /// in declaration order.
+    pub fn resident_resources(&self) -> &[ResidentResource] {
+        &self.resident
+    }
+
+    pub fn is_resident(&self, resource: ArgumentResourceRef) -> bool {
+        self.resident.iter().any(|r| r.resource == resource)
     }
 
     pub fn commands(&self) -> &[VulkanCommand] {
