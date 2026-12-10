@@ -378,3 +378,87 @@ connectx to port 443 refused ENETUNREACH so HTTPS falls
 back from QUIC to TCP. Probe: loopback listener unreachable
 from a non-loopback address, two knotes on one socket both
 wake, connectx UDP/443 refusal, DNS answer shape.
+
+Round 16 update (2026-12-11): commits 14f511a (#204),
+77df9aa (#202), 2b1d2ed (#237).
+
+An SMC without keys (14f511a). Every device has the SMC's
+keys endpoint and the firmware's daemons open it without
+checking: libSMC matches "AppleSMC" and treats a failed
+open as an error of each call, and PerfPowerServices walks
+the keys by index (SMCGetKeyFromIndex) until the SMC
+answers that the index is out of range, so without the
+service it never stops. The fix publishes an endpoint with
+no keys:
+
+1. `AppleSMCKeysEndpoint` hangs below IOResources in the
+   IOService plane (the device tree's "smc" node is in
+   IODeviceTree's alone), class chain
+   AppleSMCKeysEndpoint > AppleSMC > IOService >
+   IORegistryEntry > OSObject, IOUserClientClass
+   AppleSMCClient. Publishing is skipped when a node
+   already conforms to AppleSMC.
+2. AppleSMCClient selectors: 0 open, 1 close, 2 a command
+   in libSMC's parameter block (0xa8 bytes: the SMC result
+   at 0x28, the command at 0x2a, its index at 0x2c).
+   GetKeyFromIndex (command 8) answers
+   kSMCKeyIndexRangeError (0xb8), so the index walk ends at
+   once; every other command names a key the endpoint does
+   not have and answers kSMCKeyNotFound (0x84). A selector
+   above 2 is kIOReturnUnsupported; a block shorter than
+   0xa8 (in or out) is kIOReturnBadArgument; the reply is
+   the full block whatever room the caller gave.
+
+Our audit: darwin-kernel iokit.rs publishes IONetworkStack
+under IOResources with the same shape (round 7), but no
+AppleSMC service and no SMC client command surface exist
+in the crates, so a guest power/SMC client hits the same
+never-stops walk. Adopted as verify/smc-endpoint: publish
+the endpoint at boot beside the network stack, answer
+selector 2 with the result codes above, probe that an
+index walk terminates at the first index and that keyed
+commands answer not-found.
+
+Core Animation's asynchronous layers on the CPU (77df9aa).
+Drawn on the CPU, going Home from an app can abort
+backboardd ("found != slist->end()", push_surface under
+CA::OGL::AsynchronousNode::retain_surface) and SpringBoard
+starts again. It depends on timing: a phone whose shared
+cache traps on few PAC instructions aborts every time, the
+same phone kept busy does not. Without Core Animation's
+asynchronous layers the path is not taken, so when no GPU
+host started, the guest environment carries
+CA_DISABLE_ASYNCHRONOUS=1. The variable is a guest env, not
+given to programs a run leaves out, and a later guest env
+of the same name replaces it, so a user override wins.
+
+Our audit: verify/turnip-fallback owns the
+EffectiveDriver::CpuFallback verdict for below-floor
+devices, but CA_DISABLE_ASYNCHRONOUS appears nowhere in
+the crates and no guest environment is keyed to the CPU
+verdict. Adopted as verify/ca-cpu-async-off (stacked on
+verify/turnip-fallback): the guest env carries
+CA_DISABLE_ASYNCHRONOUS=1 exactly when the effective
+driver is CpuFallback, an explicit same-name override
+wins, probe both states.
+
+Probe the PAC key-control prctl (2b1d2ed). Turning PAuth
+keys off needs PR_PAC_SET_ENABLED_KEYS (Linux 5.13), but
+Android 5.10 GKI kernels backport it, so a version gate
+refuses devices that work. The fix probes instead: prctl
+60 with no keys selected changes no state and succeeds
+where the prctl exists. PAuth presence is tri-state now:
+where the CPU features cannot be read it is unknown, not
+assumed. A failed probe with unknown PAuth falls back to
+the version check, because a non-PAuth 5.13 kernel fails
+the probe with EINVAL too; a known-PAuth CPU with no
+prctl is a real failure. The kernel-side fatal message
+names the backport as an alternative.
+
+Our audit: no kernel-version gate exists in the crates.
+host_has_pauth reads AT_HWCAP (verify/nopauth-rewrite),
+and a process whose PAC keys are disabled already counts
+as consistent there, since signing and authentication are
+then both NOPs. No adoption; the recorded principle for
+any future kernel-feature gate is to probe the capability
+and never version-check it.
