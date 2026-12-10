@@ -74,7 +74,7 @@ fn write_signal_line(sig: i32) {
     }
     let mut line = [0u8; 96];
     let mut n = 0usize;
-    let mut push = |bytes: &[u8], line: &mut [u8; 96], n: &mut usize| {
+    let push = |bytes: &[u8], line: &mut [u8; 96], n: &mut usize| {
         for &b in bytes {
             if *n < line.len() {
                 line[*n] = b;
@@ -142,18 +142,19 @@ extern "C" fn trail_handler(
     if let Some(idx) = idx {
         // SAFETY: see PrevHandlers.
         let prev = unsafe { &*PREV.0.get() }[idx];
-        if prev.sa_flags & libc::SA_SIGINFO != 0 {
-            if let Some(handler) = prev.sa_sigaction {
-                unsafe { handler(sig, info, ctx) };
-                return;
+        // libc exposes the handler union as one usize field;
+        // SIG_DFL (0) and SIG_IGN (1) are not callable.
+        let handler = prev.sa_sigaction;
+        if handler > 1 {
+            if prev.sa_flags & libc::SA_SIGINFO != 0 {
+                let handler: extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void) =
+                    unsafe { std::mem::transmute(handler) };
+                handler(sig, info, ctx);
+            } else {
+                let handler: extern "C" fn(i32) = unsafe { std::mem::transmute(handler) };
+                handler(sig);
             }
-        } else if let Some(handler) = prev.sa_handler {
-            // SIG_DFL (0) and SIG_IGN (1) are not callable
-            // function pointers.
-            if handler as usize > 1 {
-                unsafe { handler(sig) };
-                return;
-            }
+            return;
         }
     }
     // No callable previous handler: restore the default
