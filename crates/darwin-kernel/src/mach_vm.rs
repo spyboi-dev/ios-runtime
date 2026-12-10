@@ -140,6 +140,34 @@ impl DarwinLayer {
         self.io_registry.network_stack()
     }
 
+    /// Publish `AppleSMCKeysEndpoint` in the registry.
+    /// Returns false when an SMC service is already
+    /// published.
+    pub fn io_publish_smc_endpoint(&mut self) -> bool {
+        self.io_registry.publish_smc_endpoint()
+    }
+
+    /// The published SMC keys endpoint, when present.
+    pub fn io_smc_endpoint(&self) -> Option<&super::iokit::IOService> {
+        self.io_registry.smc_endpoint()
+    }
+
+    /// One AppleSMCClient call against the published
+    /// endpoint. Without an endpoint in the registry the
+    /// call answers `kIOReturnNotFound`, the shape a guest
+    /// sees when its AppleSMC match found nothing.
+    pub fn io_smc_client_call(
+        &mut self,
+        selector: u32,
+        input: &[u8],
+        output_capacity: usize,
+    ) -> Result<Vec<u8>, i32> {
+        if self.io_registry.smc_endpoint().is_none() {
+            return Err(super::iokit::KIO_RETURN_NOT_FOUND);
+        }
+        self.smc_client.call(selector, input, output_capacity)
+    }
+
     // -------------------------------------------------- SystemConfiguration
 
     /// `SCDynamicStoreCopyValue`: the value for `key`, or
@@ -250,14 +278,47 @@ mod tests {
                 IOService::new(&format!("usb-{i}"), "IOUSBDevice"),
             );
         }
-        // Boot published IOResources + IONetworkStack before
-        // the five services registered above.
-        assert_eq!(layer.io_service_count(), 7);
+        // Boot published IOResources + IONetworkStack +
+        // AppleSMCKeysEndpoint before the five services
+        // registered above.
+        assert_eq!(layer.io_service_count(), 8);
         let pe = layer.io_find_service("AppleARMPE").unwrap();
         assert_eq!(pe.class_name, "IOPlatformExpertDevice");
         assert_eq!(layer.io_services_by_class("IOUSBDevice").len(), 3);
         assert_eq!(layer.io_children_of("AppleARMPE").len(), 3);
         assert!(layer.io_find_service("Missing").is_none());
+    }
+
+    #[test]
+    fn probe_smc_endpoint_boot_and_index_walk() {
+        // Probe gate (verify/smc-endpoint): the endpoint is
+        // published at boot beside the network stack, a
+        // second publish is skipped, and a GetKeyFromIndex
+        // walk through the layer terminates at index 0.
+        use crate::iokit::{
+            SMC_CMD_GET_KEY_FROM_INDEX, SMC_COMMAND_OFFSET, SMC_INDEX_OFFSET,
+            SMC_KEY_INDEX_RANGE_ERROR, SMC_PARAM_BLOCK_LEN, SMC_RESULT_OFFSET,
+            SMC_SELECTOR_COMMAND,
+        };
+        let mut layer = DarwinLayer::new();
+        let endpoint = layer.io_smc_endpoint().unwrap();
+        assert_eq!(endpoint.class_name, "AppleSMCKeysEndpoint");
+        assert_eq!(endpoint.parent.as_deref(), Some("IOResources"));
+        assert_eq!(
+            endpoint.property("IOUserClientClass"),
+            Some("AppleSMCClient")
+        );
+        assert!(!layer.io_publish_smc_endpoint());
+        assert_eq!(layer.io_services_by_class("AppleSMCKeysEndpoint").len(), 1);
+
+        let mut block = vec![0u8; SMC_PARAM_BLOCK_LEN];
+        block[SMC_COMMAND_OFFSET] = SMC_CMD_GET_KEY_FROM_INDEX;
+        block[SMC_INDEX_OFFSET..SMC_INDEX_OFFSET + 4].copy_from_slice(&0u32.to_le_bytes());
+        let reply = layer
+            .io_smc_client_call(SMC_SELECTOR_COMMAND, &block, SMC_PARAM_BLOCK_LEN)
+            .unwrap();
+        assert_eq!(reply.len(), SMC_PARAM_BLOCK_LEN);
+        assert_eq!(reply[SMC_RESULT_OFFSET], SMC_KEY_INDEX_RANGE_ERROR);
     }
 
     #[test]

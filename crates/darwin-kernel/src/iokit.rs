@@ -27,6 +27,131 @@ pub const IO_NETWORK_STACK_USER_CLIENT: &str = "IONetworkStackUserClient";
 /// Provider class the network stack matches against.
 pub const IO_RESOURCES_CLASS: &str = "IOResources";
 
+/// IOKit class guest libSMC matches (`IOServiceMatching
+/// ("AppleSMC")`). The endpoint we publish is a subclass in
+/// the real class chain
+/// (AppleSMCKeysEndpoint > AppleSMC > IOService); this
+/// registry has no superclass chain, so conformance is a
+/// class-name match against either name.
+pub const APPLE_SMC_CLASS: &str = "AppleSMC";
+
+/// The keys endpoint published under `IOResources` at boot.
+/// It holds no keys: it exists so SMC clients that open the
+/// service unconditionally (libSMC, PerfPowerServices) get
+/// terminal answers instead of walking key indexes forever.
+pub const APPLE_SMC_KEYS_ENDPOINT_CLASS: &str = "AppleSMCKeysEndpoint";
+
+/// User client class the SMC endpoint vends to userspace.
+pub const APPLE_SMC_USER_CLIENT: &str = "AppleSMCClient";
+
+/// IOReturn: the call succeeded.
+pub const KIO_RETURN_SUCCESS: i32 = 0;
+
+/// IOReturn: the selector is not implemented
+/// (`kIOReturnUnsupported`).
+pub const KIO_RETURN_UNSUPPORTED: i32 = 0xe000_02c7_u32 as i32;
+
+/// IOReturn: an argument was invalid
+/// (`kIOReturnBadArgument`).
+pub const KIO_RETURN_BAD_ARGUMENT: i32 = 0xe000_02c2_u32 as i32;
+
+/// IOReturn: the service is not in the registry
+/// (`kIOReturnNotFound`).
+pub const KIO_RETURN_NOT_FOUND: i32 = 0xe000_02f0_u32 as i32;
+
+/// Size of libSMC's SMC parameter block, in and out.
+pub const SMC_PARAM_BLOCK_LEN: usize = 0xa8;
+
+/// Offset of the SMC result byte in the parameter block.
+pub const SMC_RESULT_OFFSET: usize = 0x28;
+
+/// Offset of the SMC command byte in the parameter block.
+pub const SMC_COMMAND_OFFSET: usize = 0x2a;
+
+/// Offset of the command's key index (little-endian u32)
+/// in the parameter block.
+pub const SMC_INDEX_OFFSET: usize = 0x2c;
+
+/// SMC command: get the key at an index
+/// (`SMCGetKeyFromIndex`).
+pub const SMC_CMD_GET_KEY_FROM_INDEX: u8 = 8;
+
+/// SMC result: the named key does not exist
+/// (`kSMCKeyNotFound`).
+pub const SMC_KEY_NOT_FOUND: u8 = 0x84;
+
+/// SMC result: the key index is out of range
+/// (`kSMCKeyIndexRangeError`). Index walks stop on this.
+pub const SMC_KEY_INDEX_RANGE_ERROR: u8 = 0xb8;
+
+/// AppleSMCClient selector: open the client.
+pub const SMC_SELECTOR_OPEN: u32 = 0;
+
+/// AppleSMCClient selector: close the client.
+pub const SMC_SELECTOR_CLOSE: u32 = 1;
+
+/// AppleSMCClient selector: run an SMC command from the
+/// parameter block.
+pub const SMC_SELECTOR_COMMAND: u32 = 2;
+
+/// One AppleSMCClient connection. The endpoint holds no
+/// keys and keeps no per-client state beyond open/closed,
+/// so commands answer the same in either state.
+#[derive(Debug, Default)]
+pub struct SmcClient {
+    open: bool,
+}
+
+impl SmcClient {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// `IOConnectCallMethod` dispatch for AppleSMCClient:
+    /// selector 0 opens, 1 closes, 2 runs the SMC command
+    /// in `input`. Selector 2 needs the full 0xa8-byte
+    /// parameter block in and out; the reply is the full
+    /// block with only the result byte rewritten. The
+    /// endpoint has no keys, so GetKeyFromIndex answers
+    /// out-of-range at every index (index walks terminate
+    /// at once) and every keyed command answers not-found.
+    pub fn call(
+        &mut self,
+        selector: u32,
+        input: &[u8],
+        output_capacity: usize,
+    ) -> Result<Vec<u8>, i32> {
+        match selector {
+            SMC_SELECTOR_OPEN => {
+                self.open = true;
+                Ok(Vec::new())
+            }
+            SMC_SELECTOR_CLOSE => {
+                self.open = false;
+                Ok(Vec::new())
+            }
+            SMC_SELECTOR_COMMAND => {
+                if input.len() < SMC_PARAM_BLOCK_LEN || output_capacity < SMC_PARAM_BLOCK_LEN {
+                    return Err(KIO_RETURN_BAD_ARGUMENT);
+                }
+                let mut reply = input[..SMC_PARAM_BLOCK_LEN].to_vec();
+                reply[SMC_RESULT_OFFSET] =
+                    if reply[SMC_COMMAND_OFFSET] == SMC_CMD_GET_KEY_FROM_INDEX {
+                        SMC_KEY_INDEX_RANGE_ERROR
+                    } else {
+                        SMC_KEY_NOT_FOUND
+                    };
+                Ok(reply)
+            }
+            _ => Err(KIO_RETURN_UNSUPPORTED),
+        }
+    }
+}
+
 /// IOSurface property alignment. Surfaces are handed to
 /// the GPU/display path, which requires 64-byte aligned
 /// plane offsets and row strides; the alignment masks
@@ -205,6 +330,40 @@ impl IORegistry {
         stack.set_property("IOProviderClass", IO_RESOURCES_CLASS);
         self.register_child(IO_RESOURCES_CLASS, stack)
     }
+
+    /// The published SMC keys endpoint, when present.
+    pub fn smc_endpoint(&self) -> Option<&IOService> {
+        self.find_by_class(APPLE_SMC_KEYS_ENDPOINT_CLASS)
+            .into_iter()
+            .next()
+    }
+
+    /// Whether any registered service conforms to
+    /// `AppleSMC` — in this registry's terms, carries the
+    /// class name `AppleSMC` or `AppleSMCKeysEndpoint`.
+    pub fn has_smc_service(&self) -> bool {
+        !self.find_by_class(APPLE_SMC_CLASS).is_empty() || self.smc_endpoint().is_some()
+    }
+
+    /// Publish `AppleSMCKeysEndpoint` under `IOResources`,
+    /// the shape the kernel publishes at boot so SMC
+    /// clients find the service libSMC matches. Skipped
+    /// (returns false) when a service conforming to
+    /// `AppleSMC` is already registered.
+    pub fn publish_smc_endpoint(&mut self) -> bool {
+        if self.has_smc_service() {
+            return false;
+        }
+        if self.find_service(IO_RESOURCES_CLASS).is_none() {
+            self.register(IOService::new(IO_RESOURCES_CLASS, IO_RESOURCES_CLASS));
+        }
+        let mut endpoint =
+            IOService::new(APPLE_SMC_KEYS_ENDPOINT_CLASS, APPLE_SMC_KEYS_ENDPOINT_CLASS);
+        endpoint.set_property("IOClass", APPLE_SMC_KEYS_ENDPOINT_CLASS);
+        endpoint.set_property("IOProviderClass", IO_RESOURCES_CLASS);
+        endpoint.set_property("IOUserClientClass", APPLE_SMC_USER_CLIENT);
+        self.register_child(IO_RESOURCES_CLASS, endpoint)
+    }
 }
 
 #[cfg(test)]
@@ -299,6 +458,136 @@ mod tests {
         assert!(!reg.publish_network_stack());
         assert_eq!(reg.service_count(), count);
         assert_eq!(reg.find_by_class("IONetworkStack").len(), 1);
+    }
+
+    fn smc_block(command: u8, index: u32) -> Vec<u8> {
+        let mut block = vec![0xa5u8; SMC_PARAM_BLOCK_LEN];
+        block[SMC_COMMAND_OFFSET] = command;
+        block[SMC_INDEX_OFFSET..SMC_INDEX_OFFSET + 4].copy_from_slice(&index.to_le_bytes());
+        block
+    }
+
+    #[test]
+    fn probe_smc_endpoint_publishes_once_under_ioresources() {
+        // Probe gate (verify/smc-endpoint): the endpoint is
+        // in the registry under IOResources with IOClass,
+        // IOProviderClass, and IOUserClientClass set, and a
+        // second publish is skipped.
+        let mut reg = IORegistry::new();
+        assert!(reg.smc_endpoint().is_none());
+        assert!(reg.publish_smc_endpoint());
+        let endpoint = reg.smc_endpoint().unwrap();
+        assert_eq!(endpoint.class_name, "AppleSMCKeysEndpoint");
+        assert_eq!(endpoint.parent.as_deref(), Some("IOResources"));
+        assert_eq!(endpoint.property("IOClass"), Some("AppleSMCKeysEndpoint"));
+        assert_eq!(endpoint.property("IOProviderClass"), Some("IOResources"));
+        assert_eq!(
+            endpoint.property("IOUserClientClass"),
+            Some("AppleSMCClient")
+        );
+        assert_eq!(reg.children_of("IOResources").len(), 1);
+        let count = reg.service_count();
+        assert!(!reg.publish_smc_endpoint());
+        assert_eq!(reg.service_count(), count);
+        assert_eq!(reg.find_by_class("AppleSMCKeysEndpoint").len(), 1);
+    }
+
+    #[test]
+    fn probe_smc_endpoint_skipped_when_apple_smc_exists() {
+        // Probe gate (verify/smc-endpoint): publishing is
+        // skipped when a service conforming to AppleSMC is
+        // already registered.
+        let mut reg = IORegistry::new();
+        reg.register(IOService::new("smc", "AppleSMC"));
+        assert!(!reg.publish_smc_endpoint());
+        assert!(reg.smc_endpoint().is_none());
+        assert_eq!(reg.service_count(), 1);
+    }
+
+    #[test]
+    fn probe_smc_index_walk_terminates_at_first_index() {
+        // Probe gate (verify/smc-endpoint): a
+        // GetKeyFromIndex walk from index 0 stops at the
+        // first index with kSMCKeyIndexRangeError (0xb8),
+        // so PerfPowerServices-style walks terminate.
+        let mut client = SmcClient::new();
+        client.call(SMC_SELECTOR_OPEN, &[], 0).unwrap();
+        assert!(client.is_open());
+        let mut walked = 0u32;
+        loop {
+            let reply = client
+                .call(
+                    SMC_SELECTOR_COMMAND,
+                    &smc_block(SMC_CMD_GET_KEY_FROM_INDEX, walked),
+                    SMC_PARAM_BLOCK_LEN,
+                )
+                .unwrap();
+            walked += 1;
+            if reply[SMC_RESULT_OFFSET] == SMC_KEY_INDEX_RANGE_ERROR {
+                break;
+            }
+            assert!(walked < 1000, "index walk did not terminate");
+        }
+        assert_eq!(walked, 1);
+    }
+
+    #[test]
+    fn probe_smc_keyed_command_answers_not_found() {
+        // Probe gate (verify/smc-endpoint): a keyed command
+        // (read key bytes, command 5) names a key the
+        // endpoint does not have and answers
+        // kSMCKeyNotFound (0x84).
+        let mut client = SmcClient::new();
+        let reply = client
+            .call(SMC_SELECTOR_COMMAND, &smc_block(5, 0), SMC_PARAM_BLOCK_LEN)
+            .unwrap();
+        assert_eq!(reply[SMC_RESULT_OFFSET], SMC_KEY_NOT_FOUND);
+    }
+
+    #[test]
+    fn probe_smc_selector_and_block_refusals() {
+        // Probe gate (verify/smc-endpoint): selector above
+        // 2 is kIOReturnUnsupported; a block shorter than
+        // 0xa8 in or out is kIOReturnBadArgument.
+        let mut client = SmcClient::new();
+        assert_eq!(
+            client.call(3, &smc_block(8, 0), SMC_PARAM_BLOCK_LEN),
+            Err(KIO_RETURN_UNSUPPORTED)
+        );
+        let short = vec![0u8; SMC_PARAM_BLOCK_LEN - 1];
+        assert_eq!(
+            client.call(SMC_SELECTOR_COMMAND, &short, SMC_PARAM_BLOCK_LEN),
+            Err(KIO_RETURN_BAD_ARGUMENT)
+        );
+        assert_eq!(
+            client.call(
+                SMC_SELECTOR_COMMAND,
+                &smc_block(8, 0),
+                SMC_PARAM_BLOCK_LEN - 1
+            ),
+            Err(KIO_RETURN_BAD_ARGUMENT)
+        );
+    }
+
+    #[test]
+    fn probe_smc_reply_is_full_block_preserved() {
+        // Probe gate (verify/smc-endpoint): the reply is
+        // the full 0xa8-byte block with every byte but the
+        // result preserved.
+        let mut client = SmcClient::new();
+        let input = smc_block(SMC_CMD_GET_KEY_FROM_INDEX, 7);
+        let reply = client
+            .call(SMC_SELECTOR_COMMAND, &input, SMC_PARAM_BLOCK_LEN)
+            .unwrap();
+        assert_eq!(reply.len(), SMC_PARAM_BLOCK_LEN);
+        assert_eq!(reply[SMC_RESULT_OFFSET], SMC_KEY_INDEX_RANGE_ERROR);
+        for (i, (got, want)) in reply.iter().zip(input.iter()).enumerate() {
+            if i != SMC_RESULT_OFFSET {
+                assert_eq!(got, want, "byte {i} changed");
+            }
+        }
+        client.call(SMC_SELECTOR_CLOSE, &[], 0).unwrap();
+        assert!(!client.is_open());
     }
 
     #[test]

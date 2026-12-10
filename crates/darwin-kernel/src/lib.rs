@@ -545,6 +545,9 @@ pub struct DarwinLayer {
     stderr_capture: Vec<u8>,
     /// The IOKit device registry.
     io_registry: iokit::IORegistry,
+    /// The AppleSMCClient connection state for the SMC
+    /// keys endpoint published at boot.
+    smc_client: iokit::SmcClient,
     /// configd's interface configuration.
     configd: configd::Configd,
     /// The SCDynamicStore backing store.
@@ -573,6 +576,10 @@ impl DarwinLayer {
         // SCNetworkInterfaceCopyAll returns promptly.
         let mut io_registry = iokit::IORegistry::new();
         io_registry.publish_network_stack();
+        // Boot: publish the SMC keys endpoint beside the
+        // network stack so libSMC's AppleSMC match succeeds
+        // and key-index walks terminate.
+        io_registry.publish_smc_endpoint();
         let configd = configd::Configd::boot();
         let mut dynamic_store = round2::DynamicStore::new();
         configd.publish_interface_namer(&mut dynamic_store);
@@ -599,6 +606,7 @@ impl DarwinLayer {
             stdout_capture: Vec::new(),
             stderr_capture: Vec::new(),
             io_registry,
+            smc_client: iokit::SmcClient::new(),
             configd,
             dynamic_store,
             fds: files::GuestFdTable::new(),
