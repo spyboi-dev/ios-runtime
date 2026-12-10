@@ -213,6 +213,7 @@ impl<'a> MTLBlitCommandEncoder<'a> {
         for resource in encoder.encoded_resources() {
             self.buffer.use_resource(resource, usage);
         }
+    }
 
     /// Record a Managed-storage synchronize for `texture`
     /// and reconcile its CPU copy.
