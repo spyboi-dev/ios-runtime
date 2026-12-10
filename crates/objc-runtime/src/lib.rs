@@ -851,12 +851,12 @@ mod tests {
     fn slide_shifts_runtime_addresses() {
         let fx = test_fixtures::objc_fixture();
         let image = Parser::parse(&fx.file).expect("fixture parses");
-        let runtime = ObjCRuntime::load(&image, &fx.file, 0x2000).expect("fixture loads");
+        let runtime = ObjCRuntime::load(&image, &fx.file, 0x4000).expect("fixture loads");
         let class = runtime.class_id("Answerer").unwrap();
         let sel = runtime.selector_id("answer").unwrap();
         let method = runtime.lookup_method(class, sel).unwrap();
-        assert_eq!(method.imp, fx.method_impl_vmaddr + 0x2000);
-        assert_eq!(runtime.classes[0].class_vmaddr, fx.class_vmaddr + 0x2000);
+        assert_eq!(method.imp, fx.method_impl_vmaddr + 0x4000);
+        assert_eq!(runtime.classes[0].class_vmaddr, fx.class_vmaddr + 0x4000);
     }
 
     fn category_method(name: &str, imp: u64) -> ObjCMethod {
@@ -1034,14 +1034,14 @@ mod tests {
         fn dispatch_answer_returns_42_through_trampoline() {
             let fx = test_fixtures::objc_fixture();
             let image = Parser::parse(&fx.file).expect("fixture parses");
-            let mut loader = MachOLoader::with_slide(0x2000).unwrap();
+            let mut loader = MachOLoader::with_slide(0x4000).unwrap();
             let loaded = loader.map_image(&image, &fx.file).expect("fixture maps");
             let real = materialize(&loaded, &loader.memory).expect("fixture materializes");
-            let runtime = ObjCRuntime::load(&image, &fx.file, 0x2000).expect("fixture loads");
+            let runtime = ObjCRuntime::load(&image, &fx.file, 0x4000).expect("fixture loads");
             let class = runtime.class_id("Answerer").unwrap();
             let sel = runtime.selector_id("answer").unwrap();
             let method = runtime.lookup_method(class, sel).unwrap();
-            assert_eq!(method.imp, fx.method_impl_vmaddr + 0x2000);
+            assert_eq!(method.imp, fx.method_impl_vmaddr + 0x4000);
             // The imp bytes are the method body: mov x0, #42; ret.
             let imp_host = real.host_addr(method.imp).unwrap();
             let code = unsafe { std::slice::from_raw_parts(imp_host, 8) };
@@ -1056,7 +1056,7 @@ mod tests {
                 PROT_READ | PROT_WRITE,
             )
             .unwrap();
-            let class_host = real.host_addr(fx.class_vmaddr + 0x2000).unwrap() as u64;
+            let class_host = real.host_addr(fx.class_vmaddr + 0x4000).unwrap() as u64;
             object.as_mut_slice()[0..8].copy_from_slice(&class_host.to_le_bytes());
             let receiver = object.as_ptr() as u64;
             let stack = RealMapping::new_stack(64 * 1024).unwrap();
