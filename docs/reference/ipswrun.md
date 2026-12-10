@@ -41,3 +41,30 @@ documented semantics and observed behavior.
 3. **Kernel-semantics details** worth matching where our HLE covers
    them: mach_vm_map tag/purgeable behavior, launchd coalition
    ownership surviving exec.
+
+## Round 10 update (2026-12-10): port-set rotation, launchd re-arm
+
+Source: ipswrun commits 02aee0a and e41ed9f (MIT; behavior oracle,
+no code copied).
+
+1. **Mach port-set receive rotates the port.** A kevent that
+   receives a message through a port set moves that port to the
+   back of the set's line, because the kernel's machport filter
+   receives by the same routine as a direct receive
+   (`filt_machportprocess`, read from source there, not measured
+   of a kevent). Semantics for our kqueue/Mach layer: port sets
+   are fair round-robin queues under load, not priority to the
+   first ready member; a busy port cannot starve its set-mates.
+   Slice: `verify/mach-portset-rotation`.
+2. **launchd job monitors re-arm after every notification.**
+   Routine 1002: `OSLaunchdJob` sends it each time it has been
+   told of its job — job handle, a send right to the monitor
+   port, and a send-once right for the next report. The routine
+   is answered by nothing except keeping those rights with the
+   job; an unimplemented 1002 broke runningboardd's connection
+   to launchd from the first job that ended. Semantics for our
+   XPC/launchd surface: monitor subscriptions are one-shot and
+   must be re-armed by the client; the server side must accept
+   the re-arm silently and keep the send-once right for the
+   next job-state report. Folded into the same slice's probe
+   expectations.

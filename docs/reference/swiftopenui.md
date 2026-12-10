@@ -49,3 +49,27 @@ Backend coverage at check time: Linux 44/45 views, Windows 43/45,
 Web 42/45, Android 27/45 views and 23/40 modifiers ("Functional").
 Android is their weakest backend, so its view mapping is a floor,
 not a target.
+
+## Round 10 update (2026-12-10): animation clock origin
+
+Source: SwiftOpenUI PR #380, merge 72b4eb2 (MIT; semantics only).
+
+1. **The animation clock starts at rebuild, not at first paint.**
+   An effect surface created in the rebuild that made a change
+   starts its animation clock at creation, the same moment a
+   lifted offset starts moving. Starting at first paint left
+   fade/scale ~70 ms behind the offset in the same
+   `withAnimation` transaction. Semantics for our SwiftUI
+   animation diffing: all animated properties in one transaction
+   share the commit/rebuild timestamp as t=0; a view that first
+   renders mid-transaction joins at the elapsed offset, it does
+   not restart its own clock.
+2. **Repaint what a move uncovered, in the same frame.** Each
+   offset step forced an immediate repaint of the vacated
+   region; otherwise stale pixels survived one frame as a
+   visible sliver at the old edge. Same rule as our
+   damage-present work: vacated damage is part of the moving
+   frame's damage, not the next frame's.
+
+Folded into the running `verify/swiftui-animation-identity`
+slice's expectations and the damage-present probe expectations.
