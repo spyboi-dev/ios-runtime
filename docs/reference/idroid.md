@@ -153,3 +153,52 @@ multiproc paths:
    exchange path should carry the same shape: no heap allocation or
    zeroing on the steady-state reply path, truncation rejected
    cleanly. Folded into multiproc probe expectations.
+
+## Update 2026-12-10 (round 5): Mach notifications, IOSurface alignment, XR10, pipeline cache (PR #126, #128, #22)
+
+GPL-3.0, oracle only: behavior and architecture, our own code.
+Verified at the PRs and their diffs (merged 82b9a26, 51a400f,
+07333b5).
+
+1. **Dead-name arming via SEND_POSSIBLE sync=0 (PR #126).**
+   `DISPATCH_SOURCE_TYPE_MACH_SEND` registers
+   `MACH_NOTIFY_SEND_POSSIBLE` (66) with sync=0 and relies on XNU
+   arming dead-name detection anyway. Treating sync=0 as "ignore"
+   left launchd never respawning a killed service. Semantics for
+   our Mach layer: case 66 with sync=0 arms dn_notify; sync!=0
+   fires immediately; replaced rights return via `*previous`;
+   armed-name removal delivers `MACH_NOTIFY_PORT_DELETED` (65);
+   task destruction drops send_urefs even when
+   `MACH_NOTIFY_PORT_DESTROYED` (69) keeps the port alive; error
+   returns after copyin send `MACH_NOTIFY_SEND_ONCE`.
+2. **`MACH_PORT_DEAD` is a valid no-op target (PR #128).**
+   deallocate/mod_refs/get_refs/port_type must match XNU for
+   `!MACH_PORT_VALID(name)`: deallocating NULL/DEAD returns
+   KERN_SUCCESS. Returning KERN_INVALID_NAME from port_type(DEAD)
+   deterministically trapped WebKit.GPU in
+   `WTF::MachSendRight::adopt` on every load/navigation.
+3. **IOSurface alignment masks {63, 63} (PR #128).** The limits
+   selector returning zero masks made IOSurfaceAlignProperty emit
+   non-16-byte strides; the GPU path rejected the surfaces and
+   WebKit fell back to unshared copies — blank page tiles. Return
+   64-byte alignment masks matching the layout function.
+4. **XR10 wide-color attachments (PR #128, folded into
+   metal-depth).** Multi-attachment BGR10_XR blending past
+   maxFragmentDualSrcAttachments: encode source alpha into the
+   attachment's .a output and translate destination factors to
+   SRC_ALPHA/ONE_MINUS_SRC_ALPHA. Two-plane RGB10A8_2P_XR10
+   framebuffer fetch of the alpha plane via Set-3 input
+   attachments in GENERAL layout, without
+   VK_EXT_attachment_feedback_loop_layout. DontCare clear on
+   ExtendedRangeUnorm is the bias-encoded 0.0 (code 384), not raw
+   0 (=-0.7529).
+5. **Pipeline cache persistence (PR #22).** Writing the Vulkan
+   pipeline cache only at size-doubling lost up to half of each
+   boot's compilations to SIGKILL (~50 ms per pipeline on
+   PowerVR). Write at +25% growth (lifetime bound 6x final size,
+   under a fifth unwritten once creation goes quiet), block
+   SIGTERM and wait on a dedicated thread, quiesce within 2.5 s
+   of the app's 3 s grace, atomic blob so a deadline-cut write
+   loads the previous cache. Our renderer adopts the same shape:
+   growth-triggered writes, a quiesce path on app stop, atomic
+   replace.
