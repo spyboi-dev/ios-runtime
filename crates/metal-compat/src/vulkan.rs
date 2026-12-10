@@ -472,6 +472,8 @@ impl VulkanSoftwareDevice {
 
     pub fn capability_report(&self) -> &GpuCapabilityReport {
         &self.capability
+    }
+
     /// After a successful pipeline creation, offer the cache
     /// blob to the persistence layer; it writes only when
     /// the blob grew by at least 25% since the last write.
