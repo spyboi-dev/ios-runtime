@@ -91,9 +91,15 @@ mod gate {
     // returns through the trampoline's x30; blr would
     // overwrite x30 with this sequence's own ret and loop)
     const AUTH_AND_CALL: [u32; 2] = [0xdac1_1041, 0xd61f_0020];
-    // autia x1, x2; tbz x1, #63, +12; mov x0, #7; ret; br x1
-    const AUTH_CHECK_POISON: [u32; 5] = [
-        0xdac1_1041, 0xb6f8_0061, 0xd280_00e0, 0xd65f_03c0, 0xd61f_0020,
+    // autia x1, x2; lsr x3, x1, #48; cbz x3, +12;
+    // mov x0, #7; ret; br x1
+    // Authentication failure poisons the pointer's top
+    // bits (the exact poison bit is implementation
+    // defined), so the check is canonicality: any bit
+    // above the 48-bit VA means poisoned, and a clean
+    // authenticated pointer branches to the call.
+    const AUTH_CHECK_POISON: [u32; 6] = [
+        0xdac1_1041, 0xd370_fc23, 0xb400_0063, 0xd280_00e0, 0xd65f_03c0, 0xd61f_0020,
     ];
 
     fn run(code: &[u32], x1: u64, x2: u64) -> u64 {
