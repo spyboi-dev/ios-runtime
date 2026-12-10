@@ -397,6 +397,7 @@ fn spawn_helper(name: &str) -> Result<(UnixStream, u32), BridgeError> {
         use std::os::unix::io::AsRawFd;
         child.as_raw_fd()
     };
+    let exe_display = exe.display().to_string();
     let mut cmd = std::process::Command::new(exe);
     if !helper_args.is_empty() {
         cmd.args(helper_args.split_whitespace());
@@ -434,8 +435,7 @@ fn spawn_helper(name: &str) -> Result<(UnixStream, u32), BridgeError> {
     if ready.is_none() {
         let status = child_proc.try_wait().ok().flatten();
         eprintln!(
-            "xpc spawn_helper {name}: helper never became ready, exit status {status:?}, exe {}",
-            exe.display()
+            "xpc spawn_helper {name}: helper never became ready, exit status {status:?}, exe {exe_display}"
         );
         return Err(BridgeError::Dispatch("xpc helper never became ready".into()));
     }
