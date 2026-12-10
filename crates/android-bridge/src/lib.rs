@@ -812,6 +812,18 @@ pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeLoadFailure<'lo
         .unwrap_or_else(|_| jni::objects::JString::from(jni::objects::JObject::null()))
 }
 
+/// GPU capability for the launcher's pre-flight check:
+/// `device=<name>;vulkan=<major.minor>;d32=<0|1>;verdict=<ready|limited>`,
+/// the line `GpuCheck.parse` reads.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_GpuCheck_nativeGpuCapability<'local>(
+    env: jni::JNIEnv<'local>,
+    _class: jni::objects::JClass<'local>,
+) -> jni::objects::JString<'local> {
+    env.new_string(guest_metal::gpu_capability_string())
+        .unwrap_or_else(|_| jni::objects::JString::from(jni::objects::JObject::null()))
+}
+
 /// Point later launches at a per-app sandbox directory
 /// (the launcher's files dir), so app state persists
 /// across processes and can be snapshotted. An empty path

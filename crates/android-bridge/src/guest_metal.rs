@@ -242,6 +242,31 @@ fn metal_backend() -> MetalBackend {
     }
 }
 
+/// Compact GPU capability string for the launcher:
+/// `name|apiVersion|depthFormat|verdict`. Reports the
+/// hardware capability regardless of the backend override;
+/// `IOS_RUNTIME_METAL_BACKEND=cpu` still forces CPU
+/// execution at draw time.
+pub fn gpu_capability_string() -> String {
+    #[cfg(any(target_arch = "x86_64", target_os = "android"))]
+    {
+        metal_compat::vulkan::capability_report().compact()
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_os = "android")))]
+    {
+        "device=;vulkan=none;d32=0;verdict=limited;depth=none;detail=unavailable".to_string()
+    }
+}
+
+/// Log the GPU capability verdict once per process, at the
+/// first Metal device creation.
+fn log_gpu_capability_once() {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        eprintln!("guest-metal: gpu capability {}", gpu_capability_string());
+    });
+}
+
 fn read_guest_string(core: &BridgeCore, ptr: u64, len: u64) -> String {
     if ptr == 0 || len == 0 || len > MAX_SOURCE_BYTES as u64 {
         return String::new();
@@ -270,6 +295,7 @@ pub fn call_metal_fn(
                 state.metal.fail(ERR_ENODEV, "no Metal device (GPU bridge unavailable)");
                 return Ok(());
             }
+            log_gpu_capability_once();
             let id = state.metal.alloc_id();
             state.metal.devices.insert(id, ());
             state.metal.last_error = ERR_OK;

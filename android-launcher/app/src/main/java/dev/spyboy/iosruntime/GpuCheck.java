@@ -9,9 +9,10 @@ import android.content.SharedPreferences;
  * The native bridge answers {@link #nativeGpuCapability()} with one compact
  * line: {@code device=<name>;vulkan=<major.minor>;d32=<0|1>;verdict=<ready|limited>}.
  * The verdict field is optional; without it the verdict derives from the
- * Vulkan version and D32 depth support. Until the native side lands (or when
- * the library is absent, as in unit tests) the verdict is UNKNOWN and the
- * launcher keeps working.
+ * Vulkan version and D32 depth support. The native side answers from the
+ * Vulkan capability report (ready when a depth format is selected, limited
+ * otherwise); when the library is absent, as in unit tests, the verdict is
+ * UNKNOWN and the launcher keeps working.
  *
  * Results cache in SharedPreferences so the home screen paints instantly;
  * {@link #run(Context, boolean)} with {@code force} re-queries the GPU.

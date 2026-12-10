@@ -72,6 +72,277 @@ fn find_memory_type(
     None
 }
 
+/// Depth attachment formats the scene renderer can use, in
+/// preference order. Real GPUs vary here: Turnip/Adreno parts
+/// in the field have shipped without a usable D32_SFLOAT
+/// depth attachment, so the renderer walks this chain instead
+/// of hard-requiring one format. Depth values cross passes as
+/// f32 either way; the packed formats convert on upload and
+/// readback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepthFormat {
+    D32Sfloat,
+    D32SfloatS8Uint,
+    D24UnormS8Uint,
+    D16Unorm,
+}
+
+impl DepthFormat {
+    pub fn vk_format(self) -> vk::Format {
+        match self {
+            Self::D32Sfloat => vk::Format::D32_SFLOAT,
+            Self::D32SfloatS8Uint => vk::Format::D32_SFLOAT_S8_UINT,
+            Self::D24UnormS8Uint => vk::Format::D24_UNORM_S8_UINT,
+            Self::D16Unorm => vk::Format::D16_UNORM,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::D32Sfloat => "D32_SFLOAT",
+            Self::D32SfloatS8Uint => "D32_SFLOAT_S8_UINT",
+            Self::D24UnormS8Uint => "D24_UNORM_S8_UINT",
+            Self::D16Unorm => "D16_UNORM",
+        }
+    }
+
+    /// Bytes per texel for depth-aspect buffer copies. The
+    /// depth aspect of the packed formats copies as its depth
+    /// component alone: 32-bit float for D32_SFLOAT_S8_UINT,
+    /// depth in the low 24 bits of a 32-bit word for
+    /// D24_UNORM_S8_UINT, 16-bit unorm for D16_UNORM.
+    pub fn bytes_per_texel(self) -> usize {
+        match self {
+            Self::D16Unorm => 2,
+            _ => 4,
+        }
+    }
+
+    /// True when depth precision matches the f32 depth the
+    /// CPU rasterizer carries between passes.
+    fn full_precision(self) -> bool {
+        matches!(self, Self::D32Sfloat | Self::D32SfloatS8Uint)
+    }
+}
+
+/// Which depth formats a physical device can render into
+/// (depth-stencil attachment with transfer in and out, the
+/// operations the scene renderer performs).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DepthFormatSupport {
+    pub d32_sfloat: bool,
+    pub d32_sfloat_s8_uint: bool,
+    pub d24_unorm_s8_uint: bool,
+    pub d16_unorm: bool,
+}
+
+/// Pick the best usable depth format: D32_SFLOAT, then
+/// D32_SFLOAT_S8_UINT, then D24_UNORM_S8_UINT, then
+/// D16_UNORM. `None` means depth passes fall back to the
+/// CPU rasterizer per draw.
+pub fn select_depth_format(support: DepthFormatSupport) -> Option<DepthFormat> {
+    if support.d32_sfloat {
+        Some(DepthFormat::D32Sfloat)
+    } else if support.d32_sfloat_s8_uint {
+        Some(DepthFormat::D32SfloatS8Uint)
+    } else if support.d24_unorm_s8_uint {
+        Some(DepthFormat::D24UnormS8Uint)
+    } else if support.d16_unorm {
+        Some(DepthFormat::D16Unorm)
+    } else {
+        None
+    }
+}
+
+/// Encode f32 depth values (already clamped by callers to
+/// the framebuffer orientation they need) into the buffer
+/// layout a depth-aspect copy expects for `format`.
+fn encode_depth(format: DepthFormat, depth: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(depth.len() * format.bytes_per_texel());
+    for &v in depth {
+        let v = v.clamp(0.0, 1.0);
+        match format {
+            DepthFormat::D32Sfloat | DepthFormat::D32SfloatS8Uint => {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            DepthFormat::D24UnormS8Uint => {
+                let q = (v * 16_777_215.0).round() as u32;
+                out.extend_from_slice(&q.to_le_bytes());
+            }
+            DepthFormat::D16Unorm => {
+                let q = (v * 65_535.0).round() as u16;
+                out.extend_from_slice(&q.to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+/// Decode a depth-aspect copy readback into f32 depth.
+fn decode_depth(format: DepthFormat, raw: &[u8], count: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; count];
+    match format {
+        DepthFormat::D32Sfloat | DepthFormat::D32SfloatS8Uint => {
+            for (i, px) in out.iter_mut().enumerate() {
+                let s = i * 4;
+                if s + 4 <= raw.len() {
+                    *px = f32::from_le_bytes([raw[s], raw[s + 1], raw[s + 2], raw[s + 3]]);
+                }
+            }
+        }
+        DepthFormat::D24UnormS8Uint => {
+            for (i, px) in out.iter_mut().enumerate() {
+                let s = i * 4;
+                if s + 4 <= raw.len() {
+                    let q = u32::from_le_bytes([raw[s], raw[s + 1], raw[s + 2], raw[s + 3]]);
+                    *px = (q & 0x00ff_ffff) as f32 / 16_777_215.0;
+                }
+            }
+        }
+        DepthFormat::D16Unorm => {
+            for (i, px) in out.iter_mut().enumerate() {
+                let s = i * 2;
+                if s + 2 <= raw.len() {
+                    let q = u16::from_le_bytes([raw[s], raw[s + 1]]);
+                    *px = q as f32 / 65_535.0;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What the Vulkan path can do on this device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GpuVerdict {
+    /// Full path: 32-bit float depth on the GPU.
+    Full,
+    /// GPU path usable with a stated reduction (reduced
+    /// depth precision, or depth passes on the CPU).
+    Limited(String),
+    /// No Vulkan device; everything renders on the CPU.
+    Unavailable,
+}
+
+impl GpuVerdict {
+    fn detail(&self) -> String {
+        match self {
+            Self::Full => "full".to_string(),
+            Self::Limited(reason) => format!("limited:{reason}"),
+            Self::Unavailable => "unavailable".to_string(),
+        }
+    }
+}
+
+/// Capability report for the selected Vulkan device: what
+/// the launcher shows and what the Metal bridge logs once at
+/// device creation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuCapabilityReport {
+    pub device_name: String,
+    /// (major, minor) of the physical device's Vulkan API.
+    pub api_version: (u32, u32),
+    pub depth_support: DepthFormatSupport,
+    pub depth_format: Option<DepthFormat>,
+    pub verdict: GpuVerdict,
+}
+
+impl GpuCapabilityReport {
+    fn unavailable() -> Self {
+        Self {
+            device_name: String::new(),
+            api_version: (0, 0),
+            depth_support: DepthFormatSupport::default(),
+            depth_format: None,
+            verdict: GpuVerdict::Unavailable,
+        }
+    }
+
+    fn from_device(
+        device_name: String,
+        api_version: (u32, u32),
+        depth_support: DepthFormatSupport,
+    ) -> Self {
+        let depth_format = select_depth_format(depth_support);
+        let verdict = match depth_format {
+            Some(f) if f.full_precision() => GpuVerdict::Full,
+            Some(f) => GpuVerdict::Limited(format!("depth precision reduced ({})", f.name())),
+            None => {
+                GpuVerdict::Limited("no depth attachment format; depth passes use CPU".to_string())
+            }
+        };
+        Self {
+            device_name,
+            api_version,
+            depth_support,
+            depth_format,
+            verdict,
+        }
+    }
+
+    /// The launcher's capability line, parsed by
+    /// `GpuCheck.parse`:
+    /// `device=<name>;vulkan=<major.minor>;d32=<0|1>;verdict=<ready|limited>`.
+    /// The verdict derives from Vulkan presence plus the
+    /// chosen depth format: ready when a depth format is
+    /// selected (the GPU renders depth, reduced precision
+    /// included), limited when depth passes or everything
+    /// falls back to the CPU. Extra `depth=` and `detail=`
+    /// fields ride along for logs; the parser ignores
+    /// unknown keys.
+    pub fn compact(&self) -> String {
+        let name = self.device_name.replace([';', '='], "/");
+        let vulkan = match self.verdict {
+            GpuVerdict::Unavailable => "none".to_string(),
+            _ => format!("{}.{}", self.api_version.0, self.api_version.1),
+        };
+        let d32 = matches!(
+            self.depth_format,
+            Some(DepthFormat::D32Sfloat | DepthFormat::D32SfloatS8Uint)
+        );
+        let verdict = if self.depth_format.is_some() {
+            "ready"
+        } else {
+            "limited"
+        };
+        let format = self.depth_format.map(|f| f.name()).unwrap_or("none");
+        format!(
+            "device={name};vulkan={vulkan};d32={};verdict={verdict};depth={format};detail={}",
+            u8::from(d32),
+            self.verdict.detail()
+        )
+    }
+}
+
+/// Capability report for the process-wide device, or an
+/// Unavailable report when no Vulkan device exists.
+pub fn capability_report() -> GpuCapabilityReport {
+    match shared_device() {
+        Some(device) => device.capability_report().clone(),
+        None => GpuCapabilityReport::unavailable(),
+    }
+}
+
+fn query_depth_support(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+) -> DepthFormatSupport {
+    let usable = |format: vk::Format| {
+        let props = unsafe { instance.get_physical_device_format_properties(physical, format) };
+        props.optimal_tiling_features.contains(
+            vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::FormatFeatureFlags::TRANSFER_SRC
+                | vk::FormatFeatureFlags::TRANSFER_DST,
+        )
+    };
+    DepthFormatSupport {
+        d32_sfloat: usable(vk::Format::D32_SFLOAT),
+        d32_sfloat_s8_uint: usable(vk::Format::D32_SFLOAT_S8_UINT),
+        d24_unorm_s8_uint: usable(vk::Format::D24_UNORM_S8_UINT),
+        d16_unorm: usable(vk::Format::D16_UNORM),
+    }
+}
+
 /// A Vulkan device on the platform driver. Picks a real GPU
 /// (discrete, then integrated) when one enumerates, then a CPU
 /// device (llvmpipe on the host), otherwise the first device.
@@ -84,6 +355,7 @@ pub struct VulkanSoftwareDevice {
     queue_family: u32,
     queue: vk::Queue,
     device_name: String,
+    capability: GpuCapabilityReport,
     /// Serializes queue submissions: a Vulkan queue is
     /// externally synchronized.
     submit_lock: Mutex<()>,
@@ -148,6 +420,14 @@ impl VulkanSoftwareDevice {
         ));
         let device = unsafe { instance.create_device(physical, &device_info, None) }?;
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
+        let capability = GpuCapabilityReport::from_device(
+            device_name.clone(),
+            (
+                vk::api_version_major(props.api_version),
+                vk::api_version_minor(props.api_version),
+            ),
+            query_depth_support(&instance, physical),
+        );
         Ok(Self {
             entry,
             instance,
@@ -156,12 +436,17 @@ impl VulkanSoftwareDevice {
             queue_family,
             queue,
             device_name,
+            capability,
             submit_lock: Mutex::new(()),
         })
     }
 
     pub fn device_name(&self) -> &str {
         &self.device_name
+    }
+
+    pub fn capability_report(&self) -> &GpuCapabilityReport {
+        &self.capability
     }
 
     /// Render a triangle over a clear color with the built-in
@@ -1053,21 +1338,15 @@ impl VulkanSoftwareDevice {
                 "scene framebuffer sizes do not match dimensions".to_string(),
             ));
         }
-        // Depth format support: D32_SFLOAT as a depth
-        // attachment, or the scene falls back to the CPU.
-        let depth_format = vk::Format::D32_SFLOAT;
-        let fmt_props = unsafe {
-            self.instance
-                .get_physical_device_format_properties(self.physical, depth_format)
-        };
-        if !fmt_props
-            .optimal_tiling_features
-            .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
-        {
-            return Err(VulkanError::LoadFailed(
-                "D32_SFLOAT depth attachment unsupported".to_string(),
-            ));
-        }
+        // Depth format: the best the device supports (see
+        // select_depth_format). With none, the scene falls
+        // back to the CPU rasterizer for this draw.
+        let depth_format = self.capability.depth_format.ok_or_else(|| {
+            VulkanError::LoadFailed(
+                "no Vulkan depth attachment format supported".to_string(),
+            )
+        })?;
+        let vk_depth_format = depth_format.vk_format();
         let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let device = &self.device;
         let color_format = vk::Format::R8G8B8A8_UNORM;
@@ -1085,12 +1364,13 @@ impl VulkanSoftwareDevice {
         let (depth_image, depth_mem) = self.device_image(
             width,
             height,
-            depth_format,
+            vk_depth_format,
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
                 | vk::ImageUsageFlags::TRANSFER_SRC
                 | vk::ImageUsageFlags::TRANSFER_DST,
         )?;
-        let depth_view = self.image_view(depth_image, depth_format, vk::ImageAspectFlags::DEPTH)?;
+        let depth_view =
+            self.image_view(depth_image, vk_depth_format, vk::ImageAspectFlags::DEPTH)?;
 
         // Sampled texture, when bound.
         let mut tex_resources: Option<(
@@ -1179,10 +1459,12 @@ impl VulkanSoftwareDevice {
             .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
             .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
         let depth_attachment = vk::AttachmentDescription::default()
-            .format(depth_format)
+            .format(vk_depth_format)
             .samples(vk::SampleCountFlags::TYPE_1)
             .load_op(depth_load)
             .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
             .initial_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
             .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
         let attachments = [color_attachment, depth_attachment];
@@ -1403,20 +1685,21 @@ impl VulkanSoftwareDevice {
             self.write_host_buffer(&color_staging, &flipped)?;
         }
         let depth_staging = self.host_buffer(
-            (pixel_count * 4) as u64,
+            (pixel_count * depth_format.bytes_per_texel()) as u64,
             vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
         )?;
         if scene.depth_clear.is_none() {
-            let mut depth_bytes = vec![0u8; pixel_count * 4];
+            // Flip rows into Vulkan orientation, then encode
+            // for the selected depth format.
+            let mut flipped = vec![0.0f32; pixel_count];
             for y in 0..height as usize {
                 for x in 0..width as usize {
                     let src = y * width as usize + x;
-                    let dst = ((height as usize - 1 - y) * width as usize + x) * 4;
-                    depth_bytes[dst..dst + 4]
-                        .copy_from_slice(&scene.initial_depth[src].clamp(0.0, 1.0).to_le_bytes());
+                    let dst = (height as usize - 1 - y) * width as usize + x;
+                    flipped[dst] = scene.initial_depth[src];
                 }
             }
-            self.write_host_buffer(&depth_staging, &depth_bytes)?;
+            self.write_host_buffer(&depth_staging, &encode_depth(depth_format, &flipped))?;
         }
         let tex_staging = match scene.texture {
             Some((_, _, rgba)) => {
@@ -1728,7 +2011,8 @@ impl VulkanSoftwareDevice {
             device.wait_for_fences(std::slice::from_ref(&fence), true, u64::MAX)?;
         }
         let raw_rgba = self.read_host_buffer(&color_staging, pixel_count * 4)?;
-        let raw_depth = self.read_host_buffer(&depth_staging, pixel_count * 4)?;
+        let raw_depth =
+            self.read_host_buffer(&depth_staging, pixel_count * depth_format.bytes_per_texel())?;
 
         unsafe {
             device.destroy_fence(fence, None);
@@ -1772,17 +2056,12 @@ impl VulkanSoftwareDevice {
             let dst = (height as usize - 1 - y) * row;
             rgba[dst..dst + row].copy_from_slice(&raw_rgba[src..src + row]);
         }
+        let decoded = decode_depth(depth_format, &raw_depth, pixel_count);
         let mut depth = vec![0.0f32; pixel_count];
         for y in 0..height as usize {
             for x in 0..width as usize {
-                let src = (y * width as usize + x) * 4;
-                let v = f32::from_le_bytes([
-                    raw_depth[src],
-                    raw_depth[src + 1],
-                    raw_depth[src + 2],
-                    raw_depth[src + 3],
-                ]);
-                depth[(height as usize - 1 - y) * width as usize + x] = v;
+                depth[(height as usize - 1 - y) * width as usize + x] =
+                    decoded[y * width as usize + x];
             }
         }
         Ok(VulkanSceneOutput { rgba, depth })
@@ -2362,5 +2641,124 @@ mod tests {
         for i in 0..100 {
             assert_eq!(out[i], (i * 3) as f32, "index {i}");
         }
+    }
+
+    #[test]
+    fn depth_format_chain_prefers_d32_then_falls_back() {
+        let all = DepthFormatSupport {
+            d32_sfloat: true,
+            d32_sfloat_s8_uint: true,
+            d24_unorm_s8_uint: true,
+            d16_unorm: true,
+        };
+        assert_eq!(select_depth_format(all), Some(DepthFormat::D32Sfloat));
+        let no_d32 = DepthFormatSupport {
+            d32_sfloat: false,
+            ..all
+        };
+        assert_eq!(
+            select_depth_format(no_d32),
+            Some(DepthFormat::D32SfloatS8Uint)
+        );
+        let only_packed = DepthFormatSupport {
+            d32_sfloat: false,
+            d32_sfloat_s8_uint: false,
+            ..all
+        };
+        assert_eq!(
+            select_depth_format(only_packed),
+            Some(DepthFormat::D24UnormS8Uint)
+        );
+        let only_d16 = DepthFormatSupport {
+            d16_unorm: true,
+            ..DepthFormatSupport::default()
+        };
+        assert_eq!(select_depth_format(only_d16), Some(DepthFormat::D16Unorm));
+        assert_eq!(select_depth_format(DepthFormatSupport::default()), None);
+    }
+
+    #[test]
+    fn depth_encode_decode_roundtrips_per_format() {
+        let values = [0.0f32, 0.25, 0.5, 0.75, 1.0];
+        for format in [
+            DepthFormat::D32Sfloat,
+            DepthFormat::D32SfloatS8Uint,
+            DepthFormat::D24UnormS8Uint,
+            DepthFormat::D16Unorm,
+        ] {
+            let raw = encode_depth(format, &values);
+            assert_eq!(raw.len(), values.len() * format.bytes_per_texel());
+            let back = decode_depth(format, &raw, values.len());
+            let tolerance = match format {
+                DepthFormat::D24UnormS8Uint => 1.0 / 16_777_215.0,
+                DepthFormat::D16Unorm => 1.0 / 65_535.0,
+                _ => 0.0,
+            };
+            for (want, got) in values.iter().zip(back.iter()) {
+                assert!(
+                    (want - got).abs() <= tolerance,
+                    "{format:?}: want {want}, got {got}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn capability_verdicts_and_compact_shape() {
+        let full = GpuCapabilityReport::from_device(
+            "Test GPU".to_string(),
+            (1, 3),
+            DepthFormatSupport {
+                d32_sfloat: true,
+                ..DepthFormatSupport::default()
+            },
+        );
+        assert_eq!(full.verdict, GpuVerdict::Full);
+        assert_eq!(
+            full.compact(),
+            "device=Test GPU;vulkan=1.3;d32=1;verdict=ready;depth=D32_SFLOAT;detail=full"
+        );
+
+        let packed = GpuCapabilityReport::from_device(
+            "Test GPU".to_string(),
+            (1, 1),
+            DepthFormatSupport {
+                d24_unorm_s8_uint: true,
+                ..DepthFormatSupport::default()
+            },
+        );
+        assert!(matches!(packed.verdict, GpuVerdict::Limited(_)));
+        let packed_compact = packed.compact();
+        // Reduced depth precision still renders on the GPU:
+        // the launcher verdict is ready, d32 reads 0.
+        assert!(packed_compact.contains("vulkan=1.1;d32=0;verdict=ready;"));
+        assert!(packed_compact.contains("depth=D24_UNORM_S8_UINT;"));
+        assert!(packed_compact.contains("detail=limited:depth precision reduced"));
+
+        let none = GpuCapabilityReport::from_device(
+            "Test GPU".to_string(),
+            (1, 0),
+            DepthFormatSupport::default(),
+        );
+        assert_eq!(none.depth_format, None);
+        assert!(none
+            .compact()
+            .contains("vulkan=1.0;d32=0;verdict=limited;depth=none;"));
+
+        let unavailable = GpuCapabilityReport::unavailable();
+        assert_eq!(unavailable.verdict, GpuVerdict::Unavailable);
+        assert!(unavailable
+            .compact()
+            .contains("vulkan=none;d32=0;verdict=limited;depth=none;detail=unavailable"));
+    }
+
+    #[test]
+    fn lavapipe_capability_report_is_full_d32() {
+        let dev = VulkanSoftwareDevice::new().expect("lavapipe device enumerates");
+        let report = dev.capability_report();
+        assert!(!report.device_name.is_empty());
+        assert!(report.api_version.0 >= 1);
+        assert_eq!(report.depth_format, Some(DepthFormat::D32Sfloat));
+        assert_eq!(report.verdict, GpuVerdict::Full);
     }
 }
