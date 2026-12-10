@@ -2,7 +2,7 @@
 
 Per-version history for ios-runtime. Newest first.
 
-## Unreleased
+## v0.142.0 (2026-12-10)
 
 Commit-triggered vsync: presentation is paced by guest commits instead of a free-running timer. Guest layer mutations and touch delivery post commits to a frame pacer; when a commit arrives and the next grid vsync is more than 2 ms away, the frame presents immediately, at most once per 8 ms (PortQuarry 0.5.17 stage 4 semantics, `docs/reference/portquarry.md`). Stale commits coalesce to the newest while the guest is behind, guest display-link callbacks are capped at one fire per 8 ms, and the pacer records commit-to-present and touch-to-frame latencies. `IOS_RUNTIME_COMMIT_VSYNC=0` keeps the legacy grid FIFO pacing for comparison. The launcher runs a Choreographer frame loop (bitmap swap at vsync, render through `nativePresentIfDue` when the pacer fires) and presents immediately after touch delivery, so drags show moving frames instead of waiting for the lift; no predicted touches are used. Verification: `commit_vsync_probe` gates latency on a synthetic clock at 2 ms and 6 ms render costs (steady stream median commit-to-present 13.67 ms legacy → 2.00 ms commit-vsync at 2 ms render cost; drag first moving frame 15.67 ms legacy grid, 242.00 ms pre-slice launcher → 2.00 ms; a 50-commit burst drains its last frame at 818.67 ms legacy → 18.67 ms with 48 commits coalesced; adversarial 1 ms stream keeps every fire gap ≥ 8.00 ms) and, under qemu-aarch64, requires byte-identical final frames across both pacings on the layers fixture with 0 unknown dispatches. Qemu timings are relative; device frame timing is not yet measured.
 
