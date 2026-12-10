@@ -13,7 +13,11 @@ use ash::vk;
 use std::ffi::CString;
 use std::fmt;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
+use crate::pipeline_cache::{
+    default_cache_path, PersistentPipelineCache, QuiesceOutcome, DEFAULT_QUIESCE_BUDGET,
+};
 use crate::rasterizer::{BlendState, DepthState};
 
 const VERT_SPV: &[u8] = include_bytes!("../shaders/triangle.vert.spv");
@@ -359,6 +363,14 @@ pub struct VulkanSoftwareDevice {
     /// Serializes queue submissions: a Vulkan queue is
     /// externally synchronized.
     submit_lock: Mutex<()>,
+    /// Real pipeline cache seeded from the persisted blob;
+    /// `vk::PipelineCache::null()` only when the driver
+    /// refused to create one.
+    pipeline_cache: vk::PipelineCache,
+    /// On-disk persistence for `pipeline_cache`: +25%
+    /// growth-triggered atomic writes, bounded quiesce on
+    /// stop (see `pipeline_cache.rs`).
+    persistent_cache: Mutex<PersistentPipelineCache>,
 }
 
 /// The process-wide Vulkan device, created on first use.
@@ -428,6 +440,17 @@ impl VulkanSoftwareDevice {
             ),
             query_depth_support(&instance, physical),
         );
+        // Seed a real pipeline cache from the persisted blob
+        // so pipelines compiled by earlier runs (including
+        // runs ended by SIGKILL) are reused instead of
+        // recompiled. A driver refusal falls back to the null
+        // cache: rendering still works, it just recompiles.
+        let (persistent_cache, initial_data) =
+            PersistentPipelineCache::open(default_cache_path());
+        let cache_info =
+            vk::PipelineCacheCreateInfo::default().initial_data(&initial_data);
+        let pipeline_cache = unsafe { device.create_pipeline_cache(&cache_info, None) }
+            .unwrap_or(vk::PipelineCache::null());
         Ok(Self {
             entry,
             instance,
@@ -438,6 +461,8 @@ impl VulkanSoftwareDevice {
             device_name,
             capability,
             submit_lock: Mutex::new(()),
+            pipeline_cache,
+            persistent_cache: Mutex::new(persistent_cache),
         })
     }
 
@@ -447,6 +472,51 @@ impl VulkanSoftwareDevice {
 
     pub fn capability_report(&self) -> &GpuCapabilityReport {
         &self.capability
+    /// After a successful pipeline creation, offer the cache
+    /// blob to the persistence layer; it writes only when
+    /// the blob grew by at least 25% since the last write.
+    /// Best-effort: a failed write costs a recompile next
+    /// launch, never a failed frame.
+    fn note_pipelines_created(&self) {
+        if self.pipeline_cache == vk::PipelineCache::null() {
+            return;
+        }
+        if let Ok(data) = unsafe { self.device.get_pipeline_cache_data(self.pipeline_cache) } {
+            if let Ok(mut persistent) = self.persistent_cache.lock() {
+                let _ = persistent.maybe_persist(&data);
+            }
+        }
+    }
+
+    /// Final pipeline-cache write on app stop, bounded by
+    /// `budget` (see `PersistentPipelineCache::quiesce`).
+    /// Returns the write outcome, or `None` when no real
+    /// pipeline cache exists. The process-wide device from
+    /// `shared_device` never drops, so the app-stop path
+    /// should call this (or `quiesce_pipeline_cache_default`)
+    /// from its lifecycle handler.
+    pub fn quiesce_pipeline_cache(&self, budget: Duration) -> Option<QuiesceOutcome> {
+        if self.pipeline_cache == vk::PipelineCache::null() {
+            return None;
+        }
+        let data =
+            unsafe { self.device.get_pipeline_cache_data(self.pipeline_cache) }.ok()?;
+        let mut persistent = self.persistent_cache.lock().ok()?;
+        persistent.quiesce(&data, budget).ok()
+    }
+
+    /// `quiesce_pipeline_cache` with the default 2.5 s budget.
+    pub fn quiesce_pipeline_cache_default(&self) -> Option<QuiesceOutcome> {
+        self.quiesce_pipeline_cache(DEFAULT_QUIESCE_BUDGET)
+    }
+
+    /// Payload length of the last persisted pipeline-cache
+    /// blob (0 when nothing has been written yet).
+    pub fn pipeline_cache_persisted_len(&self) -> usize {
+        self.persistent_cache
+            .lock()
+            .map(|p| p.last_written_len())
+            .unwrap_or(0)
     }
 
     /// Render a triangle over a clear color with the built-in
@@ -649,7 +719,7 @@ impl VulkanSoftwareDevice {
             .subpass(0);
         let pipelines = unsafe {
             device.create_graphics_pipelines(
-                vk::PipelineCache::null(),
+                self.pipeline_cache,
                 std::slice::from_ref(&pipeline_info),
                 None,
             )
@@ -658,6 +728,7 @@ impl VulkanSoftwareDevice {
             Ok(p) => p.into_iter().next().unwrap(),
             Err((_, e)) => return Err(VulkanError::Vulkan(e)),
         };
+        self.note_pipelines_created();
 
         let vertex_bytes: [u8; 24] = {
             let mut b = [0u8; 24];
@@ -1052,7 +1123,7 @@ impl VulkanSoftwareDevice {
             .layout(pipeline_layout);
         let pipelines = unsafe {
             device.create_compute_pipelines(
-                vk::PipelineCache::null(),
+                self.pipeline_cache,
                 std::slice::from_ref(&pipeline_info),
                 None,
             )
@@ -1061,6 +1132,7 @@ impl VulkanSoftwareDevice {
             Ok(p) => p.into_iter().next().unwrap(),
             Err((_, e)) => return Err(VulkanError::Vulkan(e)),
         };
+        self.note_pipelines_created();
 
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(self.queue_family)
@@ -1649,7 +1721,7 @@ impl VulkanSoftwareDevice {
             .subpass(0);
         let pipelines = unsafe {
             device.create_graphics_pipelines(
-                vk::PipelineCache::null(),
+                self.pipeline_cache,
                 std::slice::from_ref(&pipeline_info),
                 None,
             )
@@ -1658,6 +1730,7 @@ impl VulkanSoftwareDevice {
             Ok(p) => p.into_iter().next().unwrap(),
             Err((_, e)) => return Err(VulkanError::Vulkan(e)),
         };
+        self.note_pipelines_created();
 
         // --- Buffers --------------------------------------------------
         let vertex_buffer = self.host_buffer(
@@ -2072,6 +2145,16 @@ impl Drop for VulkanSoftwareDevice {
     fn drop(&mut self) {
         unsafe {
             self.device.device_wait_idle().ok();
+        }
+        // Bounded final write before the cache handle goes
+        // away; the growth-triggered writes during the run
+        // already cover the SIGKILL case.
+        self.quiesce_pipeline_cache_default();
+        unsafe {
+            if self.pipeline_cache != vk::PipelineCache::null() {
+                self.device
+                    .destroy_pipeline_cache(self.pipeline_cache, None);
+            }
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
