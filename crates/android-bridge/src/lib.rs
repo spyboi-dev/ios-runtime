@@ -41,6 +41,7 @@ pub mod guest_metal;
 pub mod guest_uikit;
 pub mod guest_xpc;
 pub mod hle_dispatch;
+pub mod lifeline;
 pub mod round2;
 pub mod touch;
 

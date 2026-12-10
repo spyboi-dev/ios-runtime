@@ -959,6 +959,17 @@ pub(crate) fn dispatch_call(
     core: &mut BridgeCore,
     call: &MsgCall,
 ) -> Result<MsgSendResult, BridgeError> {
+    // Life line: the parent process is gone and the
+    // watcher requested a clean stop. Refusing the next
+    // dispatch unwinds guest work at a bridge boundary
+    // instead of running on without a parent; the
+    // watcher's hard exit covers guest code that never
+    // reaches a dispatch.
+    if crate::lifeline::life_stop_requested() {
+        return Err(BridgeError::Dispatch(
+            "life line closed: parent gone, guest session stopping".into(),
+        ));
+    }
     // XPC proxy messages cross the channel to the service
     // process; NSObject basics stay on the normal chain.
     if crate::guest_xpc::is_proxy_call(cell, call) {
@@ -17970,14 +17981,18 @@ pub fn launch_real_ipa_session_with_system(
     let image = &parsed.executable_parsed;
     let file = &parsed.executable;
 
+    // Guest data-dir lock: one live session per data
+    // directory. Acquisition waits out a previous holder
+    // that is going away, then refuses with the holder
+    // diagnosis. The guard lives in the session, so the
+    // lock is held for exactly the session's lifetime.
+    let data_lock = crate::lifeline::acquire_data_dir_lock(&crate::lifeline::guest_data_dir())
+        .map_err(|e| BridgeError::Dispatch(format!("{e}")))?;
     let state = Rc::new(RefCell::new(HleState::new()));
     {
         // NSUserDefaults persistence: load the sandbox
         // preferences file written by previous launches.
-        let tmp = std::env::var_os("TMPDIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
-        let base = tmp.join(format!("ios-runtime-guest-{}", std::process::id()));
+        let base = crate::lifeline::guest_data_dir();
         let path = base
             .join("var/mobile/Containers/Data/Application/GuestApp/Library/Preferences/defaults.txt");
         let mut state_ref = state.borrow_mut();
@@ -18690,6 +18705,7 @@ pub fn launch_real_ipa_session_with_system(
     Ok(RealAppSession {
         bridge,
         state,
+        _data_lock: data_lock,
         _stack: stack,
         _image: real,
         _shipped_images: shipped_reals,
@@ -20497,6 +20513,9 @@ const TOUCH_UP_INSIDE: u64 = 1 << 6;
 pub struct RealAppSession {
     bridge: DirectBridge,
     state: Rc<RefCell<HleState>>,
+    /// Guest data-dir lock, held for the session's
+    /// lifetime and released when the session drops.
+    _data_lock: crate::lifeline::DataDirLock,
     _stack: RealMapping,
     _image: macho_loader::RealImage,
     /// Materialized shipped images; kept so their mappings

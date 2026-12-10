@@ -57,6 +57,7 @@ jobs:
           - guest_webview_probe
           - guest_metal_probe
           - guest_xpc_probe
+          - lifeline_probe
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
