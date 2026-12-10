@@ -44,6 +44,48 @@ use objc_runtime::direct::{
 };
 use uikit::{DispatchArg, DispatchValue, UIKitError, UIKitRuntime};
 
+/// Whether `IOS_RUNTIME_TIMING=1` phase timing is on. Read
+/// once; timing output goes to stderr as `TIMING ...` lines
+/// and into `RealLaunchReport::timing_phases`.
+pub(crate) fn timing_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("IOS_RUNTIME_TIMING").is_some())
+}
+
+/// Launch phase timer: `mark(name)` records the microseconds
+/// since the previous mark under `name`. Cheap when timing
+/// is off (marks still record; the vec stays tiny).
+pub(crate) struct PhaseTimer {
+    start: std::time::Instant,
+    last: std::time::Instant,
+    phases: Vec<(String, u64)>,
+}
+
+impl PhaseTimer {
+    fn new() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            start: now,
+            last: now,
+            phases: Vec::new(),
+        }
+    }
+
+    fn mark(&mut self, name: &str) {
+        let now = std::time::Instant::now();
+        let us = now.duration_since(self.last).as_micros() as u64;
+        self.phases.push((name.to_string(), us));
+        if timing_enabled() {
+            eprintln!("TIMING phase={name} us={us}");
+        }
+        self.last = now;
+    }
+
+    fn total_us(&self) -> u64 {
+        self.start.elapsed().as_micros() as u64
+    }
+}
+
 /// Recorded by the `UIApplicationMain` C function.
 #[derive(Debug, Clone)]
 pub struct MainRecord {
@@ -138,6 +180,15 @@ pub struct RealLaunchReport {
     /// launch, in first-open order. The file-access census
     /// for guest code (ICU data, bundles, caches).
     pub guest_open_paths: Vec<String>,
+    /// Launch phase timings: (phase, microseconds), in
+    /// order. Always recorded; printed when
+    /// `IOS_RUNTIME_TIMING` is set.
+    pub timing_phases: Vec<(String, u64)>,
+    /// Wall microseconds from launch start to report build.
+    pub launch_total_us: u64,
+    /// Dispatches executed during initializers + guest main
+    /// (the `guest_run` phase), for dispatch-rate math.
+    pub guest_run_dispatches: u64,
 }
 
 pub(crate) struct GroupState {
@@ -17951,7 +18002,9 @@ pub fn launch_real_ipa_session_with_system(
     ipa: &[u8],
     system_root: Option<&std::path::Path>,
 ) -> Result<RealAppSession, BridgeError> {
+    let mut timer = PhaseTimer::new();
     let parsed = parse_ipa(ipa).map_err(|e| BridgeError::Dispatch(format!("ipa: {e}")))?;
+    timer.mark("parse_ipa");
     let image = &parsed.executable_parsed;
     let file = &parsed.executable;
 
@@ -18024,6 +18077,7 @@ pub fn launch_real_ipa_session_with_system(
             .set_bundle(parsed.bundle_name.clone(), files.clone());
         state_ref.uikit.set_bundle_files(files);
     }
+    timer.mark("bridge_setup");
 
     // Shipped images (embedded frameworks and dylibs): the
     // export graph resolves imports against their real
@@ -18091,14 +18145,21 @@ pub fn launch_real_ipa_session_with_system(
         }
         graph.add_image(&shipped.install_name, exports);
     }
+    timer.mark("discover_images");
     let mut bulk_bound_symbols: Vec<String> = Vec::new();
     let mut shipped_bound: HashSet<String> = HashSet::new();
     let mut system_bound: HashSet<String> = HashSet::new();
     let mut shipped_reals: Vec<macho_loader::RealImage> = Vec::new();
+    // Bind split for the prebinding question: fixup work
+    // (symbol resolution + patching) vs map/materialize.
+    // A prebound system image would skip the fixup share.
+    let mut images_fixup_us = 0u64;
+    let mut images_map_us = 0u64;
     for shipped in &all_images {
         if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
             eprintln!("trace: bind {}", shipped.install_name);
         }
+        let fixup_start = std::time::Instant::now();
         let deps: Vec<String> = shipped
             .image
             .dependencies
@@ -18125,6 +18186,8 @@ pub fn launch_real_ipa_session_with_system(
                 &system_names,
             )?
         };
+        images_fixup_us += fixup_start.elapsed().as_micros() as u64;
+        let map_start = std::time::Instant::now();
         let mut loader = MachOLoader::with_slide(shipped.slide)
             .map_err(|e| BridgeError::Dispatch(format!("loader: {e}")))?;
         let loaded = loader.map_image(&shipped.image, &patched).map_err(|e| {
@@ -18147,7 +18210,15 @@ pub fn launch_real_ipa_session_with_system(
             }
         }
         shipped_reals.push(real);
+        images_map_us += map_start.elapsed().as_micros() as u64;
     }
+    if timing_enabled() {
+        eprintln!(
+            "TIMING images_fixup_us={images_fixup_us} images_map_us={images_map_us} images={}",
+            all_images.len()
+        );
+    }
+    timer.mark("bind_map_images");
     if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
         eprintln!("trace: all images bound+mapped, binding main");
     }
@@ -18162,7 +18233,10 @@ pub fn launch_real_ipa_session_with_system(
         .iter()
         .map(|dep| dep.name.clone())
         .collect();
+    let mut main_fixup_us = 0u64;
+    let mut main_map_us = 0u64;
     for slide in [0u64, 0x1000_0000, 0x2000_0000, 0x4000_0000] {
+        let fixup_start = std::time::Instant::now();
         let (patched, bound, unresolved) = {
             let core_cell = RefCell::new(&mut bridge.core);
             let bulk_cell = RefCell::new(&mut bulk_bound_symbols);
@@ -18183,12 +18257,16 @@ pub fn launch_real_ipa_session_with_system(
                 &system_names,
             )?
         };
+        main_fixup_us += fixup_start.elapsed().as_micros() as u64;
+        let map_start = std::time::Instant::now();
         let mut loader = MachOLoader::with_slide(slide)
             .map_err(|e| BridgeError::Dispatch(format!("loader: {e}")))?;
         let loaded = loader
             .map_image(image, &patched)
             .map_err(|e| BridgeError::Dispatch(format!("map_image: {e}")))?;
-        match materialize_fixed(&loaded, &loader.memory) {
+        let materialized = materialize_fixed(&loaded, &loader.memory);
+        main_map_us += map_start.elapsed().as_micros() as u64;
+        match materialized {
             Ok(real) => {
                 bound_symbols = bound;
                 unresolved_symbols = unresolved;
@@ -18211,6 +18289,10 @@ pub fn launch_real_ipa_session_with_system(
                 .add_writable_range(segment.guest_addr, segment.len as u64);
         }
     }
+    if timing_enabled() {
+        eprintln!("TIMING main_fixup_us={main_fixup_us} main_map_us={main_map_us}");
+    }
+    timer.mark("bind_map_main");
     // Guest classes from every image, dependencies first,
     // so a framework superclass is realized before the main
     // executable's subclasses.
@@ -18264,6 +18346,7 @@ pub fn launch_real_ipa_session_with_system(
     bridge.core.register_guest_classes(image, slide)?;
     bridge.core.register_guest_protocols(image, slide)?;
     categories_merged += bridge.core.register_guest_categories(image, slide)?;
+    timer.mark("register_classes");
 
     // libSystem bridge wiring: dyld image registry (main
     // executable first, then load order), dlopen/dlsym export
@@ -18501,6 +18584,8 @@ pub fn launch_real_ipa_session_with_system(
     }
     let (shim, _ret) = bridge.core.entry_shim(entry);
     entry_state.pc = shim;
+    timer.mark("libsys_wiring");
+    let dispatches_before_run = bridge.core.calls;
 
     let _guard = bridge.activate();
     let mut initializers_run = 0usize;
@@ -18566,6 +18651,8 @@ pub fn launch_real_ipa_session_with_system(
         let HleState { libsys, log_lines, .. } = &mut *state_ref;
         libsys.flush_partials(log_lines);
     }
+    timer.mark("guest_run");
+    let guest_run_dispatches = bridge.core.calls - dispatches_before_run;
 
     let state_ref = state.borrow();
     let main_record = state_ref.main_record.clone();
@@ -18670,7 +18757,22 @@ pub fn launch_real_ipa_session_with_system(
         guest_imp_dispatches: aggregate_dispatch_routes(&bridge.core).0,
         host_dispatches: aggregate_dispatch_routes(&bridge.core).1,
         guest_open_paths: state_ref.libsys.open_paths.clone(),
+        timing_phases: timer.phases.clone(),
+        launch_total_us: timer.total_us(),
+        guest_run_dispatches,
     };
+    if timing_enabled() {
+        let guest_total: u64 = report.guest_imp_dispatches.iter().map(|(_, _, n)| *n).sum();
+        let host_total: u64 = report.host_dispatches.iter().map(|(_, _, n)| *n).sum();
+        eprintln!(
+            "TIMING launch_total_us={} dispatches={} guest_run_dispatches={} guest_imp={} host={}",
+            report.launch_total_us, report.dispatch_count, report.guest_run_dispatches,
+            guest_total, host_total
+        );
+        for (class, selector, n) in report.host_dispatches.iter().take(20) {
+            eprintln!("TIMING host_top {class} {selector} {n}");
+        }
+    }
     drop(state_ref);
     Ok(RealAppSession {
         bridge,
@@ -18682,6 +18784,10 @@ pub fn launch_real_ipa_session_with_system(
         window_is_guest: guest_window_present,
         guest_presses: 0,
         report,
+        first_frame_us: 0,
+        frames_rendered: 0,
+        frame_total_us: 0,
+        frame_dispatches: 0,
     })
 }
 
@@ -20494,6 +20600,17 @@ pub struct RealAppSession {
     /// deliverable action does not.
     guest_presses: u64,
     report: RealLaunchReport,
+    /// Wall microseconds of the first successful
+    /// `render_frame` call; 0 until a frame renders.
+    first_frame_us: u64,
+    /// Frames rendered through `render_frame`.
+    frames_rendered: u64,
+    /// Total wall microseconds across `render_frame` calls.
+    frame_total_us: u64,
+    /// Dispatches executed inside `render_frame` calls
+    /// (display-link ticks, draw delivery, layout): the
+    /// per-frame dispatch cost.
+    frame_dispatches: u64,
 }
 
 impl RealAppSession {
@@ -20524,7 +20641,25 @@ impl RealAppSession {
 
     /// Render the guest window into a width-by-height RGBA
     /// frame, letterboxed on black at the window's aspect.
+    /// Wall microseconds of the first successful frame
+    /// render; 0 until a frame renders.
+    pub fn first_frame_us(&self) -> u64 {
+        self.first_frame_us
+    }
+
+    /// Frame cost stats: (frames, total frame microseconds,
+    /// dispatches executed inside frame renders).
+    pub fn frame_stats(&self) -> (u64, u64, u64) {
+        (
+            self.frames_rendered,
+            self.frame_total_us,
+            self.frame_dispatches,
+        )
+    }
+
     pub fn render_frame(&mut self, width: u32, height: u32) -> Option<(u32, u32, Vec<u8>)> {
+        let frame_start = std::time::Instant::now();
+        let frame_calls_before = self.bridge.core.calls;
         if self.window_handle == 0 || width == 0 || height == 0 {
             return None;
         }
@@ -20560,6 +20695,20 @@ impl RealAppSession {
             let dst = (((offset_y + y) * width + offset_x) * 4) as usize;
             canvas[dst..dst + (render_w * 4) as usize]
                 .copy_from_slice(&frame.rgba[src..src + (render_w * 4) as usize]);
+        }
+        let frame_us = frame_start.elapsed().as_micros() as u64;
+        let frame_calls = self.bridge.core.calls - frame_calls_before;
+        self.frames_rendered += 1;
+        self.frame_total_us += frame_us;
+        self.frame_dispatches += frame_calls;
+        if self.first_frame_us == 0 {
+            self.first_frame_us = frame_us;
+        }
+        if timing_enabled() {
+            eprintln!(
+                "TIMING frame={} frame_us={} frame_dispatches={}",
+                self.frames_rendered, frame_us, frame_calls
+            );
         }
         Some((width, height, canvas))
     }
