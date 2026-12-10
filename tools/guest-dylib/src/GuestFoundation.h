@@ -250,4 +250,65 @@ static inline NSRange NSMakeRange(NSUInteger location, NSUInteger length) {
 NSInteger guest_foundation_version(void);
 NSUInteger guest_string_checksum(const char *bytes);
 
+// ---- NSXPC slice ----
+//
+// NSXPCConnection/NSXPCListener over the host XPC bridge
+// (IOSGuestXPCBridge, host index 668). The service runs in
+// a helper process; proxy messages cross a Mach-shaped
+// channel and the reply returns as the message result (or
+// invokes the trailing reply block). Slice limits: integer
+// arguments, integer/string results, synchronous reply.
+
+long IOSGuestXPCBridge(long op, long a1, long a2, long a3, long a4,
+                       long a5, long a6, long a7, long a8);
+
+@class NSXPCInterface;
+
+@interface IOSXPCProxy : NSObject {
+    long _conn;
+}
+- (id)initWithConnection:(long)conn;
+@end
+
+@interface NSXPCInterface : NSObject {
+    void *_protocol;
+}
++ (NSXPCInterface *)interfaceWithProtocol:(void *)protocol;
+@end
+
+@interface NSXPCConnection : NSObject {
+    NSString *_serviceName;
+    long _conn;
+    NSXPCInterface *_remoteInterface;
+    id _exportedObject;
+    NSXPCInterface *_exportedInterface;
+    IOSXPCProxy *_proxy;
+}
+- (id)initWithServiceName:(NSString *)serviceName;
+- (void)setRemoteObjectInterface:(NSXPCInterface *)interface;
+- (void)setExportedObject:(id)object;
+- (void)setExportedInterface:(NSXPCInterface *)interface;
+- (void)resume;
+- (void)invalidate;
+- (id)remoteObjectProxyWithErrorHandler:(void (^)(id error))handler;
+- (id)synchronousRemoteObjectProxyWithErrorHandler:(void (^)(id error))handler;
+// Runtime extension: spawn the service helper now so its
+// launch overlaps the caller's remaining startup work.
++ (void)prewarmServiceNamed:(NSString *)serviceName;
+// Runtime extension: this process's pid (service evidence).
++ (long)processIdentifier;
+@end
+
+@interface NSXPCListener : NSObject {
+    NSString *_serviceName;
+    id _exportedObject;
+    NSXPCInterface *_exportedInterface;
+}
+- (id)initWithMachServiceName:(NSString *)serviceName;
+- (void)setExportedObject:(id)object;
+- (void)setExportedInterface:(NSXPCInterface *)interface;
+// Blocks serving requests until the channel closes.
+- (void)resume;
+@end
+
 #endif

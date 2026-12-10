@@ -174,6 +174,9 @@ pub struct HleState {
     /// Guest Metal registry (devices, buffers,
     /// textures, drawables) behind the Metal bridge.
     pub(crate) metal: crate::guest_metal::MetalState,
+    /// XPC connections and the service-side exported
+    /// object behind the XPC bridge.
+    pub(crate) xpc: crate::guest_xpc::XpcState,
     /// Registered guest display links: address to paused.
     pub(crate) display_links: HashMap<u64, bool>,
     /// Guest gesture recognizer address to its host mirror
@@ -372,6 +375,7 @@ impl HleState {
             media_web: HashMap::new(),
             media_players: HashMap::new(),
             metal: crate::guest_metal::MetalState::default(),
+            xpc: crate::guest_xpc::XpcState::default(),
             display_links: HashMap::new(),
             media_epoch: std::time::Instant::now(),
             guest_controllers: HashMap::new(),
@@ -567,7 +571,7 @@ impl HleState {
     /// stand-ins return their guest address (identity holds);
     /// addr-0 externals are class objects; unarchived guest
     /// placeholders return the guest object built for them.
-    fn object_result(&mut self, core: &mut BridgeCore, id: ObjectId) -> MsgSendResult {
+    pub(crate) fn object_result(&mut self, core: &mut BridgeCore, id: ObjectId) -> MsgSendResult {
         if let Some(&addr) = self.unarchived_guest.get(&id) {
             return MsgSendResult::Value(addr);
         }
@@ -955,6 +959,11 @@ pub(crate) fn dispatch_call(
     core: &mut BridgeCore,
     call: &MsgCall,
 ) -> Result<MsgSendResult, BridgeError> {
+    // XPC proxy messages cross the channel to the service
+    // process; NSObject basics stay on the normal chain.
+    if crate::guest_xpc::is_proxy_call(cell, call) {
+        return crate::guest_xpc::proxy_dispatch(cell, core, call);
+    }
     // alloc and new allocate the receiver class; they are not
     // chain-dispatched. A guest alloc/new IMP still wins.
     if call.is_class_method && (call.selector == "alloc" || call.selector == "new") {
@@ -10386,6 +10395,9 @@ fn c_fn_for_symbol(name: &str) -> Option<u32> {
     if let Some(index) = crate::guest_metal::metal_fn_for_symbol(name) {
         return Some(index);
     }
+    if let Some(index) = crate::guest_xpc::xpc_fn_for_symbol(name) {
+        return Some(index);
+    }
     Some(match name {
         "_UIApplicationMain" => c_fn::UI_APPLICATION_MAIN,
         "_NSStringFromClass" => c_fn::NS_STRING_FROM_CLASS,
@@ -10948,6 +10960,9 @@ fn call_c_fn(
     }
     if index == crate::guest_metal::METAL_BRIDGE {
         return crate::guest_metal::call_metal_fn(cell, core, gate);
+    }
+    if index == crate::guest_xpc::XPC_BRIDGE {
+        return crate::guest_xpc::call_xpc_fn(cell, core, gate);
     }
     if index >= crate::guest_libsystem::libsys_fn::FIRST
         && index <= crate::guest_libsystem::libsys_fn::LAST
