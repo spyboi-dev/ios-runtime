@@ -45,6 +45,8 @@ enum {
     GAOpFrameSize = 66,
     GAOpAssetDuration = 67,
     GAOpAssetFrameSize = 68,
+    GAOpSetSessionVolume = 69,
+    GAOpSessionVolume = 70,
 };
 
 // --- CMTime ----------------------------------------------------
@@ -111,6 +113,10 @@ AVMediaType const AVMediaTypeAudio = @"soun";
 AVLayerVideoGravity const AVLayerVideoGravityResize = @"resize";
 AVLayerVideoGravity const AVLayerVideoGravityResizeAspect = @"resizeAspect";
 AVLayerVideoGravity const AVLayerVideoGravityResizeAspectFill = @"resizeAspectFill";
+
+AVAudioSessionCategory const AVAudioSessionCategoryPlayback = @"AVAudioSessionCategoryPlayback";
+AVAudioSessionCategory const AVAudioSessionCategorySoloAmbient = @"AVAudioSessionCategorySoloAmbient";
+AVAudioSessionCategory const AVAudioSessionCategoryAmbient = @"AVAudioSessionCategoryAmbient";
 
 // --- Internal cross-class helpers --------------------------------
 
@@ -511,6 +517,54 @@ AVLayerVideoGravity const AVLayerVideoGravityResizeAspectFill = @"resizeAspectFi
 
 - (BOOL)isReadyForDisplay {
     return _player != nil;
+}
+
+@end
+
+// --- AVAudioSession ----------------------------------------------
+//
+// Category and activation are guest-side state. The output
+// volume lives host-side in the audio channel: the launcher
+// applies it as AudioTrack volume. There is no guest setter
+// for outputVolume (it is read-only on iOS); the fixture
+// drives it through the bridge op directly.
+
+@implementation AVAudioSession
+
++ (AVAudioSession *)sharedInstance {
+    static AVAudioSession *instance = nil;
+    if (!instance) {
+        instance = [[AVAudioSession alloc] init];
+        instance->_category = AVAudioSessionCategorySoloAmbient;
+    }
+    return instance;
+}
+
+- (BOOL)setCategory:(AVAudioSessionCategory)category error:(NSError **)error {
+    (void)error;
+    _category = category;
+    return YES;
+}
+
+- (BOOL)setCategory:(AVAudioSessionCategory)category
+        withOptions:(AVAudioSessionCategoryOptions)options
+              error:(NSError **)error {
+    (void)options;
+    return [self setCategory:category error:error];
+}
+
+- (AVAudioSessionCategory)category {
+    return _category;
+}
+
+- (BOOL)setActive:(BOOL)active error:(NSError **)error {
+    (void)error;
+    _active = active;
+    return YES;
+}
+
+- (float)outputVolume {
+    return (float)ga_opd(GAOpSessionVolume, self, 0, 0, 0);
 }
 
 @end

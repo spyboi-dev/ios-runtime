@@ -29,6 +29,7 @@ use runtime_core::{GuestApplication, RuntimeConfig, RuntimeError};
 use std::ffi::{CStr, CString};
 
 pub mod aaudio;
+pub mod audio_out;
 pub mod audit;
 pub mod frame;
 pub mod guest_image;
@@ -275,6 +276,7 @@ fn load_ipa_bytes_inner(bytes: &[u8]) -> c_int {
     if STATE.lock().unwrap().config.is_none() {
         return ERR_NOT_INITIALIZED;
     }
+    crate::audio_out::reset();
     let failure = match crate::hle_dispatch::launch_real_ipa_session(bytes) {
         Ok(session) if session.window_is_guest() => {
             let report = session.report();
@@ -611,7 +613,38 @@ pub extern "C" fn ios_runtime_shutdown() -> c_int {
     state.real_session = None;
     state.window_is_guest = false;
     state.load_failure.clear();
+    drop(state);
+    crate::audio_out::reset();
     0
+}
+
+/// Pull mixed guest audio (44.1 kHz stereo PCM16, little
+/// endian) into `out`. The buffer is always filled: ring
+/// shortfalls pad with silence. Returns bytes written, or
+/// `ERR_INVALID_ARG` for a null buffer or odd capacity.
+#[no_mangle]
+pub extern "C" fn ios_runtime_pull_audio(out: *mut u8, capacity: usize) -> c_int {
+    if out.is_null() || capacity % 2 != 0 {
+        return ERR_INVALID_ARG;
+    }
+    let frames = capacity / 4;
+    if frames == 0 {
+        return 0;
+    }
+    let mut pcm = vec![0i16; frames * 2];
+    crate::audio_out::pull_pcm(&mut pcm);
+    let bytes = unsafe { std::slice::from_raw_parts_mut(out, frames * 4) };
+    for (i, sample) in pcm.iter().enumerate() {
+        bytes[i * 2..i * 2 + 2].copy_from_slice(&sample.to_le_bytes());
+    }
+    (frames * 4) as c_int
+}
+
+/// Guest AVAudioSession output volume in thousandths
+/// (0..=1000). The launcher applies it as AudioTrack volume.
+#[no_mangle]
+pub extern "C" fn ios_runtime_audio_volume_milli() -> c_int {
+    (crate::audio_out::session_volume() * 1000.0).round() as c_int
 }
 
 /// Nul-terminated version string. The caller must not free it.
@@ -1041,6 +1074,35 @@ pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativePullFrame<'loca
     let mut width = 0u32;
     let mut height = 0u32;
     ios_runtime_pull_frame(addr, capacity, &mut width, &mut height)
+}
+
+/// Pull mixed guest audio into a direct ByteBuffer (44.1 kHz
+/// stereo PCM16). Returns bytes written; the buffer is always
+/// filled, with silence padding ring shortfalls.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativePullAudio<'local>(
+    env: jni::JNIEnv<'local>,
+    _this: jni::objects::JObject<'local>,
+    buffer: jni::objects::JByteBuffer<'local>,
+) -> jni::sys::jint {
+    let addr = match env.get_direct_buffer_address(&buffer) {
+        Ok(a) => a,
+        Err(_) => return ERR_INVALID_ARG,
+    };
+    let capacity = match env.get_direct_buffer_capacity(&buffer) {
+        Ok(c) => c,
+        Err(_) => return ERR_INVALID_ARG,
+    };
+    ios_runtime_pull_audio(addr, capacity)
+}
+
+/// Guest AVAudioSession output volume in thousandths.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeAudioVolumeMilli(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) -> c_int {
+    ios_runtime_audio_volume_milli()
 }
 
 #[cfg(test)]

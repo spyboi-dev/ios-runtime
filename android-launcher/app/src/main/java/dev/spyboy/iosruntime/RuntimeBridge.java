@@ -22,6 +22,12 @@ public class RuntimeBridge {
     /** Copies the latest RGBA frame into a direct ByteBuffer. Returns bytes copied. */
     public native int nativePullFrame(java.nio.ByteBuffer buffer);
 
+    /** Copies mixed guest audio (44.1 kHz stereo PCM16) into a direct ByteBuffer. Returns bytes copied. */
+    public native int nativePullAudio(java.nio.ByteBuffer buffer);
+
+    /** Guest AVAudioSession output volume in thousandths (0..1000). */
+    public native int nativeAudioVolumeMilli();
+
     public native int nativeTouchDown(float x, float y);
 
     public native int nativeTouchMove(float x, float y);
