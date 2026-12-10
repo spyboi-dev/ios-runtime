@@ -39,8 +39,8 @@ use macho_loader::{
 use native_executor::{build_entry_state, enter_guest};
 use objc_runtime::bridge::{BridgeError, MsgSendArgs, MsgSendResult};
 use objc_runtime::direct::{
-    kind, stub_for_symbol, BridgeCore, CFnHandler, DirectBridge, DirectDispatcher, DirectGate,
-    GuestReturn, MsgCall,
+    kind, stub_for_symbol, BridgeCore, CFnHandler, CachedResolution, DirectBridge,
+    DirectDispatcher, DirectGate, GuestReturn, MsgCall,
 };
 use uikit::{DispatchArg, DispatchValue, UIKitError, UIKitRuntime};
 
@@ -498,6 +498,25 @@ impl HleState {
                 name,
                 "NSObject" | "UIResponder" | "UIApplication" | "NSUserDefaults" | "NSValue"
             )
+    }
+
+    /// Materialize a known class (routed or registry) on
+    /// first lookup, with its superclass chain. The registry
+    /// surface registers lazily through here instead of all
+    /// 7,225 classes at launch; unknown names stay unknown
+    /// so `objc_getClass` keeps returning nil for them.
+    fn ensure_class(&mut self, core: &mut BridgeCore, name: &str) -> u64 {
+        if let Some(addr) = core.class_object(name) {
+            return addr;
+        }
+        if !self.is_routed(name) && !api_registry::is_registered_class(name) {
+            return 0;
+        }
+        let addr = core.register_hle_class_chain(name, &|c| self.superclass_of(c));
+        if !self.is_routed(name) {
+            self.placeholders.insert(name.to_string());
+        }
+        addr
     }
 
     fn superclass_of(&self, name: &str) -> Option<String> {
@@ -993,6 +1012,10 @@ impl DirectDispatcher for HleDispatcher {
         // mapping is already dropped. Removing views from the
         // hierarchy on dealloc is R2 work.
     }
+
+    fn ensure_class(&mut self, core: &mut BridgeCore, name: &str) -> u64 {
+        self.state.borrow_mut().ensure_class(core, name)
+    }
 }
 
 /// Dispatch one message. The state borrow is taken per chain
@@ -1104,8 +1127,35 @@ pub(crate) fn dispatch_call(
     // only on guest receivers. A bridge object (host
     // NSString from currentTitle, say) keeps host routing
     // even when a guest dylib implements its class.
-    let bridge_receiver =
-        !call.is_class_method && core.lookup_object(call.object_addr).is_some();
+    let bridge_receiver = !call.is_class_method && core.lookup_object(call.object_addr).is_some();
+    // Memoized resolution: repeat (class, selector) pairs
+    // skip the chain walks below. The method epoch guards
+    // the cache against class/category/IMP changes; a host
+    // hint that stops applying falls through to the walk.
+    let cache_key = (
+        core.intern_id(&start),
+        core.intern_id(&call.selector),
+        call.is_class_method,
+        bridge_receiver,
+    );
+    if let Some(resolution) = core.dispatch_cache_get(cache_key) {
+        match resolution {
+            CachedResolution::GuestImp { imp, types, stub } => {
+                if stub {
+                    core.log_trap(&call.class, &call.selector);
+                }
+                return call_guest_imp(core, call, imp, &types);
+            }
+            CachedResolution::HostClass(class_id) => {
+                let class = core.intern_name(class_id).to_string();
+                match try_class(cell, core, &class, call) {
+                    Ok(result) => return Ok(result),
+                    Err(BridgeError::UnknownSelector { .. }) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
     // Phase 1: guest IMPs win over host routing for guest
     // receivers and class methods, walking the whole chain
     // first so a superclass IMP (UIView setFrame:) is not
@@ -1117,9 +1167,17 @@ pub(crate) fn dispatch_call(
                 .guest_imp_in_class(&class, &call.selector, call.is_class_method)
                 .map(|m| (m.imp, m.types.clone()))
             {
-                if cell.borrow().stub_classes.contains(&class) {
-                    core.trap_dispatches
-                        .push((call.class.clone(), call.selector.clone()));
+                let stub = cell.borrow().stub_classes.contains(&class);
+                core.dispatch_cache_put(
+                    cache_key,
+                    CachedResolution::GuestImp {
+                        imp,
+                        types: Rc::from(types.as_str()),
+                        stub,
+                    },
+                );
+                if stub {
+                    core.log_trap(&call.class, &call.selector);
                 }
                 return call_guest_imp(core, call, imp, &types);
             }
@@ -1139,7 +1197,11 @@ pub(crate) fn dispatch_call(
         for _ in 0..256 {
             let result = try_class(cell, core, &class, call);
             match result {
-                Ok(result) => return Ok(result),
+                Ok(result) => {
+                    let class_id = core.intern_id(&class);
+                    core.dispatch_cache_put(cache_key, CachedResolution::HostClass(class_id));
+                    return Ok(result);
+                }
                 Err(BridgeError::UnknownSelector { .. }) => {
                     match core.superclass_name(&class).map(|s| s.to_string()) {
                         Some(superclass) => class = superclass,
@@ -1160,9 +1222,17 @@ pub(crate) fn dispatch_call(
                 .guest_imp_in_class(&class, &call.selector, call.is_class_method)
                 .map(|m| (m.imp, m.types.clone()))
             {
-                if cell.borrow().stub_classes.contains(&class) {
-                    core.trap_dispatches
-                        .push((call.class.clone(), call.selector.clone()));
+                let stub = cell.borrow().stub_classes.contains(&class);
+                core.dispatch_cache_put(
+                    cache_key,
+                    CachedResolution::GuestImp {
+                        imp,
+                        types: Rc::from(types.as_str()),
+                        stub,
+                    },
+                );
+                if stub {
+                    core.log_trap(&call.class, &call.selector);
                 }
                 return call_guest_imp(core, call, imp, &types);
             }
@@ -1243,8 +1313,7 @@ fn call_guest_imp(
     imp: u64,
     types: &str,
 ) -> Result<MsgSendResult, BridgeError> {
-    core.guest_imp_dispatches
-        .push((call.class.clone(), call.selector.clone()));
+    core.log_guest_imp(&call.class, &call.selector);
     let sel = core.intern_selector(&call.selector);
     // x8 is a struct-return destination only for indirect
     // returns: non-HFA structs over 16 bytes (CMTime and
@@ -1406,8 +1475,7 @@ pub(crate) fn drive_guest_view_load(
         // Direct lifecycle IMP calls record their guest
         // route like call_guest_imp does, so dispatch
         // splits credit the guest code that ran.
-        core.guest_imp_dispatches
-            .push((class.clone(), "loadView".to_string()));
+        core.log_guest_imp(&class, "loadView");
         let sel = core.intern_selector("loadView");
         core.call_guest_method(imp, addr, sel, &empty, 0)?;
     }
@@ -1420,8 +1488,7 @@ pub(crate) fn drive_guest_view_load(
         let guest_view = match core.guest_imp(&class, "view", false) {
             Some(method) => {
                 let imp = method.imp;
-                core.guest_imp_dispatches
-                    .push((class.clone(), "view".to_string()));
+                core.log_guest_imp(&class, "view");
                 let sel = core.intern_selector("view");
                 core.call_guest_method(imp, addr, sel, &empty, 0)
                     .map(|ret| ret.x0)
@@ -1502,8 +1569,7 @@ pub(crate) fn drive_guest_view_load(
     }
     if let Some(method) = core.guest_imp(&class, "viewDidLoad", false) {
         let imp = method.imp;
-        core.guest_imp_dispatches
-            .push((class.clone(), "viewDidLoad".to_string()));
+        core.log_guest_imp(&class, "viewDidLoad");
         let sel = core.intern_selector("viewDidLoad");
         core.call_guest_method(imp, addr, sel, &empty, 0)?;
     }
@@ -1665,7 +1731,8 @@ fn basics(
             )),
             "superclass" => Ok(MsgSendResult::Value(
                 core.superclass_name(&call.class)
-                    .and_then(|name| core.class_object(name))
+                    .map(|name| name.to_string())
+                    .map(|name| state.ensure_class(core, &name))
                     .unwrap_or(0),
             )),
             "alloc" | "new" => Err(unknown_selector(&call.class, selector)),
@@ -11080,29 +11147,33 @@ fn call_c_fn(
     let mut state = cell.borrow_mut();
     match index {
         c_fn::NS_STRING_FROM_CLASS => {
-            let name = core
-                .name_from_class_struct(x[0])
-                .or_else(|_| {
-                    core.class_name(x[0])
-                        .map(|s| s.to_string())
-                        .ok_or(BridgeError::UnknownReceiver(x[0]))
-                })?;
+            let name = core.name_from_class_struct(x[0]).or_else(|_| {
+                core.class_name(x[0])
+                    .map(|s| s.to_string())
+                    .ok_or(BridgeError::UnknownReceiver(x[0]))
+            })?;
             let id = state.foundation.nsstring(&name);
             gate.x[0] = core.object_addr_for("NSString", id.0);
         }
         c_fn::NS_CLASS_FROM_STRING => {
             gate.x[0] = state
                 .nsstring_value_of(core, x[0])
-                .and_then(|name| core.class_object(&name))
+                .map(|name| state.ensure_class(core, &name))
                 .unwrap_or(0);
         }
         c_fn::CG_AFFINE_TRANSFORM_MAKE_SCALE => {
-            let (sx, sy) = (f64::from_bits(gate.v[0] as u64), f64::from_bits(gate.v[1] as u64));
+            let (sx, sy) = (
+                f64::from_bits(gate.v[0] as u64),
+                f64::from_bits(gate.v[1] as u64),
+            );
             write_transform(core, x[8], [sx, 0.0, 0.0, sy, 0.0, 0.0]);
             gate.x[0] = x[8];
         }
         c_fn::CG_AFFINE_TRANSFORM_MAKE_TRANSLATION => {
-            let (tx, ty) = (f64::from_bits(gate.v[0] as u64), f64::from_bits(gate.v[1] as u64));
+            let (tx, ty) = (
+                f64::from_bits(gate.v[0] as u64),
+                f64::from_bits(gate.v[1] as u64),
+            );
             write_transform(core, x[8], [1.0, 0.0, 0.0, 1.0, tx, ty]);
             gate.x[0] = x[8];
         }
@@ -15143,8 +15214,9 @@ fn resolve_hle_symbol(
     Some(slot)
 }
 
-/// Register every registry class (plus the hand-routed ones) in
-/// the bridge class table before binding.
+/// Register the hand-routed classes in the bridge class
+/// table before binding. Registry-only classes register
+/// lazily on first lookup (see `HleState::ensure_class`).
 fn pre_register_classes(core: &mut BridgeCore, state: &HleState) {
     let mut names: Vec<String> = Vec::new();
     for class in &state.uikit.objc.classes {
@@ -15163,13 +15235,13 @@ fn pre_register_classes(core: &mut BridgeCore, state: &HleState) {
     ] {
         names.push(extra.to_string());
     }
-    // The full SDK surface: every registry class exists as a
-    // placeholder before the guest runs, so class lookups by
-    // name (NSClassFromString, Swift runtime metadata) find
-    // the whole surface, not only what the binder referenced.
-    for (_, name, _) in api_registry::CLASSES {
-        names.push(name.to_string());
-    }
+    // The full SDK surface registers lazily: registry
+    // classes materialize on first lookup (`objc_getClass`,
+    // `NSClassFromString`, the binder's class symbols)
+    // through `HleState::ensure_class`, so launch pays only
+    // for the routed classes above plus what the app
+    // touches. Registering all 7,225 registry classes here
+    // cost most of the bridge_setup phase.
     names.sort();
     names.dedup();
     for name in names {
@@ -15397,30 +15469,47 @@ fn order_images(images: Vec<ShippedImage>) -> Vec<ShippedImage> {
 
 /// Split a run's dispatches by serving route: guest IMP
 /// dispatches, and host-routed dispatches (successful
-/// dispatch-log entries minus the guest-served ones). Both
+/// dispatch tally minus the guest-served ones). Both
 /// come back as (class, selector, count), most-used first.
 fn aggregate_dispatch_routes(
     core: &BridgeCore,
 ) -> (Vec<(String, String, u64)>, Vec<(String, String, u64)>) {
-    let mut guest_counts: HashMap<(String, String), u64> = HashMap::new();
-    for (class, selector) in &core.guest_imp_dispatches {
-        *guest_counts
-            .entry((class.clone(), selector.clone()))
-            .or_insert(0) += 1;
-    }
-    let mut host_counts: HashMap<(String, String), u64> = HashMap::new();
-    for (class, selector, ok) in &core.dispatch_log {
+    let guest_counts: HashMap<(String, String), u64> = core
+        .guest_imp_counts
+        .iter()
+        .map(|((class_id, selector_id), count)| {
+            (
+                (
+                    core.intern_name(*class_id).to_string(),
+                    core.intern_name(*selector_id).to_string(),
+                ),
+                *count,
+            )
+        })
+        .collect();
+    let mut host_counts: HashMap<(u32, u32), u64> = HashMap::new();
+    for ((class_id, selector_id, ok), count) in &core.dispatch_counts {
         if *ok {
-            *host_counts
-                .entry((class.clone(), selector.clone()))
-                .or_insert(0) += 1;
+            *host_counts.entry((*class_id, *selector_id)).or_insert(0) += count;
         }
     }
-    for (class, selector) in &core.guest_imp_dispatches {
-        if let Some(count) = host_counts.get_mut(&(class.clone(), selector.clone())) {
-            *count = count.saturating_sub(1);
+    for (pair, count) in &core.guest_imp_counts {
+        if let Some(host) = host_counts.get_mut(pair) {
+            *host = host.saturating_sub(*count);
         }
     }
+    let host_counts: HashMap<(String, String), u64> = host_counts
+        .into_iter()
+        .map(|((class_id, selector_id), count)| {
+            (
+                (
+                    core.intern_name(class_id).to_string(),
+                    core.intern_name(selector_id).to_string(),
+                ),
+                count,
+            )
+        })
+        .collect();
     let finish = |counts: HashMap<(String, String), u64>| {
         let mut out: Vec<(String, String, u64)> = counts
             .into_iter()
@@ -20882,7 +20971,7 @@ impl RealAppSession {
 
     /// Message dispatches so far, live.
     pub fn dispatch_count(&self) -> usize {
-        self.bridge.core.dispatch_log.len()
+        self.bridge.core.dispatch_total as usize
     }
 
     /// Selectors no class implemented, live.
@@ -20910,12 +20999,20 @@ impl RealAppSession {
     /// most-used first. This is the port worklist: selectors
     /// no real implementation covers yet.
     pub fn trap_dispatches(&self) -> Vec<(String, String, u64)> {
-        let mut counts: HashMap<(String, String), u64> = HashMap::new();
-        for (class, selector) in &self.bridge.core.trap_dispatches {
-            *counts
-                .entry((class.clone(), selector.clone()))
-                .or_insert(0) += 1;
-        }
+        let core = &self.bridge.core;
+        let counts: HashMap<(String, String), u64> = core
+            .trap_counts
+            .iter()
+            .map(|((class_id, selector_id), count)| {
+                (
+                    (
+                        core.intern_name(*class_id).to_string(),
+                        core.intern_name(*selector_id).to_string(),
+                    ),
+                    *count,
+                )
+            })
+            .collect();
         let mut out: Vec<(String, String, u64)> = counts
             .into_iter()
             .map(|((class, selector), count)| (class, selector, count))
@@ -21666,21 +21763,9 @@ mod tests {
         assert_ne!(addr, 0);
         assert_eq!(bridge.core.bulk_stub_name(0), Some("_no_such_fn_xyz"));
 
-        bridge.core.dispatch_log.push((
-            "AVPlayer".to_string(),
-            "play".to_string(),
-            false,
-        ));
-        bridge.core.dispatch_log.push((
-            "AVPlayer".to_string(),
-            "play".to_string(),
-            false,
-        ));
-        bridge.core.dispatch_log.push((
-            "UILabel".to_string(),
-            "setText:".to_string(),
-            true,
-        ));
+        bridge.core.log_dispatch("AVPlayer", "play", false);
+        bridge.core.log_dispatch("AVPlayer", "play", false);
+        bridge.core.log_dispatch("UILabel", "setText:", true);
         *bridge
             .core
             .bulk_trap_hits
@@ -22299,26 +22384,17 @@ mod tests {
         let core = &mut bridge.core;
         // Two guest-served sends and one host-served send,
         // plus a failed send that must not count as host work.
-        core.dispatch_log
-            .push(("NSString".into(), "length".into(), true));
-        core.dispatch_log
-            .push(("NSString".into(), "length".into(), true));
-        core.dispatch_log
-            .push(("NSString".into(), "alloc".into(), true));
-        core.dispatch_log
-            .push(("NSString".into(), "missing".into(), false));
-        core.guest_imp_dispatches
-            .push(("NSString".into(), "length".into()));
-        core.guest_imp_dispatches
-            .push(("NSString".into(), "length".into()));
+        core.log_dispatch("NSString", "length", true);
+        core.log_dispatch("NSString", "length", true);
+        core.log_dispatch("NSString", "alloc", true);
+        core.log_dispatch("NSString", "missing", false);
+        core.log_guest_imp("NSString", "length");
+        core.log_guest_imp("NSString", "length");
         let (guest, host) = aggregate_dispatch_routes(core);
         assert_eq!(
             guest,
             vec![("NSString".to_string(), "length".to_string(), 2)]
         );
-        assert_eq!(
-            host,
-            vec![("NSString".to_string(), "alloc".to_string(), 1)]
-        );
+        assert_eq!(host, vec![("NSString".to_string(), "alloc".to_string(), 1)]);
     }
 }

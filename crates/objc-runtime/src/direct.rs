@@ -263,7 +263,8 @@ pub fn stub_for_symbol(name: &str) -> Option<(u64, u64)> {
         "_objc_addLoadImageFunc" => (kind::RUNTIME_FN, rf::ADD_LOAD_IMAGE_FUNC),
         "_objc_constructInstance" => (kind::RUNTIME_FN, rf::CONSTRUCT_INSTANCE),
         "_objc_destructInstance" => (kind::RUNTIME_FN, rf::DESTRUCT_INSTANCE),
-        "_objc_setHook_getClass" | "_objc_setHook_getImageName"
+        "_objc_setHook_getClass"
+        | "_objc_setHook_getImageName"
         | "_objc_setHook_lazyClassNamer" => (kind::RUNTIME_FN, rf::SET_HOOK),
         "_class_respondsToSelector" => (kind::RUNTIME_FN, rf::CLASS_RESPONDS_TO_SELECTOR),
         "_object_getClassName" => (kind::RUNTIME_FN, rf::OBJECT_GET_CLASS_NAME),
@@ -559,18 +560,42 @@ pub struct BridgeCore {
     pub abort_lr: u64,
     /// Fatal error message once one occurs; the launch aborts.
     pub fatal: Option<String>,
-    /// Every dispatch: (class, selector, succeeded).
-    pub dispatch_log: Vec<(String, String, bool)>,
-    /// Dispatches that executed a guest IMP: (class, selector).
-    /// A (class, selector) present here was served by guest
-    /// code, not by host HLE routing; the launch report
-    /// subtracts these from the dispatch log to name the
-    /// host-routed remainder.
-    pub guest_imp_dispatches: Vec<(String, String)>,
+    /// Interned class/selector names for the dispatch
+    /// tallies and cache: id -> name, plus the reverse map.
+    /// Dispatches repeat the same names thousands of times;
+    /// tallies keyed by id avoid two String allocations per
+    /// dispatch.
+    intern_names: Vec<String>,
+    intern_ids: HashMap<String, u32>,
+    /// SEL pointer -> interned selector id. Selector strings
+    /// are immutable in guest memory (methname sections and
+    /// interned copies), so the name resolves once per SEL.
+    sel_cache: HashMap<u64, u32>,
+    /// Every dispatch tallied: (class id, selector id,
+    /// succeeded) -> count.
+    pub dispatch_counts: HashMap<(u32, u32, bool), u64>,
+    /// Total dispatches logged (the old dispatch-log length).
+    pub dispatch_total: u64,
+    /// Dispatches that executed a guest IMP, tallied by
+    /// (class id, selector id). A pair present here was
+    /// served by guest code, not host HLE routing; the
+    /// launch report subtracts these from the dispatch
+    /// tally to name the host-routed remainder.
+    pub guest_imp_counts: HashMap<(u32, u32), u64>,
     /// Dispatches served by survey trap IMPs (receiver
     /// class, selector), recorded by the dispatcher when
     /// the IMP's defining class is a stub class.
-    pub trap_dispatches: Vec<(String, String)>,
+    pub trap_counts: HashMap<(u32, u32), u64>,
+    /// Bumped whenever the method tables change (class or
+    /// category registration, class_addMethod, IMP swaps);
+    /// the dispatch resolution cache keys off it.
+    pub method_epoch: u64,
+    /// Memoized dispatch resolutions: (start class id,
+    /// selector id, is class method, bridge receiver) ->
+    /// resolution, valid for `dispatch_cache_epoch`.
+    pub dispatch_cache: HashMap<(u32, u32, bool, bool), CachedResolution>,
+    /// Epoch the dispatch cache was built under.
+    pub dispatch_cache_epoch: u64,
     /// Dispatches that found no implementation: (class, selector).
     pub unknown_dispatches: Vec<(String, String)>,
     /// Typed trap messages (stack check, stub binder, ...).
@@ -626,6 +651,26 @@ pub struct BridgeCore {
     pub dyld_images: Vec<DyldImageInfo>,
     /// Callbacks registered through objc_addLoadImageFunc.
     load_image_funcs: Vec<u64>,
+}
+
+/// A memoized dispatch resolution: where a (class,
+/// selector) pair routes, so repeat dispatches skip the
+/// superclass-chain walks. Valid until the method epoch
+/// moves (see `BridgeCore::method_epoch`).
+#[derive(Debug, Clone)]
+pub enum CachedResolution {
+    /// A guest IMP serves the pair. `stub` records that the
+    /// defining class is a survey stub, for the trap census.
+    GuestImp {
+        imp: u64,
+        types: std::rc::Rc<str>,
+        stub: bool,
+    },
+    /// Host HLE routing at this class (interned id) serves
+    /// the pair. A hint: the dispatcher re-runs that
+    /// class's routing and falls back to the full walk when
+    /// it no longer applies.
+    HostClass(u32),
 }
 
 /// One loaded image as the dyld image APIs report it.
@@ -779,9 +824,16 @@ impl BridgeCore {
             rng_state: 0x9e37_79b9_7f4a_7c15,
             abort_lr: 0,
             fatal: None,
-            dispatch_log: Vec::new(),
-            guest_imp_dispatches: Vec::new(),
-            trap_dispatches: Vec::new(),
+            intern_names: Vec::new(),
+            intern_ids: HashMap::new(),
+            sel_cache: HashMap::new(),
+            dispatch_counts: HashMap::new(),
+            dispatch_total: 0,
+            guest_imp_counts: HashMap::new(),
+            trap_counts: HashMap::new(),
+            method_epoch: 0,
+            dispatch_cache: HashMap::new(),
+            dispatch_cache_epoch: 0,
             unknown_dispatches: Vec::new(),
             traps: Vec::new(),
             calls: 0,
@@ -1301,6 +1353,7 @@ impl BridgeCore {
         self.class_by_addr.insert(class_addr, name.to_string());
         self.class_by_addr.insert(metaclass_addr, name.to_string());
         self.metaclass_addrs.insert(metaclass_addr);
+        self.bump_method_epoch();
         class_addr
     }
 
@@ -1563,6 +1616,9 @@ impl BridgeCore {
                 break;
             }
         }
+        if registered > 0 {
+            self.bump_method_epoch();
+        }
         Ok(registered)
     }
 
@@ -1801,6 +1857,9 @@ impl BridgeCore {
                 merge_methods(&mut entry.1, class_methods);
             }
             merged += 1;
+        }
+        if merged > 0 {
+            self.bump_method_epoch();
         }
         Ok(merged)
     }
@@ -2051,6 +2110,7 @@ impl BridgeCore {
         self.class_by_addr.insert(metaclass_addr, name.to_string());
         self.metaclass_addrs.insert(metaclass_addr);
         self.dynamic_classes.insert(name.to_string());
+        self.bump_method_epoch();
         class_addr
     }
 
@@ -2095,6 +2155,7 @@ impl BridgeCore {
                 return false;
             }
             list.push(method);
+            self.bump_method_epoch();
             return true;
         }
         let entry = self.category_methods.entry(name).or_default();
@@ -2103,6 +2164,7 @@ impl BridgeCore {
             return false;
         }
         list.push(method);
+        self.bump_method_epoch();
         true
     }
 
@@ -2423,6 +2485,7 @@ impl BridgeCore {
             self.set_method_imp(&class, &selector, class_method, imp);
         }
         self.write_u64(slot + 16, imp);
+        self.bump_method_epoch();
         old
     }
 
@@ -2786,12 +2849,7 @@ impl BridgeCore {
         if !self.class_by_addr.contains_key(&isa) {
             if trace_enabled() {
                 let words: Vec<String> = (0..6)
-                    .map(|i| {
-                        format!(
-                            "{:#x}",
-                            self.read_u64(addr + i * 8).unwrap_or(0)
-                        )
-                    })
+                    .map(|i| format!("{:#x}", self.read_u64(addr + i * 8).unwrap_or(0)))
                     .collect();
                 eprintln!(
                     "trace: lazy realize receiver {addr:#x} isa {isa:#x} words [{}]",
@@ -3000,6 +3058,95 @@ impl BridgeCore {
     /// data-region copies).
     pub fn selector_name(&self, sel: u64) -> Result<String, BridgeError> {
         self.read_cstr(sel)
+    }
+
+    /// Intern a class or selector name for the dispatch
+    /// tallies and cache; returns its stable id.
+    pub fn intern_id(&mut self, name: &str) -> u32 {
+        if let Some(&id) = self.intern_ids.get(name) {
+            return id;
+        }
+        let id = self.intern_names.len() as u32;
+        self.intern_names.push(name.to_string());
+        self.intern_ids.insert(name.to_string(), id);
+        id
+    }
+
+    /// Name for an interned id.
+    pub fn intern_name(&self, id: u32) -> &str {
+        self.intern_names
+            .get(id as usize)
+            .map(|s| s.as_str())
+            .unwrap_or("")
+    }
+
+    /// Selector string for a SEL pointer, memoized by
+    /// pointer: msgSend resolves the same SELs repeatedly.
+    pub fn selector_name_cached(&mut self, sel: u64) -> Result<String, BridgeError> {
+        if let Some(&id) = self.sel_cache.get(&sel) {
+            return Ok(self.intern_name(id).to_string());
+        }
+        let name = self.read_cstr(sel)?;
+        let id = self.intern_id(&name);
+        self.sel_cache.insert(sel, id);
+        Ok(name)
+    }
+
+    /// Tally one dispatch.
+    pub fn log_dispatch(&mut self, class: &str, selector: &str, ok: bool) {
+        let class_id = self.intern_id(class);
+        let selector_id = self.intern_id(selector);
+        *self
+            .dispatch_counts
+            .entry((class_id, selector_id, ok))
+            .or_insert(0) += 1;
+        self.dispatch_total += 1;
+    }
+
+    /// Tally one guest-IMP dispatch.
+    pub fn log_guest_imp(&mut self, class: &str, selector: &str) {
+        let class_id = self.intern_id(class);
+        let selector_id = self.intern_id(selector);
+        *self
+            .guest_imp_counts
+            .entry((class_id, selector_id))
+            .or_insert(0) += 1;
+    }
+
+    /// Tally one survey-trap dispatch.
+    pub fn log_trap(&mut self, class: &str, selector: &str) {
+        let class_id = self.intern_id(class);
+        let selector_id = self.intern_id(selector);
+        *self.trap_counts.entry((class_id, selector_id)).or_insert(0) += 1;
+    }
+
+    /// Note a method-table change; memoized resolutions
+    /// from earlier epochs stop applying.
+    pub fn bump_method_epoch(&mut self) {
+        self.method_epoch += 1;
+    }
+
+    /// Memoized resolution for a dispatch key, when the
+    /// cache epoch is current.
+    pub fn dispatch_cache_get(&self, key: (u32, u32, bool, bool)) -> Option<CachedResolution> {
+        if self.dispatch_cache_epoch != self.method_epoch {
+            return None;
+        }
+        self.dispatch_cache.get(&key).cloned()
+    }
+
+    /// Memoize a dispatch resolution under the current
+    /// method epoch, clearing stale entries first.
+    pub fn dispatch_cache_put(
+        &mut self,
+        key: (u32, u32, bool, bool),
+        resolution: CachedResolution,
+    ) {
+        if self.dispatch_cache_epoch != self.method_epoch {
+            self.dispatch_cache.clear();
+            self.dispatch_cache_epoch = self.method_epoch;
+        }
+        self.dispatch_cache.insert(key, resolution);
     }
 
     /// Intern a selector name: returns a stable SEL pointer.
@@ -3269,6 +3416,16 @@ pub trait DirectDispatcher {
 
     /// Host-side teardown when an object's refcount reaches zero.
     fn dealloc(&mut self, _core: &mut BridgeCore, _class: &str, _handle: u64) {}
+
+    /// Materialize a class by name on first lookup
+    /// (`objc_getClass` and friends): the full SDK surface
+    /// registers lazily instead of up front, so launch only
+    /// pays for classes the app touches. Returns the class
+    /// struct address, or 0 when the name is not a known
+    /// class.
+    fn ensure_class(&mut self, _core: &mut BridgeCore, _name: &str) -> u64 {
+        0
+    }
 }
 
 /// C-function implementations for `kind::C_FN` stubs. The handler
@@ -3464,7 +3621,7 @@ impl DirectBridge {
             self.zero_result(gate, stret);
             return;
         }
-        let selector = match self.core.selector_name(gate.x[1]) {
+        let selector = match self.core.selector_name_cached(gate.x[1]) {
             Ok(s) => s,
             Err(e) => {
                 self.fatal(gate, format!("msgSend: {e}"));
@@ -3530,22 +3687,16 @@ impl DirectBridge {
         let result = dispatcher.dispatch(core, &call);
         match result {
             Ok(result) => {
-                self.core
-                    .dispatch_log
-                    .push((class, selector, true));
+                self.core.log_dispatch(&class, &selector, true);
                 self.apply_result(gate, result, stret);
             }
             Err(BridgeError::UnknownSelector { class, selector }) => {
-                self.core
-                    .dispatch_log
-                    .push((class.clone(), selector.clone(), false));
+                self.core.log_dispatch(&class, &selector, false);
                 self.core.unknown_dispatches.push((class, selector));
                 self.zero_result(gate, stret);
             }
             Err(BridgeError::UnknownClass(name)) => {
-                self.core
-                    .dispatch_log
-                    .push((class.clone(), selector.clone(), false));
+                self.core.log_dispatch(&class, &selector, false);
                 self.core.unknown_dispatches.push((name, selector));
                 self.zero_result(gate, stret);
             }
@@ -3554,14 +3705,14 @@ impl DirectBridge {
                 // this object or arguments. Bulk contract:
                 // record it and return zero so the guest
                 // keeps running; the census counts it.
-                self.core.dispatch_log.push((class, selector, false));
+                self.core.log_dispatch(&class, &selector, false);
                 self.core
                     .traps
                     .push(format!("dispatch failed, returned zero: {message}"));
                 self.zero_result(gate, stret);
             }
             Err(e) => {
-                self.core.dispatch_log.push((class, selector, false));
+                self.core.log_dispatch(&class, &selector, false);
                 self.fatal(gate, format!("dispatch: {e}"));
             }
         }
@@ -3931,13 +4082,30 @@ impl DirectBridge {
             rf::SYNC_EXIT => gate.x[0] = self.core.sync_exit(x0) as u64,
             rf::GET_CLASS | rf::LOOKUP_CLASS => {
                 gate.x[0] = match self.core.read_cstr(x0) {
-                    Ok(name) => self.core.class_object(&name).unwrap_or(0),
+                    Ok(name) => match self.core.class_object(&name) {
+                        Some(addr) => addr,
+                        None => {
+                            let Self {
+                                core, dispatcher, ..
+                            } = self;
+                            dispatcher.ensure_class(core, &name)
+                        }
+                    },
                     Err(_) => 0,
                 };
             }
             rf::GET_META_CLASS => {
                 gate.x[0] = match self.core.read_cstr(x0) {
-                    Ok(name) => self.core.metaclass_object(&name).unwrap_or(0),
+                    Ok(name) => match self.core.metaclass_object(&name) {
+                        Some(addr) => addr,
+                        None => {
+                            let Self {
+                                core, dispatcher, ..
+                            } = self;
+                            dispatcher.ensure_class(core, &name);
+                            core.metaclass_object(&name).unwrap_or(0)
+                        }
+                    },
                     Err(_) => 0,
                 };
             }
