@@ -32,11 +32,21 @@ process runs in another process here too, not as an in-process stub.
 - **Service manifest.** Service name → service IPA path, registered by the
   host (`register_xpc_service`) or the `IOS_RUNTIME_XPC_SERVICES` manifest
   file (`name=path` lines). One helper per service name.
-- **IPC transport.** Unix socketpair created before fork. Frames:
-  `u32 length` + payload. Request payload: `u64 id`, selector name,
-  up to 4 integer arguments (doubles travel as bit patterns). Reply payload:
-  `u64 id`, status, integer result, optional string bytes. A Mach port maps
-  to a channel id; the connection id is the port name the guest sees.
+- **IPC transport.** Unix socketpair created before fork, carrying
+  length-prefixed frames. The message shape follows Mach IPC semantics
+  (behavior oracle: iDroid's ikernel IPC; implementation is ours):
+  a port has one receive-right holder and counted send rights; each call
+  allocates a reply port and the request carries its send-once right, so a
+  reply can be sent exactly once. The header names the destination port,
+  the reply port, a routine id (MIG convention: reply id = request id +
+  100), the port sequence number, and the sender pid stamped at send time.
+  Out-of-line bytes (string arguments and results) travel as descriptors
+  after the header, the way MIG carries OOL data; integer arguments ride
+  inline. Port names are per-process: name 1 is the service port (client
+  holds the send right, helper holds the receive right), reply ports
+  count up from 2. When the receive right dies (helper exit), queued
+  messages are destroyed and sends fail with a dead-name error, which the
+  guest sees as connection invalidation.
 - **Lifecycle.** Spawn on prewarm or first connect; the child serves until
   the socket closes, then exits. Idle exit and crash restart are manager
   policy added with real services; the slice keeps serve-until-EOF.
