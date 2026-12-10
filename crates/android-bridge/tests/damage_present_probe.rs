@@ -151,10 +151,13 @@ fn damage_present_copies_only_damage() {
             border[0] > 200 && border[1] < 80 && border[2] < 80,
             "border still red after animation, got {border:?}"
         );
+        // Gradient row 340 sits below the corner-radius
+        // arc and above the opacity layer: the animation
+        // does not touch it.
         assert_eq!(
-            row(&frame_b, width, 244),
-            row(&frame_c, width, 244),
-            "border row byte-identical"
+            row(&frame_b, width, 340),
+            row(&frame_c, width, 340),
+            "gradient row byte-identical"
         );
         // Shape centroid untouched by the animation.
         let shape = pixel(&frame_c, 200, 520);
