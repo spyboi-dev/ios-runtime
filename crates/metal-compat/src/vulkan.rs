@@ -267,9 +267,9 @@ impl GpuCapabilityReport {
         let verdict = match depth_format {
             Some(f) if f.full_precision() => GpuVerdict::Full,
             Some(f) => GpuVerdict::Limited(format!("depth precision reduced ({})", f.name())),
-            None => GpuVerdict::Limited(
-                "no depth attachment format; depth passes use CPU".to_string(),
-            ),
+            None => {
+                GpuVerdict::Limited("no depth attachment format; depth passes use CPU".to_string())
+            }
         };
         Self {
             device_name,
