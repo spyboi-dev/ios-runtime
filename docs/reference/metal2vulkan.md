@@ -179,3 +179,21 @@ untimed fallback. Refinement folded into metal-depth/turnip
 expectations: keep elapsed durations from timestamp queries
 even uncalibrated, report zero host endpoints, never invent a
 host correlation.
+
+## Round 13 update (2026-12-11): GPU times of an errored command buffer (140383d)
+
+A command buffer that ends with an error reports GPU times
+of 0. The timestamps it placed are dropped before storage
+rather than reported, because Metal names no times for a
+command buffer whose status is Error. Such a buffer also
+does not move its queue's latest GPU end (its reported end
+is 0), while its timestamps still feed clock pairing and
+the queue's expected-run accounting, which are the GPU's
+own facts.
+
+Our MTLCommandBuffer gpuStartTime/gpuEndTime are registry
+stubs; no command-buffer timing surface exists yet. Folded
+into metal-depth expectations for when it lands: error
+status zeroes both times and leaves the queue's latest end
+unchanged, and uncalibrated devices keep elapsed durations
+with zero host endpoints (round 11).

@@ -195,3 +195,37 @@ meaning unknown.
 metal2vulkan is `GPL-2.0-or-later OR LGPL-3.0-or-later`. `M2V=1` links its runtime statically into the plug-in and `m2v_test`, so a
 binary built that way has obligations whichever you choose. Whether and how such a binary may be distributed is **to verify**, and none
 is distributed: [third-party licenses](../../THIRD_PARTY_LICENSES.md), [compliance](../../COMPLIANCE.md).
+
+## Round 13 update (2026-12-11): Arcturus Engine and cache generations (9481188, 7f0863b)
+
+The Arcturus Engine moved into the hakios-xnu-kernel tree
+under `graphics/arcturus`: a userspace GPU engine that
+compiles AIR through NIR to Mesa's ir3 backend and submits
+native Adreno PM4 streams through the kernel DRM/MSM
+transport, with no Vulkan or OpenGL layer. It schedules
+passes between Adreno GMEM tiling and sysmem rendering from
+completion telemetry, pools buffer objects and IOSurface
+mappings, and keeps transient memoryless attachments pooled
+across frames. The route needs their XNU kernel and DRM
+transport; it is a full-iOS-boot design and not adoptable
+here. No license is asserted for the repo; oracle only.
+
+One piece transfers directly: the cache discipline in the
+new `arcturus-helper` Rust crate. Compiled stage/kernel
+cache entries are keyed by compiler generation. The helper
+inspects a cache directory (counts per kind and generation,
+flags entries with bad magic instead of trusting them) and
+prunes stale generations, keeping the current one.
+
+Our persistent Vulkan pipeline cache is a single blob shared
+across every driver. The Turnip fallback can switch the
+active driver between boots, and a blob written by one
+driver is then offered to the other as initial data with no
+generation keying and no pruning; at best it is ignored and
+every pipeline recompiles, at worst the stale blob and its
+backup accumulate across switches. Adopted as
+`verify/cache-generations`: cache files keyed by a driver
+fingerprint (pipeline-cache UUID, vendor/device, driver
+version), stale generations pruned keeping current plus
+previous, and an inspect surface reporting per-generation
+sizes and bad-magic files.
