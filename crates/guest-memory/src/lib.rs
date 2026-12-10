@@ -13,6 +13,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
+pub mod pac;
 pub mod round2;
 pub mod round3;
 pub mod round4;

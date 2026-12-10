@@ -238,10 +238,14 @@ fn run_rebase_stream(
         }
         let file_offset = patcher.slot_file_offset(seg_index, seg_offset)?;
         let current = patcher.read_u64(file_offset)?;
-        let value = current.checked_add(slide).ok_or(DyldError::InvalidPointer {
-            offset: file_offset,
-            value: current,
-        })?;
+        // Classic rebases carry no auth metadata; the written
+        // pointer is the stripped canonical address.
+        let value = guest_memory::pac::strip_pac(current.checked_add(slide).ok_or(
+            DyldError::InvalidPointer {
+                offset: file_offset,
+                value: current,
+            },
+        )?);
         patcher.write_u64(file_offset, value)?;
         report.applied.push(ClassicFixup {
             file_offset,
@@ -367,12 +371,17 @@ fn run_bind_stream(
                 if !report.bound_symbols.iter().any(|s| s == symbol) {
                     report.bound_symbols.push(symbol.to_string());
                 }
-                (target as i64)
-                    .checked_add(addend)
-                    .ok_or(DyldError::InvalidPointer {
-                        offset: file_offset,
-                        value: target,
-                    })? as u64
+                // Host-resolved targets are embedded stripped:
+                // guest code calls through the slot as a raw
+                // integer.
+                guest_memory::pac::strip_pac(
+                    (target as i64)
+                        .checked_add(addend)
+                        .ok_or(DyldError::InvalidPointer {
+                            offset: file_offset,
+                            value: target,
+                        })? as u64,
+                )
             }
             None if weak => {
                 if !report.weak_unresolved.iter().any(|s| s == symbol) {
