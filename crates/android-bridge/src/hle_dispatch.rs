@@ -189,6 +189,16 @@ pub struct RealLaunchReport {
     /// Dispatches executed during initializers + guest main
     /// (the `guest_run` phase), for dispatch-rate math.
     pub guest_run_dispatches: u64,
+    /// Launch phase timings in microseconds, in run order:
+    /// discover_system, graph_build, system_fixup, system_map,
+    /// shipped_fixup, shipped_map, main_bind, class_register.
+    /// Fixup phases cover bind/rebase application; map phases
+    /// cover mapping and materialization for their image set.
+    pub launch_phases: Vec<(String, u64)>,
+    /// Prebound system-image stats when the fast path ran:
+    /// (images, prebound binds, remaining runtime binds).
+    /// `None` on the classic bind path.
+    pub prebind_stats: Option<(usize, usize, usize)>,
 }
 
 pub(crate) struct GroupState {
@@ -15284,6 +15294,9 @@ struct ShippedImage {
     image: macho_parser::MachOImage,
     file: Vec<u8>,
     slide: u64,
+    /// Image-relative path inside the guest system image;
+    /// empty for images shipped inside an IPA.
+    label: String,
 }
 
 /// Address span of the segments `map_image` maps: the
@@ -15366,6 +15379,7 @@ fn discover_shipped_images(
             image,
             file: bytes,
             slide: 0,
+            label: String::new(),
         });
     }
     // Load order: dependencies first. A dependency cycle
@@ -15452,6 +15466,7 @@ fn discover_system_images(
             image,
             file: bytes,
             slide: 0,
+            label,
         });
     }
     let mut cursor: u64 = 0x5_0000_0000;
@@ -15625,6 +15640,21 @@ fn resolve_import(
         }
         return Some(address);
     }
+    resolve_hle_or_bulk(core, state, bulk_bound, bulk_seen, name, weak)
+}
+
+/// The post-graph tail of import resolution: HLE
+/// implementations, then bulk stubs (weak imports bind 0).
+/// The prebind fast path calls this directly for binds the
+/// manifest proves the graph misses.
+fn resolve_hle_or_bulk(
+    core: &mut BridgeCore,
+    state: &mut HleState,
+    bulk_bound: &mut Vec<String>,
+    bulk_seen: &mut HashSet<String>,
+    name: &str,
+    weak: bool,
+) -> Option<u64> {
     if let Some(address) = resolve_hle_symbol(core, state, name) {
         return Some(address);
     }
@@ -15721,6 +15751,345 @@ fn apply_image_fixups(
             .map_err(|e| BridgeError::Dispatch(format!("dyld bind: {e}")))?;
         Ok((patched, report.bound_symbols.len(), report.unresolved.clone()))
     }
+}
+
+/// Outcome of one prebind packaging run.
+#[derive(Debug, Clone)]
+pub struct PrebindBuildReport {
+    pub images: usize,
+    pub prebound_slots: usize,
+    pub remaining_binds: usize,
+    pub rebase_slots: usize,
+}
+
+/// Sentinel base for binds left to launch during prebind
+/// packaging: the recording resolver returns
+/// `SENTINEL + call_index * SENTINEL_STEP`, so the value the
+/// fixup applier writes reveals the slot's total addend
+/// (import addend plus slot addend) by subtraction.
+const PREBIND_SENTINEL: u64 = 0x6000_0000_0000_0000;
+const PREBIND_SENTINEL_STEP: u64 = 0x10_0000;
+
+#[derive(Clone, Copy, PartialEq)]
+enum PrebindOutcome {
+    /// Two-level or self hit inside the system graph.
+    Prebound(u64),
+    /// Flat lookup hit inside the system graph (flat bind
+    /// or two-level miss). Written offline; launch rewrites
+    /// the slot only when a shipped image defines the symbol.
+    Flatbound(u64),
+    /// Left for launch (HLE, bulk, main-executable, or
+    /// unresolved territory).
+    Remaining,
+}
+
+struct PrebindCall {
+    name: String,
+    ordinal: i64,
+    weak: bool,
+    outcome: PrebindOutcome,
+}
+
+/// Package a prebound variant of the guest system image at
+/// `root` (directory layout): every system dylib rebased at
+/// its fixed slide with intra-system two-level binds
+/// resolved, written under `prebound/<label>`, plus
+/// `prebind-manifest.txt` recording the binds left for
+/// launch. Runs the same discovery, slide assignment, and
+/// fixup machinery as launch, so the packaged result binds
+/// identically to the classic path. EROFS roots are refused:
+/// prebind runs before packing.
+pub fn build_prebind_image(root: &std::path::Path) -> Result<PrebindBuildReport, BridgeError> {
+    if root.is_file() {
+        return Err(BridgeError::Dispatch(
+            "prebind needs a directory-layout system image".into(),
+        ));
+    }
+    let (images, _skipped) = discover_system_images(root)?;
+    let mut graph = ExportGraph::new();
+    let mut exports_by_name: HashMap<String, ImageExports> = HashMap::new();
+    for shipped in &images {
+        let exports = ImageExports::from_image(&shipped.file, &shipped.image, shipped.slide)
+            .map_err(|e| {
+                BridgeError::Dispatch(format!("exports {}: {e}", shipped.install_name))
+            })?;
+        graph.add_image(&shipped.install_name, exports.clone());
+        exports_by_name.insert(shipped.install_name.clone(), exports);
+    }
+    // Reexport entry names per image and across the system
+    // graph: a remaining bind may skip launch graph
+    // resolution only when no reexport hop could carry it
+    // into a shipped image.
+    let reexport_names = |exports: &ImageExports| -> HashSet<String> {
+        exports
+            .entries()
+            .iter()
+            .filter(|entry| entry.is_reexport())
+            .map(|entry| entry.name.clone())
+            .collect()
+    };
+    let flat_reexports: HashSet<String> = exports_by_name
+        .values()
+        .flat_map(|exports| reexport_names(exports))
+        .collect();
+    let mut manifest = crate::prebind::PrebindManifest { images: Vec::new() };
+    let mut report = PrebindBuildReport {
+        images: 0,
+        prebound_slots: 0,
+        remaining_binds: 0,
+        rebase_slots: 0,
+    };
+    for shipped in &images {
+        let deps: Vec<String> = shipped
+            .image
+            .dependencies
+            .iter()
+            .map(|dep| dep.name.clone())
+            .collect();
+        let calls: RefCell<Vec<PrebindCall>> = RefCell::new(Vec::new());
+        let graph_addr = |resolution: GraphResolution| -> Option<u64> {
+            match resolution {
+                GraphResolution::Defined { address, .. } => Some(address),
+                GraphResolution::StubAndResolver { stub, .. } => Some(stub),
+                GraphResolution::Unresolved { .. } => None,
+            }
+        };
+        let resolver = |name: &str, ordinal: i64, weak: bool| -> Option<u64> {
+            // Mirror graph_resolve's routes against the
+            // system-only graph: two-level and self hits
+            // prebind outright; flat routes (flat binds and
+            // two-level misses) prebind as flatbound, which
+            // launch re-checks against shipped definitions.
+            let outcome = if ordinal > 0 {
+                match deps
+                    .get((ordinal - 1) as usize)
+                    .and_then(|dep| graph_addr(graph.resolve_in(dep, name)))
+                {
+                    Some(address) => PrebindOutcome::Prebound(address),
+                    None => match graph_addr(graph.resolve_flat(name)) {
+                        Some(address) => PrebindOutcome::Flatbound(address),
+                        None => PrebindOutcome::Remaining,
+                    },
+                }
+            } else if ordinal == 0 {
+                match graph_addr(graph.resolve_in(&shipped.install_name, name)) {
+                    Some(address) => PrebindOutcome::Prebound(address),
+                    None => PrebindOutcome::Remaining,
+                }
+            } else if ordinal == -2 || ordinal == -3 {
+                match graph_addr(graph.resolve_flat(name)) {
+                    Some(address) => PrebindOutcome::Flatbound(address),
+                    None => PrebindOutcome::Remaining,
+                }
+            } else {
+                PrebindOutcome::Remaining
+            };
+            let mut calls = calls.borrow_mut();
+            let index = calls.len() as u64;
+            calls.push(PrebindCall {
+                name: name.to_string(),
+                ordinal,
+                weak,
+                outcome,
+            });
+            Some(match outcome {
+                PrebindOutcome::Prebound(address) | PrebindOutcome::Flatbound(address) => address,
+                PrebindOutcome::Remaining => PREBIND_SENTINEL + index * PREBIND_SENTINEL_STEP,
+            })
+        };
+        let chained = shipped.image.chained_fixups.is_some();
+        // (file offset, is_bind, value written) per applied slot.
+        let (patched, slots): (Vec<u8>, Vec<(u64, bool, u64)>) = if chained {
+            let (patched, applied) =
+                apply_fixups_to_file(&shipped.image, &shipped.file, shipped.slide, &resolver)
+                    .map_err(|e| {
+                        BridgeError::Dispatch(format!("prebind {}: {e}", shipped.install_name))
+                    })?;
+            let slots = applied
+                .iter()
+                .map(|f| (f.offset, f.kind == dyld_compat::FixupKind::Bind, f.value))
+                .collect();
+            (patched, slots)
+        } else {
+            let (patched, classic) =
+                apply_dyld_info_fixups(&shipped.image, &shipped.file, shipped.slide, &resolver)
+                    .map_err(|e| {
+                        BridgeError::Dispatch(format!("prebind {}: {e}", shipped.install_name))
+                    })?;
+            let slots = classic
+                .applied
+                .iter()
+                .map(|f| {
+                    (
+                        f.file_offset,
+                        f.kind == dyld_compat::FixupKind::Bind,
+                        f.value,
+                    )
+                })
+                .collect();
+            (patched, slots)
+        };
+        let calls = calls.into_inner();
+        let bind_slots: Vec<&(u64, bool, u64)> = slots.iter().filter(|s| s.1).collect();
+        if bind_slots.len() != calls.len() {
+            return Err(BridgeError::Dispatch(format!(
+                "prebind {}: {} bind slots but {} resolver calls",
+                shipped.install_name,
+                bind_slots.len(),
+                calls.len()
+            )));
+        }
+        let mut prebound_symbols: Vec<String> = Vec::new();
+        let mut flatbinds: Vec<crate::prebind::PrebindBind> = Vec::new();
+        let mut binds: Vec<crate::prebind::PrebindBind> = Vec::new();
+        let mut prebound_slots = 0usize;
+        for (index, (call, slot)) in calls.iter().zip(bind_slots.iter()).enumerate() {
+            match call.outcome {
+                PrebindOutcome::Prebound(_) => {
+                    prebound_slots += 1;
+                    if !prebound_symbols.contains(&call.name) {
+                        prebound_symbols.push(call.name.clone());
+                    }
+                }
+                PrebindOutcome::Flatbound(address) => {
+                    prebound_slots += 1;
+                    if !prebound_symbols.contains(&call.name) {
+                        prebound_symbols.push(call.name.clone());
+                    }
+                    flatbinds.push(crate::prebind::PrebindBind {
+                        offset: slot.0,
+                        addend: slot.2.wrapping_sub(address) as i64,
+                        unresolved_value: if chained {
+                            slot.2.wrapping_sub(address)
+                        } else {
+                            0
+                        },
+                        ordinal: call.ordinal,
+                        weak: call.weak,
+                        skip_graph: false,
+                        symbol: call.name.clone(),
+                    });
+                }
+                PrebindOutcome::Remaining => {
+                    let sentinel = PREBIND_SENTINEL + index as u64 * PREBIND_SENTINEL_STEP;
+                    let addend = slot.2.wrapping_sub(sentinel) as i64;
+                    let skip_graph = if call.ordinal == -1 || call.ordinal == 0 {
+                        true
+                    } else if call.ordinal > 0 {
+                        let dep_reexports = deps
+                            .get((call.ordinal - 1) as usize)
+                            .and_then(|dep| {
+                                exports_by_name.get(dep).or_else(|| {
+                                    let base = dep.rsplit('/').next().unwrap_or(dep);
+                                    exports_by_name.iter().find_map(|(name, exports)| {
+                                        (name.rsplit('/').next().unwrap_or(name) == base)
+                                            .then_some(exports)
+                                    })
+                                })
+                            })
+                            .map(|exports| reexport_names(exports).contains(&call.name))
+                            .unwrap_or(false);
+                        !dep_reexports && !flat_reexports.contains(&call.name)
+                    } else {
+                        !flat_reexports.contains(&call.name)
+                    };
+                    binds.push(crate::prebind::PrebindBind {
+                        offset: slot.0,
+                        addend,
+                        unresolved_value: if chained { addend as u64 } else { 0 },
+                        ordinal: call.ordinal,
+                        weak: call.weak,
+                        skip_graph,
+                        symbol: call.name.clone(),
+                    });
+                }
+            }
+        }
+        report.prebound_slots += prebound_slots;
+        report.remaining_binds += binds.len();
+        report.rebase_slots += slots.iter().filter(|s| !s.1).count();
+        let patched_path = root
+            .join(crate::prebind::PREBOUND_PREFIX)
+            .join(&shipped.label);
+        if let Some(parent) = patched_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                BridgeError::Dispatch(format!("prebind mkdir {}: {e}", parent.display()))
+            })?;
+        }
+        std::fs::write(&patched_path, &patched).map_err(|e| {
+            BridgeError::Dispatch(format!("prebind write {}: {e}", patched_path.display()))
+        })?;
+        let exports = exports_by_name
+            .get(&shipped.install_name)
+            .map(|e| e.entries().to_vec())
+            .unwrap_or_default();
+        manifest.images.push(crate::prebind::PrebindImage {
+            label: shipped.label.clone(),
+            install_name: shipped.install_name.clone(),
+            slide: shipped.slide,
+            orig_sha256: crate::prebind::sha256_hex(&shipped.file),
+            patched_sha256: crate::prebind::sha256_hex(&patched),
+            dependencies: deps,
+            exports,
+            prebound_slots,
+            prebound_symbols,
+            flatbinds,
+            binds,
+        });
+        report.images += 1;
+    }
+    let manifest_path = root.join(crate::prebind::MANIFEST_NAME);
+    std::fs::write(
+        &manifest_path,
+        crate::prebind::serialize_manifest(&manifest),
+    )
+    .map_err(|e| BridgeError::Dispatch(format!("prebind manifest: {e}")))?;
+    Ok(report)
+}
+
+/// Load and verify the prebind manifest for the discovered
+/// system images. Returns the manifest plus patched bytes
+/// keyed by install name, or `None` when the image carries
+/// no manifest or verification fails (the classic bind path
+/// then runs unchanged). Every surviving system image must
+/// match its manifest entry on label, slide, and original
+/// SHA-256; manifest entries for shadowed images are
+/// ignored.
+fn load_prebind(
+    root: &std::path::Path,
+    system_images: &[&ShippedImage],
+) -> Option<(
+    crate::prebind::PrebindManifest,
+    HashMap<String, Vec<u8>>,
+)> {
+    let manifest_bytes = crate::guest_image::read_image_file(root, crate::prebind::MANIFEST_NAME)?;
+    let manifest = crate::prebind::parse_manifest(&String::from_utf8_lossy(&manifest_bytes))?;
+    // Exact set match: a shadowed system image (a shipped
+    // image with the same install name) would leave prebound
+    // slots pointing at the shadowed copy's addresses, so
+    // any set difference falls back to the classic path.
+    if manifest.images.len() != system_images.len() {
+        return None;
+    }
+    let mut patched_by_name: HashMap<String, Vec<u8>> = HashMap::new();
+    for shipped in system_images {
+        let entry = manifest.image(&shipped.install_name)?;
+        if entry.label != shipped.label || entry.slide != shipped.slide {
+            return None;
+        }
+        if entry.orig_sha256 != crate::prebind::sha256_hex(&shipped.file) {
+            return None;
+        }
+        let patched = crate::guest_image::read_image_file(
+            root,
+            &format!("{}{}", crate::prebind::PREBOUND_PREFIX, entry.label),
+        )?;
+        if entry.patched_sha256 != crate::prebind::sha256_hex(&patched) {
+            return None;
+        }
+        patched_by_name.insert(shipped.install_name.clone(), patched);
+    }
+    Some((manifest, patched_by_name))
 }
 
 /// Launch a real IPA: bind its imports to HLE stubs, map it at
@@ -18149,6 +18518,19 @@ pub fn launch_real_ipa_session_with_system(
     timer.mark("parse_ipa");
     let image = &parsed.executable_parsed;
     let file = &parsed.executable;
+    // Launch phase timings (microseconds), reported on the
+    // launch report and echoed when IOS_RUNTIME_TIMING is set.
+    let mut launch_phases: Vec<(String, u64)> = Vec::new();
+    let mut phase_mark = std::time::Instant::now();
+    macro_rules! mark_phase {
+        ($name:expr) => {{
+            launch_phases.push((
+                $name.to_string(),
+                phase_mark.elapsed().as_micros() as u64,
+            ));
+            phase_mark = std::time::Instant::now();
+        }};
+    }
 
     let state = Rc::new(RefCell::new(HleState::new()));
     {
@@ -18237,6 +18619,7 @@ pub fn launch_real_ipa_session_with_system(
             Some(root) => discover_system_images(root)?,
             None => (Vec::new(), Vec::new()),
         };
+    mark_phase!("discover_system");
     system_images.retain(|system| {
         !shipped_images
             .iter()
@@ -18269,12 +18652,34 @@ pub fn launch_real_ipa_session_with_system(
         .as_deref()
         .map(crate::guest_image::stub_class_names)
         .unwrap_or_default();
+    // Prebound system image: verified manifest + patched
+    // dylibs replace per-image export walks and intra-system
+    // binds. Any verification failure leaves `prebind` empty
+    // and the classic path runs unchanged.
+    let prebind = system_root_owned.as_deref().and_then(|root| {
+        let surviving: Vec<&ShippedImage> = all_images
+            .iter()
+            .filter(|s| system_names.contains(&s.install_name))
+            .collect();
+        load_prebind(root, &surviving)
+    });
     let mut stub_images: HashSet<String> = HashSet::new();
+    let mut exports_cache: HashMap<String, ImageExports> = HashMap::new();
     for shipped in &all_images {
-        let exports = ImageExports::from_image(&shipped.file, &shipped.image, shipped.slide)
-            .map_err(|e| {
-                BridgeError::Dispatch(format!("exports {}: {e}", shipped.install_name))
-            })?;
+        let exports = match prebind
+            .as_ref()
+            .and_then(|(manifest, _)| manifest.image(&shipped.install_name))
+        {
+            Some(entry) => ImageExports::from_entries(
+                entry.exports.clone(),
+                shipped.slide,
+                entry.dependencies.clone(),
+            ),
+            None => ImageExports::from_image(&shipped.file, &shipped.image, shipped.slide)
+                .map_err(|e| {
+                    BridgeError::Dispatch(format!("exports {}: {e}", shipped.install_name))
+                })?,
+        };
         if exports
             .entries()
             .iter()
@@ -18282,20 +18687,37 @@ pub fn launch_real_ipa_session_with_system(
         {
             stub_images.insert(shipped.install_name.clone());
         }
+        exports_cache.insert(shipped.install_name.clone(), exports.clone());
         graph.add_image(&shipped.install_name, exports);
     }
     timer.mark("discover_images");
+    mark_phase!("graph_build");
+    // Symbols shipped images define: a prebound flat bind
+    // whose symbol appears here re-resolves at launch,
+    // because flat lookup could have landed on the shipped
+    // definition instead of the system one.
+    let shipped_defines: HashSet<String> = exports_cache
+        .iter()
+        .filter(|(name, _)| !system_names.contains(*name))
+        .flat_map(|(_, exports)| {
+            exports
+                .entries()
+                .iter()
+                .filter(|entry| !entry.is_reexport())
+                .map(|entry| entry.name.clone())
+        })
+        .collect();
     let mut bulk_bound_symbols: Vec<String> = Vec::new();
     let mut bulk_seen: HashSet<String> = HashSet::new();
     let mut shipped_bound: HashSet<String> = HashSet::new();
     let mut system_bound: HashSet<String> = HashSet::new();
     let mut shipped_reals: Vec<macho_loader::RealImage> = Vec::new();
-    // Bind split for the prebinding question: fixup work
-    // (symbol resolution + patching) vs map/materialize.
-    // A prebound system image would skip the fixup share.
-    let mut images_fixup_us = 0u64;
-    let mut images_map_us = 0u64;
+    let mut system_fixup_us: u64 = 0;
+    let mut system_map_us: u64 = 0;
+    let mut shipped_fixup_us: u64 = 0;
+    let mut shipped_map_us: u64 = 0;
     for shipped in &all_images {
+        let image_mark = std::time::Instant::now();
         if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
             eprintln!("trace: bind {}", shipped.install_name);
         }
@@ -18306,30 +18728,106 @@ pub fn launch_real_ipa_session_with_system(
             .iter()
             .map(|dep| dep.name.clone())
             .collect();
-        let (patched, _, _) = {
-            let core_cell = RefCell::new(&mut bridge.core);
-            let bulk_cell = RefCell::new(&mut bulk_bound_symbols);
-            let bulk_seen_cell = RefCell::new(&mut bulk_seen);
-            let shipped_cell = RefCell::new(&mut shipped_bound);
-            let system_cell = RefCell::new(&mut system_bound);
-            apply_image_fixups(
-                &shipped.image,
-                &shipped.file,
-                shipped.slide,
-                &graph,
-                &deps,
-                &shipped.install_name,
-                &core_cell,
-                &state,
-                &bulk_cell,
-                &bulk_seen_cell,
-                &shipped_cell,
-                &system_cell,
-                &system_names,
-            )?
+        let prebind_entry = prebind
+            .as_ref()
+            .and_then(|(manifest, patched)| {
+                manifest
+                    .image(&shipped.install_name)
+                    .map(|entry| (entry, patched.get(&shipped.install_name)))
+            })
+            .and_then(|(entry, patched)| patched.map(|bytes| (entry, bytes)));
+        let patched = match prebind_entry {
+            Some((entry, patched_bytes)) => {
+                // Fast path: rebases and intra-system binds are
+                // already in the patched bytes; only the
+                // recorded remaining binds resolve here, with
+                // the same resolver the classic path uses.
+                let mut patched = patched_bytes.clone();
+                for symbol in &entry.prebound_symbols {
+                    system_bound.insert(symbol.clone());
+                }
+                let mut apply_bind = |patched: &mut Vec<u8>,
+                                      bind: &crate::prebind::PrebindBind|
+                 -> Result<(), BridgeError> {
+                    let resolved = if bind.skip_graph
+                        && !shipped_defines.contains(&bind.symbol)
+                    {
+                        resolve_hle_or_bulk(
+                            &mut bridge.core,
+                            &mut state.borrow_mut(),
+                            &mut bulk_bound_symbols,
+                            &mut bulk_seen,
+                            &bind.symbol,
+                            bind.weak,
+                        )
+                    } else {
+                        resolve_import(
+                            &graph,
+                            &deps,
+                            &shipped.install_name,
+                            &mut bridge.core,
+                            &mut state.borrow_mut(),
+                            &mut bulk_bound_symbols,
+                            &mut bulk_seen,
+                            &mut shipped_bound,
+                            &mut system_bound,
+                            &system_names,
+                            &bind.symbol,
+                            bind.ordinal,
+                            bind.weak,
+                        )
+                    };
+                    let value = match resolved {
+                        Some(address) => (address as i64).wrapping_add(bind.addend) as u64,
+                        None => bind.unresolved_value,
+                    };
+                    let offset = bind.offset as usize;
+                    let slot = patched.get_mut(offset..offset + 8).ok_or_else(|| {
+                        BridgeError::Dispatch(format!(
+                            "prebind bind offset {offset} out of range in {}",
+                            shipped.install_name
+                        ))
+                    })?;
+                    slot.copy_from_slice(&value.to_le_bytes());
+                    Ok(())
+                };
+                for bind in &entry.binds {
+                    apply_bind(&mut patched, bind)?;
+                }
+                for bind in &entry.flatbinds {
+                    if shipped_defines.contains(&bind.symbol) {
+                        apply_bind(&mut patched, bind)?;
+                    }
+                }
+                patched
+            }
+            None => {
+                let (patched, _, _) = {
+                    let core_cell = RefCell::new(&mut bridge.core);
+                    let bulk_cell = RefCell::new(&mut bulk_bound_symbols);
+                    let bulk_seen_cell = RefCell::new(&mut bulk_seen);
+                    let shipped_cell = RefCell::new(&mut shipped_bound);
+                    let system_cell = RefCell::new(&mut system_bound);
+                    apply_image_fixups(
+                        &shipped.image,
+                        &shipped.file,
+                        shipped.slide,
+                        &graph,
+                        &deps,
+                        &shipped.install_name,
+                        &core_cell,
+                        &state,
+                        &bulk_cell,
+                        &bulk_seen_cell,
+                        &shipped_cell,
+                        &system_cell,
+                        &system_names,
+                    )?
+                };
+                patched
+            }
         };
-        images_fixup_us += fixup_start.elapsed().as_micros() as u64;
-        let map_start = std::time::Instant::now();
+        let fixup_us = image_mark.elapsed().as_micros() as u64;
         let mut loader = MachOLoader::with_slide(shipped.slide)
             .map_err(|e| BridgeError::Dispatch(format!("loader: {e}")))?;
         let loaded = loader.map_image(&shipped.image, &patched).map_err(|e| {
@@ -18352,11 +18850,25 @@ pub fn launch_real_ipa_session_with_system(
             }
         }
         shipped_reals.push(real);
-        images_map_us += map_start.elapsed().as_micros() as u64;
+        let total_us = image_mark.elapsed().as_micros() as u64;
+        if system_names.contains(&shipped.install_name) {
+            system_fixup_us += fixup_us;
+            system_map_us += total_us.saturating_sub(fixup_us);
+        } else {
+            shipped_fixup_us += fixup_us;
+            shipped_map_us += total_us.saturating_sub(fixup_us);
+        }
     }
+    launch_phases.push(("system_fixup".to_string(), system_fixup_us));
+    launch_phases.push(("system_map".to_string(), system_map_us));
+    launch_phases.push(("shipped_fixup".to_string(), shipped_fixup_us));
+    launch_phases.push(("shipped_map".to_string(), shipped_map_us));
+    phase_mark = std::time::Instant::now();
     if timing_enabled() {
         eprintln!(
-            "TIMING images_fixup_us={images_fixup_us} images_map_us={images_map_us} images={}",
+            "TIMING images_fixup_us={} images_map_us={} images={}",
+            system_fixup_us + shipped_fixup_us,
+            system_map_us + shipped_map_us,
             all_images.len()
         );
     }
@@ -18423,6 +18935,7 @@ pub fn launch_real_ipa_session_with_system(
     let (slide, real) = chosen.ok_or_else(|| {
         BridgeError::Dispatch("could not map the executable at any slide".into())
     })?;
+    mark_phase!("main_bind");
     for segment in &real.segments {
         bridge
             .core
@@ -18491,6 +19004,20 @@ pub fn launch_real_ipa_session_with_system(
     bridge.core.register_guest_protocols(image, slide)?;
     categories_merged += bridge.core.register_guest_categories(image, slide)?;
     timer.mark("register_classes");
+    mark_phase!("class_register");
+    if std::env::var_os("IOS_RUNTIME_TIMING").is_some() {
+        for (name, micros) in &launch_phases {
+            eprintln!("timing: {name} {micros}us");
+        }
+        if let Some((manifest, _)) = &prebind {
+            eprintln!(
+                "timing: prebind images={} prebound_slots={} remaining_binds={}",
+                manifest.images.len(),
+                manifest.prebound_bind_count(),
+                manifest.remaining_bind_count()
+            );
+        }
+    }
 
     // libSystem bridge wiring: dyld image registry (main
     // executable first, then load order), dlopen/dlsym export
@@ -18551,7 +19078,16 @@ pub fn launch_real_ipa_session_with_system(
                                img_slide: u64,
                                flat: &mut HashMap<String, u64>,
                                by_image: &mut HashMap<String, HashMap<String, u64>>| {
-            if let Ok(exports) = ImageExports::from_image(data, img, img_slide) {
+            // The graph phase already walked (or, on the
+            // prebind fast path, loaded) every shipped/system
+            // image's exports; reuse them instead of walking
+            // each trie a second time.
+            let cached = exports_cache.get(name).cloned();
+            let exports = match cached {
+                Some(exports) => Ok(exports),
+                None => ImageExports::from_image(data, img, img_slide),
+            };
+            if let Ok(exports) = exports {
                 let mut map: HashMap<String, u64> = HashMap::new();
                 for entry in exports.entries() {
                     if entry.is_reexport() {
@@ -18904,6 +19440,19 @@ pub fn launch_real_ipa_session_with_system(
         timing_phases: timer.phases.clone(),
         launch_total_us: timer.total_us(),
         guest_run_dispatches,
+        launch_phases,
+        prebind_stats: prebind.as_ref().map(|(manifest, _)| {
+            let surviving: Vec<&crate::prebind::PrebindImage> = manifest
+                .images
+                .iter()
+                .filter(|i| system_names.contains(&i.install_name))
+                .collect();
+            (
+                surviving.len(),
+                surviving.iter().map(|i| i.prebound_slots).sum(),
+                surviving.iter().map(|i| i.binds.len()).sum(),
+            )
+        }),
     };
     if timing_enabled() {
         let guest_total: u64 = report.guest_imp_dispatches.iter().map(|(_, _, n)| *n).sum();

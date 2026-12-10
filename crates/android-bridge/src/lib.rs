@@ -34,6 +34,7 @@ pub mod audit;
 pub mod frame;
 pub mod frame_pacer;
 pub mod guest_image;
+pub mod prebind;
 pub mod guest_quartzcore;
 pub mod guest_libsystem;
 pub mod guest_nib;
