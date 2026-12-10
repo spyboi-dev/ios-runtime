@@ -2,9 +2,9 @@
 
 Per-version history for ios-runtime. Newest first.
 
-## Unreleased
+## v0.140.0 (2026-12-10)
 
-## Unreleased
+## v0.140.0 (2026-12-10)
 
 ## v0.139.0 (2026-12-10)
 
