@@ -93,7 +93,8 @@ public class HomeView extends FrameLayout {
 
         void onRemove(Item item);
 
-        void onSnapshots(Item item);
+        default void onSnapshots(Item item) {
+        }
 
         void onOrderChanged(List<String> gridIds, List<String> dockIds);
 
