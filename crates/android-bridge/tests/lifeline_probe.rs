@@ -33,7 +33,13 @@ const LOCK_HOLD_MS_ENV: &str = "IOS_RUNTIME_LIFELINE_PROBE_LOCK_HOLD_MS";
 const LOCK_PID_ENV: &str = "IOS_RUNTIME_LIFELINE_PROBE_LOCK_PID";
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
+    // TMPDIR-or-/tmp: std::env::temp_dir() on the Android
+    // target falls back to /data/local/tmp when TMPDIR is
+    // unset, which CI cannot write.
+    let base = std::env::var_os("TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let dir = base.join(format!(
         "ios-rt-lifeline-probe-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
