@@ -1,0 +1,90 @@
+# PortQuarry (atomsprout/portquarry) — oracle notes
+
+Checked 2026-12-10 at the primary repo: README, `docs/performance-plan.md`,
+`docs/interpreter.md`, `docs/ios6-network-games.md`. Apache-2.0. Pushed
+2026-12-10.
+
+## What it is
+
+The original iPhone 4 iOS 6.0 userland running on modern iPhone/iPad and
+Android. Shared Rust session, ARMv7 interpreter plus an AArch64 JIT for hot
+blocks, and a Darwin compatibility layer in Rust. Eleven games reached
+gameplay on iPhone 14 and Pixel 6; Safari loaded example.com on both.
+
+## Route assessment for us
+
+The CPU route does not transfer: we execute modern arm64 guest code
+natively, they interpret/JIT ARMv7. The performance engineering around
+the guest does transfer, because our frame cost has the same shape:
+guest QuartzCore/UIKit work dominates, presentation adds a refresh of
+latency if done naively.
+
+## Transferable semantics
+
+### Presentation latency (performance-plan stage 4, shipped in 0.5.17)
+
+- Fire the guest's vsync when a layer-tree commit arrives and the next
+  vsync is more than 2 ms away, at most once every 8 ms. A free-running
+  60 Hz timer adds 8 ms average delay on its own.
+- Present from the guest's thread: set the frame on a layer of its own and
+  flush the transaction there. Routing through the host main thread
+  (`layer.contents` set on main) costs about one more display refresh.
+- Measured: drag start to first moving frame fell from about 64 ms to
+  about 25 ms in the Settings list on iPhone 14.
+- Predicted touches deliberately rejected: an overshooting predicted
+  position can reverse the velocity the guest measures at finger lift,
+  flinging the list the wrong way. Recorded: do not feed predicted
+  touches into our gesture path.
+- Adopted as slice `verify/commit-vsync`: commit-triggered vsync with
+  the 2 ms/8 ms rule and direct present from the guest render thread,
+  probe-measured commit-to-present latency.
+
+### Frame measurement discipline (stage 0)
+
+- Per-frame breakdown recorded in diagnostics: guest instructions, time
+  interpreting, time in native routines, time waiting; guest-thread CPU
+  time at every new frame; touch-timestamp to on-screen frame time.
+- Every optimization stage ends with the same scripted drags on physical
+  phones; gains are stated as measured frame CPU time, not estimates.
+- Our analog: the speed slice should record commit-to-present and
+  touch-to-frame per frame in the probe, and report deltas on the same
+  scripted scroll.
+
+### Where frame time goes (measured, iPhone 14 interpreter)
+
+- 84% of guest instructions in the QuartzCore render server; UIKit,
+  CoreFoundation and the ObjC runtime together about 10%.
+- Largest groups: `CA::Render::Updater::prepare_layer` ~14%, polygon
+  pipeline ~19%, `emit_quad` family ~11%, `CA::Shape` set ops ~6%.
+- Native routines replacing whole render-server functions below
+  `draw_elements`, each verified by running guest and native from the
+  same state and comparing registers/flags/memory (`PQ_NATIVE_CHECK=1`),
+  cut a Settings frame from 1.34M to 883K interpreted instructions.
+- Our analog: our guest QuartzCore is ours already, so the lesson is the
+  verification pattern — any fast path we add under a guest-visible
+  function gets a same-state differential check against the slow path,
+  comparing only state live at the hand-off point. And `prepare_layer`
+  equivalents (layer-tree diff/prepare) are where to profile first.
+
+### Skip intermediate frames while busy (0.2.5)
+
+0.2.5 sped up two CoreGraphics bitmap routines and skipped intermediate
+frames while Settings was busy; reaching General got faster on both
+phones. Coalescing: when the guest is behind, drop stale intermediate
+frames and present the newest commit, rather than queueing every frame.
+Fold into commit-vsync probe expectations.
+
+### Guest network (docs/ios6-network-games.md)
+
+Guest uses the host's network; Wi-Fi settings show a virtual connection.
+Safari loaded https://example.com on both devices. Shape matches our
+network gap: present a virtual interface state to the guest, route
+sockets to the host stack, no guest-side TLS of our own. Deferred: our
+URLSession-over-host path (bitten notes) covers the same ground for
+modern apps.
+
+## Verdict
+
+Real find. CPU route not applicable; presentation-latency semantics
+adopted (commit-vsync slice), differential-check pattern and
+frame-coalescing recorded for the speed and QuartzCore work.
