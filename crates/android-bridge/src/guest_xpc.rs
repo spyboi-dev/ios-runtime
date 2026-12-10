@@ -63,6 +63,8 @@ pub struct XpcConn {
 #[derive(Default)]
 pub struct XpcState {
     conns: HashMap<u64, XpcConn>,
+    /// Service name -> connection id (one helper per name).
+    by_name: HashMap<String, u64>,
     next_conn: u64,
     /// Proxy guest address -> connection id.
     proxies: HashMap<u64, u64>,
@@ -587,18 +589,16 @@ fn ensure_conn(
     cell: &std::rc::Rc<std::cell::RefCell<HleState>>,
     name: &str,
 ) -> Result<u64, BridgeError> {
-    // One connection per service name per session.
-    {
-        let state = cell.borrow();
-        for (id, conn) in &state.xpc.conns {
-            let _ = conn;
-            let _ = id;
-        }
+    // One connection per service name per session:
+    // prewarm spawns, connect reuses.
+    if let Some(&id) = cell.borrow().xpc.by_name.get(name) {
+        return Ok(id);
     }
     let (stream, pid) = spawn_helper(name)?;
     let mut state = cell.borrow_mut();
     state.xpc.next_conn += 1;
     let id = state.xpc.next_conn;
+    state.xpc.by_name.insert(name.to_string(), id);
     state.xpc.conns.insert(
         id,
         XpcConn {
@@ -747,6 +747,10 @@ fn serve(
         let reply = match dispatch_call(cell, core, &call) {
             Ok(result) => {
                 let (value, text) = result_value_text(cell, core, &result);
+                eprintln!(
+                    "xpc serve {} args {:?} -> value {value} text {text:?}",
+                    request.selector, request.args
+                );
                 encode_reply(&request.header, true, value, &text)
             }
             Err(e) => encode_reply(&request.header, false, 0, &format!("{e}")),
@@ -879,6 +883,10 @@ pub fn proxy_dispatch(
             .ok_or_else(|| BridgeError::Dispatch("xpc proxy connection gone".into()))?;
         conn_call(conn, &call.selector, &args)?
     };
+    eprintln!(
+        "xpc proxy {} args {:?} -> value {value} text {text:?}",
+        call.selector, args
+    );
     if with_reply {
         let block = call.args.ints[send_argc.min(5)];
         if block != 0 {
