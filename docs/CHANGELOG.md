@@ -2,7 +2,7 @@
 
 Per-version history for ios-runtime. Newest first.
 
-## Unreleased
+## v0.139.0 (2026-12-10)
 
 Launcher GPU capability check: the home screen carries a GPU status card with one verdict line (ready for Metal apps, limited with CPU rendering, or check unavailable), tapping it re-runs the check, and the result caches in SharedPreferences so the card paints instantly on the next launch. `GpuCheck` queries the native bridge (`nativeGpuCapability`, one compact `device/vulkan/d32/verdict` line) and derives the verdict from Vulkan presence plus D32 depth support when the native side sends no verdict field; until the native query lands the verdict reads unavailable and the launcher works as before. Apps whose main executable links Metal.framework (detected at import, cached in `metal.flag`) get a one-line CPU-rendering note on install and launch when the verdict is limited; install is never blocked. Robolectric tests cover capability parsing, verdict mapping, Metal detection, and the card's rendering and tap; the Verify workflow runs them on `verify/**` branches.
 
