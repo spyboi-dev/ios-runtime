@@ -1056,7 +1056,7 @@ mod tests {
         #[test]
         fn fixture_returns_42_through_trampoline() {
             let image = Parser::parse(FIXTURE).expect("fixture parses");
-            let mut loader = MachOLoader::with_slide(0x2000).unwrap();
+            let mut loader = MachOLoader::with_slide(0x4000).unwrap();
             let loaded = loader.map_image(&image, FIXTURE).expect("fixture maps");
             let real = materialize(&loaded, &loader.memory).expect("fixture materializes");
             let entry = real.entry_host as u64;
@@ -1127,7 +1127,7 @@ mod tests {
             use dyld_compat::apply_chained_fixups;
             use macho_loader::materialize_fixed;
 
-            let dylib_slide: u64 = 0x2000;
+            let dylib_slide: u64 = 0x4000;
             let exec_slide: u64 = 0x200_000;
             // Load and materialize the dylib first.
             let dylib_fx = test_fixtures::dylib_fixture();
@@ -1238,7 +1238,7 @@ mod tests {
         /// calls reuse the cached address: three calls, one
         /// resolution, and the guest returns 42 every time.
         /// The slides differ from `exec_calls_dylib_get_answer`
-        /// (0x2000 / 0x200_000): both tests materialize at fixed
+        /// (0x4000 / 0x200_000): both tests materialize at fixed
         /// guest addresses with MAP_FIXED_NOREPLACE and run in
         /// parallel, and each image spans [slide, slide+0x4000)
         /// for __TEXT plus [slide+0x400000, slide+0x404000) for
