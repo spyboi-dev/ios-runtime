@@ -397,11 +397,6 @@ fn spawn_helper(name: &str) -> Result<(UnixStream, u32), BridgeError> {
         eprintln!("xpc spawn_helper {name}: service not registered");
         return Err(BridgeError::Dispatch(format!("xpc unknown service {name}")));
     };
-    eprintln!(
-        "xpc spawn_helper {name}: ipa {} root {:?}",
-        ipa_path.display(),
-        system_root
-    );
     let started = Instant::now();
     let (mut parent, child) =
         UnixStream::pair().map_err(|e| BridgeError::Dispatch(format!("xpc socketpair: {e}")))?;
@@ -429,7 +424,6 @@ fn spawn_helper(name: &str) -> Result<(UnixStream, u32), BridgeError> {
         }
         None => std::process::Command::new(&exe),
     };
-    eprintln!("xpc spawn_helper {name}: exe {exe_display} runner {runner:?}");
     if !helper_args.is_empty() {
         cmd.args(helper_args.split_whitespace());
     }
@@ -474,7 +468,6 @@ fn spawn_helper(name: &str) -> Result<(UnixStream, u32), BridgeError> {
         );
         return Err(BridgeError::Dispatch("xpc helper never became ready".into()));
     }
-    eprintln!("xpc spawn_helper {name}: helper ready pid {}", child_proc.id());
     *SPAWN_READY_MS.lock().unwrap() = Some(started.elapsed().as_millis() as u64);
     Ok((parent, child_proc.id()))
 }
@@ -490,7 +483,6 @@ pub fn run_helper_if_requested() -> bool {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(3);
-    eprintln!("xpc helper {name}: starting, channel fd {fd}");
     let stream = unsafe { UnixStream::from_raw_fd(fd) };
     *PENDING_STREAM.lock().unwrap() = Some(stream);
     // The manager passes the service IPA and system image
@@ -640,7 +632,6 @@ pub fn call_xpc_fn(
         // prewarm / connect: x1 name ptr, x2 name len.
         1 | 2 => {
             let name = read_guest_string(core, gate.x[1], gate.x[2]);
-            eprintln!("xpc bridge op {op} service {name:?}");
             let id = ensure_conn(cell, &name)?;
             gate.x[0] = if op == 1 { 1 } else { id };
         }
@@ -692,7 +683,6 @@ pub fn call_xpc_fn(
             let class = core
                 .class_name_of_addr(isa)
                 .unwrap_or_else(|| "NSObject".to_string());
-            eprintln!("xpc listen: exported {:#x} class {class}", gate.x[1]);
             cell.borrow_mut().xpc.exported = Some((gate.x[1], class));
             gate.x[0] = 1;
         }
@@ -786,17 +776,9 @@ fn serve(
                         value = captured;
                     }
                 }
-                eprintln!(
-                    "xpc serve {} args {:?} -> value {value} text {text:?}",
-                    request.selector, request.args
-                );
                 encode_reply(&request.header, true, value, &text)
             }
             Err(e) => {
-                eprintln!(
-                    "xpc serve {} args {:?} -> error {e}",
-                    request.selector, request.args
-                );
                 encode_reply(&request.header, false, 0, &format!("{e}"))
             }
         };
@@ -929,10 +911,6 @@ pub fn proxy_dispatch(
             .ok_or_else(|| BridgeError::Dispatch("xpc proxy connection gone".into()))?;
         conn_call(conn, &call.selector, &args)?
     };
-    eprintln!(
-        "xpc proxy {} args {:?} -> value {value} text {text:?}",
-        call.selector, args
-    );
     if with_reply {
         let block = call.args.ints[send_argc.min(5)];
         if block != 0 {
