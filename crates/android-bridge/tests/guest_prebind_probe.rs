@@ -117,7 +117,13 @@ fn prebound_image_matches_classic_bind() {
         "guest system image present at {}",
         root.display()
     );
-    let tmp = std::env::temp_dir().join(format!("prebind-probe-{}", std::process::id()));
+    // Android-target temp_dir() falls back to /data/local/tmp,
+    // which qemu hosts do not provide; use TMPDIR-or-/tmp like
+    // the other probes.
+    let tmp = std::env::var_os("TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join(format!("prebind-probe-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     copy_tree(&root, &tmp);
     let report = android_bridge::hle_dispatch::build_prebind_image(&tmp).expect("prebind build");
