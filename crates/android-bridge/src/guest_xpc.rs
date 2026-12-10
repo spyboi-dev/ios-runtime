@@ -385,6 +385,8 @@ fn decode_reply(payload: &[u8]) -> Option<(MachHeader, bool, u64, String)> {
 /// stream and child pid once the helper signals ready
 /// (its serve loop is listening: a zero-length frame).
 fn spawn_helper(name: &str) -> Result<(UnixStream, u32), BridgeError> {
+    let (ipa_path, system_root) = service_entry(name)
+        .ok_or_else(|| BridgeError::Dispatch(format!("xpc unknown service {name}")))?;
     let started = Instant::now();
     let (mut parent, child) =
         UnixStream::pair().map_err(|e| BridgeError::Dispatch(format!("xpc socketpair: {e}")))?;
@@ -401,6 +403,11 @@ fn spawn_helper(name: &str) -> Result<(UnixStream, u32), BridgeError> {
     }
     cmd.env("IOS_RUNTIME_XPC_HELPER", name)
         .env("IOS_RUNTIME_XPC_FD", "3")
+        .env("IOS_RUNTIME_XPC_SERVICE_IPA", &ipa_path)
+        .env(
+            "IOS_RUNTIME_XPC_SYSTEM_ROOT",
+            system_root.as_deref().unwrap_or(std::path::Path::new("")),
+        )
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
@@ -444,9 +451,23 @@ pub fn run_helper_if_requested() -> bool {
         .unwrap_or(3);
     let stream = unsafe { UnixStream::from_raw_fd(fd) };
     *PENDING_STREAM.lock().unwrap() = Some(stream);
-    let Some((ipa_path, system_root)) = service_entry(&name) else {
-        eprintln!("xpc helper: unknown service {name}");
-        std::process::exit(2);
+    // The manager passes the service IPA and system image
+    // through the spawn environment; the registry is
+    // per-process and empty here.
+    let (ipa_path, system_root) = match std::env::var_os("IOS_RUNTIME_XPC_SERVICE_IPA") {
+        Some(ipa) => {
+            let root = std::env::var_os("IOS_RUNTIME_XPC_SYSTEM_ROOT")
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty());
+            (PathBuf::from(ipa), root)
+        }
+        None => match service_entry(&name) {
+            Some(entry) => entry,
+            None => {
+                eprintln!("xpc helper: unknown service {name}");
+                std::process::exit(2);
+            }
+        },
     };
     let ipa = match std::fs::read(&ipa_path) {
         Ok(bytes) => bytes,
