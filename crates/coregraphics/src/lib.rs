@@ -401,22 +401,33 @@ impl CGColor {
 /// Separable box blur over an RGBA buffer, in place. Each pass
 /// averages a `(2 * radius + 1)` window with edge clamping, in
 /// f32, rounding only when writing back to bytes.
-fn box_blur(pixels: &mut [u8], width: usize, height: usize, radius: usize) {
-    if radius == 0 || width == 0 || height == 0 {
+/// Separable Gaussian blur with sigma `sigma` and kernel
+/// support `ceil(3 * sigma)`: samples beyond 3 sigma carry
+/// under 0.5% weight and are dropped, so the halo ends there.
+/// Edge samples clamp to the border pixel.
+fn gaussian_blur(pixels: &mut [u8], width: usize, height: usize, sigma: f32) {
+    if sigma <= 0.0 || width == 0 || height == 0 {
         return;
     }
-    let window = (2 * radius + 1) as f32;
+    let support = (3.0 * sigma).ceil() as i32;
+    let mut kernel: Vec<f32> = (-support..=support)
+        .map(|k| (-(k as f32 * k as f32) / (2.0 * sigma * sigma)).exp())
+        .collect();
+    let total: f32 = kernel.iter().sum();
+    for w in &mut kernel {
+        *w /= total;
+    }
     let mut scratch = vec![0f32; pixels.len()];
     // Horizontal pass.
     for y in 0..height {
         for x in 0..width {
             for c in 0..4 {
                 let mut sum = 0.0f32;
-                for k in -(radius as i32)..=(radius as i32) {
+                for (i, k) in (-support..=support).enumerate() {
                     let sx = (x as i32 + k).clamp(0, width as i32 - 1) as usize;
-                    sum += pixels[(y * width + sx) * 4 + c] as f32;
+                    sum += pixels[(y * width + sx) * 4 + c] as f32 * kernel[i];
                 }
-                scratch[(y * width + x) * 4 + c] = sum / window;
+                scratch[(y * width + x) * 4 + c] = sum;
             }
         }
     }
@@ -425,11 +436,11 @@ fn box_blur(pixels: &mut [u8], width: usize, height: usize, radius: usize) {
         for x in 0..width {
             for c in 0..4 {
                 let mut sum = 0.0f32;
-                for k in -(radius as i32)..=(radius as i32) {
+                for (i, k) in (-support..=support).enumerate() {
                     let sy = (y as i32 + k).clamp(0, height as i32 - 1) as usize;
-                    sum += scratch[(sy * width + x) * 4 + c];
+                    sum += scratch[(sy * width + x) * 4 + c] * kernel[i];
                 }
-                pixels[(y * width + x) * 4 + c] = (sum / window).round().clamp(0.0, 255.0) as u8;
+                pixels[(y * width + x) * 4 + c] = sum.round().clamp(0.0, 255.0) as u8;
             }
         }
     }
@@ -798,7 +809,7 @@ impl CGContext {
 
     /// Fill `rect` with the fill color, casting a shadow: the
     /// shadow is `shadow_color` at `rect` shifted by `offset`,
-    /// box-blurred by `blur_radius` (0 means no blur), composited
+    /// Gaussian-blurred with sigma `blur_radius` (0 means no blur), composited
     /// under the rect.
     pub fn fill_rect_with_shadow(
         &mut self,
@@ -827,9 +838,12 @@ impl CGContext {
                 scratch[off..off + 4].copy_from_slice(&rgba);
             }
         }
-        let radius = blur_radius.round().max(0.0) as usize;
-        if radius > 0 {
-            box_blur(&mut scratch, self.width, self.height, radius);
+        // Shadow blur is a Gaussian with sigma equal to the
+        // blur radius and kernel support out to 3 sigma, so
+        // the halo fades over roughly three radii and pixels
+        // beyond that stay untouched (neighbors show through).
+        if blur_radius > 0.0 {
+            gaussian_blur(&mut scratch, self.width, self.height, blur_radius);
         }
         for y in 0..self.height {
             for x in 0..self.width {
@@ -2067,21 +2081,22 @@ mod tests {
         ctx.set_fill_color(CGColor::red());
         let shadow = CGColor::new(0.0, 0.0, 0.0, 0.5);
         ctx.fill_rect_with_shadow(CGRect::new(1.0, 1.0, 2.0, 2.0), (2.0, 0.0), 1.0, shadow);
-        // The shadow covers x=3,4 and y=1,2. A radius-1 blur
-        // leaves alpha 85 at x=3,4 after the horizontal pass; the
-        // vertical pass averages in the empty row above, so alpha
-        // 57 over white is 198 gray on the whole top row.
-        assert_eq!(ctx.pixel(3, 1), Some([198, 198, 198, 255]));
-        assert_eq!(ctx.pixel(4, 1), Some([198, 198, 198, 255]));
-        // Middle row: the vertical pass averages 85, 85, 0, so the
-        // same 198 gray.
-        assert_eq!(ctx.pixel(4, 2), Some([198, 198, 198, 255]));
-        // One pixel past the shadow edge on the free side (x=2 is
-        // under the rect): the blur rounds once at the end, so
-        // alpha 28.4 rounds to 28 and the pixel is 227 gray.
-        assert_eq!(ctx.pixel(5, 1), Some([227, 227, 227, 255]));
-        // Past the blur spread the backdrop stays white.
-        assert_eq!(ctx.pixel(6, 1), Some([255, 255, 255, 255]));
+        // The shadow covers x=3,4 and y=1,2 at alpha 128. The
+        // blur is Gaussian with sigma 1 (kernel support 3):
+        // horizontal alpha at x=3,4 is 128*(0.399+0.242)=82,
+        // the vertical pass keeps 0.641 of it on rows 1 and 2,
+        // so alpha 53 over white is 202 gray.
+        assert_eq!(ctx.pixel(3, 1), Some([202, 202, 202, 255]));
+        assert_eq!(ctx.pixel(4, 1), Some([202, 202, 202, 255]));
+        assert_eq!(ctx.pixel(4, 2), Some([202, 202, 202, 255]));
+        // One pixel past the shadow edge: alpha 24, 231 gray.
+        assert_eq!(ctx.pixel(5, 1), Some([231, 231, 231, 255]));
+        // Two pixels past the edge the halo is faint (alpha 5):
+        // the neighbor shows through at 250 gray.
+        assert_eq!(ctx.pixel(6, 1), Some([250, 250, 250, 255]));
+        // At 3 sigma past the edge the halo rounds to zero and
+        // the backdrop stays white.
+        assert_eq!(ctx.pixel(7, 1), Some([255, 255, 255, 255]));
         // The rect itself is still solid red.
         assert_eq!(ctx.pixel(1, 1), Some([255, 0, 0, 255]));
     }
