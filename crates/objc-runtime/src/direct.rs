@@ -319,6 +319,26 @@ fn enc_xpaci(rd: u32) -> u32 {
     0xdac1_43e0 | rd
 }
 
+/// Entry shim words: saves the trampoline return label,
+/// calls the guest entry address from the shim slot, then
+/// restores and returns. The literal pool (the shim slot
+/// address) sits after the 9 words, at byte 36; both
+/// `ldr` literals target it.
+fn entry_shim_words() -> [u32; 9] {
+    [
+        enc_ldr_literal(16, 36),
+        enc_str_u64(30, 16, 8),
+        enc_ldr_u64(16, 16, 0),
+        enc_xpaci(16),
+        enc_blr(16),
+        // Word 5 sits at byte 20; pool at byte 36.
+        enc_ldr_literal(16, 16),
+        enc_ldr_u64(30, 16, 8),
+        enc_ret(),
+        enc_nop(),
+    ]
+}
+
 /// Sign an IMP for hand-out to guest code: sign
 /// unauthenticated with IA and diversifier 0, so a guest
 /// indirect call through it authenticates under the process
@@ -703,17 +723,7 @@ impl BridgeCore {
             emit(kind::HOST_BLOCK, i);
         }
         let shim_addr = stub_bytes.len() as u64;
-        let shim_words = [
-            enc_ldr_literal(16, 36),
-            enc_str_u64(30, 16, 8),
-            enc_ldr_u64(16, 16, 0),
-            enc_xpaci(16),
-            enc_blr(16),
-            enc_ldr_literal(16, 20),
-            enc_ldr_u64(30, 16, 8),
-            enc_ret(),
-            enc_nop(),
-        ];
+        let shim_words = entry_shim_words();
         for w in shim_words {
             stub_bytes.extend_from_slice(&w.to_le_bytes());
         }
@@ -4328,6 +4338,22 @@ mod tests {
             u64::from_le_bytes(stub[260..268].try_into().unwrap()),
             0x0102_0304_0506_0708
         );
+    }
+
+    #[test]
+    fn entry_shim_literals_target_the_pool() {
+        // Both ldr literals must resolve to byte 36, where
+        // the shim slot address is stored after the 9 words.
+        // A wrong offset loads pool+4 (the address's high
+        // half) and the restore path faults.
+        let words = entry_shim_words();
+        for (i, w) in words.iter().enumerate() {
+            if w & 0xff00_0000 == 0x5800_0000 {
+                let imm19 = ((w >> 5) & 0x7_ffff) as i32;
+                let imm19 = (imm19 << 13) >> 13;
+                assert_eq!(i as i32 * 4 + imm19 * 4, 36, "word {i} ldr target");
+            }
+        }
     }
 
     #[test]
