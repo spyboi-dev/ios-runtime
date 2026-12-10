@@ -306,3 +306,70 @@ calibrated timestamps optional with untimed fallback, and a Turnip
 packaging path via libadrenotools for below-floor Adreno devices,
 with `TU_DEBUG=noubwc` as the default. Adopted as
 verify/turnip-fallback.
+
+### Round 14 (2026-12-11): no-PAuth rewrite (#98), network egress (#96)
+
+PR #98, no-PAuth CPUs. After the earlier PAC rewrite (#68), two
+instruction kinds in the shared cache still trap on a CPU
+without pointer authentication, and profiling a Pixel 6 boot
+(Tensor G1, no PAuth) put most CPU time in signal delivery for
+them: `braa x16, x17` in the cache's stub files 28.9% of all
+CPU time, `xpaci` 7.3%, `rt_sigreturn` 17.9%. The stubs live in
+executable mappings of their own with no Mach-O header (10,322
+stubs in 36 files), so the image-walking rewrite never saw
+them; each ends `ldr x16, [x17]; braa x16, x17`. `xpaci` was
+left deliberately and sits on hot paths (`mov x17, x16; xpaci
+x17; cmp` before tail calls; 39,087 sites in image instruction
+sections). The fix applies only on a host without PAuth
+(`AT_HWCAP` `HWCAP_PACA`, fwprep `Options.NoPauth`):
+
+1. `rewriteStubs`: in an executable mapping holding no image,
+   the exact pair `ldr x16, [x17]; braa x16, x17` becomes
+   `ldr x16, [x17]; br x16`. Only the two instructions together
+   are matched (64 fixed bits) because these mappings have no
+   sections to tell code from data.
+2. `xpaci Xd` in image instruction sections becomes a NOP.
+   corecrypto is still skipped.
+3. The signal-based emulation stays for caches prepared
+   without the option and for code outside the cache.
+
+Measured on Pixel 6: first boot to Home Screen 314 s -> 95 s,
+later boots ~90 s -> ~22 s. v0.3 extends supported CPUs to
+those without PAuth, RCpc, or JSCVT (LSE atomics still
+required; Linux 5.10 suffices without PAuth).
+
+Our audit: arm64e-pac signs authenticated fixups with the host
+process's PAC keys and assumes PAuth is present. There is no
+XPACI or stub-pair handling and no no-PAuth detection in the
+crates; on a no-PAuth Android CPU, guest PAC instructions
+trap into the slow path or fault. Adopted as
+verify/nopauth-rewrite (stacked on verify/arm64e-pac): runtime
+PAuth detection, XPACI->NOP inside image `__text`, exact-pair
+stub rewrite in headerless executable mappings, probe on
+synthetic images.
+
+PR #96, guest networking (v0.3). Guest Internet sockets use
+Android's network access under the app's permissions, enabled
+by default for apps and daemons:
+
+1. Socket readiness is delivered to multiple knotes on the
+   same descriptor; a single NECP path is exposed to
+   Network.framework.
+2. A packaged DNS daemon answers Network.framework lookups
+   through Android's IPv4 resolver (guest probe via the
+   `net.idroid.resolve4` sysctl). The path model does not
+   report network changes.
+3. `listen`/`accept` bind the loopback interface only, so
+   services the firmware listens for on every interface
+   (lockdownd, remote pairing) are never exposed on the
+   device network. Without listen, launchd spun on its socket
+   jobs' unlistened sockets from boot.
+4. IPv4 UDP `connectx` to port 443 returns `ENETUNREACH`, so
+   WebKit Networking falls back from QUIC to TCP for HTTPS.
+
+Our audit: the network-stack slice covers configd (lo0/en0,
+InterfaceNamer) and SCNetworkInterfaceCopyAll; there is no
+NECP surface, no DNS bridge, no guest socket egress, and no
+loopback-only listen rule. Recorded; network-egress slice
+deferred to the next round (speed and multi-process slices
+take this round's slots).
