@@ -11,9 +11,11 @@
 //! compiler and validates both modules.
 
 use super::{
-    compile_msl_to_spirv, validate_spirv, MTLBuffer, MTLCommandBuffer, MTLRenderPassDescriptor,
-    MTLRenderPipelineState, MTLTexture, MetalError, VulkanCommand,
+    compile_msl_to_spirv, validate_spirv, ArgumentResourceRef, MTLArgumentEncoder, MTLBuffer,
+    MTLCommandBuffer, MTLHeap, MTLRenderPassDescriptor, MTLRenderPipelineState,
+    MTLResourceUsage, MTLTexture, MetalError, VulkanCommand,
 };
+use super::capture::HeapAllocationKind;
 use super::msl::{MslError, MslProgram, Stage};
 use super::spirv::CompiledShaders;
 
@@ -185,6 +187,33 @@ impl<'a> MTLBlitCommandEncoder<'a> {
         Ok(())
     }
 
+    /// Declare a resource resident for the command buffer
+    /// (`useResource:usage:`). Argument-buffer resources are
+    /// not resident until declared; see
+    /// `use_argument_buffer_resources`.
+    pub fn use_resource(&mut self, resource: ArgumentResourceRef, usage: MTLResourceUsage) {
+        self.buffer.use_resource(resource, usage);
+    }
+
+    /// Declare every allocation in a heap resident
+    /// (`useHeap:`).
+    pub fn use_heap(&mut self, heap: &MTLHeap, usage: MTLResourceUsage) {
+        use_heap_resources(self.buffer, heap, usage);
+    }
+
+    /// Declare every resource an argument encoder has bound
+    /// resident, the declaration Metal requires before an
+    /// argument buffer's resources can be used.
+    pub fn use_argument_buffer_resources(
+        &mut self,
+        encoder: &MTLArgumentEncoder,
+        usage: MTLResourceUsage,
+    ) {
+        for resource in encoder.encoded_resources() {
+            self.buffer.use_resource(resource, usage);
+        }
+    }
+
     /// End encoding. The commands are already recorded; this
     /// only marks the encoder finished.
     pub fn end_encoding(&mut self) {
@@ -193,6 +222,19 @@ impl<'a> MTLBlitCommandEncoder<'a> {
 
     pub fn is_ended(&self) -> bool {
         self.ended
+    }
+}
+
+fn use_heap_resources(buffer: &mut MTLCommandBuffer, heap: &MTLHeap, usage: MTLResourceUsage) {
+    for allocation in heap.allocations() {
+        let resource = match allocation.kind {
+            HeapAllocationKind::Buffer => ArgumentResourceRef::Buffer {
+                id: allocation.id,
+                offset: 0,
+            },
+            HeapAllocationKind::Texture => ArgumentResourceRef::Texture { id: allocation.id },
+        };
+        buffer.use_resource(resource, usage);
     }
 }
 
@@ -249,6 +291,31 @@ impl<'a> MTLRenderCommandEncoder<'a> {
             index_count,
             first_index,
         });
+    }
+
+    /// Declare a resource resident for the command buffer
+    /// (`useResource:usage:`).
+    pub fn use_resource(&mut self, resource: ArgumentResourceRef, usage: MTLResourceUsage) {
+        self.buffer.use_resource(resource, usage);
+    }
+
+    /// Declare every allocation in a heap resident
+    /// (`useHeap:`).
+    pub fn use_heap(&mut self, heap: &MTLHeap, usage: MTLResourceUsage) {
+        use_heap_resources(self.buffer, heap, usage);
+    }
+
+    /// Declare every resource an argument encoder has bound
+    /// resident, the declaration Metal requires before an
+    /// argument buffer's resources can be used.
+    pub fn use_argument_buffer_resources(
+        &mut self,
+        encoder: &MTLArgumentEncoder,
+        usage: MTLResourceUsage,
+    ) {
+        for resource in encoder.encoded_resources() {
+            self.buffer.use_resource(resource, usage);
+        }
     }
 
     pub fn end_encoding(&mut self) {
