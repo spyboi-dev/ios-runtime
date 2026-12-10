@@ -234,3 +234,75 @@ Verified at the PRs and their diffs (merged 82b9a26, 51a400f,
    battery-usage queries hung. Fill pid, name, parent, process
    group, and ids. Our analog: process-table sysctls must answer
    parent name and pgid, not just pid existence.
+
+## 2026-12-10 update (research round 7)
+
+Two PRs merged after the round 6 snapshot. GPL-3.0; oracle only —
+semantics and architecture, our own code.
+
+### PR #131 (af44377): publish IONetworkStack
+
+Settings opened but no row responded for about five minutes after
+boot. Cause: `SCNetworkInterfaceCopyAll` waits for configd's
+`State:/Plugin/InterfaceNamer` key to hold `*QUIET*`, `*COMPLETE*`,
+or `*TIMEOUT*` (`SCDynamicStoreCopyValue` + `SCDynamicStoreNotifyWait`
+in a loop). InterfaceNamer logs `*QUIET*` a second after boot, then
+"No network stack object", and never publishes the key: without
+IOKit's `IONetworkStack` it waits for the stack until
+`WaitStackTimeout` (300 s default). Every caller of
+`SCNetworkInterfaceCopyAll` blocks until then.
+
+Fix shape: the kernel publishes `IONetworkStack` (provider
+`IOResources`, user client `IONetworkStackUserClient`) at boot,
+skipped if the registry already has one. With the stack present and
+no `IONetworkInterface` to name, InterfaceNamer publishes the key at
+once. Tested on device: Settings works ~15 s after boot; guest
+internet unaffected.
+
+Our analog: the SCDynamicStore stub in darwin-kernel has no
+InterfaceNamer key, so a guest calling `SCNetworkInterfaceCopyAll`
+hits the same wait shape. Publish `IONetworkStack` in our IOKit
+registry and answer the InterfaceNamer key with a completed state
+(`*COMPLETE*` once interfaces are named, `*QUIET*` before), so the
+copy returns promptly with the interfaces we actually provide.
+Adopted as verify/network-stack.
+
+### PR #125 (d56e3d1): Adreno 740 through Mesa's Turnip
+
+On the Adreno 740 (Snapdragon 8 Gen 2), Qualcomm's Vulkan driver is
+below metal2vulkan's floor (no `shaderInt64`, point size,
+`shaderOutputLayer`, `shaderOutputViewportIndex`), so iOS drew on
+the CPU. The fix carries Mesa's Turnip in the package (~8.5 MB) and
+loads it through libadrenotools in the app's own process, no root:
+
+1. `VK_EXT_calibrated_timestamps` becomes optional. Turnip on KGSL
+   reads calibration via `IOCTL_KGSL_READ_CALIBRATED_TIMESTAMPS`,
+   absent on Linux 5.15 vendor kernels; without it a command buffer
+   runs untimed instead of failing the floor.
+2. A shim with soname `libvulkan.so.1` is loaded before the runtime
+   opens Vulkan; it opens the system loader through libadrenotools
+   so Android's loader still provides the swapchain. Nothing in the
+   runtime's loading changes.
+3. The app retries with `--driver` when the device driver is
+   refused, and persists the driver that worked (`files/gpu-driver`)
+   so the next boot tries it first. A device above the floor is
+   unchanged.
+4. `TU_DEBUG=noubwc` on every device: the UBWC flag hint
+   (`TPL1_DBG_ECO_CNTL1.TP_UBWC_FLAG_HINT`) must match across every
+   driver on the device, and the app cannot read the firmware's
+   setting. Uncompressed buffers do not depend on the hint; with
+   Mesa's default, cross-driver reads corrupt (diamond black dots
+   under SurfaceFlinger compositing). Opt back in per device where
+   the firmware is known.
+
+Measured on a Xiaomi 13 Ultra: Home Screen on GPU, scrolling
+70–101 fps at 120 Hz, 0 dropped frames, 0 forced image reclaims.
+
+Our analog: our Vulkan renderer refuses below-floor drivers with no
+fallback, and treats calibrated timestamps as required where used.
+Adopt the floor-gate shape: explicit floor check (shaderInt64 and
+the layer/viewport output features), persisted driver selection,
+calibrated timestamps optional with untimed fallback, and a Turnip
+packaging path via libadrenotools for below-floor Adreno devices,
+with `TU_DEBUG=noubwc` as the default. Adopted as
+verify/turnip-fallback.
