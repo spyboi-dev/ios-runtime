@@ -365,8 +365,10 @@ fn data_lock_gone_pid_with_flock_held_refuses_gone() {
     }
     let dir = temp_dir("lock-gone");
     // A certainly-dead pid: a reaped child of this test.
-    let exe = std::env::current_exe().unwrap();
-    let mut reaped = std::process::Command::new(exe)
+    // Spawn through probe_command so the aarch64 runner
+    // prefixes the exec under qemu (a direct exec of the
+    // test binary fails ENOENT there).
+    let mut reaped = probe_command("data_lock_gone_pid_with_flock_held_refuses_gone")
         .arg("--list")
         .stdout(std::process::Stdio::null())
         .spawn()
