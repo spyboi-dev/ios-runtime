@@ -30,7 +30,7 @@
 //! waiter is recorded), and `sendfile` copies real bytes
 //! between descriptors in the guest fd table.
 
-use super::files::GuestFdTable;
+use super::files::{GuestFdTable, O_CREAT, O_EXCL};
 use super::mach_ports::{MachPortError, MachPortRegistry};
 use super::notifyd::Notifyd;
 use super::round4::GuestStatfs;
@@ -101,6 +101,15 @@ pub const ENOSPC: i32 = 28;
 pub const ENOMSG: i32 = 42;
 pub const EIDRM: i32 = 43;
 pub const EDQUOT: i32 = 69;
+pub const ENAMETOOLONG: i32 = 63;
+pub const EOVERFLOW: i32 = 75;
+
+/// POSIX named-semaphore limits (`sys/semaphore.h`):
+/// a name longer than `PSEMNAMLEN` bytes is refused with
+/// ENAMETOOLONG, and `sem_post` past `SEM_VALUE_MAX` is
+/// refused with EOVERFLOW.
+pub const PSEMNAMLEN: usize = 31;
+pub const SEM_VALUE_MAX: i32 = 32767;
 
 /// Arguments for one IPC batch dispatch. Fields a call does
 /// not use are ignored.
@@ -182,15 +191,180 @@ struct ShmSeg5 {
 struct NamedSem5 {
     value: i32,
     waiters: VecDeque<u64>,
+    /// Open handles across every process sharing the world.
     refs: usize,
-    unlinked: bool,
+    /// Still reachable through the name map. `sem_unlink`
+    /// clears this and removes the name at once; the object
+    /// lives until the last handle closes.
+    named: bool,
 }
 
 #[derive(Debug, Clone)]
 struct NamedShm5 {
     bytes: Vec<u8>,
     refs: usize,
-    unlinked: bool,
+    named: bool,
+}
+
+/// The shared named-semaphore namespace. Named semaphores
+/// are cross-process synchronization: every guest process
+/// opening one name must reach the same semaphore, so the
+/// name map and the semaphore objects live here, shared by
+/// reference between process instances the way
+/// `FdWorld12` shares open file descriptions. Handles stay
+/// per-process (a `sem_t` belongs to the process that
+/// opened it); only the objects are shared.
+#[derive(Debug)]
+pub struct NamedSemWorld5 {
+    /// Live names: name -> semaphore id. Unlink removes
+    /// the entry immediately, so a later open without
+    /// O_CREAT misses and one with O_CREAT creates fresh.
+    names: HashMap<String, u64>,
+    sems: HashMap<u64, NamedSem5>,
+    next_sem_id: u64,
+    next_handle: u64,
+}
+
+impl Default for NamedSemWorld5 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NamedSemWorld5 {
+    pub fn new() -> Self {
+        Self {
+            names: HashMap::new(),
+            sems: HashMap::new(),
+            next_sem_id: 1,
+            next_handle: 1,
+        }
+    }
+
+    /// Open `name`: returns the new handle id and the
+    /// semaphore id it refers to. Flags are the Darwin
+    /// `O_CREAT`/`O_EXCL` values a guest passes.
+    fn open(&mut self, name: &str, flags: i32, value: u32) -> Result<(u64, u64), DarwinError> {
+        if name.len() > PSEMNAMLEN {
+            return Err(errno("sem_open", ENAMETOOLONG));
+        }
+        let sem_id = match self.names.get(name) {
+            Some(id) => {
+                if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+                    return Err(errno("sem_open", EEXIST));
+                }
+                *id
+            }
+            None => {
+                if flags & O_CREAT == 0 {
+                    return Err(errno("sem_open", ENOENT));
+                }
+                if value as i64 > SEM_VALUE_MAX as i64 {
+                    return Err(errno("sem_open", EINVAL));
+                }
+                let id = self.next_sem_id;
+                self.next_sem_id += 1;
+                self.sems.insert(
+                    id,
+                    NamedSem5 {
+                        value: value as i32,
+                        waiters: VecDeque::new(),
+                        refs: 0,
+                        named: true,
+                    },
+                );
+                self.names.insert(name.to_string(), id);
+                id
+            }
+        };
+        self.sems.get_mut(&sem_id).expect("named sem exists").refs += 1;
+        let handle = self.next_handle;
+        self.next_handle += 1;
+        Ok((handle, sem_id))
+    }
+
+    fn sem_mut(&mut self, sem_id: u64, call: &'static str) -> Result<&mut NamedSem5, DarwinError> {
+        self.sems.get_mut(&sem_id).ok_or(errno(call, EINVAL))
+    }
+
+    fn wait(&mut self, sem_id: u64, waiter: u64) -> Result<i64, DarwinError> {
+        let sem = self.sem_mut(sem_id, "sem_wait")?;
+        if sem.value > 0 {
+            sem.value -= 1;
+            Ok(0)
+        } else {
+            if !sem.waiters.contains(&waiter) {
+                sem.waiters.push_back(waiter);
+            }
+            Err(errno("sem_wait", EAGAIN))
+        }
+    }
+
+    fn trywait(&mut self, sem_id: u64) -> Result<i64, DarwinError> {
+        let sem = self.sem_mut(sem_id, "sem_trywait")?;
+        if sem.value > 0 {
+            sem.value -= 1;
+            Ok(0)
+        } else {
+            Err(errno("sem_trywait", EAGAIN))
+        }
+    }
+
+    /// Wake the longest-waiting waiter first; with no
+    /// waiters the value increments, refusing with
+    /// EOVERFLOW at `SEM_VALUE_MAX`.
+    fn post(&mut self, sem_id: u64) -> Result<i64, DarwinError> {
+        let sem = self.sem_mut(sem_id, "sem_post")?;
+        if sem.waiters.pop_front().is_none() {
+            if sem.value >= SEM_VALUE_MAX {
+                return Err(errno("sem_post", EOVERFLOW));
+            }
+            sem.value += 1;
+        }
+        Ok(0)
+    }
+
+    /// Drop one open handle's reference. The object is
+    /// freed when the last handle closes after unlink.
+    fn close(&mut self, sem_id: u64) {
+        let free = match self.sems.get_mut(&sem_id) {
+            Some(sem) => {
+                sem.refs = sem.refs.saturating_sub(1);
+                sem.refs == 0 && !sem.named
+            }
+            None => false,
+        };
+        if free {
+            self.sems.remove(&sem_id);
+        }
+    }
+
+    /// Remove the name at once. Open handles keep the
+    /// semaphore; the name is free for a fresh create.
+    fn unlink(&mut self, name: &str) -> Result<i64, DarwinError> {
+        if name.len() > PSEMNAMLEN {
+            return Err(errno("sem_unlink", ENAMETOOLONG));
+        }
+        let id = self.names.remove(name).ok_or(errno("sem_unlink", ENOENT))?;
+        let free = match self.sems.get_mut(&id) {
+            Some(sem) => {
+                sem.named = false;
+                sem.refs == 0
+            }
+            None => false,
+        };
+        if free {
+            self.sems.remove(&id);
+        }
+        Ok(0)
+    }
+
+    /// Value and waiter count of the semaphore currently
+    /// bound to `name`.
+    fn state(&self, name: &str) -> Option<(i32, usize)> {
+        let id = self.names.get(name)?;
+        self.sems.get(id).map(|s| (s.value, s.waiters.len()))
+    }
 }
 
 // ---------------------------------------------------------------
@@ -228,13 +402,18 @@ pub struct IpcBatch5 {
     next_shm_id: i64,
     /// Attach address -> segment id, for shmdt.
     attachments: HashMap<u64, i64>,
-    named_sems: HashMap<String, NamedSem5>,
-    /// Open named-sem handles: handle -> name.
-    sem_handles: HashMap<u64, String>,
-    next_sem_handle: u64,
-    named_shm: HashMap<String, NamedShm5>,
-    /// Open shm fds: fd -> name.
-    shm_fds: HashMap<i32, String>,
+    /// The shared named-semaphore namespace: one world per
+    /// guest system, cloned into every process instance.
+    sem_world: std::rc::Rc<std::cell::RefCell<NamedSemWorld5>>,
+    /// This process's open named-sem handles: handle ->
+    /// semaphore id in the shared world.
+    sem_handles: HashMap<u64, u64>,
+    /// Live POSIX shm names: name -> object id.
+    shm_names: HashMap<String, u64>,
+    named_shm: HashMap<u64, NamedShm5>,
+    next_shm_obj: u64,
+    /// Open shm fds: fd -> object id.
+    shm_fds: HashMap<i32, u64>,
     next_shm_fd: i32,
     login_name: String,
     swap_attempts: u64,
@@ -259,6 +438,17 @@ impl Default for IpcBatch5 {
 
 impl IpcBatch5 {
     pub fn new() -> Self {
+        Self::with_sem_world(std::rc::Rc::new(std::cell::RefCell::new(
+            NamedSemWorld5::new(),
+        )))
+    }
+
+    /// A batch over an existing named-semaphore world: the
+    /// multi-process entry point. Every process instance
+    /// built over one world opens the same semaphores.
+    pub fn with_sem_world(
+        sem_world: std::rc::Rc<std::cell::RefCell<NamedSemWorld5>>,
+    ) -> Self {
         Self {
             sem_sets: HashMap::new(),
             msg_queues: HashMap::new(),
@@ -267,10 +457,11 @@ impl IpcBatch5 {
             next_msg_id: 1,
             next_shm_id: 1,
             attachments: HashMap::new(),
-            named_sems: HashMap::new(),
+            sem_world,
             sem_handles: HashMap::new(),
-            next_sem_handle: 1,
+            shm_names: HashMap::new(),
             named_shm: HashMap::new(),
+            next_shm_obj: 1,
             shm_fds: HashMap::new(),
             next_shm_fd: 100,
             login_name: "mobile".to_string(),
@@ -291,6 +482,20 @@ impl IpcBatch5 {
             owners: HashMap::new(),
             call_log: Vec::new(),
         }
+    }
+
+    /// A fresh process instance over the same
+    /// named-semaphore world: named semaphores opened here
+    /// and in `self` are the same semaphores, while handles
+    /// and the rest of the batch state stay per-process.
+    pub fn new_process(&self) -> Self {
+        Self::with_sem_world(self.sem_world.clone())
+    }
+
+    /// The shared named-semaphore world this process opens
+    /// semaphores in.
+    pub fn sem_world(&self) -> std::rc::Rc<std::cell::RefCell<NamedSemWorld5>> {
+        self.sem_world.clone()
     }
 
     // ------------------------------------------------------- SysV sem
@@ -693,35 +898,15 @@ impl IpcBatch5 {
     // ------------------------------------------------------- POSIX
 
     fn sem_open(&mut self, name: &str, flags: i32, value: u32) -> Result<u64, DarwinError> {
-        let exists = self.named_sems.contains_key(name);
-        if exists && flags & IPC_CREAT != 0 && flags & IPC_EXCL != 0 {
-            return Err(errno("sem_open", EEXIST));
-        }
-        if !exists {
-            if flags & IPC_CREAT == 0 {
-                return Err(errno("sem_open", ENOENT));
-            }
-            self.named_sems.insert(
-                name.to_string(),
-                NamedSem5 {
-                    value: value as i32,
-                    waiters: VecDeque::new(),
-                    refs: 0,
-                    unlinked: false,
-                },
-            );
-        }
-        let handle = self.next_sem_handle;
-        self.next_sem_handle += 1;
-        self.named_sems.get_mut(name).expect("just inserted").refs += 1;
-        self.sem_handles.insert(handle, name.to_string());
+        let (handle, sem_id) = self.sem_world.borrow_mut().open(name, flags, value)?;
+        self.sem_handles.insert(handle, sem_id);
         Ok(handle)
     }
 
-    fn sem_name(&self, handle: u64) -> Result<String, DarwinError> {
+    fn sem_id(&self, handle: u64) -> Result<u64, DarwinError> {
         self.sem_handles
             .get(&handle)
-            .cloned()
+            .copied()
             .ok_or(errno("sem", EINVAL))
     }
 
@@ -730,108 +915,101 @@ impl IpcBatch5 {
     /// call reports would-block (the runtime never blocks a
     /// host thread on a guest semaphore).
     fn sem_wait(&mut self, handle: u64, waiter: u64) -> Result<i64, DarwinError> {
-        let name = self.sem_name(handle)?;
-        let sem = self.named_sems.get_mut(&name).ok_or(errno("sem_wait", EINVAL))?;
-        if sem.value > 0 {
-            sem.value -= 1;
-            Ok(0)
-        } else {
-            if !sem.waiters.contains(&waiter) {
-                sem.waiters.push_back(waiter);
-            }
-            Err(errno("sem_wait", EAGAIN))
-        }
+        let sem_id = self.sem_id(handle)?;
+        self.sem_world.borrow_mut().wait(sem_id, waiter)
     }
 
     fn sem_trywait(&mut self, handle: u64) -> Result<i64, DarwinError> {
-        let name = self.sem_name(handle)?;
-        let sem = self.named_sems.get_mut(&name).ok_or(errno("sem_trywait", EINVAL))?;
-        if sem.value > 0 {
-            sem.value -= 1;
-            Ok(0)
-        } else {
-            Err(errno("sem_trywait", EAGAIN))
-        }
+        let sem_id = self.sem_id(handle)?;
+        self.sem_world.borrow_mut().trywait(sem_id)
     }
 
     /// `sem_post`: wakes the longest-waiting waiter first;
-    /// with no waiters the value increments.
+    /// with no waiters the value increments, refusing with
+    /// EOVERFLOW at `SEM_VALUE_MAX`.
     fn sem_post(&mut self, handle: u64) -> Result<i64, DarwinError> {
-        let name = self.sem_name(handle)?;
-        let sem = self.named_sems.get_mut(&name).ok_or(errno("sem_post", EINVAL))?;
-        if sem.waiters.pop_front().is_none() {
-            sem.value += 1;
-        }
-        Ok(0)
+        let sem_id = self.sem_id(handle)?;
+        self.sem_world.borrow_mut().post(sem_id)
     }
 
     fn sem_close(&mut self, handle: u64) -> Result<i64, DarwinError> {
-        let name = self.sem_handles.remove(&handle).ok_or(errno("sem_close", EINVAL))?;
-        if let Some(sem) = self.named_sems.get_mut(&name) {
-            sem.refs = sem.refs.saturating_sub(1);
-            if sem.refs == 0 && sem.unlinked {
-                self.named_sems.remove(&name);
-            }
-        }
+        let sem_id = self
+            .sem_handles
+            .remove(&handle)
+            .ok_or(errno("sem_close", EINVAL))?;
+        self.sem_world.borrow_mut().close(sem_id);
         Ok(0)
     }
 
     fn sem_unlink(&mut self, name: &str) -> Result<i64, DarwinError> {
-        let sem = self.named_sems.get_mut(name).ok_or(errno("sem_unlink", ENOENT))?;
-        sem.unlinked = true;
-        if sem.refs == 0 {
-            self.named_sems.remove(name);
-        }
-        Ok(0)
+        self.sem_world.borrow_mut().unlink(name)
     }
 
     fn shm_open(&mut self, name: &str, flags: i32) -> Result<i32, DarwinError> {
-        let exists = self.named_shm.contains_key(name);
-        if exists && flags & IPC_CREAT != 0 && flags & IPC_EXCL != 0 {
-            return Err(errno("shm_open", EEXIST));
-        }
-        if !exists {
-            if flags & IPC_CREAT == 0 {
-                return Err(errno("shm_open", ENOENT));
+        let obj_id = match self.shm_names.get(name) {
+            Some(id) => {
+                if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+                    return Err(errno("shm_open", EEXIST));
+                }
+                *id
             }
-            self.named_shm.insert(
-                name.to_string(),
-                NamedShm5 {
-                    bytes: Vec::new(),
-                    refs: 0,
-                    unlinked: false,
-                },
-            );
-        }
+            None => {
+                if flags & O_CREAT == 0 {
+                    return Err(errno("shm_open", ENOENT));
+                }
+                let id = self.next_shm_obj;
+                self.next_shm_obj += 1;
+                self.named_shm.insert(
+                    id,
+                    NamedShm5 {
+                        bytes: Vec::new(),
+                        refs: 0,
+                        named: true,
+                    },
+                );
+                self.shm_names.insert(name.to_string(), id);
+                id
+            }
+        };
         let fd = self.next_shm_fd;
         self.next_shm_fd += 1;
-        self.named_shm.get_mut(name).expect("just inserted").refs += 1;
-        self.shm_fds.insert(fd, name.to_string());
+        self.named_shm.get_mut(&obj_id).expect("named shm exists").refs += 1;
+        self.shm_fds.insert(fd, obj_id);
         Ok(fd)
     }
 
     fn shm_unlink(&mut self, name: &str) -> Result<i64, DarwinError> {
-        let shm = self.named_shm.get_mut(name).ok_or(errno("shm_unlink", ENOENT))?;
-        shm.unlinked = true;
-        if shm.refs == 0 {
-            self.named_shm.remove(name);
+        let id = self.shm_names.remove(name).ok_or(errno("shm_unlink", ENOENT))?;
+        let free = match self.named_shm.get_mut(&id) {
+            Some(shm) => {
+                shm.named = false;
+                shm.refs == 0
+            }
+            None => false,
+        };
+        if free {
+            self.named_shm.remove(&id);
         }
         Ok(0)
+    }
+
+    fn shm_obj(&self, fd: i32, call: &'static str) -> Result<u64, DarwinError> {
+        self.shm_fds.get(&fd).copied().ok_or(errno(call, EINVAL))
     }
 
     /// Size a POSIX shm object through its fd (`ftruncate` on
     /// a shm fd is how POSIX sizes the object).
     pub fn shm_truncate(&mut self, fd: i32, len: usize) -> Result<i64, DarwinError> {
-        let name = self.shm_fds.get(&fd).cloned().ok_or(errno("shm_truncate", EINVAL))?;
-        let shm = self.named_shm.get_mut(&name).ok_or(errno("shm_truncate", EINVAL))?;
+        let id = self.shm_obj(fd, "shm_truncate")?;
+        let shm = self.named_shm.get_mut(&id).ok_or(errno("shm_truncate", EINVAL))?;
         shm.bytes.resize(len, 0);
         Ok(0)
     }
 
     /// Write a POSIX shm object through its fd.
     pub fn shm_fd_write(&mut self, fd: i32, offset: usize, bytes: &[u8]) -> Result<usize, DarwinError> {
-        let name = self.shm_fds.get(&fd).cloned().ok_or(errno("shm_fd_write", EINVAL))?;
-        let shm = self.named_shm.get_mut(&name).ok_or(errno("shm_fd_write", EINVAL))?;
+        let id = self.shm_obj(fd, "shm_fd_write")?;
+        let shm = self.named_shm.get_mut(&id).ok_or(errno("shm_fd_write", EINVAL))?;
         if offset + bytes.len() > shm.bytes.len() {
             return Err(errno("shm_fd_write", EINVAL));
         }
@@ -841,8 +1019,8 @@ impl IpcBatch5 {
 
     /// Read a POSIX shm object through its fd.
     pub fn shm_fd_read(&self, fd: i32, offset: usize, len: usize) -> Result<Vec<u8>, DarwinError> {
-        let name = self.shm_fds.get(&fd).ok_or(errno("shm_fd_read", EINVAL))?;
-        let shm = self.named_shm.get(name).ok_or(errno("shm_fd_read", EINVAL))?;
+        let id = self.shm_obj(fd, "shm_fd_read")?;
+        let shm = self.named_shm.get(&id).ok_or(errno("shm_fd_read", EINVAL))?;
         if offset + len > shm.bytes.len() {
             return Err(errno("shm_fd_read", EINVAL));
         }
@@ -1146,7 +1324,7 @@ impl IpcBatch5 {
 
     /// Named semaphore value and waiter count.
     pub fn named_sem_state(&self, name: &str) -> Option<(i32, usize)> {
-        self.named_sems.get(name).map(|s| (s.value, s.waiters.len()))
+        self.sem_world.borrow().state(name)
     }
 }
 
@@ -1558,6 +1736,142 @@ mod tests {
         batch.dispatch(&mut table, 272, &IpcArgs5 { value: h, ..args() }).unwrap();
         batch.dispatch(&mut table, 269, &IpcArgs5 { value: h, ..args() }).unwrap();
         assert_eq!(batch.named_sem_state("/gate"), None);
+    }
+
+    fn sem_open_call(
+        batch: &mut IpcBatch5,
+        table: &mut GuestFdTable,
+        name: &str,
+        flags: i32,
+        value: u64,
+    ) -> Result<u64, DarwinError> {
+        batch
+            .dispatch(
+                table,
+                268,
+                &IpcArgs5 { name: name.into(), flags, value, ..args() },
+            )
+            .map(|h| h as u64)
+    }
+
+    #[test]
+    fn named_sem_darwin_flags_and_refusals() {
+        use super::super::files::{O_CREAT, O_EXCL};
+        let mut batch = IpcBatch5::new();
+        let mut table = GuestFdTable::new();
+        // Open a missing name without O_CREAT: ENOENT.
+        let err = sem_open_call(&mut batch, &mut table, "/gate", 0, 0);
+        assert!(matches!(err, Err(DarwinError::SystemCall { errno: ENOENT, .. })));
+        // Create it, then O_CREAT|O_EXCL with the Darwin flag
+        // values (0x200|0x800) on the existing name: EEXIST.
+        // The SysV IPC_EXCL bit (0x400) must not be what the
+        // check tests: O_CREAT alone reopens fine.
+        let h = sem_open_call(&mut batch, &mut table, "/gate", O_CREAT, 1).unwrap();
+        let err = sem_open_call(&mut batch, &mut table, "/gate", O_CREAT | O_EXCL, 1);
+        assert!(matches!(err, Err(DarwinError::SystemCall { errno: EEXIST, .. })));
+        assert!(sem_open_call(&mut batch, &mut table, "/gate", O_CREAT, 9).is_ok());
+        assert_eq!(batch.named_sem_state("/gate"), Some((1, 0)));
+        // A 32-byte name is past PSEMNAMLEN: ENAMETOOLONG;
+        // 31 bytes still opens.
+        let long = format!("/{}", "a".repeat(31));
+        assert_eq!(long.len(), 32);
+        let err = sem_open_call(&mut batch, &mut table, &long, O_CREAT, 0);
+        assert!(matches!(err, Err(DarwinError::SystemCall { errno: ENAMETOOLONG, .. })));
+        let edge = format!("/{}", "a".repeat(30));
+        assert_eq!(edge.len(), 31);
+        assert!(sem_open_call(&mut batch, &mut table, &edge, O_CREAT, 0).is_ok());
+        // Initial value past SEM_VALUE_MAX: EINVAL.
+        let err = sem_open_call(
+            &mut batch,
+            &mut table,
+            "/big",
+            O_CREAT,
+            (SEM_VALUE_MAX + 1) as u64,
+        );
+        assert!(matches!(err, Err(DarwinError::SystemCall { errno: EINVAL, .. })));
+        // Post at SEM_VALUE_MAX: EOVERFLOW, value unchanged.
+        let full = sem_open_call(
+            &mut batch,
+            &mut table,
+            "/full",
+            O_CREAT,
+            SEM_VALUE_MAX as u64,
+        )
+        .unwrap();
+        let err = batch.dispatch(&mut table, 273, &IpcArgs5 { value: full, ..args() });
+        assert!(matches!(err, Err(DarwinError::SystemCall { errno: EOVERFLOW, .. })));
+        assert_eq!(batch.named_sem_state("/full"), Some((SEM_VALUE_MAX, 0)));
+        batch.dispatch(&mut table, 269, &IpcArgs5 { value: h, ..args() }).unwrap();
+    }
+
+    #[test]
+    fn named_sem_unlink_reopen_is_fresh() {
+        use super::super::files::O_CREAT;
+        let mut batch = IpcBatch5::new();
+        let mut table = GuestFdTable::new();
+        let old = sem_open_call(&mut batch, &mut table, "/gate", O_CREAT, 5).unwrap();
+        batch.dispatch(&mut table, 270, &IpcArgs5 { name: "/gate".into(), ..args() }).unwrap();
+        // The name is gone: open without O_CREAT misses, and
+        // a second unlink misses too.
+        let err = sem_open_call(&mut batch, &mut table, "/gate", 0, 0);
+        assert!(matches!(err, Err(DarwinError::SystemCall { errno: ENOENT, .. })));
+        let err = batch.dispatch(&mut table, 270, &IpcArgs5 { name: "/gate".into(), ..args() });
+        assert!(matches!(err, Err(DarwinError::SystemCall { errno: ENOENT, .. })));
+        assert_eq!(batch.named_sem_state("/gate"), None);
+        // O_CREAT makes a fresh semaphore, independent of
+        // the old handle's value.
+        let new = sem_open_call(&mut batch, &mut table, "/gate", O_CREAT, 1).unwrap();
+        assert_eq!(batch.named_sem_state("/gate"), Some((1, 0)));
+        // The old handle still works on the old semaphore:
+        // drain it five times, then it would-blocks, while
+        // the fresh semaphore keeps its own value.
+        for _ in 0..5 {
+            batch.dispatch(&mut table, 272, &IpcArgs5 { value: old, ..args() }).unwrap();
+        }
+        assert!(batch.dispatch(&mut table, 272, &IpcArgs5 { value: old, ..args() }).is_err());
+        assert_eq!(batch.named_sem_state("/gate"), Some((1, 0)));
+        // Posting the old handle does not touch the new one.
+        batch.dispatch(&mut table, 273, &IpcArgs5 { value: old, ..args() }).unwrap();
+        batch.dispatch(&mut table, 272, &IpcArgs5 { value: old, ..args() }).unwrap();
+        assert_eq!(batch.named_sem_state("/gate"), Some((1, 0)));
+        batch.dispatch(&mut table, 272, &IpcArgs5 { value: new, ..args() }).unwrap();
+        assert_eq!(batch.named_sem_state("/gate"), Some((0, 0)));
+        batch.dispatch(&mut table, 269, &IpcArgs5 { value: old, ..args() }).unwrap();
+        batch.dispatch(&mut table, 269, &IpcArgs5 { value: new, ..args() }).unwrap();
+    }
+
+    #[test]
+    fn named_sem_shared_across_processes() {
+        use super::super::files::{O_CREAT, O_EXCL};
+        let mut proc_a = IpcBatch5::new();
+        let mut proc_b = proc_a.new_process();
+        let mut table = GuestFdTable::new();
+        // Process A creates the semaphore at 0; process B
+        // opens the same name and gets the same semaphore:
+        // B's exclusive create fails, B's trywait blocks.
+        let ha = sem_open_call(&mut proc_a, &mut table, "/gate", O_CREAT, 0).unwrap();
+        let err = sem_open_call(&mut proc_b, &mut table, "/gate", O_CREAT | O_EXCL, 0);
+        assert!(matches!(err, Err(DarwinError::SystemCall { errno: EEXIST, .. })));
+        let hb = sem_open_call(&mut proc_b, &mut table, "/gate", 0, 0).unwrap();
+        assert!(proc_b.dispatch(&mut table, 272, &IpcArgs5 { value: hb, ..args() }).is_err());
+        // A post in A releases B's trywait.
+        proc_a.dispatch(&mut table, 273, &IpcArgs5 { value: ha, ..args() }).unwrap();
+        proc_b.dispatch(&mut table, 272, &IpcArgs5 { value: hb, ..args() }).unwrap();
+        assert_eq!(proc_a.named_sem_state("/gate"), Some((0, 0)));
+        assert_eq!(proc_b.named_sem_state("/gate"), Some((0, 0)));
+        // Handles are per-process: B cannot use A's handle.
+        assert!(proc_b.dispatch(&mut table, 272, &IpcArgs5 { value: ha, ..args() }).is_err());
+        // Unlink in B removes the name for A too, while A's
+        // handle keeps the semaphore alive.
+        proc_b
+            .dispatch(&mut table, 270, &IpcArgs5 { name: "/gate".into(), ..args() })
+            .unwrap();
+        let err = sem_open_call(&mut proc_a, &mut table, "/gate", 0, 0);
+        assert!(matches!(err, Err(DarwinError::SystemCall { errno: ENOENT, .. })));
+        proc_a.dispatch(&mut table, 273, &IpcArgs5 { value: ha, ..args() }).unwrap();
+        proc_a.dispatch(&mut table, 272, &IpcArgs5 { value: ha, ..args() }).unwrap();
+        proc_a.dispatch(&mut table, 269, &IpcArgs5 { value: ha, ..args() }).unwrap();
+        proc_b.dispatch(&mut table, 269, &IpcArgs5 { value: hb, ..args() }).unwrap();
     }
 
     #[test]
