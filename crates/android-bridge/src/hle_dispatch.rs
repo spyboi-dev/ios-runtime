@@ -15492,6 +15492,7 @@ fn resolve_import(
     core: &mut BridgeCore,
     state: &mut HleState,
     bulk_bound: &mut Vec<String>,
+    bulk_seen: &mut HashSet<String>,
     shipped_bound: &mut HashSet<String>,
     system_bound: &mut HashSet<String>,
     system_names: &HashSet<String>,
@@ -15514,7 +15515,7 @@ fn resolve_import(
         return None;
     }
     None.or_else(|| {
-        if !bulk_bound.iter().any(|n| n == name) {
+        if bulk_seen.insert(name.to_string()) {
             bulk_bound.push(name.to_string());
         }
         // The registry says what the symbol is: a data
@@ -15544,30 +15545,54 @@ fn apply_image_fixups(
     core_cell: &RefCell<&mut BridgeCore>,
     state: &Rc<RefCell<HleState>>,
     bulk_cell: &RefCell<&mut Vec<String>>,
+    bulk_seen_cell: &RefCell<&mut HashSet<String>>,
     shipped_cell: &RefCell<&mut HashSet<String>>,
     system_cell: &RefCell<&mut HashSet<String>>,
     system_names: &HashSet<String>,
 ) -> Result<(Vec<u8>, usize, Vec<String>), BridgeError> {
+    // Bind slots repeat imports (every GOT entry and data
+    // bind for one symbol re-resolves it). Resolution is a
+    // pure function of (name, ordinal, weak) within one
+    // image's deps, and its side effects (bound sets, stub
+    // slots, class registration) are idempotent, so cache
+    // per image: name -> [(ordinal, weak, address)].
+    let cache: RefCell<HashMap<String, Vec<(i64, bool, Option<u64>)>>> =
+        RefCell::new(HashMap::new());
     let resolver = |name: &str, ordinal: i64, weak: bool| -> Option<u64> {
+        if let Some(entries) = cache.borrow().get(name) {
+            if let Some(&(_, _, address)) =
+                entries.iter().find(|(o, w, _)| *o == ordinal && *w == weak)
+            {
+                return address;
+            }
+        }
         let mut core = core_cell.borrow_mut();
         let mut state = state.borrow_mut();
         let mut bulk = bulk_cell.borrow_mut();
+        let mut bulk_seen = bulk_seen_cell.borrow_mut();
         let mut shipped = shipped_cell.borrow_mut();
         let mut system = system_cell.borrow_mut();
-        resolve_import(
+        let address = resolve_import(
             graph,
             deps,
             self_name,
             &mut core,
             &mut state,
             &mut bulk,
+            &mut bulk_seen,
             &mut shipped,
             &mut system,
             system_names,
             name,
             ordinal,
             weak,
-        )
+        );
+        cache
+            .borrow_mut()
+            .entry(name.to_string())
+            .or_default()
+            .push((ordinal, weak, address));
+        address
     };
     if image.chained_fixups.is_some() {
         let (patched, applied) = apply_fixups_to_file(image, file, slide, &resolver).map_err(|e| {
@@ -18147,6 +18172,7 @@ pub fn launch_real_ipa_session_with_system(
     }
     timer.mark("discover_images");
     let mut bulk_bound_symbols: Vec<String> = Vec::new();
+    let mut bulk_seen: HashSet<String> = HashSet::new();
     let mut shipped_bound: HashSet<String> = HashSet::new();
     let mut system_bound: HashSet<String> = HashSet::new();
     let mut shipped_reals: Vec<macho_loader::RealImage> = Vec::new();
@@ -18169,6 +18195,7 @@ pub fn launch_real_ipa_session_with_system(
         let (patched, _, _) = {
             let core_cell = RefCell::new(&mut bridge.core);
             let bulk_cell = RefCell::new(&mut bulk_bound_symbols);
+            let bulk_seen_cell = RefCell::new(&mut bulk_seen);
             let shipped_cell = RefCell::new(&mut shipped_bound);
             let system_cell = RefCell::new(&mut system_bound);
             apply_image_fixups(
@@ -18181,6 +18208,7 @@ pub fn launch_real_ipa_session_with_system(
                 &core_cell,
                 &state,
                 &bulk_cell,
+                &bulk_seen_cell,
                 &shipped_cell,
                 &system_cell,
                 &system_names,
@@ -18240,6 +18268,7 @@ pub fn launch_real_ipa_session_with_system(
         let (patched, bound, unresolved) = {
             let core_cell = RefCell::new(&mut bridge.core);
             let bulk_cell = RefCell::new(&mut bulk_bound_symbols);
+            let bulk_seen_cell = RefCell::new(&mut bulk_seen);
             let shipped_cell = RefCell::new(&mut shipped_bound);
             let system_cell = RefCell::new(&mut system_bound);
             apply_image_fixups(
@@ -18252,6 +18281,7 @@ pub fn launch_real_ipa_session_with_system(
                 &core_cell,
                 &state,
                 &bulk_cell,
+                &bulk_seen_cell,
                 &shipped_cell,
                 &system_cell,
                 &system_names,
