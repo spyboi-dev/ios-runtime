@@ -11,6 +11,7 @@ pub mod compute;
 pub mod encoders;
 pub mod mps;
 pub mod msl;
+pub mod pipeline_cache;
 pub mod rasterizer;
 pub mod round2;
 pub mod round3;
@@ -51,6 +52,9 @@ pub use encoders::{
 };
 pub use mps::{gaussian_blur_rgba, histogram_rgba, sobel_rgba, MpsHistogram};
 pub use msl::{MslError, MslKernel, MslProgram, Uniforms};
+pub use pipeline_cache::{
+    default_cache_path, PersistentPipelineCache, QuiesceOutcome, DEFAULT_QUIESCE_BUDGET,
+};
 pub use spirv::{
     compile_msl_to_spirv, push_constant_bytes, validate_spirv, CompiledShaders,
     SpirvError, PUSH_CONSTANT_SIZE,
