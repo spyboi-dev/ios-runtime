@@ -33,6 +33,7 @@ pub mod round16;
 pub mod round17;
 pub mod spirv;
 pub mod states;
+pub mod textures;
 #[cfg(any(target_arch = "x86_64", target_os = "android"))]
 pub mod vulkan;
 
@@ -83,6 +84,12 @@ pub use states::{
     MTLStencilDescriptor, MTLStencilOperation,
 };
 pub use rasterizer::{Framebuffer, SoftwareRenderer, Triangle, Vertex};
+pub use textures::{
+    biplanar_plane_descriptors, check_cpu_access, texture_capabilities, BiplanarFormat,
+    CpuTextureOp, MTLBiplanarSurface, MTLPlaneDescriptor, MTLRegion, MTLStorageMode,
+    MTLTextureDescriptor, StagingBuffer, StagingPool, SurfaceForm, TextureCapabilities,
+    TextureError, STAGING_QUIET_PERIOD,
+};
 
 use coregraphics::CGColor;
 use std::fmt;
@@ -190,6 +197,15 @@ pub enum VulkanCommand {
         index_count: u32,
         first_index: u32,
     },
+    /// A staging-pool copy between CPU bytes and a texture,
+    /// submitted with the work's own submission.
+    StagingCopy {
+        texture_id: u32,
+        upload: bool,
+        size: u64,
+    },
+    /// A Managed-storage synchronize step.
+    SynchronizeTexture { texture_id: u32 },
 }
 
 /// A Vulkan backend: anything that accepts recorded commands.
@@ -300,6 +316,43 @@ impl MTLDevice {
         MTLTexture::new(id, width, height, format)
     }
 
+    pub fn new_texture_with_descriptor(
+        &self,
+        id: u32,
+        descriptor: &MTLTextureDescriptor,
+    ) -> Result<MTLTexture, TextureError> {
+        MTLTexture::with_descriptor(id, descriptor)
+    }
+
+    /// A biplanar video-frame surface. Without format-modifier
+    /// support it degrades to the copy form (Private-backed
+    /// planes) instead of failing creation.
+    pub fn new_biplanar_surface(
+        &self,
+        id: u32,
+        format: BiplanarFormat,
+        width: u32,
+        height: u32,
+        storage_mode: MTLStorageMode,
+        format_modifier_supported: bool,
+    ) -> Result<MTLBiplanarSurface, TextureError> {
+        MTLBiplanarSurface::new(
+            id,
+            format,
+            width,
+            height,
+            storage_mode,
+            format_modifier_supported,
+        )
+    }
+
+    /// Honest texture capability statement: biplanar support
+    /// is descriptor + CPU-access semantics, with no GPU
+    /// biplanar sampling claimed.
+    pub fn texture_capabilities(&self) -> TextureCapabilities {
+        texture_capabilities()
+    }
+
     pub fn new_command_queue(&self) -> MTLCommandQueue {
         MTLCommandQueue {
             device_name: self.name.clone(),
@@ -380,7 +433,12 @@ pub struct MTLTexture {
     pub width: u32,
     pub height: u32,
     pub pixel_format: MTLPixelFormat,
+    pub storage_mode: MTLStorageMode,
+    bytes_per_texel: usize,
     pixels: Vec<u8>,
+    synchronize_count: u64,
+    needs_synchronize: bool,
+    staging_submissions: u64,
 }
 
 impl MTLTexture {
@@ -399,8 +457,163 @@ impl MTLTexture {
             width,
             height,
             pixel_format: MTLPixelFormat(format.to_string()),
+            storage_mode: MTLStorageMode::Shared,
+            bytes_per_texel: 4,
             pixels: vec![0; len],
+            synchronize_count: 0,
+            needs_synchronize: false,
+            staging_submissions: 0,
         })
+    }
+
+    /// Create from a descriptor carrying an explicit storage
+    /// mode. Memoryless textures keep no backing store in the
+    /// host model beyond the tile-sized record; CPU access to
+    /// them refuses typed either way.
+    pub fn with_descriptor(
+        id: u32,
+        descriptor: &MTLTextureDescriptor,
+    ) -> Result<Self, TextureError> {
+        if descriptor.width == 0 || descriptor.height == 0 || descriptor.bytes_per_texel == 0 {
+            return Err(TextureError::InvalidSize {
+                width: descriptor.width,
+                height: descriptor.height,
+            });
+        }
+        let len = (descriptor.width as usize)
+            .checked_mul(descriptor.height as usize)
+            .and_then(|n| n.checked_mul(descriptor.bytes_per_texel))
+            .ok_or(TextureError::InvalidSize {
+                width: descriptor.width,
+                height: descriptor.height,
+            })?;
+        Ok(Self {
+            id,
+            width: descriptor.width,
+            height: descriptor.height,
+            pixel_format: MTLPixelFormat(descriptor.pixel_format.clone()),
+            storage_mode: descriptor.storage_mode,
+            bytes_per_texel: descriptor.bytes_per_texel,
+            pixels: vec![0; len],
+            synchronize_count: 0,
+            needs_synchronize: false,
+            staging_submissions: 0,
+        })
+    }
+
+    pub fn bytes_per_texel(&self) -> usize {
+        self.bytes_per_texel
+    }
+
+    /// CPU write of one region. Private and Memoryless
+    /// textures refuse typed; Managed writes mark the texture
+    /// dirty until `synchronize` records the reconcile step.
+    pub fn replace_region(
+        &mut self,
+        region: MTLRegion,
+        bytes: &[u8],
+        bytes_per_row: usize,
+    ) -> Result<(), TextureError> {
+        check_cpu_access(self.storage_mode, CpuTextureOp::ReplaceRegion)?;
+        let pitch = self.width as usize * self.bytes_per_texel;
+        textures::copy_into_region(
+            &mut self.pixels,
+            pitch,
+            self.bytes_per_texel,
+            self.width,
+            self.height,
+            region,
+            bytes,
+            bytes_per_row,
+        )?;
+        if self.storage_mode.requires_synchronize() {
+            self.needs_synchronize = true;
+        }
+        Ok(())
+    }
+
+    /// CPU read of one region, with the same typed refusals.
+    pub fn get_bytes(
+        &self,
+        region: MTLRegion,
+        out: &mut [u8],
+        bytes_per_row: usize,
+    ) -> Result<(), TextureError> {
+        check_cpu_access(self.storage_mode, CpuTextureOp::GetBytes)?;
+        let pitch = self.width as usize * self.bytes_per_texel;
+        textures::copy_out_of_region(
+            &self.pixels,
+            pitch,
+            self.bytes_per_texel,
+            self.width,
+            self.height,
+            region,
+            out,
+            bytes_per_row,
+        )
+    }
+
+    /// `replace_region` through the staging pool: bytes land
+    /// in a pooled staging buffer first, then copy in under
+    /// the work's own submission (counted on the pool), with
+    /// no command-buffer-ended signal assumed.
+    pub fn replace_region_via_staging(
+        &mut self,
+        pool: &StagingPool,
+        region: MTLRegion,
+        bytes: &[u8],
+        bytes_per_row: usize,
+    ) -> Result<(), TextureError> {
+        check_cpu_access(self.storage_mode, CpuTextureOp::ReplaceRegion)?;
+        let mut staging = pool.acquire(bytes.len());
+        staging.data[..bytes.len()].copy_from_slice(bytes);
+        pool.note_submission();
+        self.staging_submissions += 1;
+        let result = self.replace_region(region, &staging.data, bytes_per_row);
+        pool.release(staging);
+        result
+    }
+
+    /// `get_bytes` through the staging pool, symmetric to
+    /// `replace_region_via_staging`.
+    pub fn get_bytes_via_staging(
+        &self,
+        pool: &StagingPool,
+        region: MTLRegion,
+        out: &mut [u8],
+        bytes_per_row: usize,
+    ) -> Result<(), TextureError> {
+        check_cpu_access(self.storage_mode, CpuTextureOp::GetBytes)?;
+        let mut staging = pool.acquire(out.len());
+        pool.note_submission();
+        let result = self.get_bytes(region, &mut staging.data, bytes_per_row);
+        if result.is_ok() {
+            out.copy_from_slice(&staging.data[..out.len()]);
+        }
+        pool.release(staging);
+        result
+    }
+
+    /// Record the Managed synchronize step (`didModifyRange` /
+    /// `synchronizeResource`): the CPU copy is reconciled and
+    /// the dirty mark clears. On Shared textures this is a
+    /// recorded no-op; on Private/Memoryless there is no CPU
+    /// copy to reconcile, and the call still records.
+    pub fn synchronize(&mut self) {
+        self.synchronize_count += 1;
+        self.needs_synchronize = false;
+    }
+
+    pub fn synchronize_count(&self) -> u64 {
+        self.synchronize_count
+    }
+
+    pub fn needs_synchronize(&self) -> bool {
+        self.needs_synchronize
+    }
+
+    pub fn staging_submissions(&self) -> u64 {
+        self.staging_submissions
     }
 
     pub fn set_pixel(&mut self, x: u32, y: u32, color: CGColor) {
