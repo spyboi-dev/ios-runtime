@@ -1746,6 +1746,11 @@ impl DarwinLayer {
 
     /// Deallocate a Mach port and drop its queued messages.
     pub fn mach_port_deallocate(&mut self, port: MachPort) -> Result<(), DarwinError> {
+        // `MACH_PORT_NULL` / `MACH_PORT_DEAD` deallocate
+        // is `KERN_SUCCESS`.
+        if port.0 == mach_ports::MACH_PORT_NULL || port.0 == mach_ports::MACH_PORT_DEAD {
+            return Ok(());
+        }
         self.ports.remove(&port).map(|_| ()).ok_or(DarwinError::InvalidArgument {
             call: "mach_port_deallocate unknown port",
             value: port.0 as u64,
@@ -1890,6 +1895,37 @@ impl DarwinLayer {
         Ok(self
             .port_rights
             .request_notification(port.0, msgid, sync.0, notify_type)?)
+    }
+
+    /// `mach_port_request_notification` with `sync` and
+    /// `*previous`: returns the replaced or cancelled
+    /// request's notify port.
+    pub fn mach_port_request_notification_sync(
+        &mut self,
+        port: MachPort,
+        kind: u32,
+        sync: u32,
+        notify: MachPort,
+    ) -> Result<MachPort, DarwinError> {
+        Ok(MachPort(
+            self.port_rights
+                .request_notification_sync(port.0, kind, sync, notify.0)?,
+        ))
+    }
+
+    /// `mach_port_type`: rights a name holds.
+    /// `MACH_PORT_DEAD` is a dead name, not an error.
+    pub fn mach_port_type(&self, port: MachPort) -> Result<u32, DarwinError> {
+        Ok(self.port_rights.port_type(port.0)?)
+    }
+
+    /// `mach_port_get_refs`: urefs for one right.
+    pub fn mach_port_get_refs(
+        &self,
+        port: MachPort,
+        right: mach_ports::MachRight,
+    ) -> Result<u32, DarwinError> {
+        Ok(self.port_rights.get_refs(port.0, right)?)
     }
 
     /// Number of messages queued on a port, or None if unknown.
@@ -2968,16 +3004,40 @@ impl DarwinLayer {
             }
             MACH_TRAP_MACH_PORT_REQUEST_NOTIFICATION => {
                 // (task, name, msgid, sync, notify, notify_type,
-                // previous)
+                // previous): msgid is the MACH_NOTIFY_* kind,
+                // sync the synchronization value, notify the
+                // delivery port; *previous receives the
+                // replaced/cancelled request's notify port.
                 need(7)?;
-                self.mach_port_request_notification(
-                    MachPort(args[1] as u32),
-                    args[2] as i32,
-                    MachPort(args[3] as u32),
-                    args[5] as u32,
-                )?;
+                let kind = args[2] as u32;
+                let previous = if matches!(
+                    kind,
+                    mach_ports::MACH_NOTIFY_PORT_DELETED
+                        | mach_ports::MACH_NOTIFY_SEND_POSSIBLE
+                        | mach_ports::MACH_NOTIFY_PORT_DESTROYED
+                        | mach_ports::MACH_NOTIFY_NO_SENDERS
+                        | mach_ports::MACH_NOTIFY_SEND_ONCE
+                        | mach_ports::MACH_NOTIFY_DEAD_NAME
+                ) {
+                    self.mach_port_request_notification_sync(
+                        MachPort(args[1] as u32),
+                        kind,
+                        args[3] as u32,
+                        MachPort(args[4] as u32),
+                    )?
+                } else {
+                    // Legacy generic msgid: arm through the
+                    // original registry path.
+                    self.mach_port_request_notification(
+                        MachPort(args[1] as u32),
+                        args[2] as i32,
+                        MachPort(args[4] as u32),
+                        kind,
+                    )?;
+                    MachPort(mach_ports::MACH_PORT_NULL)
+                };
                 if args[6] != 0 {
-                    self.write_guest_bytes(args[6], &0u32.to_le_bytes())?;
+                    self.write_guest_bytes(args[6], &previous.0.to_le_bytes())?;
                 }
                 Ok(0)
             }
