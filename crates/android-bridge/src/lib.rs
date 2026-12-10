@@ -775,6 +775,17 @@ pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeLoadFailure<'lo
         .unwrap_or_else(|_| jni::objects::JString::from(jni::objects::JObject::null()))
 }
 
+/// GPU capability for the launcher's pre-flight check:
+/// `name|apiVersion|depthFormat|verdict`.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeGpuCapability<'local>(
+    env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+) -> jni::objects::JString<'local> {
+    env.new_string(guest_metal::gpu_capability_string())
+        .unwrap_or_else(|_| jni::objects::JString::from(jni::objects::JObject::null()))
+}
+
 #[no_mangle]
 pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeRenderFrame(
     _env: *mut std::ffi::c_void,

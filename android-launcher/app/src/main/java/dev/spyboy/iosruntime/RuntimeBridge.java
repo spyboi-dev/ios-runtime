@@ -41,6 +41,9 @@ public class RuntimeBridge {
     /** Why the real launch fell back to the placeholder window. */
     public native String nativeLoadFailure();
 
+    /** GPU capability: "name|apiVersion|depthFormat|verdict". */
+    public native String nativeGpuCapability();
+
     public native int nativeDemoButtonId();
 
     public native int nativeButtonTapCount(int viewId);
