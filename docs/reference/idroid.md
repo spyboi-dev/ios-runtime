@@ -370,6 +370,11 @@ by default for apps and daemons:
 Our audit: the network-stack slice covers configd (lo0/en0,
 InterfaceNamer) and SCNetworkInterfaceCopyAll; there is no
 NECP surface, no DNS bridge, no guest socket egress, and no
-loopback-only listen rule. Recorded; network-egress slice
-deferred to the next round (speed and multi-process slices
-take this round's slots).
+loopback-only listen rule. Adopted in round 15 as verify/network-egress: guest socket
+egress over host sockets, readiness fanned to every knote on
+a descriptor, one NECP path, DNS answers through the host
+resolver, loopback-only listen/accept, and IPv4 UDP
+connectx to port 443 refused ENETUNREACH so HTTPS falls
+back from QUIC to TCP. Probe: loopback listener unreachable
+from a non-loopback address, two knotes on one socket both
+wake, connectx UDP/443 refusal, DNS answer shape.

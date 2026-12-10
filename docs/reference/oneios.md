@@ -35,8 +35,9 @@ Our audio channel resamples each source without drift and the
 AudioTrack clock paces playback, but nothing corrects the rate
 difference between the guest tick clock and the DAC clock: the
 2 s ring absorbs roughly 16 minutes at 2000 ppm before underrun
-or drops. Deferred to an audio-drift slice: ring-level
-resample-ratio trim clamped in ppm, probe simulating ±2000 ppm
+or drops. Adopted in round 15 as verify/audio-drift: ring-level
+resample-ratio trim clamped in ppm (guest side only, DAC
+stays the nominal reference), probe simulating ±2000 ppm
 producer/DAC mismatch with drift applied once, asserting no
 underrun and bounded slip over simulated minutes.
 
