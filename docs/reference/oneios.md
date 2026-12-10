@@ -22,3 +22,20 @@ is a `VK_ERROR_DEVICE_LOST` path that names the fault, drops the
 device, and rebuilds pipelines from the cache instead of exiting.
 Folded into the `verify/metal-depth` probe expectations; no separate
 slice, since the recovery code lives in the same renderer.
+
+## Round 11 update (2026-12-10): speaker clock drift applied once (#226)
+
+Test-only change, transferable probe discipline. Their mock DAC
+and fake guest both applied ±2000 ppm drift, so the exercised
+mismatch was ~4000 ppm against assertions written for 2000 ppm,
+producing one underrun. Fix: the DAC stays the nominal-rate
+reference and drift applies to the guest side only.
+
+Our audio channel resamples each source without drift and the
+AudioTrack clock paces playback, but nothing corrects the rate
+difference between the guest tick clock and the DAC clock: the
+2 s ring absorbs roughly 16 minutes at 2000 ppm before underrun
+or drops. Deferred to an audio-drift slice: ring-level
+resample-ratio trim clamped in ppm, probe simulating ±2000 ppm
+producer/DAC mismatch with drift applied once, asserting no
+underrun and bounded slip over simulated minutes.

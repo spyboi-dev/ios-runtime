@@ -164,3 +164,18 @@ no storage-mode refusals yet. Adopted as
 with typed refusals, the staging readback/write path, and
 biplanar plane descriptors (per-plane format, offset, row pitch)
 as groundwork for video frames.
+
+## Round 11 update (2026-12-10): elapsed GPU timing without calibration (a8635bb, #43)
+
+Calibrated timestamps are now selected only when both time
+domains and the callable entry points exist. Without
+calibration, ordinary query durations are retained for queue
+grouping and GPU metrics, and host-clock GPU endpoints report
+zero rather than a fabricated correlation. Progress semaphore
+retirement and completion handling are unchanged.
+
+Our turnip-fallback slice made calibration optional with an
+untimed fallback. Refinement folded into metal-depth/turnip
+expectations: keep elapsed durations from timestamp queries
+even uncalibrated, report zero host endpoints, never invent a
+host correlation.

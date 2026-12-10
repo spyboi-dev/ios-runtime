@@ -28,3 +28,19 @@ rendered SwiftUI frame (swiftui-exec), then bump the guest OpenSwiftUI
 pin past 896071a and add a Canvas + drawingGroup fixture to the probe
 set. Deferred until the frame exists; recorded so the pin bump is not
 rediscovered later.
+
+## Round 11 update (2026-12-10): allocation-free input-change checks (#1303, #1304)
+
+- `9e596c9` (#1303): `Graph.anyInputsChanged(excluding:)` gains
+  fixed-arity helpers (1, 2, 3, 6 attributes) passing a stack
+  tuple through `withUnsafeBytes` instead of building an `Array`
+  on every call. The generic `updateValue()` paths call this per
+  attribute update, so the allocation sat on the view-graph hot
+  path. Transferable as a profiling target: when our guest
+  SwiftUI renders, attribute-graph input checks are a first
+  place to look for per-frame heap traffic. Folded into
+  swiftui-exec expectations; the pin bump still waits for the
+  first rendered frame.
+- `37c6abe` (#1304): `accessibilityHidden` modifiers implemented.
+  Registry coverage for SwiftUI accessibility surface; lands
+  with the same pin bump.
