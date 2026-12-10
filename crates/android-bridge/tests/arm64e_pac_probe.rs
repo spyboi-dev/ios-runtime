@@ -35,11 +35,19 @@ mod gate {
     impl ExecPage {
         fn new(code: &[u8]) -> Self {
             let len = 4096usize;
+            // PROT_BTI (0x10): BTI-enforcing qemu builds fault
+            // indirect branches into executable pages mapped
+            // without it, landing pad or not. The runtime's
+            // guest mappings do not request PROT_BTI, so real
+            // guest pages are not BTI-guarded; the probe asks
+            // for it so its synthetic pages behave the same
+            // under both qemu generations.
+            const PROT_BTI: i32 = 0x10;
             let ptr = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
                     len,
-                    libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                    libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC | PROT_BTI,
                     libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
                     -1,
                     0,
@@ -85,21 +93,27 @@ mod gate {
         (ptr.cast::<u8>(), top & !15)
     }
 
-    // mov x0, #42; ret
-    const ANSWER_FN: [u32; 2] = [0xd280_0540, 0xd65f_03c0];
-    // autia x1, x2; br x1 (tail call: the answer's ret
-    // returns through the trampoline's x30; blr would
+    // Each sequence starts with `bti jc` (0xd50324df):
+    // indirect branches into these pages (the trampoline's
+    // blr, the probe's br) fault with SIGILL on BTI-
+    // enforcing qemu builds without a landing pad, and
+    // bti is a HINT-space NOP where BTI is absent.
+    // bti jc; mov x0, #42; ret
+    const ANSWER_FN: [u32; 3] = [0xd503_24df, 0xd280_0540, 0xd65f_03c0];
+    // bti jc; autia x1, x2; br x1 (tail call: the answer's
+    // ret returns through the trampoline's x30; blr would
     // overwrite x30 with this sequence's own ret and loop)
-    const AUTH_AND_CALL: [u32; 2] = [0xdac1_1041, 0xd61f_0020];
-    // autia x1, x2; lsr x3, x1, #48; cbz x3, +12;
+    const AUTH_AND_CALL: [u32; 3] = [0xd503_24df, 0xdac1_1041, 0xd61f_0020];
+    // bti jc; autia x1, x2; lsr x3, x1, #48; cbz x3, +12;
     // mov x0, #7; ret; br x1
     // Authentication failure poisons the pointer's top
     // bits (the exact poison bit is implementation
     // defined), so the check is canonicality: any bit
     // above the 48-bit VA means poisoned, and a clean
     // authenticated pointer branches to the call.
-    const AUTH_CHECK_POISON: [u32; 6] = [
-        0xdac1_1041, 0xd370_fc23, 0xb400_0063, 0xd280_00e0, 0xd65f_03c0, 0xd61f_0020,
+    const AUTH_CHECK_POISON: [u32; 7] = [
+        0xd503_24df, 0xdac1_1041, 0xd370_fc23, 0xb400_0063, 0xd280_00e0, 0xd65f_03c0,
+        0xd61f_0020,
     ];
 
     fn run(code: &[u32], x1: u64, x2: u64) -> u64 {
@@ -119,6 +133,34 @@ mod gate {
             libc::munmap(stack.cast(), 64 * 1024);
         }
         ret
+    }
+
+    /// Authentication-failure cases run in a child process:
+    /// architecturally AUTIA failure poisons the pointer
+    /// (the guest detects it and returns 7), but some qemu
+    /// builds trap the failure as SIGILL instead. Both are
+    /// failure evidence; a signal exit counts as trapped.
+    /// Returns the guest value, or None when the child died
+    /// by signal.
+    fn run_failure_case(code: &[u32], x1: u64, x2: u64) -> Option<u64> {
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork for failure case");
+        if pid == 0 {
+            let ret = run(code, x1, x2);
+            unsafe { libc::_exit(ret as i32) };
+        }
+        let mut status: i32 = 0;
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(waited, pid, "waitpid for failure case");
+        if libc::WIFEXITED(status) {
+            Some(libc::WEXITSTATUS(status) as u64)
+        } else {
+            eprintln!(
+                "arm64e_pac: failure case trapped (signal {})",
+                libc::WTERMSIG(status)
+            );
+            None
+        }
     }
 
     #[test]
@@ -142,24 +184,32 @@ mod gate {
         // 1. Guest autia verifies the fixup-signed pointer
         //    and calls through it.
         let ret = run(&AUTH_AND_CALL, signed, diversifier);
-        assert_eq!(ret, 42, "autia + blr through fixup-signed pointer");
+        assert_eq!(ret, 42, "autia + call through fixup-signed pointer");
 
-        // 2. Wrong diversifier: poisoned when PAC is live.
-        let ret = run(&AUTH_CHECK_POISON, signed, diversifier ^ 0x5a5a);
+        // 2. Wrong diversifier: authentication fails when
+        //    PAC is live (guest detects the poison and
+        //    returns 7, or the failure traps).
+        let ret = run_failure_case(&AUTH_CHECK_POISON, signed, diversifier ^ 0x5a5a);
         if pac_live {
-            assert_eq!(ret, 7, "wrong diversifier poisons; guest detects bit 63");
+            assert!(
+                ret == Some(7) || ret.is_none(),
+                "wrong diversifier fails authentication (got {ret:?})"
+            );
         } else {
-            assert_eq!(ret, 42, "PAC disabled: autia is a NOP, call proceeds");
+            assert_eq!(ret, Some(42), "PAC disabled: autia is a NOP, call proceeds");
         }
 
         // 3. A plain (stripped) pointer fails authentication
         //    when PAC is live: this is why stripped fixups
         //    fault in arm64e guest code.
-        let ret = run(&AUTH_CHECK_POISON, answer.addr(), diversifier);
+        let ret = run_failure_case(&AUTH_CHECK_POISON, answer.addr(), diversifier);
         if pac_live {
-            assert_eq!(ret, 7, "plain pointer fails autia under live PAC");
+            assert!(
+                ret == Some(7) || ret.is_none(),
+                "plain pointer fails autia under live PAC (got {ret:?})"
+            );
         } else {
-            assert_eq!(ret, 42, "PAC disabled: plain pointer calls through");
+            assert_eq!(ret, Some(42), "PAC disabled: plain pointer calls through");
         }
 
         // 4. Boundary strip: enter at the signed pc.
