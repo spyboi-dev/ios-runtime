@@ -9,12 +9,53 @@
 //! still lands in the damage set, so the presented canvas
 //! stays byte-identical to a full-frame copy.
 //!
+//! The diff runs on tile hashes first: the frame is hashed
+//! in fixed 64x64 tiles (clipped at the edges) into u64
+//! hashes, and only tiles whose hash moved are scanned
+//! pixel by pixel for the exact changed bounds. An
+//! unchanged frame hashes identically and copies zero
+//! bytes. Tile hashing is a filter, never the damage
+//! itself: refined rects are pixel-exact, so copied bytes
+//! match the row-diff path this replaces as the primary
+//! diff (`diff_rects` remains as the unfiltered form).
+//!
+//! Damage sets cap at 8 rects. Rects merge when they
+//! overlap or touch (a diagonal corner counts); a 9th rect
+//! folds the whole set into its single bounding box,
+//! because the blit pays a fan-out per rect and a frame
+//! changed in more places is cheaper as one box. Folding
+//! only ever widens coverage, so byte-identity holds.
+//!
+//! Rotating buffers accumulate damage per buffer
+//! (`BufferChain`): frame damage is added to every
+//! buffer's set, and the buffer being written copies its
+//! accumulated set — including damage from frames it
+//! missed while other buffers were on screen — then
+//! clears only its own set.
+//!
+//! A damage epoch guards the diff. The epoch bumps on any
+//! noted damage, size change, or fallback event; a present
+//! records it before hashing and rechecks after. If it
+//! moved mid-diff, the diff result is discarded and the
+//! present repairs with a full-frame copy instead of
+//! trusting a comparison that may have raced a fallback.
+//!
 //! Completion-before-reuse: a present takes the pending
 //! damage at its start and clears it only after the blit
 //! finishes. Damage noted while a present runs stays
 //! pending for the next one. Any uncertain state (size
 //! change, missing retained frame) falls back to a
 //! full-frame copy rather than reusing a stale region.
+
+use std::cell::Cell;
+
+/// Edge length of one hash tile, in frame pixels. Tiles
+/// clip at the right and bottom frame edges.
+pub const TILE_SIZE: u32 = 64;
+
+/// Most rects a damage set keeps before folding into its
+/// bounding box.
+pub const MAX_DAMAGE_RECTS: usize = 8;
 
 /// One damaged rectangle in frame pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,7 +88,8 @@ impl DamageRect {
     }
 
     /// True when the rects overlap or touch (touching rects
-    /// merge for free: one blit covers both).
+    /// merge for free: one blit covers both). A diagonal
+    /// corner touch counts.
     fn touches(&self, other: &DamageRect) -> bool {
         self.x <= other.right()
             && other.x <= self.right()
@@ -100,10 +142,88 @@ pub fn coalesce(mut rects: Vec<DamageRect>) -> Vec<DamageRect> {
     rects
 }
 
+/// The single bounding box of a rect set, or `None` when
+/// the set is empty.
+pub fn bounding_box(rects: &[DamageRect]) -> Option<DamageRect> {
+    rects.iter().copied().reduce(|a, b| a.union(&b))
+}
+
+/// Coalesce, then fold to one bounding box when more than
+/// `MAX_DAMAGE_RECTS` rects remain.
+pub fn cap_rects(rects: Vec<DamageRect>) -> Vec<DamageRect> {
+    let rects = coalesce(rects);
+    if rects.len() > MAX_DAMAGE_RECTS {
+        bounding_box(&rects).into_iter().collect()
+    } else {
+        rects
+    }
+}
+
+/// A set of damage rects with the merge and cap rules
+/// applied on every addition: rects coalesce when they
+/// overlap or touch, and a set that would keep a 9th rect
+/// folds into its bounding box.
+#[derive(Clone, Debug, Default)]
+pub struct DamageSet {
+    rects: Vec<DamageRect>,
+}
+
+impl DamageSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn rects(&self) -> &[DamageRect] {
+        &self.rects
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rects.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.rects.len()
+    }
+
+    /// Add one rect (zero-area rects are dropped).
+    pub fn add(&mut self, rect: DamageRect) {
+        if rect.w == 0 || rect.h == 0 {
+            return;
+        }
+        self.rects.push(rect);
+        self.rects = cap_rects(std::mem::take(&mut self.rects));
+    }
+
+    /// Add one rect clipped to the frame; rects fully
+    /// outside the frame are dropped.
+    pub fn add_clipped(&mut self, rect: DamageRect, w: u32, h: u32) {
+        if let Some(rect) = rect.clipped(w, h) {
+            self.add(rect);
+        }
+    }
+
+    pub fn add_all(&mut self, rects: &[DamageRect]) {
+        for rect in rects {
+            self.add(*rect);
+        }
+    }
+
+    /// Take the accumulated rects, leaving the set empty.
+    pub fn take(&mut self) -> Vec<DamageRect> {
+        std::mem::take(&mut self.rects)
+    }
+
+    pub fn clear(&mut self) {
+        self.rects.clear();
+    }
+}
+
 /// Damage between two same-size RGBA frames: one rect per
 /// run of changed rows, spanning the changed columns of
 /// those rows. Rows are compared as whole slices first, so
-/// unchanged rows cost one memcmp.
+/// unchanged rows cost one memcmp. This is the unfiltered
+/// diff; presents run `tile_refined_diff_rects`, which
+/// produces the same rects after a tile-hash filter.
 pub fn diff_rects(fresh: &[u8], retained: &[u8], w: u32, h: u32) -> Vec<DamageRect> {
     let row_bytes = (w * 4) as usize;
     if fresh.len() != retained.len() || fresh.len() != row_bytes * h as usize {
@@ -154,6 +274,315 @@ pub fn diff_rects(fresh: &[u8], retained: &[u8], w: u32, h: u32) -> Vec<DamageRe
     rects
 }
 
+/// Tile grid dimensions for a frame: (tiles across, tiles
+/// down), each tile `TILE_SIZE` square except clipped edge
+/// tiles.
+pub fn tile_grid(w: u32, h: u32) -> (u32, u32) {
+    (w.div_ceil(TILE_SIZE), h.div_ceil(TILE_SIZE))
+}
+
+fn tile_rect(tx: u32, ty: u32, w: u32, h: u32) -> DamageRect {
+    let x = tx * TILE_SIZE;
+    let y = ty * TILE_SIZE;
+    DamageRect {
+        x,
+        y,
+        w: TILE_SIZE.min(w - x),
+        h: TILE_SIZE.min(h - y),
+    }
+}
+
+/// Hash one tile of an RGBA frame. FNV-1a over 8-byte
+/// chunks with a splitmix64 avalanche; the tile's clipped
+/// dimensions seed the hash so edge tiles of different
+/// shapes cannot alias. Deterministic across runs.
+fn hash_tile(frame: &[u8], w: u32, rect: DamageRect) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash =
+        FNV_OFFSET ^ ((rect.w as u64) << 32 | rect.h as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let row_bytes = (w * 4) as usize;
+    let tile_row = (rect.w * 4) as usize;
+    for row in 0..rect.h as usize {
+        let start = (rect.y as usize + row) * row_bytes + rect.x as usize * 4;
+        let bytes = &frame[start..start + tile_row];
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            hash ^= u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+            hash = hash.wrapping_mul(FNV_PRIME);
+            hash ^= hash >> 29;
+        }
+        for byte in chunks.remainder() {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    }
+    // splitmix64 finalizer.
+    hash ^= hash >> 30;
+    hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash ^= hash >> 27;
+    hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
+    hash ^ (hash >> 31)
+}
+
+/// Hash every tile of a frame, row-major over the tile
+/// grid. Returns an empty vec when the frame length does
+/// not match `w * h * 4`; callers treat that as full
+/// damage.
+pub fn tile_hashes(frame: &[u8], w: u32, h: u32) -> Vec<u64> {
+    if frame.len() != (w * h * 4) as usize {
+        return Vec::new();
+    }
+    let (tiles_x, tiles_y) = tile_grid(w, h);
+    let mut hashes = Vec::with_capacity((tiles_x * tiles_y) as usize);
+    for ty in 0..tiles_y {
+        for tx in 0..tiles_x {
+            hashes.push(hash_tile(frame, w, tile_rect(tx, ty, w, h)));
+        }
+    }
+    hashes
+}
+
+/// Which tiles changed between two hash sets of the same
+/// grid. A length mismatch marks every tile changed.
+fn changed_tiles(fresh: &[u64], retained: &[u64]) -> Vec<bool> {
+    if fresh.len() != retained.len() {
+        return vec![true; fresh.len().max(retained.len())];
+    }
+    fresh
+        .iter()
+        .zip(retained.iter())
+        .map(|(f, r)| f != r)
+        .collect()
+}
+
+/// Tile-aligned damage: one rect per changed tile,
+/// coalesced. Coarser than the refined diff (a changed
+/// tile copies whole), exact in coverage: every changed
+/// pixel lies inside a changed tile.
+pub fn tile_diff_rects(fresh: &[u8], retained: &[u8], w: u32, h: u32) -> Vec<DamageRect> {
+    if fresh.len() != (w * h * 4) as usize || retained.len() != fresh.len() {
+        return vec![DamageRect::full(w, h)];
+    }
+    let changed = changed_tiles(&tile_hashes(fresh, w, h), &tile_hashes(retained, w, h));
+    let (tiles_x, tiles_y) = tile_grid(w, h);
+    let mut rects = Vec::new();
+    for ty in 0..tiles_y {
+        for tx in 0..tiles_x {
+            if changed[(ty * tiles_x + tx) as usize] {
+                rects.push(tile_rect(tx, ty, w, h));
+            }
+        }
+    }
+    coalesce(rects)
+}
+
+/// Pixel-exact damage with a tile-hash filter: tiles whose
+/// hash is unchanged are skipped without a pixel scan, and
+/// changed tiles are scanned for the exact changed bounds,
+/// banded per run of changed rows exactly as `diff_rects`
+/// bands them. The result equals `diff_rects` whenever
+/// equal hashes mean equal tiles.
+pub fn tile_refined_diff_rects(fresh: &[u8], retained: &[u8], w: u32, h: u32) -> Vec<DamageRect> {
+    if fresh.len() != (w * h * 4) as usize || retained.len() != fresh.len() {
+        return vec![DamageRect::full(w, h)];
+    }
+    let changed = changed_tiles(&tile_hashes(fresh, w, h), &tile_hashes(retained, w, h));
+    refined_rects(fresh, retained, w, h, &changed)
+}
+
+/// Banded pixel scan restricted to changed tiles.
+fn refined_rects(
+    fresh: &[u8],
+    retained: &[u8],
+    w: u32,
+    h: u32,
+    changed: &[bool],
+) -> Vec<DamageRect> {
+    let (tiles_x, _) = tile_grid(w, h);
+    let row_bytes = (w * 4) as usize;
+    let mut rects = Vec::new();
+    let mut band: Option<DamageRect> = None;
+    for y in 0..h as usize {
+        let ty = y as u32 / TILE_SIZE;
+        let row = y * row_bytes;
+        let f = &fresh[row..row + row_bytes];
+        let r = &retained[row..row + row_bytes];
+        let mut min_x = w as usize;
+        let mut max_x = 0usize;
+        let mut row_changed = false;
+        for tx in 0..tiles_x {
+            if !changed
+                .get((ty * tiles_x + tx) as usize)
+                .copied()
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let x0 = (tx * TILE_SIZE) as usize;
+            let x1 = ((tx + 1) * TILE_SIZE).min(w) as usize;
+            for x in x0..x1 {
+                if f[x * 4..x * 4 + 4] != r[x * 4..x * 4 + 4] {
+                    min_x = min_x.min(x);
+                    max_x = x;
+                    row_changed = true;
+                }
+            }
+        }
+        if !row_changed {
+            if let Some(done) = band.take() {
+                rects.push(done);
+            }
+            continue;
+        }
+        let row_rect = DamageRect {
+            x: min_x as u32,
+            y: y as u32,
+            w: (max_x - min_x + 1) as u32,
+            h: 1,
+        };
+        match &mut band {
+            Some(b) if b.bottom() == y as u32 => {
+                *b = b.union(&row_rect);
+            }
+            _ => {
+                if let Some(done) = band.take() {
+                    rects.push(done);
+                }
+                band = Some(row_rect);
+            }
+        }
+    }
+    if let Some(done) = band.take() {
+        rects.push(done);
+    }
+    rects
+}
+
+/// Monotonic damage epoch. Bumped on any noted damage,
+/// size change, or fallback event. A diff records the
+/// epoch before hashing and rechecks after; a move means
+/// the comparison raced an event and its result must not
+/// be trusted to skip work.
+#[derive(Debug, Default)]
+pub struct DamageEpoch {
+    value: Cell<u64>,
+}
+
+impl DamageEpoch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self) -> u64 {
+        self.value.get()
+    }
+
+    pub fn bump(&self) {
+        self.value.set(self.value.get().wrapping_add(1));
+    }
+}
+
+/// Copy the damaged rects of `src` into `dst`, two
+/// same-size RGBA frames. Rects clip to the frame.
+/// Returns the bytes copied.
+pub fn blit_damage(dst: &mut [u8], src: &[u8], w: u32, h: u32, rects: &[DamageRect]) -> u64 {
+    let row_bytes = (w * 4) as usize;
+    let mut copied: u64 = 0;
+    for rect in rects.iter().filter_map(|r| r.clipped(w, h)) {
+        let rect_row = (rect.w * 4) as usize;
+        for row in 0..rect.h as usize {
+            let at = ((rect.y as usize + row) * row_bytes) + rect.x as usize * 4;
+            dst[at..at + rect_row].copy_from_slice(&src[at..at + rect_row]);
+        }
+        copied += rect.bytes();
+    }
+    copied
+}
+
+/// A rotating chain of present buffers, each with its own
+/// pending damage set. Frame damage is noted into every
+/// buffer's set; acquiring a buffer hands back its
+/// accumulated set (damage from every frame since that
+/// buffer was last written, including frames other buffers
+/// displayed) and clears only that buffer's set.
+#[derive(Debug)]
+pub struct BufferChain {
+    sets: Vec<DamageSet>,
+    frame_w: u32,
+    frame_h: u32,
+    next: usize,
+    epoch: DamageEpoch,
+}
+
+impl BufferChain {
+    /// A chain of `buffers` buffers (at least 1) for
+    /// `w`x`h` frames. Every buffer starts with full-frame
+    /// damage: nothing is on screen yet.
+    pub fn new(buffers: usize, w: u32, h: u32) -> Self {
+        let mut chain = Self {
+            sets: vec![DamageSet::new(); buffers.max(1)],
+            frame_w: w,
+            frame_h: h,
+            next: 0,
+            epoch: DamageEpoch::new(),
+        };
+        chain.note_full_damage();
+        chain
+    }
+
+    pub fn buffers(&self) -> usize {
+        self.sets.len()
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.get()
+    }
+
+    /// Note one frame's damage into every buffer's pending
+    /// set. Bumps the epoch.
+    pub fn note_frame_damage(&mut self, rects: &[DamageRect]) {
+        self.epoch.bump();
+        for set in &mut self.sets {
+            for rect in rects {
+                set.add_clipped(*rect, self.frame_w, self.frame_h);
+            }
+        }
+    }
+
+    /// Note full-frame damage into every buffer (size
+    /// change, fallback, first frame).
+    pub fn note_full_damage(&mut self) {
+        self.note_frame_damage(&[DamageRect::full(self.frame_w, self.frame_h)]);
+    }
+
+    /// Change the frame size: every buffer's pending set
+    /// becomes full-frame damage at the new size.
+    pub fn resize(&mut self, w: u32, h: u32) {
+        self.frame_w = w;
+        self.frame_h = h;
+        for set in &mut self.sets {
+            set.clear();
+        }
+        self.note_full_damage();
+    }
+
+    /// Damage still pending for one buffer.
+    pub fn pending(&self, buffer: usize) -> &[DamageRect] {
+        self.sets[buffer].rects()
+    }
+
+    /// Acquire the next buffer in rotation with the damage
+    /// it must copy. The acquired buffer's set clears; the
+    /// others keep accumulating.
+    pub fn acquire_next(&mut self) -> (usize, Vec<DamageRect>) {
+        let buffer = self.next;
+        self.next = (self.next + 1) % self.sets.len();
+        let damage = self.sets[buffer].take();
+        (buffer, damage)
+    }
+}
+
 /// Present statistics, cumulative over a canvas lifetime.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PresentStats {
@@ -165,19 +594,22 @@ pub struct PresentStats {
     /// Bytes a full-frame copy would have moved for the
     /// same presents (window frame + letterbox canvas).
     pub full_bytes: u64,
-    /// Damage rects blitted, after coalescing.
+    /// Damage rects blitted, after coalescing and capping.
     pub rects: u64,
 }
 
 /// A retained frame + letterboxed canvas pair. The window
 /// frame is retained so the next present can diff against
 /// it; the canvas is retained so undamaged regions are
-/// never re-blitted.
+/// never re-blitted. The retained frame's tile hashes are
+/// kept alongside it, so the diff hashes only the fresh
+/// frame.
 #[derive(Default)]
 pub struct PresentCanvas {
     frame: Vec<u8>,
     frame_w: u32,
     frame_h: u32,
+    tile_hashes: Vec<u64>,
     canvas: Vec<u8>,
     canvas_w: u32,
     canvas_h: u32,
@@ -185,6 +617,9 @@ pub struct PresentCanvas {
     /// Damage taken by a present is cleared only when that
     /// present completes (completion-before-reuse).
     generation: u64,
+    /// Damage epoch: bumped on noted damage, size change,
+    /// and fallback presents; rechecked after hashing.
+    epoch: DamageEpoch,
     stats: PresentStats,
 }
 
@@ -195,6 +630,18 @@ impl PresentCanvas {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.get()
+    }
+
+    /// Note damage arriving outside a present (a mutation
+    /// note, a fallback event elsewhere). Bumps the epoch,
+    /// so a diff already hashing repairs in full instead
+    /// of trusting its comparison.
+    pub fn note_damage(&self) {
+        self.epoch.bump();
     }
 
     /// Present one fresh window frame into the retained
@@ -214,6 +661,39 @@ impl PresentCanvas {
         noted: &[DamageRect],
         noted_full: bool,
     ) -> Vec<u8> {
+        self.present_with_hook(
+            fresh,
+            frame_w,
+            frame_h,
+            canvas_w,
+            canvas_h,
+            offset_x,
+            offset_y,
+            noted,
+            noted_full,
+            &|_| {},
+        )
+    }
+
+    /// `present` with a seam between hashing and the epoch
+    /// recheck: `mid_diff` runs after the fresh frame is
+    /// hashed and before the epoch is rechecked, standing
+    /// in for damage or a fallback landing concurrently.
+    /// If the hook bumps the epoch, the present repairs
+    /// with a full-frame copy.
+    pub fn present_with_hook(
+        &mut self,
+        fresh: &[u8],
+        frame_w: u32,
+        frame_h: u32,
+        canvas_w: u32,
+        canvas_h: u32,
+        offset_x: u32,
+        offset_y: u32,
+        noted: &[DamageRect],
+        noted_full: bool,
+        mid_diff: &dyn Fn(&DamageEpoch),
+    ) -> Vec<u8> {
         let frame_bytes = (frame_w * frame_h * 4) as usize;
         let full_copy_bytes = frame_bytes as u64 * 2;
         self.stats.presents += 1;
@@ -231,13 +711,36 @@ impl PresentCanvas {
             );
         }
 
-        // Damage = guest-noted rects union frame diff.
-        let mut damage: Vec<DamageRect> = noted
-            .iter()
-            .filter_map(|r| r.clipped(frame_w, frame_h))
-            .collect();
-        damage.extend(diff_rects(fresh, &self.frame, frame_w, frame_h));
-        let damage = coalesce(damage);
+        // Noted damage is an epoch event; it is included in
+        // this present's set, so the epoch is recorded
+        // after the bump and the recheck guards only what
+        // lands during hashing.
+        if !noted.is_empty() {
+            self.epoch.bump();
+        }
+        let epoch_before = self.epoch.get();
+        let fresh_hashes = tile_hashes(fresh, frame_w, frame_h);
+        mid_diff(&self.epoch);
+        if self.epoch.get() != epoch_before {
+            // The diff raced a damage or fallback event:
+            // discard it and repair in full, never skip.
+            return self.present_full(
+                fresh, frame_w, frame_h, canvas_w, canvas_h, offset_x, offset_y,
+            );
+        }
+
+        // Damage = guest-noted rects union the tile-filtered
+        // frame diff, coalesced and capped.
+        let changed = changed_tiles(&fresh_hashes, &self.tile_hashes);
+        let mut damage = DamageSet::new();
+        for rect in noted {
+            damage.add_clipped(*rect, frame_w, frame_h);
+        }
+        if changed.iter().any(|c| *c) {
+            let refined = refined_rects(fresh, &self.frame, frame_w, frame_h, &changed);
+            damage.add_all(&refined);
+        }
+        let damage = damage.take();
 
         // Blit only the damaged rects: fresh -> retained
         // frame, and fresh -> canvas at the letterbox
@@ -257,6 +760,10 @@ impl PresentCanvas {
             }
             copied += rect.bytes() * 2;
         }
+        // The retained frame now equals the fresh frame
+        // (damage covered every changed pixel), so its
+        // hashes are the fresh hashes.
+        self.tile_hashes = fresh_hashes;
         self.stats.copied_bytes += copied;
         self.stats.rects += damage.len() as u64;
         self.generation += 1;
@@ -273,11 +780,15 @@ impl PresentCanvas {
         offset_x: u32,
         offset_y: u32,
     ) -> Vec<u8> {
+        // A full present is a fallback event (first frame,
+        // size change, forced full, epoch repair).
+        self.epoch.bump();
         self.frame_w = frame_w;
         self.frame_h = frame_h;
         self.canvas_w = canvas_w;
         self.canvas_h = canvas_h;
         self.frame = fresh.to_vec();
+        self.tile_hashes = tile_hashes(fresh, frame_w, frame_h);
         self.canvas = vec![0u8; (canvas_w * canvas_h * 4) as usize];
         for pixel in self.canvas.chunks_exact_mut(4) {
             pixel[3] = 255;
@@ -371,6 +882,33 @@ mod tests {
     }
 
     #[test]
+    fn coalesce_merges_diagonal_corner_touch() {
+        let out = coalesce(vec![
+            DamageRect {
+                x: 0,
+                y: 0,
+                w: 10,
+                h: 10,
+            },
+            DamageRect {
+                x: 10,
+                y: 10,
+                w: 5,
+                h: 5,
+            },
+        ]);
+        assert_eq!(
+            out,
+            vec![DamageRect {
+                x: 0,
+                y: 0,
+                w: 15,
+                h: 15
+            }]
+        );
+    }
+
+    #[test]
     fn diff_finds_changed_band() {
         let a = frame(20, 20, [0, 0, 0, 255]);
         let mut b = a.clone();
@@ -423,7 +961,9 @@ mod tests {
         assert_eq!(s.full_presents, 1);
         assert!(s.copied_bytes < s.full_bytes, "{s:?}");
         // Second present copied exactly the 6x5 rect, twice
-        // (retained frame + canvas).
+        // (retained frame + canvas). The tile filter finds
+        // the changed tile; refinement keeps the copy
+        // pixel-exact.
         assert_eq!(s.copied_bytes, 40 * 30 * 4 * 2 + 6 * 5 * 4 * 2);
     }
 
@@ -466,5 +1006,417 @@ mod tests {
         let out = canvas.present(&g, 8, 8, 8, 8, 0, 0, &[], false);
         assert_eq!(out, present_full_copy(&g, 8, 8, 8, 8, 0, 0));
         assert_eq!(canvas.stats().full_presents, 2);
+    }
+
+    #[test]
+    fn tile_hashes_clip_at_frame_edges() {
+        // 100x70 is not a multiple of 64: grid 2x2, edge
+        // tiles 36 wide and 6 tall.
+        let (w, h) = (100, 70);
+        assert_eq!(tile_grid(w, h), (2, 2));
+        let a = frame(w, h, [0, 0, 0, 255]);
+        assert_eq!(tile_hashes(&a, w, h).len(), 4);
+        // One pixel in the bottom-right clipped tile.
+        let mut b = a.clone();
+        paint(
+            &mut b,
+            w,
+            DamageRect {
+                x: 99,
+                y: 69,
+                w: 1,
+                h: 1,
+            },
+            [255, 0, 0, 255],
+        );
+        assert_eq!(
+            tile_diff_rects(&b, &a, w, h),
+            vec![DamageRect {
+                x: 64,
+                y: 64,
+                w: 36,
+                h: 6
+            }]
+        );
+        // Refinement inside the clipped tile is exact.
+        assert_eq!(
+            tile_refined_diff_rects(&b, &a, w, h),
+            vec![DamageRect {
+                x: 99,
+                y: 69,
+                w: 1,
+                h: 1
+            }]
+        );
+        // One pixel in the top-left full tile.
+        let mut c = a.clone();
+        paint(
+            &mut c,
+            w,
+            DamageRect {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1,
+            },
+            [0, 255, 0, 255],
+        );
+        assert_eq!(
+            tile_diff_rects(&c, &a, w, h),
+            vec![DamageRect {
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 64
+            }]
+        );
+        // Unchanged frame: no tile damage.
+        assert!(tile_diff_rects(&a, &a, w, h).is_empty());
+        assert!(tile_refined_diff_rects(&a, &a, w, h).is_empty());
+    }
+
+    #[test]
+    fn refined_diff_matches_row_diff_across_tiles() {
+        let (w, h) = (200, 150);
+        let a = frame(w, h, [10, 10, 10, 255]);
+        let mut b = a.clone();
+        // Crosses the x=64 tile boundary.
+        paint(
+            &mut b,
+            w,
+            DamageRect {
+                x: 60,
+                y: 10,
+                w: 12,
+                h: 8,
+            },
+            [200, 0, 0, 255],
+        );
+        // Two changes in one tile, separated by unchanged
+        // rows: banding keeps them apart.
+        paint(
+            &mut b,
+            w,
+            DamageRect {
+                x: 130,
+                y: 70,
+                w: 5,
+                h: 3,
+            },
+            [0, 200, 0, 255],
+        );
+        paint(
+            &mut b,
+            w,
+            DamageRect {
+                x: 140,
+                y: 90,
+                w: 5,
+                h: 3,
+            },
+            [0, 0, 200, 255],
+        );
+        // Change in the clipped bottom-right tile.
+        paint(
+            &mut b,
+            w,
+            DamageRect {
+                x: 195,
+                y: 145,
+                w: 5,
+                h: 5,
+            },
+            [200, 200, 0, 255],
+        );
+        assert_eq!(
+            tile_refined_diff_rects(&b, &a, w, h),
+            diff_rects(&b, &a, w, h)
+        );
+        // Tile rects cover every refined rect.
+        let tiles = tile_diff_rects(&b, &a, w, h);
+        for rect in tile_refined_diff_rects(&b, &a, w, h) {
+            assert!(
+                tiles.iter().any(|t| t.x <= rect.x
+                    && t.y <= rect.y
+                    && t.right() >= rect.right()
+                    && t.bottom() >= rect.bottom()),
+                "{rect:?} inside {tiles:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn present_across_tiles_stays_byte_identical() {
+        let (w, h) = (200, 150);
+        let mut canvas = PresentCanvas::default();
+        let f1 = frame(w, h, [10, 20, 30, 255]);
+        canvas.present(&f1, w, h, w, h, 0, 0, &[], false);
+        let mut f2 = f1.clone();
+        paint(
+            &mut f2,
+            w,
+            DamageRect {
+                x: 60,
+                y: 60,
+                w: 12,
+                h: 12,
+            },
+            [200, 0, 0, 255],
+        );
+        paint(
+            &mut f2,
+            w,
+            DamageRect {
+                x: 190,
+                y: 140,
+                w: 10,
+                h: 10,
+            },
+            [0, 200, 0, 255],
+        );
+        let out = canvas.present(&f2, w, h, w, h, 0, 0, &[], false);
+        assert_eq!(out, present_full_copy(&f2, w, h, w, h, 0, 0));
+        let s = canvas.stats();
+        assert_eq!(s.full_presents, 1);
+        assert!(s.copied_bytes < s.full_bytes, "{s:?}");
+    }
+
+    #[test]
+    fn ninth_rect_folds_set_to_bounding_box() {
+        let mut set = DamageSet::new();
+        // Eight disjoint rects stay eight.
+        for i in 0..8 {
+            set.add(DamageRect {
+                x: i * 100,
+                y: 0,
+                w: 10,
+                h: 10,
+            });
+        }
+        assert_eq!(set.len(), 8);
+        // The ninth folds the set into one bounding box.
+        set.add(DamageRect {
+            x: 50,
+            y: 500,
+            w: 10,
+            h: 10,
+        });
+        assert_eq!(
+            set.rects(),
+            &[DamageRect {
+                x: 0,
+                y: 0,
+                w: 710,
+                h: 510
+            }]
+        );
+        // cap_rects applies the same fold directly.
+        let nine: Vec<DamageRect> = (0..9)
+            .map(|i| DamageRect {
+                x: i * 100,
+                y: 0,
+                w: 10,
+                h: 10,
+            })
+            .collect();
+        assert_eq!(
+            cap_rects(nine),
+            vec![DamageRect {
+                x: 0,
+                y: 0,
+                w: 810,
+                h: 10
+            }]
+        );
+    }
+
+    #[test]
+    fn present_caps_damage_at_eight_rects() {
+        let (w, h) = (1000, 100);
+        let mut canvas = PresentCanvas::default();
+        let f1 = frame(w, h, [0, 0, 0, 255]);
+        canvas.present(&f1, w, h, w, h, 0, 0, &[], false);
+        let mut f2 = f1.clone();
+        for i in 0..9 {
+            paint(
+                &mut f2,
+                w,
+                DamageRect {
+                    x: i * 110 + 5,
+                    y: 10,
+                    w: 4,
+                    h: 4,
+                },
+                [255, 0, 0, 255],
+            );
+        }
+        let rects_before = canvas.stats().rects;
+        let out = canvas.present(&f2, w, h, w, h, 0, 0, &[], false);
+        assert_eq!(out, present_full_copy(&f2, w, h, w, h, 0, 0));
+        // Nine changed spots fold into one bounding-box blit.
+        assert_eq!(canvas.stats().rects - rects_before, 1);
+        assert_eq!(canvas.stats().full_presents, 1);
+    }
+
+    #[test]
+    fn buffer_chain_accumulates_per_buffer() {
+        let (w, h) = (200, 100);
+        let mut chain = BufferChain::new(2, w, h);
+        // Both buffers start with full damage.
+        assert_eq!(chain.pending(0), &[DamageRect::full(w, h)]);
+        assert_eq!(chain.pending(1), &[DamageRect::full(w, h)]);
+
+        // Frame 0 lands in buffer 0.
+        let f0 = frame(w, h, [10, 10, 10, 255]);
+        let (b0, d0) = chain.acquire_next();
+        assert_eq!(b0, 0);
+        let mut buf0 = vec![0u8; f0.len()];
+        blit_damage(&mut buf0, &f0, w, h, &d0);
+        assert_eq!(buf0, f0);
+        assert!(chain.pending(0).is_empty(), "written buffer clears");
+        assert_eq!(
+            chain.pending(1),
+            &[DamageRect::full(w, h)],
+            "other buffer keeps its set"
+        );
+
+        // Frame 1 changes region A; buffer 1 takes it.
+        let region_a = DamageRect {
+            x: 10,
+            y: 10,
+            w: 20,
+            h: 10,
+        };
+        let mut f1 = f0.clone();
+        paint(&mut f1, w, region_a, [200, 0, 0, 255]);
+        chain.note_frame_damage(&tile_refined_diff_rects(&f1, &f0, w, h));
+        let (b1, d1) = chain.acquire_next();
+        assert_eq!(b1, 1);
+        let mut buf1 = vec![0u8; f0.len()];
+        blit_damage(&mut buf1, &f1, w, h, &d1);
+        assert_eq!(buf1, f1);
+
+        // Frame 2 changes region B only. Buffer 0 missed
+        // frame 1, so its set must carry A (from frame 1)
+        // plus B (from frame 2).
+        let region_b = DamageRect {
+            x: 150,
+            y: 60,
+            w: 20,
+            h: 10,
+        };
+        let mut f2 = f1.clone();
+        paint(&mut f2, w, region_b, [0, 200, 0, 255]);
+        chain.note_frame_damage(&tile_refined_diff_rects(&f2, &f1, w, h));
+        assert_eq!(chain.pending(0), &[region_a, region_b]);
+        assert_eq!(chain.pending(1), &[region_b]);
+        let (b0_again, d2) = chain.acquire_next();
+        assert_eq!(b0_again, 0);
+        // Blitting buffer 0's accumulated set from frame 2
+        // repairs it to frame 2 exactly.
+        blit_damage(&mut buf0, &f2, w, h, &d2);
+        assert_eq!(buf0, f2);
+        assert!(chain.pending(0).is_empty());
+    }
+
+    #[test]
+    fn buffer_chain_resize_restores_full_damage() {
+        let mut chain = BufferChain::new(3, 100, 50);
+        let _ = chain.acquire_next();
+        let epoch_before = chain.epoch();
+        chain.resize(80, 40);
+        assert!(chain.epoch() > epoch_before);
+        for buffer in 0..3 {
+            assert_eq!(chain.pending(buffer), &[DamageRect::full(80, 40)]);
+        }
+    }
+
+    #[test]
+    fn epoch_bump_mid_diff_forces_full_repair() {
+        let (w, h) = (64, 64);
+        let mut canvas = PresentCanvas::default();
+        let f1 = frame(w, h, [10, 20, 30, 255]);
+        canvas.present(&f1, w, h, w, h, 0, 0, &[], false);
+        // A small change, but damage lands mid-diff: the
+        // present must repair in full, not trust the diff.
+        let mut f2 = f1.clone();
+        paint(
+            &mut f2,
+            w,
+            DamageRect {
+                x: 5,
+                y: 5,
+                w: 4,
+                h: 4,
+            },
+            [200, 0, 0, 255],
+        );
+        let copied_before = canvas.stats().copied_bytes;
+        let out =
+            canvas.present_with_hook(&f2, w, h, w, h, 0, 0, &[], false, &|epoch| epoch.bump());
+        assert_eq!(out, present_full_copy(&f2, w, h, w, h, 0, 0));
+        assert_eq!(canvas.stats().full_presents, 2);
+        assert_eq!(
+            canvas.stats().copied_bytes - copied_before,
+            (w * h * 4 * 2) as u64,
+            "repair copies the full frame"
+        );
+        // Without the mid-diff bump the same shape of change
+        // stays partial.
+        let mut f3 = f2.clone();
+        paint(
+            &mut f3,
+            w,
+            DamageRect {
+                x: 20,
+                y: 20,
+                w: 4,
+                h: 4,
+            },
+            [0, 200, 0, 255],
+        );
+        let copied_before = canvas.stats().copied_bytes;
+        canvas.present_with_hook(&f3, w, h, w, h, 0, 0, &[], false, &|_| {});
+        assert_eq!(canvas.stats().full_presents, 2);
+        assert_eq!(canvas.stats().copied_bytes - copied_before, 4 * 4 * 4 * 2);
+    }
+
+    #[test]
+    fn epoch_bumps_on_noted_damage_and_size_change() {
+        let mut canvas = PresentCanvas::default();
+        let f = frame(16, 16, [9, 9, 9, 255]);
+        canvas.present(&f, 16, 16, 16, 16, 0, 0, &[], false);
+        let e1 = canvas.epoch();
+        assert!(e1 > 0, "first (fallback) present bumps the epoch");
+        // Unchanged, unnoted present: no bump.
+        canvas.present(&f, 16, 16, 16, 16, 0, 0, &[], false);
+        assert_eq!(canvas.epoch(), e1);
+        // Noted damage bumps.
+        canvas.present(
+            &f,
+            16,
+            16,
+            16,
+            16,
+            0,
+            0,
+            &[DamageRect {
+                x: 0,
+                y: 0,
+                w: 2,
+                h: 2,
+            }],
+            false,
+        );
+        assert!(canvas.epoch() > e1);
+        let e2 = canvas.epoch();
+        // Size change bumps (through the fallback present).
+        let g = frame(8, 8, [5, 5, 5, 255]);
+        canvas.present(&g, 8, 8, 8, 8, 0, 0, &[], false);
+        assert!(canvas.epoch() > e2);
+        // External note bumps.
+        let e3 = canvas.epoch();
+        canvas.note_damage();
+        assert_eq!(canvas.epoch(), e3 + 1);
     }
 }
