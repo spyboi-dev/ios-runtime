@@ -15,6 +15,18 @@
 
 use std::collections::HashMap;
 
+/// IOKit class of the kernel network stack service. configd's
+/// InterfaceNamer waits for this service before it publishes
+/// interface names; without it, `SCNetworkInterfaceCopyAll`
+/// callers block until the namer's stack timeout.
+pub const IO_NETWORK_STACK_CLASS: &str = "IONetworkStack";
+
+/// User client class the network stack vends to userspace.
+pub const IO_NETWORK_STACK_USER_CLIENT: &str = "IONetworkStackUserClient";
+
+/// Provider class the network stack matches against.
+pub const IO_RESOURCES_CLASS: &str = "IOResources";
+
 /// IOSurface property alignment. Surfaces are handed to
 /// the GPU/display path, which requires 64-byte aligned
 /// plane offsets and row strides; the alignment masks
@@ -171,6 +183,28 @@ impl IORegistry {
     pub fn service_names(&self) -> &[String] {
         &self.order
     }
+
+    /// The published network stack service, when present.
+    pub fn network_stack(&self) -> Option<&IOService> {
+        self.find_by_class(IO_NETWORK_STACK_CLASS).into_iter().next()
+    }
+
+    /// Publish `IONetworkStack` under `IOResources`, the shape
+    /// the kernel publishes at boot so InterfaceNamer can name
+    /// interfaces at once. Skipped (returns false) when the
+    /// registry already holds a network stack.
+    pub fn publish_network_stack(&mut self) -> bool {
+        if self.network_stack().is_some() {
+            return false;
+        }
+        if self.find_service(IO_RESOURCES_CLASS).is_none() {
+            self.register(IOService::new(IO_RESOURCES_CLASS, IO_RESOURCES_CLASS));
+        }
+        let mut stack = IOService::new(IO_NETWORK_STACK_CLASS, IO_NETWORK_STACK_CLASS);
+        stack.set_property("IOUserClientClass", IO_NETWORK_STACK_USER_CLIENT);
+        stack.set_property("IOProviderClass", IO_RESOURCES_CLASS);
+        self.register_child(IO_RESOURCES_CLASS, stack)
+    }
 }
 
 #[cfg(test)]
@@ -241,6 +275,30 @@ mod tests {
         reg.register(IOService::new("display-1", "IODisplay"));
         assert_eq!(reg.service_count(), 5);
         assert_eq!(reg.service_names()[4], "display-1");
+    }
+
+    #[test]
+    fn probe_network_stack_publishes_once_under_ioresources() {
+        // Probe gate (verify/network-stack): IONetworkStack is
+        // in the registry with provider IOResources and user
+        // client IONetworkStackUserClient, and a second publish
+        // is skipped.
+        let mut reg = IORegistry::new();
+        assert!(reg.network_stack().is_none());
+        assert!(reg.publish_network_stack());
+        let stack = reg.network_stack().unwrap();
+        assert_eq!(stack.class_name, "IONetworkStack");
+        assert_eq!(stack.parent.as_deref(), Some("IOResources"));
+        assert_eq!(
+            stack.property("IOUserClientClass"),
+            Some("IONetworkStackUserClient")
+        );
+        assert_eq!(stack.property("IOProviderClass"), Some("IOResources"));
+        assert_eq!(reg.children_of("IOResources").len(), 1);
+        let count = reg.service_count();
+        assert!(!reg.publish_network_stack());
+        assert_eq!(reg.service_count(), count);
+        assert_eq!(reg.find_by_class("IONetworkStack").len(), 1);
     }
 
     #[test]

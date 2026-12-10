@@ -128,6 +128,62 @@ impl DarwinLayer {
     pub fn io_service_count(&self) -> usize {
         self.io_registry.service_count()
     }
+
+    /// Publish `IONetworkStack` in the registry. Returns
+    /// false when a network stack is already published.
+    pub fn io_publish_network_stack(&mut self) -> bool {
+        self.io_registry.publish_network_stack()
+    }
+
+    /// The published `IONetworkStack` service, when present.
+    pub fn io_network_stack(&self) -> Option<&super::iokit::IOService> {
+        self.io_registry.network_stack()
+    }
+
+    // -------------------------------------------------- SystemConfiguration
+
+    /// `SCDynamicStoreCopyValue`: the value for `key`, or
+    /// `None` when the store holds no such key. Answers from
+    /// the store as published at boot; never waits.
+    pub fn sc_dynamic_store_copy_value(&self, key: &str) -> Option<&str> {
+        self.dynamic_store.get(key)
+    }
+
+    /// Settle naming and publish the InterfaceNamer key:
+    /// with `IONetworkStack` in the registry, InterfaceNamer
+    /// publishes at once instead of waiting for the stack.
+    fn sc_settle_interface_namer(&mut self) {
+        self.io_registry.publish_network_stack();
+        if self.configd.interface_namer_state().is_none() {
+            self.configd.name_interfaces();
+        }
+        self.configd.publish_interface_namer(&mut self.dynamic_store);
+    }
+
+    /// `SCNetworkInterfaceCopyAll`: every interface this
+    /// runtime provides. The InterfaceNamer key is terminal
+    /// from boot, so the call returns promptly: no waiting,
+    /// sleeping, or polling for a stack timeout.
+    pub fn sc_network_interface_copy_all(
+        &mut self,
+    ) -> Vec<super::configd::NetworkInterface> {
+        self.sc_settle_interface_namer();
+        self.configd.sc_network_interface_copy_all()
+    }
+
+    /// `SCNetworkInterfaceCopyAllWithPreferences`: the same
+    /// prompt, non-blocking list.
+    pub fn sc_network_interface_copy_all_with_preferences(
+        &mut self,
+    ) -> Vec<super::configd::NetworkInterface> {
+        self.sc_settle_interface_namer();
+        self.configd.sc_network_interface_copy_all_with_preferences()
+    }
+
+    /// configd's interface configuration.
+    pub fn configd(&self) -> &super::configd::Configd {
+        &self.configd
+    }
 }
 
 #[cfg(test)]
@@ -194,11 +250,61 @@ mod tests {
                 IOService::new(&format!("usb-{i}"), "IOUSBDevice"),
             );
         }
-        assert_eq!(layer.io_service_count(), 5);
+        // Boot published IOResources + IONetworkStack before
+        // the five services registered above.
+        assert_eq!(layer.io_service_count(), 7);
         let pe = layer.io_find_service("AppleARMPE").unwrap();
         assert_eq!(pe.class_name, "IOPlatformExpertDevice");
         assert_eq!(layer.io_services_by_class("IOUSBDevice").len(), 3);
         assert_eq!(layer.io_children_of("AppleARMPE").len(), 3);
         assert!(layer.io_find_service("Missing").is_none());
+    }
+
+    #[test]
+    fn probe_network_stack_unblocks_sc_network_interface_copy_all() {
+        // Probe gate (verify/network-stack): (a) IONetworkStack
+        // is published at boot, (b) the InterfaceNamer key
+        // answers a terminal state at once, (c) CopyAll returns
+        // promptly with the interfaces we provide.
+        use crate::configd::INTERFACE_NAMER_KEY;
+        let mut layer = DarwinLayer::new();
+
+        // (a) Registry entry exists, publish is idempotent.
+        let stack = layer.io_network_stack().unwrap();
+        assert_eq!(stack.class_name, "IONetworkStack");
+        assert_eq!(stack.parent.as_deref(), Some("IOResources"));
+        assert_eq!(
+            stack.property("IOUserClientClass"),
+            Some("IONetworkStackUserClient")
+        );
+        assert_eq!(layer.io_services_by_class("IONetworkStack").len(), 1);
+        assert!(!layer.io_publish_network_stack());
+        assert_eq!(layer.io_services_by_class("IONetworkStack").len(), 1);
+
+        // (b) InterfaceNamer key holds a terminal state with
+        // no waiting: the value is there on the first read.
+        assert_eq!(
+            layer.sc_dynamic_store_copy_value(INTERFACE_NAMER_KEY),
+            Some("*COMPLETE*")
+        );
+
+        // (c) CopyAll is bounded and non-blocking: it returns
+        // lo0 + en0 well inside any stack timeout (300 s in
+        // the failure shape this fixes).
+        let started = std::time::Instant::now();
+        let all = layer.sc_network_interface_copy_all();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        let names: Vec<&str> = all.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["lo0", "en0"]);
+        assert!(all.iter().all(|i| i.up));
+        assert_eq!(
+            layer.sc_network_interface_copy_all_with_preferences(),
+            all
+        );
+        // The key stays terminal after the copy.
+        assert_eq!(
+            layer.sc_dynamic_store_copy_value(INTERFACE_NAMER_KEY),
+            Some("*COMPLETE*")
+        );
     }
 }
