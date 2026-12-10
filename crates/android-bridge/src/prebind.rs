@@ -39,6 +39,11 @@ pub struct PrebindBind {
     pub unresolved_value: u64,
     pub ordinal: i64,
     pub weak: bool,
+    /// The system graph provably misses this symbol with no
+    /// reexport hop that could land in a shipped image, so
+    /// launch may skip graph resolution (HLE/bulk directly)
+    /// whenever no shipped image defines the symbol.
+    pub skip_graph: bool,
     pub symbol: String,
 }
 
@@ -148,23 +153,25 @@ pub fn serialize_manifest(manifest: &PrebindManifest) -> String {
         }
         for bind in &image.flatbinds {
             out.push_str(&format!(
-                "flatbind\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "flatbind\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 bind.offset,
                 bind.addend,
                 bind.unresolved_value,
                 bind.ordinal,
                 u8::from(bind.weak),
+                u8::from(bind.skip_graph),
                 bind.symbol
             ));
         }
         for bind in &image.binds {
             out.push_str(&format!(
-                "bind\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "bind\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 bind.offset,
                 bind.addend,
                 bind.unresolved_value,
                 bind.ordinal,
                 u8::from(bind.weak),
+                u8::from(bind.skip_graph),
                 bind.symbol
             ));
         }
@@ -244,6 +251,11 @@ pub fn parse_manifest(text: &str) -> Option<PrebindManifest> {
                     "1" => true,
                     _ => return None,
                 };
+                let skip_graph = match fields.next()? {
+                    "0" => false,
+                    "1" => true,
+                    _ => return None,
+                };
                 let symbol = fields.next()?.to_string();
                 let bind = PrebindBind {
                     offset,
@@ -251,6 +263,7 @@ pub fn parse_manifest(text: &str) -> Option<PrebindManifest> {
                     unresolved_value,
                     ordinal,
                     weak,
+                    skip_graph,
                     symbol,
                 };
                 if flat {
@@ -318,6 +331,7 @@ mod tests {
                     unresolved_value: 0,
                     ordinal: -2,
                     weak: false,
+                    skip_graph: false,
                     symbol: "_flat_fn".to_string(),
                 }],
                 binds: vec![PrebindBind {
@@ -326,6 +340,7 @@ mod tests {
                     unresolved_value: 16,
                     ordinal: -2,
                     weak: true,
+                    skip_graph: true,
                     symbol: "_maybe".to_string(),
                 }],
             }],

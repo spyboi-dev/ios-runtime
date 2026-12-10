@@ -15471,25 +15471,37 @@ fn resolve_import(
         }
         return Some(address);
     }
+    resolve_hle_or_bulk(core, state, bulk_bound, name, weak)
+}
+
+/// The post-graph tail of import resolution: HLE
+/// implementations, then bulk stubs (weak imports bind 0).
+/// The prebind fast path calls this directly for binds the
+/// manifest proves the graph misses.
+fn resolve_hle_or_bulk(
+    core: &mut BridgeCore,
+    state: &mut HleState,
+    bulk_bound: &mut Vec<String>,
+    name: &str,
+    weak: bool,
+) -> Option<u64> {
     if let Some(address) = resolve_hle_symbol(core, state, name) {
         return Some(address);
     }
     if weak {
         return None;
     }
-    None.or_else(|| {
-        if !bulk_bound.iter().any(|n| n == name) {
-            bulk_bound.push(name.to_string());
-        }
-        // The registry says what the symbol is: a data
-        // constant binds to a zeroed slot so guest reads
-        // see a nil/empty value; a function (or an unknown
-        // name) binds to a recording trap stub.
-        match api_registry::symbol_kind(name) {
-            Some(api_registry::ApiKind::Constant) => Some(core.bulk_data_addr(name)),
-            _ => Some(core.bulk_stub_addr(name)),
-        }
-    })
+    if !bulk_bound.iter().any(|n| n == name) {
+        bulk_bound.push(name.to_string());
+    }
+    // The registry says what the symbol is: a data
+    // constant binds to a zeroed slot so guest reads
+    // see a nil/empty value; a function (or an unknown
+    // name) binds to a recording trap stub.
+    match api_registry::symbol_kind(name) {
+        Some(api_registry::ApiKind::Constant) => Some(core.bulk_data_addr(name)),
+        _ => Some(core.bulk_stub_addr(name)),
+    }
 }
 
 /// Apply an image's fixups (chained or classic dyld-info)
@@ -15608,6 +15620,22 @@ pub fn build_prebind_image(root: &std::path::Path) -> Result<PrebindBuildReport,
         graph.add_image(&shipped.install_name, exports.clone());
         exports_by_name.insert(shipped.install_name.clone(), exports);
     }
+    // Reexport entry names per image and across the system
+    // graph: a remaining bind may skip launch graph
+    // resolution only when no reexport hop could carry it
+    // into a shipped image.
+    let reexport_names = |exports: &ImageExports| -> HashSet<String> {
+        exports
+            .entries()
+            .iter()
+            .filter(|entry| entry.is_reexport())
+            .map(|entry| entry.name.clone())
+            .collect()
+    };
+    let flat_reexports: HashSet<String> = exports_by_name
+        .values()
+        .flat_map(|exports| reexport_names(exports))
+        .collect();
     let mut manifest = crate::prebind::PrebindManifest { images: Vec::new() };
     let mut report = PrebindBuildReport {
         images: 0,
@@ -15742,18 +15770,40 @@ pub fn build_prebind_image(root: &std::path::Path) -> Result<PrebindBuildReport,
                         },
                         ordinal: call.ordinal,
                         weak: call.weak,
+                        skip_graph: false,
                         symbol: call.name.clone(),
                     });
                 }
                 PrebindOutcome::Remaining => {
                     let sentinel = PREBIND_SENTINEL + index as u64 * PREBIND_SENTINEL_STEP;
                     let addend = slot.2.wrapping_sub(sentinel) as i64;
+                    let skip_graph = if call.ordinal == -1 || call.ordinal == 0 {
+                        true
+                    } else if call.ordinal > 0 {
+                        let dep_reexports = deps
+                            .get((call.ordinal - 1) as usize)
+                            .and_then(|dep| {
+                                exports_by_name.get(dep).or_else(|| {
+                                    let base = dep.rsplit('/').next().unwrap_or(dep);
+                                    exports_by_name.iter().find_map(|(name, exports)| {
+                                        (name.rsplit('/').next().unwrap_or(name) == base)
+                                            .then_some(exports)
+                                    })
+                                })
+                            })
+                            .map(|exports| reexport_names(exports).contains(&call.name))
+                            .unwrap_or(false);
+                        !dep_reexports && !flat_reexports.contains(&call.name)
+                    } else {
+                        !flat_reexports.contains(&call.name)
+                    };
                     binds.push(crate::prebind::PrebindBind {
                         offset: slot.0,
                         addend,
                         unresolved_value: if chained { addend as u64 } else { 0 },
                         ordinal: call.ordinal,
                         weak: call.weak,
+                        skip_graph,
                         symbol: call.name.clone(),
                     });
                 }
@@ -18500,20 +18550,32 @@ pub fn launch_real_ipa_session_with_system(
                 let mut apply_bind = |patched: &mut Vec<u8>,
                                       bind: &crate::prebind::PrebindBind|
                  -> Result<(), BridgeError> {
-                    let resolved = resolve_import(
-                        &graph,
-                        &deps,
-                        &shipped.install_name,
-                        &mut bridge.core,
-                        &mut state.borrow_mut(),
-                        &mut bulk_bound_symbols,
-                        &mut shipped_bound,
-                        &mut system_bound,
-                        &system_names,
-                        &bind.symbol,
-                        bind.ordinal,
-                        bind.weak,
-                    );
+                    let resolved = if bind.skip_graph
+                        && !shipped_defines.contains(&bind.symbol)
+                    {
+                        resolve_hle_or_bulk(
+                            &mut bridge.core,
+                            &mut state.borrow_mut(),
+                            &mut bulk_bound_symbols,
+                            &bind.symbol,
+                            bind.weak,
+                        )
+                    } else {
+                        resolve_import(
+                            &graph,
+                            &deps,
+                            &shipped.install_name,
+                            &mut bridge.core,
+                            &mut state.borrow_mut(),
+                            &mut bulk_bound_symbols,
+                            &mut shipped_bound,
+                            &mut system_bound,
+                            &system_names,
+                            &bind.symbol,
+                            bind.ordinal,
+                            bind.weak,
+                        )
+                    };
                     let value = match resolved {
                         Some(address) => (address as i64).wrapping_add(bind.addend) as u64,
                         None => bind.unresolved_value,
