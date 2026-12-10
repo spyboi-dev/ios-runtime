@@ -10,6 +10,7 @@
 //! source to real SPIR-V at runtime through the existing
 //! compiler and validates both modules.
 
+use super::textures::{MTLRegion, StagingPool, TextureError};
 use super::{
     compile_msl_to_spirv, validate_spirv, MTLBuffer, MTLCommandBuffer, MTLRenderPassDescriptor,
     MTLRenderPipelineState, MTLTexture, MetalError, VulkanCommand,
@@ -181,6 +182,54 @@ impl<'a> MTLBlitCommandEncoder<'a> {
         self.buffer.replay_command(VulkanCommand::CopyTexture {
             src_texture: src.id,
             dst_texture: dst.id,
+        });
+        Ok(())
+    }
+
+    /// Record a Managed-storage synchronize for `texture`
+    /// and reconcile its CPU copy.
+    pub fn synchronize_texture(&mut self, texture: &mut MTLTexture) {
+        texture.synchronize();
+        self.buffer.replay_command(VulkanCommand::SynchronizeTexture {
+            texture_id: texture.id,
+        });
+    }
+
+    /// Upload CPU bytes into a texture region through the
+    /// staging pool, recording the staging copy. Private and
+    /// Memoryless textures refuse typed and record nothing.
+    pub fn upload_via_staging(
+        &mut self,
+        pool: &StagingPool,
+        texture: &mut MTLTexture,
+        region: MTLRegion,
+        bytes: &[u8],
+        bytes_per_row: usize,
+    ) -> Result<(), TextureError> {
+        texture.replace_region_via_staging(pool, region, bytes, bytes_per_row)?;
+        self.buffer.replay_command(VulkanCommand::StagingCopy {
+            texture_id: texture.id,
+            upload: true,
+            size: bytes.len() as u64,
+        });
+        Ok(())
+    }
+
+    /// Read a texture region back through the staging pool,
+    /// recording the staging copy.
+    pub fn readback_via_staging(
+        &mut self,
+        pool: &StagingPool,
+        texture: &MTLTexture,
+        region: MTLRegion,
+        out: &mut [u8],
+        bytes_per_row: usize,
+    ) -> Result<(), TextureError> {
+        texture.get_bytes_via_staging(pool, region, out, bytes_per_row)?;
+        self.buffer.replay_command(VulkanCommand::StagingCopy {
+            texture_id: texture.id,
+            upload: false,
+            size: out.len() as u64,
         });
         Ok(())
     }
