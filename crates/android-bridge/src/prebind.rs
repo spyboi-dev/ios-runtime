@@ -59,6 +59,12 @@ pub struct PrebindImage {
     /// Symbols whose binds were resolved offline (for the
     /// launch report's system-bound set).
     pub prebound_symbols: Vec<String>,
+    /// Binds resolved offline through flat lookup (flat
+    /// binds and two-level misses). Their slots already hold
+    /// final values; launch rewrites a slot only when a
+    /// shipped image defines the same symbol, which is the
+    /// one case where flat resolution could differ.
+    pub flatbinds: Vec<PrebindBind>,
     pub binds: Vec<PrebindBind>,
 }
 
@@ -140,6 +146,17 @@ pub fn serialize_manifest(manifest: &PrebindManifest) -> String {
         for symbol in &image.prebound_symbols {
             out.push_str(&format!("prebound\t{symbol}\n"));
         }
+        for bind in &image.flatbinds {
+            out.push_str(&format!(
+                "flatbind\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                bind.offset,
+                bind.addend,
+                bind.unresolved_value,
+                bind.ordinal,
+                u8::from(bind.weak),
+                bind.symbol
+            ));
+        }
         for bind in &image.binds {
             out.push_str(&format!(
                 "bind\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -185,6 +202,7 @@ pub fn parse_manifest(text: &str) -> Option<PrebindManifest> {
                     dependencies: Vec::new(),
                     exports: Vec::new(),
                     prebound_symbols: Vec::new(),
+                    flatbinds: Vec::new(),
                     binds: Vec::new(),
                 });
             }
@@ -215,7 +233,8 @@ pub fn parse_manifest(text: &str) -> Option<PrebindManifest> {
                 .as_mut()?
                 .prebound_symbols
                 .push(fields.next()?.to_string()),
-            "bind" => {
+            "bind" | "flatbind" => {
+                let flat = line.starts_with("flatbind\t");
                 let offset: u64 = fields.next()?.parse().ok()?;
                 let addend: i64 = fields.next()?.parse().ok()?;
                 let unresolved_value: u64 = fields.next()?.parse().ok()?;
@@ -226,14 +245,19 @@ pub fn parse_manifest(text: &str) -> Option<PrebindManifest> {
                     _ => return None,
                 };
                 let symbol = fields.next()?.to_string();
-                current.as_mut()?.binds.push(PrebindBind {
+                let bind = PrebindBind {
                     offset,
                     addend,
                     unresolved_value,
                     ordinal,
                     weak,
                     symbol,
-                });
+                };
+                if flat {
+                    current.as_mut()?.flatbinds.push(bind);
+                } else {
+                    current.as_mut()?.binds.push(bind);
+                }
             }
             "end" => images.push(current.take()?),
             _ => return None,
@@ -288,6 +312,14 @@ mod tests {
                     },
                 ],
                 prebound_symbols: vec!["_sys_fn".to_string()],
+                flatbinds: vec![PrebindBind {
+                    offset: 0x8010,
+                    addend: 0,
+                    unresolved_value: 0,
+                    ordinal: -2,
+                    weak: false,
+                    symbol: "_flat_fn".to_string(),
+                }],
                 binds: vec![PrebindBind {
                     offset: 0x8000,
                     addend: 16,
@@ -312,6 +344,7 @@ mod tests {
         assert_eq!(image.exports[1].reexport_from.as_deref(), Some("_other"));
         assert_eq!(image.binds[0].symbol, "_maybe");
         assert!(image.binds[0].weak);
+        assert_eq!(image.flatbinds[0].symbol, "_flat_fn");
         assert_eq!(parsed.remaining_bind_count(), 1);
         assert_eq!(parsed.prebound_bind_count(), 3);
     }

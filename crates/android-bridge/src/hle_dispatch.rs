@@ -139,9 +139,10 @@ pub struct RealLaunchReport {
     /// for guest code (ICU data, bundles, caches).
     pub guest_open_paths: Vec<String>,
     /// Launch phase timings in microseconds, in run order:
-    /// discover_system, graph_build, system_bind, shipped_bind,
-    /// main_bind, class_register. Bind phases cover fixup
-    /// application plus mapping for their image set.
+    /// discover_system, graph_build, system_fixup, system_map,
+    /// shipped_fixup, shipped_map, main_bind, class_register.
+    /// Fixup phases cover bind/rebase application; map phases
+    /// cover mapping and materialization for their image set.
     pub launch_phases: Vec<(String, u64)>,
     /// Prebound system-image stats when the fast path ran:
     /// (images, prebound binds, remaining runtime binds).
@@ -15561,11 +15562,24 @@ pub struct PrebindBuildReport {
 const PREBIND_SENTINEL: u64 = 0x6000_0000_0000_0000;
 const PREBIND_SENTINEL_STEP: u64 = 0x10_0000;
 
+#[derive(Clone, Copy, PartialEq)]
+enum PrebindOutcome {
+    /// Two-level or self hit inside the system graph.
+    Prebound(u64),
+    /// Flat lookup hit inside the system graph (flat bind
+    /// or two-level miss). Written offline; launch rewrites
+    /// the slot only when a shipped image defines the symbol.
+    Flatbound(u64),
+    /// Left for launch (HLE, bulk, main-executable, or
+    /// unresolved territory).
+    Remaining,
+}
+
 struct PrebindCall {
     name: String,
     ordinal: i64,
     weak: bool,
-    prebound: Option<u64>,
+    outcome: PrebindOutcome,
 }
 
 /// Package a prebound variant of the guest system image at
@@ -15609,23 +15623,42 @@ pub fn build_prebind_image(root: &std::path::Path) -> Result<PrebindBuildReport,
             .map(|dep| dep.name.clone())
             .collect();
         let calls: RefCell<Vec<PrebindCall>> = RefCell::new(Vec::new());
+        let graph_addr = |resolution: GraphResolution| -> Option<u64> {
+            match resolution {
+                GraphResolution::Defined { address, .. } => Some(address),
+                GraphResolution::StubAndResolver { stub, .. } => Some(stub),
+                GraphResolution::Unresolved { .. } => None,
+            }
+        };
         let resolver = |name: &str, ordinal: i64, weak: bool| -> Option<u64> {
-            let prebound = if ordinal > 0 {
-                deps.get((ordinal - 1) as usize).and_then(|dep| {
-                    match graph.resolve_in(dep, name) {
-                        GraphResolution::Defined { address, .. } => Some(address),
-                        GraphResolution::StubAndResolver { stub, .. } => Some(stub),
-                        GraphResolution::Unresolved { .. } => None,
-                    }
-                })
+            // Mirror graph_resolve's routes against the
+            // system-only graph: two-level and self hits
+            // prebind outright; flat routes (flat binds and
+            // two-level misses) prebind as flatbound, which
+            // launch re-checks against shipped definitions.
+            let outcome = if ordinal > 0 {
+                match deps
+                    .get((ordinal - 1) as usize)
+                    .and_then(|dep| graph_addr(graph.resolve_in(dep, name)))
+                {
+                    Some(address) => PrebindOutcome::Prebound(address),
+                    None => match graph_addr(graph.resolve_flat(name)) {
+                        Some(address) => PrebindOutcome::Flatbound(address),
+                        None => PrebindOutcome::Remaining,
+                    },
+                }
             } else if ordinal == 0 {
-                match graph.resolve_in(&shipped.install_name, name) {
-                    GraphResolution::Defined { address, .. } => Some(address),
-                    GraphResolution::StubAndResolver { stub, .. } => Some(stub),
-                    GraphResolution::Unresolved { .. } => None,
+                match graph_addr(graph.resolve_in(&shipped.install_name, name)) {
+                    Some(address) => PrebindOutcome::Prebound(address),
+                    None => PrebindOutcome::Remaining,
+                }
+            } else if ordinal == -2 || ordinal == -3 {
+                match graph_addr(graph.resolve_flat(name)) {
+                    Some(address) => PrebindOutcome::Flatbound(address),
+                    None => PrebindOutcome::Remaining,
                 }
             } else {
-                None
+                PrebindOutcome::Remaining
             };
             let mut calls = calls.borrow_mut();
             let index = calls.len() as u64;
@@ -15633,9 +15666,12 @@ pub fn build_prebind_image(root: &std::path::Path) -> Result<PrebindBuildReport,
                 name: name.to_string(),
                 ordinal,
                 weak,
-                prebound,
+                outcome,
             });
-            Some(prebound.unwrap_or(PREBIND_SENTINEL + index * PREBIND_SENTINEL_STEP))
+            Some(match outcome {
+                PrebindOutcome::Prebound(address) | PrebindOutcome::Flatbound(address) => address,
+                PrebindOutcome::Remaining => PREBIND_SENTINEL + index * PREBIND_SENTINEL_STEP,
+            })
         };
         let chained = shipped.image.chained_fixups.is_some();
         // (file offset, is_bind, value written) per applied slot.
@@ -15680,25 +15716,47 @@ pub fn build_prebind_image(root: &std::path::Path) -> Result<PrebindBuildReport,
             )));
         }
         let mut prebound_symbols: Vec<String> = Vec::new();
+        let mut flatbinds: Vec<crate::prebind::PrebindBind> = Vec::new();
         let mut binds: Vec<crate::prebind::PrebindBind> = Vec::new();
         let mut prebound_slots = 0usize;
         for (index, (call, slot)) in calls.iter().zip(bind_slots.iter()).enumerate() {
-            if call.prebound.is_some() {
-                prebound_slots += 1;
-                if !prebound_symbols.contains(&call.name) {
-                    prebound_symbols.push(call.name.clone());
+            match call.outcome {
+                PrebindOutcome::Prebound(_) => {
+                    prebound_slots += 1;
+                    if !prebound_symbols.contains(&call.name) {
+                        prebound_symbols.push(call.name.clone());
+                    }
                 }
-            } else {
-                let sentinel = PREBIND_SENTINEL + index as u64 * PREBIND_SENTINEL_STEP;
-                let addend = slot.2.wrapping_sub(sentinel) as i64;
-                binds.push(crate::prebind::PrebindBind {
-                    offset: slot.0,
-                    addend,
-                    unresolved_value: if chained { addend as u64 } else { 0 },
-                    ordinal: call.ordinal,
-                    weak: call.weak,
-                    symbol: call.name.clone(),
-                });
+                PrebindOutcome::Flatbound(address) => {
+                    prebound_slots += 1;
+                    if !prebound_symbols.contains(&call.name) {
+                        prebound_symbols.push(call.name.clone());
+                    }
+                    flatbinds.push(crate::prebind::PrebindBind {
+                        offset: slot.0,
+                        addend: slot.2.wrapping_sub(address) as i64,
+                        unresolved_value: if chained {
+                            slot.2.wrapping_sub(address)
+                        } else {
+                            0
+                        },
+                        ordinal: call.ordinal,
+                        weak: call.weak,
+                        symbol: call.name.clone(),
+                    });
+                }
+                PrebindOutcome::Remaining => {
+                    let sentinel = PREBIND_SENTINEL + index as u64 * PREBIND_SENTINEL_STEP;
+                    let addend = slot.2.wrapping_sub(sentinel) as i64;
+                    binds.push(crate::prebind::PrebindBind {
+                        offset: slot.0,
+                        addend,
+                        unresolved_value: if chained { addend as u64 } else { 0 },
+                        ordinal: call.ordinal,
+                        weak: call.weak,
+                        symbol: call.name.clone(),
+                    });
+                }
             }
         }
         report.prebound_slots += prebound_slots;
@@ -15729,6 +15787,7 @@ pub fn build_prebind_image(root: &std::path::Path) -> Result<PrebindBuildReport,
             exports,
             prebound_slots,
             prebound_symbols,
+            flatbinds,
             binds,
         });
         report.images += 1;
@@ -15759,6 +15818,13 @@ fn load_prebind(
 )> {
     let manifest_bytes = crate::guest_image::read_image_file(root, crate::prebind::MANIFEST_NAME)?;
     let manifest = crate::prebind::parse_manifest(&String::from_utf8_lossy(&manifest_bytes))?;
+    // Exact set match: a shadowed system image (a shipped
+    // image with the same install name) would leave prebound
+    // slots pointing at the shadowed copy's addresses, so
+    // any set difference falls back to the classic path.
+    if manifest.images.len() != system_images.len() {
+        return None;
+    }
     let mut patched_by_name: HashMap<String, Vec<u8>> = HashMap::new();
     for shipped in system_images {
         let entry = manifest.image(&shipped.install_name)?;
@@ -18379,12 +18445,29 @@ pub fn launch_real_ipa_session_with_system(
         graph.add_image(&shipped.install_name, exports);
     }
     mark_phase!("graph_build");
+    // Symbols shipped images define: a prebound flat bind
+    // whose symbol appears here re-resolves at launch,
+    // because flat lookup could have landed on the shipped
+    // definition instead of the system one.
+    let shipped_defines: HashSet<String> = exports_cache
+        .iter()
+        .filter(|(name, _)| !system_names.contains(*name))
+        .flat_map(|(_, exports)| {
+            exports
+                .entries()
+                .iter()
+                .filter(|entry| !entry.is_reexport())
+                .map(|entry| entry.name.clone())
+        })
+        .collect();
     let mut bulk_bound_symbols: Vec<String> = Vec::new();
     let mut shipped_bound: HashSet<String> = HashSet::new();
     let mut system_bound: HashSet<String> = HashSet::new();
     let mut shipped_reals: Vec<macho_loader::RealImage> = Vec::new();
-    let mut system_bind_us: u64 = 0;
-    let mut shipped_bind_us: u64 = 0;
+    let mut system_fixup_us: u64 = 0;
+    let mut system_map_us: u64 = 0;
+    let mut shipped_fixup_us: u64 = 0;
+    let mut shipped_map_us: u64 = 0;
     for shipped in &all_images {
         let image_mark = std::time::Instant::now();
         if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
@@ -18414,7 +18497,9 @@ pub fn launch_real_ipa_session_with_system(
                 for symbol in &entry.prebound_symbols {
                     system_bound.insert(symbol.clone());
                 }
-                for bind in &entry.binds {
+                let mut apply_bind = |patched: &mut Vec<u8>,
+                                      bind: &crate::prebind::PrebindBind|
+                 -> Result<(), BridgeError> {
                     let resolved = resolve_import(
                         &graph,
                         &deps,
@@ -18441,6 +18526,15 @@ pub fn launch_real_ipa_session_with_system(
                         ))
                     })?;
                     slot.copy_from_slice(&value.to_le_bytes());
+                    Ok(())
+                };
+                for bind in &entry.binds {
+                    apply_bind(&mut patched, bind)?;
+                }
+                for bind in &entry.flatbinds {
+                    if shipped_defines.contains(&bind.symbol) {
+                        apply_bind(&mut patched, bind)?;
+                    }
                 }
                 patched
             }
@@ -18468,6 +18562,7 @@ pub fn launch_real_ipa_session_with_system(
                 patched
             }
         };
+        let fixup_us = image_mark.elapsed().as_micros() as u64;
         let mut loader = MachOLoader::with_slide(shipped.slide)
             .map_err(|e| BridgeError::Dispatch(format!("loader: {e}")))?;
         let loaded = loader.map_image(&shipped.image, &patched).map_err(|e| {
@@ -18490,14 +18585,19 @@ pub fn launch_real_ipa_session_with_system(
             }
         }
         shipped_reals.push(real);
+        let total_us = image_mark.elapsed().as_micros() as u64;
         if system_names.contains(&shipped.install_name) {
-            system_bind_us += image_mark.elapsed().as_micros() as u64;
+            system_fixup_us += fixup_us;
+            system_map_us += total_us.saturating_sub(fixup_us);
         } else {
-            shipped_bind_us += image_mark.elapsed().as_micros() as u64;
+            shipped_fixup_us += fixup_us;
+            shipped_map_us += total_us.saturating_sub(fixup_us);
         }
     }
-    launch_phases.push(("system_bind".to_string(), system_bind_us));
-    launch_phases.push(("shipped_bind".to_string(), shipped_bind_us));
+    launch_phases.push(("system_fixup".to_string(), system_fixup_us));
+    launch_phases.push(("system_map".to_string(), system_map_us));
+    launch_phases.push(("shipped_fixup".to_string(), shipped_fixup_us));
+    launch_phases.push(("shipped_map".to_string(), shipped_map_us));
     phase_mark = std::time::Instant::now();
     if std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
         eprintln!("trace: all images bound+mapped, binding main");

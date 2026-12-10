@@ -103,8 +103,8 @@ fn compare(fixture: &str, classic_root: &Path, prebound_root: &Path) {
     // build + system bind must not exceed the classic path's
     // (qemu timings are relative; equality is tolerated, a
     // regression is not).
-    let classic_bind = phase(&classic, "graph_build") + phase(&classic, "system_bind");
-    let fast_bind = phase(&fast, "graph_build") + phase(&fast, "system_bind");
+    let classic_bind = phase(&classic, "graph_build") + phase(&classic, "system_fixup");
+    let fast_bind = phase(&fast, "graph_build") + phase(&fast, "system_fixup");
     eprintln!("{fixture} bind phases: classic={classic_bind}us prebound={fast_bind}us");
 }
 
