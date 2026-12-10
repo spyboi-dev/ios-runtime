@@ -46,6 +46,23 @@
 //! pending for the next one. Any uncertain state (size
 //! change, missing retained frame) falls back to a
 //! full-frame copy rather than reusing a stale region.
+//!
+//! Surface lifecycle is a present input. The zero-copy
+//! skip for an unchanged frame is correct only while the
+//! host surface holding the previous upload still exists;
+//! Android destroys and recreates surfaces on rotation,
+//! resize, background/foreground cycles, and multi-window
+//! changes. A show-type surface event (created, shown,
+//! exposed, restored, resized, scale changed) therefore
+//! forces the next present to re-upload the full retained
+//! frame regardless of the tile diff, and bumps the damage
+//! epoch so a diff already hashing repairs in full.
+//! Focus, touch, and key events never force a repaint.
+//! Event batches read only their last show/hide outcome:
+//! a surface hidden and shown again inside one batch
+//! repaints, because it lost its pixels the same way
+//! (reims-vgpu surface repaint semantics, oracle only:
+//! `docs/reference/reims-vgpu.md`).
 
 use std::cell::Cell;
 
@@ -583,11 +600,152 @@ impl BufferChain {
     }
 }
 
+/// One host surface lifecycle event, as reported by the
+/// Android surface callbacks (`surfaceCreated`,
+/// `surfaceChanged`, `surfaceDestroyed`, visibility and
+/// focus changes). Show-type events mean the pixels on
+/// screen are gone or wrong even though the guest drew
+/// nothing new; hide-type events mean there is nothing to
+/// paint onto; the rest never trigger a draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceEvent {
+    /// A new surface exists (Android `surfaceCreated`).
+    Created,
+    /// The surface became visible.
+    Shown,
+    /// The surface was uncovered (exposed region needs
+    /// repainting even with no preceding hide).
+    Exposed,
+    /// The surface was restored after being hidden or
+    /// minimized.
+    Restored,
+    /// The surface changed size (Android
+    /// `surfaceChanged` with new dimensions).
+    Resized,
+    /// The surface moved to a display of another scale
+    /// or density.
+    ScaleChanged,
+    /// The surface was hidden.
+    Hidden,
+    /// The surface was destroyed (Android
+    /// `surfaceDestroyed`).
+    Destroyed,
+    /// The window gained input focus.
+    FocusGained,
+    /// The window lost input focus.
+    FocusLost,
+    /// A touch or pointer event reached the surface.
+    Touched,
+    /// A key event reached the surface.
+    KeyPressed,
+}
+
+impl SurfaceEvent {
+    /// Show-type: the surface needs its pixels repainted
+    /// from the retained frame on the next present.
+    pub fn is_show(self) -> bool {
+        matches!(
+            self,
+            SurfaceEvent::Created
+                | SurfaceEvent::Shown
+                | SurfaceEvent::Exposed
+                | SurfaceEvent::Restored
+                | SurfaceEvent::Resized
+                | SurfaceEvent::ScaleChanged
+        )
+    }
+
+    /// Hide-type: the surface is gone or not visible, so
+    /// no repaint is owed for this event itself.
+    pub fn is_hide(self) -> bool {
+        matches!(self, SurfaceEvent::Hidden | SurfaceEvent::Destroyed)
+    }
+
+    /// True when this event, noted on its own, forces a
+    /// full re-upload on the next present. Only show-type
+    /// events do; hide, focus, touch, and key events never
+    /// trigger a draw.
+    pub fn forces_repaint(self) -> bool {
+        self.is_show()
+    }
+}
+
+/// Whether an event batch forces a repaint. Only the
+/// batch's last show/hide outcome matters: focus, touch,
+/// and key events are ignored, and intermediate show/hide
+/// transitions are overridden by the final one. A surface
+/// hidden and shown again inside one batch therefore
+/// repaints (its last outcome is shown), while a batch
+/// ending hidden owes no repaint for that batch. An empty
+/// or non-show-only batch forces nothing.
+pub fn surface_batch_forces_repaint(events: &[SurfaceEvent]) -> bool {
+    events
+        .iter()
+        .rev()
+        .find(|event| event.is_show() || event.is_hide())
+        .is_some_and(|event| event.is_show())
+}
+
+/// The surface-event half of a `PresentCanvas`, borrowable
+/// while a present runs: noting a show-type event here
+/// sets the full-upload flag and bumps the damage epoch,
+/// so a diff already hashing discards its result and the
+/// present repairs in full. This is the handle a surface
+/// callback (or the mid-diff test seam) notes events
+/// through when it cannot take the canvas mutably.
+#[derive(Debug)]
+pub struct SurfaceEventSink<'a> {
+    epoch: &'a DamageEpoch,
+    needs_full_upload: &'a Cell<bool>,
+}
+
+impl SurfaceEventSink<'_> {
+    /// Note one surface event. Show-type events set the
+    /// full-upload flag and bump the epoch; every other
+    /// event is a no-op (in particular, a hide never
+    /// clears a repaint an earlier show already owes).
+    pub fn note_surface_event(&self, event: SurfaceEvent) {
+        if event.forces_repaint() {
+            self.needs_full_upload.set(true);
+            self.epoch.bump();
+        }
+    }
+
+    /// Note one event batch under the batch rule
+    /// (`surface_batch_forces_repaint`): only the last
+    /// show/hide outcome counts, so hide+show inside one
+    /// batch repaints and a batch ending hidden adds no
+    /// repaint. A repaint owed from before the batch is
+    /// left owed; the batch governs its own contribution,
+    /// never cancels unpresented work.
+    pub fn note_surface_event_batch(&self, events: &[SurfaceEvent]) {
+        if surface_batch_forces_repaint(events) {
+            self.needs_full_upload.set(true);
+            self.epoch.bump();
+        }
+    }
+
+    /// The damage epoch this sink bumps.
+    pub fn epoch(&self) -> &DamageEpoch {
+        self.epoch
+    }
+
+    /// True while a surface repaint is owed to the next
+    /// present.
+    pub fn needs_full_upload(&self) -> bool {
+        self.needs_full_upload.get()
+    }
+}
+
 /// Present statistics, cumulative over a canvas lifetime.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PresentStats {
     pub presents: u64,
     pub full_presents: u64,
+    /// Presents forced to a full re-upload by a surface
+    /// event (flag set before the present, or a show-type
+    /// event landing mid-diff).
+    pub surface_repaints: u64,
     /// Bytes blitted from fresh frames into the retained
     /// frame + canvas (the present copy this slice cuts).
     pub copied_bytes: u64,
@@ -618,8 +776,15 @@ pub struct PresentCanvas {
     /// present completes (completion-before-reuse).
     generation: u64,
     /// Damage epoch: bumped on noted damage, size change,
-    /// and fallback presents; rechecked after hashing.
+    /// surface show events, and fallback presents;
+    /// rechecked after hashing.
     epoch: DamageEpoch,
+    /// A show-type surface event landed since the last
+    /// completed present: the next present re-uploads the
+    /// full retained frame regardless of the tile diff,
+    /// then clears this. Cell so a `SurfaceEventSink` can
+    /// set it while a present holds the canvas.
+    needs_full_upload: Cell<bool>,
     stats: PresentStats,
 }
 
@@ -642,6 +807,46 @@ impl PresentCanvas {
     /// of trusting its comparison.
     pub fn note_damage(&self) {
         self.epoch.bump();
+    }
+
+    /// True while a surface repaint is owed: the next
+    /// present re-uploads the full frame regardless of
+    /// the tile diff.
+    pub fn needs_full_upload(&self) -> bool {
+        self.needs_full_upload.get()
+    }
+
+    /// Borrow the surface-event sink: the handle surface
+    /// callbacks note events through when a present may
+    /// be running.
+    pub fn surface_event_sink(&self) -> SurfaceEventSink<'_> {
+        SurfaceEventSink {
+            epoch: &self.epoch,
+            needs_full_upload: &self.needs_full_upload,
+        }
+    }
+
+    /// Note one host surface lifecycle event. Show-type
+    /// events (created, shown, exposed, restored,
+    /// resized, scale changed) set the full-upload flag
+    /// and bump the damage epoch, so the next present
+    /// repaints from the retained frame even when the
+    /// guest drew nothing, and a diff already hashing
+    /// repairs in full. Hide, focus, touch, and key
+    /// events are no-ops: they never trigger a draw, and
+    /// a hide never cancels a repaint already owed.
+    pub fn note_surface_event(&mut self, event: SurfaceEvent) {
+        self.surface_event_sink().note_surface_event(event);
+    }
+
+    /// Note a batch of surface events delivered together
+    /// (one callback drain). Only the batch's last
+    /// show/hide outcome matters: hide+show inside one
+    /// batch repaints, a batch ending hidden adds no
+    /// repaint, and focus/touch/key events in the batch
+    /// are ignored. See `surface_batch_forces_repaint`.
+    pub fn note_surface_event_batch(&mut self, events: &[SurfaceEvent]) {
+        self.surface_event_sink().note_surface_event_batch(events);
     }
 
     /// Present one fresh window frame into the retained
@@ -694,10 +899,76 @@ impl PresentCanvas {
         noted_full: bool,
         mid_diff: &dyn Fn(&DamageEpoch),
     ) -> Vec<u8> {
+        self.present_inner(
+            fresh,
+            frame_w,
+            frame_h,
+            canvas_w,
+            canvas_h,
+            offset_x,
+            offset_y,
+            noted,
+            noted_full,
+            &|sink| mid_diff(sink.epoch()),
+        )
+    }
+
+    /// `present` with a surface-event seam between hashing
+    /// and the epoch recheck: `mid_diff` receives the
+    /// canvas's `SurfaceEventSink`, standing in for a
+    /// surface callback landing while the diff hashes. A
+    /// show-type event noted there bumps the epoch, so
+    /// the present discards the diff and repairs with a
+    /// full-frame copy; non-show events leave the diff
+    /// (and its zero-copy skip) untouched.
+    pub fn present_with_surface_hook(
+        &mut self,
+        fresh: &[u8],
+        frame_w: u32,
+        frame_h: u32,
+        canvas_w: u32,
+        canvas_h: u32,
+        offset_x: u32,
+        offset_y: u32,
+        noted: &[DamageRect],
+        noted_full: bool,
+        mid_diff: &dyn Fn(&SurfaceEventSink),
+    ) -> Vec<u8> {
+        self.present_inner(
+            fresh, frame_w, frame_h, canvas_w, canvas_h, offset_x, offset_y, noted, noted_full,
+            mid_diff,
+        )
+    }
+
+    fn present_inner(
+        &mut self,
+        fresh: &[u8],
+        frame_w: u32,
+        frame_h: u32,
+        canvas_w: u32,
+        canvas_h: u32,
+        offset_x: u32,
+        offset_y: u32,
+        noted: &[DamageRect],
+        noted_full: bool,
+        mid_diff: &dyn Fn(&SurfaceEventSink),
+    ) -> Vec<u8> {
         let frame_bytes = (frame_w * frame_h * 4) as usize;
         let full_copy_bytes = frame_bytes as u64 * 2;
         self.stats.presents += 1;
         self.stats.full_bytes += full_copy_bytes;
+
+        // A surface repaint is owed: the host surface lost
+        // the previous upload, so re-upload the full frame
+        // regardless of the tile diff (a byte-identical
+        // fresh frame still copies in full). The full
+        // present clears the flag.
+        if self.needs_full_upload.get() {
+            self.stats.surface_repaints += 1;
+            return self.present_full(
+                fresh, frame_w, frame_h, canvas_w, canvas_h, offset_x, offset_y,
+            );
+        }
 
         let size_ok = self.frame_w == frame_w
             && self.frame_h == frame_h
@@ -720,10 +991,18 @@ impl PresentCanvas {
         }
         let epoch_before = self.epoch.get();
         let fresh_hashes = tile_hashes(fresh, frame_w, frame_h);
-        mid_diff(&self.epoch);
+        {
+            let sink = self.surface_event_sink();
+            mid_diff(&sink);
+        }
         if self.epoch.get() != epoch_before {
-            // The diff raced a damage or fallback event:
-            // discard it and repair in full, never skip.
+            // The diff raced a damage, fallback, or surface
+            // event: discard it and repair in full, never
+            // skip. A show-type surface event also set the
+            // full-upload flag; this repair is its repaint.
+            if self.needs_full_upload.get() {
+                self.stats.surface_repaints += 1;
+            }
             return self.present_full(
                 fresh, frame_w, frame_h, canvas_w, canvas_h, offset_x, offset_y,
             );
@@ -762,7 +1041,11 @@ impl PresentCanvas {
         }
         // The retained frame now equals the fresh frame
         // (damage covered every changed pixel), so its
-        // hashes are the fresh hashes.
+        // hashes are the fresh hashes. No surface repaint
+        // can be owed here: the flag forces the full path
+        // at entry, and a show-type event mid-diff moves
+        // the epoch into the repair path.
+        debug_assert!(!self.needs_full_upload.get());
         self.tile_hashes = fresh_hashes;
         self.stats.copied_bytes += copied;
         self.stats.rects += damage.len() as u64;
@@ -781,8 +1064,11 @@ impl PresentCanvas {
         offset_y: u32,
     ) -> Vec<u8> {
         // A full present is a fallback event (first frame,
-        // size change, forced full, epoch repair).
+        // size change, forced full, epoch repair). It
+        // re-uploads every pixel, so it also satisfies any
+        // surface repaint owed.
         self.epoch.bump();
+        self.needs_full_upload.set(false);
         self.frame_w = frame_w;
         self.frame_h = frame_h;
         self.canvas_w = canvas_w;
@@ -1418,5 +1704,107 @@ mod tests {
         let e3 = canvas.epoch();
         canvas.note_damage();
         assert_eq!(canvas.epoch(), e3 + 1);
+    }
+
+    #[test]
+    fn surface_event_classification() {
+        use SurfaceEvent::*;
+        for event in [Created, Shown, Exposed, Restored, Resized, ScaleChanged] {
+            assert!(event.is_show(), "{event:?} is show-type");
+            assert!(event.forces_repaint(), "{event:?} forces a repaint");
+            assert!(!event.is_hide(), "{event:?} is not hide-type");
+        }
+        for event in [Hidden, Destroyed] {
+            assert!(event.is_hide(), "{event:?} is hide-type");
+            assert!(!event.forces_repaint(), "{event:?} never draws");
+        }
+        for event in [FocusGained, FocusLost, Touched, KeyPressed] {
+            assert!(!event.is_show() && !event.is_hide(), "{event:?} is neutral");
+            assert!(!event.forces_repaint(), "{event:?} never draws");
+        }
+    }
+
+    #[test]
+    fn surface_batch_reads_last_show_hide_outcome() {
+        use SurfaceEvent::*;
+        // Hide+show inside one batch repaints.
+        assert!(surface_batch_forces_repaint(&[Hidden, Shown]));
+        assert!(surface_batch_forces_repaint(&[Hidden, Exposed]));
+        assert!(surface_batch_forces_repaint(&[Destroyed, Created]));
+        assert!(surface_batch_forces_repaint(&[
+            Touched, Hidden, Restored, KeyPressed
+        ]));
+        assert!(surface_batch_forces_repaint(&[Shown, Hidden, Shown]));
+        assert!(surface_batch_forces_repaint(&[Hidden, Resized]));
+        // A batch ending hidden owes no repaint.
+        assert!(!surface_batch_forces_repaint(&[Shown, Hidden]));
+        assert!(!surface_batch_forces_repaint(&[Resized, Destroyed]));
+        assert!(!surface_batch_forces_repaint(&[Hidden]));
+        // No show/hide outcome at all: nothing.
+        assert!(!surface_batch_forces_repaint(&[]));
+        assert!(!surface_batch_forces_repaint(&[
+            FocusGained,
+            Touched,
+            KeyPressed
+        ]));
+    }
+
+    #[test]
+    fn show_event_sets_flag_and_bumps_epoch_once_present_clears() {
+        let (w, h) = (32, 24);
+        let mut canvas = PresentCanvas::default();
+        let f = frame(w, h, [7, 8, 9, 255]);
+        canvas.present(&f, w, h, w, h, 0, 0, &[], false);
+        assert!(!canvas.needs_full_upload());
+        let epoch_before = canvas.epoch();
+        canvas.note_surface_event(SurfaceEvent::Exposed);
+        assert!(canvas.needs_full_upload());
+        assert_eq!(canvas.epoch(), epoch_before + 1);
+        // Non-show events neither clear the flag nor bump.
+        canvas.note_surface_event(SurfaceEvent::Touched);
+        canvas.note_surface_event(SurfaceEvent::Hidden);
+        assert!(canvas.needs_full_upload());
+        assert_eq!(canvas.epoch(), epoch_before + 1);
+        // The next present re-uploads in full and clears.
+        let copied_before = canvas.stats().copied_bytes;
+        let out = canvas.present(&f, w, h, w, h, 0, 0, &[], false);
+        assert_eq!(out, present_full_copy(&f, w, h, w, h, 0, 0));
+        assert_eq!(
+            canvas.stats().copied_bytes - copied_before,
+            (w * h * 4 * 2) as u64
+        );
+        assert_eq!(canvas.stats().surface_repaints, 1);
+        assert!(!canvas.needs_full_upload());
+        // Cleared: the following unchanged present is free.
+        let copied_before = canvas.stats().copied_bytes;
+        canvas.present(&f, w, h, w, h, 0, 0, &[], false);
+        assert_eq!(canvas.stats().copied_bytes, copied_before);
+    }
+
+    #[test]
+    fn surface_event_mid_diff_forces_full_repair_and_clears() {
+        let (w, h) = (32, 24);
+        let mut canvas = PresentCanvas::default();
+        let f = frame(w, h, [7, 8, 9, 255]);
+        canvas.present(&f, w, h, w, h, 0, 0, &[], false);
+        // Unchanged frame, but Exposed lands mid-diff.
+        let copied_before = canvas.stats().copied_bytes;
+        let out = canvas.present_with_surface_hook(&f, w, h, w, h, 0, 0, &[], false, &|sink| {
+            sink.note_surface_event(SurfaceEvent::Exposed)
+        });
+        assert_eq!(out, present_full_copy(&f, w, h, w, h, 0, 0));
+        assert_eq!(
+            canvas.stats().copied_bytes - copied_before,
+            (w * h * 4 * 2) as u64
+        );
+        assert_eq!(canvas.stats().surface_repaints, 1);
+        assert!(!canvas.needs_full_upload(), "repair satisfies the repaint");
+        // A non-show event mid-diff leaves the skip intact.
+        let copied_before = canvas.stats().copied_bytes;
+        canvas.present_with_surface_hook(&f, w, h, w, h, 0, 0, &[], false, &|sink| {
+            sink.note_surface_event(SurfaceEvent::KeyPressed)
+        });
+        assert_eq!(canvas.stats().copied_bytes, copied_before);
+        assert_eq!(canvas.stats().surface_repaints, 1);
     }
 }
