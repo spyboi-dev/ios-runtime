@@ -176,6 +176,9 @@ pub struct HleState {
     pub(crate) metal: crate::guest_metal::MetalState,
     /// Registered guest display links: address to paused.
     pub(crate) display_links: HashMap<u64, bool>,
+    /// Frame pacer: guest commits post here, the presenter
+    /// fires vsync per the commit-vsync rule (frame_pacer).
+    pub(crate) pacer: crate::frame_pacer::FramePacer,
     /// Guest gesture recognizer address to its host mirror
     /// handle (guest gestures slice).
     pub(crate) guest_gestures: HashMap<u64, u64>,
@@ -348,6 +351,12 @@ struct BridgeTouch {
 }
 
 impl HleState {
+    /// Monotonic nanoseconds since session start: the
+    /// pacer's clock (grid anchor 0 = session start).
+    pub(crate) fn now_ns(&self) -> u64 {
+        self.media_epoch.elapsed().as_nanos() as u64
+    }
+
     fn new() -> Self {
         Self {
             uikit: UIKitRuntime::new(),
@@ -373,6 +382,10 @@ impl HleState {
             media_players: HashMap::new(),
             metal: crate::guest_metal::MetalState::default(),
             display_links: HashMap::new(),
+            pacer: crate::frame_pacer::FramePacer::new(
+                crate::frame_pacer::PacerMode::from_env(),
+                0,
+            ),
             media_epoch: std::time::Instant::now(),
             guest_controllers: HashMap::new(),
             guest_cells: HashMap::new(),
@@ -20524,6 +20537,10 @@ impl RealAppSession {
 
     /// Render the guest window into a width-by-height RGBA
     /// frame, letterboxed on black at the window's aspect.
+    /// Records the present with the pacer: the fire time
+    /// is taken before display links tick (link callbacks
+    /// post commits this frame presents), and the present
+    /// consumes the newest pending commit.
     pub fn render_frame(&mut self, width: u32, height: u32) -> Option<(u32, u32, Vec<u8>)> {
         if self.window_handle == 0 || width == 0 || height == 0 {
             return None;
@@ -20535,20 +20552,23 @@ impl RealAppSession {
         let scale = (width as f32 / win_w).min(height as f32 / win_h);
         let render_w = ((win_w * scale).round() as u32).clamp(1, width);
         let render_h = ((win_h * scale).round() as u32).clamp(1, height);
+        let fire_ns = self.state.borrow().now_ns();
         let _guard = self.bridge.activate();
         crate::guest_quartzcore::tick_display_links(&self.state, &mut self.bridge.core);
         crate::guest_media::tick_players(&self.state, &mut self.bridge.core);
         prepare_guest_draw(&self.state, &mut self.bridge.core, self.window_handle);
         drain_uikit_pending(&self.state, &mut self.bridge.core);
-        let state = self.state.borrow();
-        let frame = state
-            .uikit
-            .render_window_to_rgba(
-                uikit::WindowId(self.window_handle as u32),
-                render_w as usize,
-                render_h as usize,
-            )
-            .ok()?;
+        let frame = {
+            let state = self.state.borrow();
+            state
+                .uikit
+                .render_window_to_rgba(
+                    uikit::WindowId(self.window_handle as u32),
+                    render_w as usize,
+                    render_h as usize,
+                )
+                .ok()?
+        };
         let mut canvas = vec![0u8; (width * height * 4) as usize];
         for pixel in canvas.chunks_exact_mut(4) {
             pixel[3] = 255;
@@ -20561,7 +20581,77 @@ impl RealAppSession {
             canvas[dst..dst + (render_w * 4) as usize]
                 .copy_from_slice(&frame.rgba[src..src + (render_w * 4) as usize]);
         }
+        {
+            let mut state = self.state.borrow_mut();
+            let done_ns = state.now_ns();
+            state.pacer.begin_present(fire_ns, done_ns);
+        }
         Some((width, height, canvas))
+    }
+
+    /// Present only when the pacer fires: a commit is due
+    /// under the commit-vsync rule (or a grid tick is due
+    /// for active display links). Returns the frame when
+    /// one presented, `None` when the presenter should
+    /// wait. This is the launcher's frame-loop entry: it
+    /// polls at vsync and after each touch, and the pacer
+    /// decides, so renders start at commit time instead
+    /// of at the next timer tick.
+    pub fn present_if_due(&mut self, width: u32, height: u32) -> Option<(u32, u32, Vec<u8>)> {
+        let due = {
+            let state = self.state.borrow();
+            let links_active = state.display_links.values().any(|paused| !paused);
+            state.pacer.decide(state.now_ns(), links_active)
+                == crate::frame_pacer::Decision::FireNow
+        };
+        if due {
+            self.render_frame(width, height)
+        } else {
+            None
+        }
+    }
+
+    /// Select the pacing mode (comparison flag; the env
+    /// `IOS_RUNTIME_COMMIT_VSYNC=0` selects legacy).
+    pub fn set_pacer_mode(&mut self, mode: crate::frame_pacer::PacerMode) {
+        self.state.borrow_mut().pacer.set_mode(mode);
+    }
+
+    /// Pacer counters for probes and diagnostics:
+    /// (mode, commits posted, commits presented, commits
+    /// coalesced away, median commit-to-present ns,
+    /// p95 commit-to-present ns).
+    pub fn pacer_stats(
+        &self,
+    ) -> (
+        crate::frame_pacer::PacerMode,
+        u64,
+        u64,
+        u64,
+        Option<u64>,
+        Option<u64>,
+    ) {
+        let state = self.state.borrow();
+        (
+            state.pacer.mode(),
+            state.pacer.commit_seq(),
+            state.pacer.presented_count(),
+            state.pacer.dropped(),
+            state.pacer.median_commit_latency_ns(),
+            state.pacer.p95_commit_latency_ns(),
+        )
+    }
+
+    /// Vsync fire times recorded by the pacer.
+    pub fn pacer_fires_ns(&self) -> Vec<u64> {
+        self.state.borrow().pacer.fires_ns()
+    }
+
+    /// Sequence of the newest commit the pacer has
+    /// presented (the drain target for probes: coalesced
+    /// commits never present, so counts do not converge).
+    pub fn pacer_presented_seq(&self) -> u64 {
+        self.state.borrow().pacer.presented_seq()
     }
 
     /// Render the guest window to a PNG at its native aspect.
@@ -20622,6 +20712,13 @@ impl RealAppSession {
             return Err("no guest window".to_string());
         }
         let _guard = self.bridge.activate();
+        // Touch origin for touch-to-frame accounting: the
+        // delivery instant (the bridge carries no event
+        // timestamp). Posted as a commit after delivery so
+        // the presenter fires on touch, drags included.
+        // No predicted touches: the guest measures fling
+        // velocity from real positions at lift.
+        let touch_ns = self.state.borrow().now_ns();
         let presses = bridge_touch(
             &self.state,
             &mut self.bridge.core,
@@ -20632,6 +20729,11 @@ impl RealAppSession {
         )
         .map_err(|e| e.to_string())?;
         self.guest_presses += presses as u64;
+        {
+            let mut state = self.state.borrow_mut();
+            let now = state.now_ns();
+            state.pacer.post_commit(now, Some(touch_ns));
+        }
         Ok(presses > 0)
     }
 

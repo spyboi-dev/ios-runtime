@@ -31,6 +31,7 @@ use std::ffi::{CStr, CString};
 pub mod aaudio;
 pub mod audit;
 pub mod frame;
+pub mod frame_pacer;
 pub mod guest_image;
 pub mod guest_quartzcore;
 pub mod guest_libsystem;
@@ -391,6 +392,53 @@ pub extern "C" fn ios_runtime_render_frame(width: u32, height: u32) -> c_int {
         rgba: rendered.rgba,
     });
     0
+}
+
+/// Present a frame only when the pacer fires (a guest
+/// commit is due under the commit-vsync rule, or a grid
+/// tick is due for active display links). Delivers the
+/// frame like `ios_runtime_render_frame` when one
+/// presents. Returns 1 when a frame was delivered, 0
+/// when the presenter should wait for the next poll,
+/// `ERR_INVALID_ARG` for a zero size, `ERR_RENDER_FAILED`
+/// when a due render fails, `ERR_NO_WINDOW` with no
+/// session. The launcher polls this at vsync and after
+/// each touch; renders start at commit time instead of
+/// at the next timer tick. The demo window has no pacer
+/// and presents on every call.
+#[no_mangle]
+pub extern "C" fn ios_runtime_present_if_due(width: u32, height: u32) -> c_int {
+    if width == 0 || height == 0 {
+        return ERR_INVALID_ARG;
+    }
+    let mut state = STATE.lock().unwrap();
+    if let Some(session) = state.real_session.as_mut() {
+        let Some((w, h, rgba)) = session.0.present_if_due(width, height) else {
+            return 0;
+        };
+        state.frame_sink.deliver(Frame {
+            width: w,
+            height: h,
+            stride: w,
+            rgba,
+        });
+        return 1;
+    }
+    let (ui, window) = match (&state.ui, state.demo_window) {
+        (Some(ui), Some(w)) => (ui, w),
+        _ => return ERR_NO_WINDOW,
+    };
+    let rendered = match ui.render_window_to_rgba(window, width as usize, height as usize) {
+        Ok(f) => f,
+        Err(_) => return ERR_RENDER_FAILED,
+    };
+    state.frame_sink.deliver(Frame {
+        width: rendered.width as u32,
+        height: rendered.height as u32,
+        stride: rendered.stride as u32,
+        rgba: rendered.rgba,
+    });
+    1
 }
 
 /// Register the frame push callback, or clear it with a null
@@ -786,6 +834,19 @@ pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeRenderFrame(
         return ERR_INVALID_ARG;
     }
     ios_runtime_render_frame(width as u32, height as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativePresentIfDue(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    width: c_int,
+    height: c_int,
+) -> c_int {
+    if width <= 0 || height <= 0 {
+        return ERR_INVALID_ARG;
+    }
+    ios_runtime_present_if_due(width as u32, height as u32)
 }
 
 #[no_mangle]
