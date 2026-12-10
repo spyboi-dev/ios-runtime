@@ -236,6 +236,9 @@ cp "$WORK/host-real.tsv" "$IMAGE_DIR/host-real.tsv"
 } > "$IMAGE_DIR/build-report.txt"
 find "$IMAGE_DIR" -type f | wc -l | xargs echo "image files:"
 
+echo "== prebind (fast-launch fixups) =="
+"$DIR/build-prebound.sh" "$IMAGE_DIR"
+
 echo "== pack EROFS (twice, determinism check) =="
 pack() {
     mkfs.erofs -b4096 -x-1 -T 0 --all-root \

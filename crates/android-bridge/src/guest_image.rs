@@ -135,6 +135,22 @@ pub fn stub_class_names(root: &Path) -> Vec<String> {
     names
 }
 
+/// One file from the system image at `root` by image-relative
+/// path (directory tree or packed EROFS), `None` when absent.
+/// The prebind manifest and its patched dylibs ride the image
+/// this way.
+pub fn read_image_file(root: &Path, path: &str) -> Option<Vec<u8>> {
+    if root.is_file() {
+        let bytes = std::fs::read(root).ok()?;
+        if !erofs_reader::is_erofs(&bytes) {
+            return None;
+        }
+        let image = erofs_reader::ErofsImage::open(bytes).ok()?;
+        return image.read_file(path).ok();
+    }
+    std::fs::read(root.join(path)).ok()
+}
+
 /// Every loadable guest dylib in the system image at `root`:
 /// a directory tree, or an EROFS image file when `root` is a
 /// regular file with the EROFS magic.

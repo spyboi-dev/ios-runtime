@@ -105,6 +105,23 @@ impl ImageExports {
         })
     }
 
+    /// Build an export table from already-walked entries (the
+    /// prebound guest image manifest carries them, so launch
+    /// skips the trie walk). `slide` and `dependencies` carry
+    /// the same meaning as in `from_image`.
+    pub fn from_entries(
+        entries: Vec<ExportEntry>,
+        slide: u64,
+        dependencies: Vec<String>,
+    ) -> Self {
+        Self {
+            entries,
+            slide,
+            source: TrieSource::ExportsTrieCommand,
+            dependencies,
+        }
+    }
+
     pub fn source(&self) -> TrieSource {
         self.source
     }
