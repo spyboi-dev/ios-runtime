@@ -60,6 +60,7 @@ jobs:
           - guest_metal_probe
           - guest_snapshot_probe
           - guest_xpc_probe
+          - damage_present_probe
           - real_ipa_probe
     steps:
       - uses: actions/checkout@v4
