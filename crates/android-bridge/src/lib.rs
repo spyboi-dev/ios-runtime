@@ -30,6 +30,7 @@ use std::ffi::{CStr, CString};
 
 pub mod aaudio;
 pub mod audio_out;
+pub mod damage_present;
 pub mod audit;
 pub mod frame;
 pub mod frame_pacer;

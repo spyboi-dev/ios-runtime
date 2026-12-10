@@ -623,6 +623,31 @@ pub fn call_layer_fn(
         }
         _ => {}
     }
+    // Damage note for the next present: visual mutations
+    // carry the layer's frame; hierarchy changes and
+    // unresolvable layers force full-frame damage. The
+    // present diff remains the safety net for anything
+    // these notes miss (vacated regions, host-side edits).
+    match index {
+        layer_fn::SET_NAME => {}
+        layer_fn::CREATED | layer_fn::BIND_VIEW | layer_fn::ADD | layer_fn::REMOVE => {
+            state.present_damage_full = true;
+        }
+        _ => {
+            let frame = layer_id(&mut state, x[0]).and_then(|id| {
+                let root = state.uikit.guest_layer_root_of(id)?;
+                state.uikit.guest_layer_mut(root, id).map(|l| l.frame)
+            });
+            match frame {
+                Some(f) if f.width() > 0.0 && f.height() > 0.0 => {
+                    state
+                        .present_damage_rects
+                        .push((f.x(), f.y(), f.width(), f.height()));
+                }
+                _ => state.present_damage_full = true,
+            }
+        }
+    }
     // Every layer mutation above is a guest commit: post
     // it to the pacer so the presenter can fire vsync on
     // commit instead of waiting for a timer tick. The
