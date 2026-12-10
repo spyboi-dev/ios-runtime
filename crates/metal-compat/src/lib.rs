@@ -9,6 +9,7 @@ pub mod advanced;
 pub mod argument_encoder;
 pub mod capture;
 pub mod compute;
+pub mod driver_floor;
 pub mod encoders;
 pub mod mps;
 pub mod msl;
@@ -60,6 +61,14 @@ pub use encoders::{
 };
 pub use mps::{gaussian_blur_rgba, histogram_rgba, sobel_rgba, MpsHistogram};
 pub use msl::{MslError, MslKernel, MslProgram, Uniforms};
+pub use driver_floor::{
+    apply_turnip_env_defaults, attempt_order, decide_driver, default_driver_record_path,
+    evaluate_floor, read_driver_selection, resolve_tu_debug, resolve_turnip_loader,
+    timing_mode, turnip_loader_path, write_driver_selection, DriverChoice, DriverDecision,
+    DriverFeatures, EffectiveDriver, FloorEvaluation, FloorFeature, TimingMode,
+    ADRENOTOOLS_FILE_NAME, FLOOR_FEATURES, TURNIP_DEBUG_DEFAULT, TURNIP_DRIVER_FILE_NAME,
+    TURNIP_SHIM_FILE_NAME,
+};
 pub use pipeline_cache::{
     default_cache_path, PersistentPipelineCache, QuiesceOutcome, DEFAULT_QUIESCE_BUDGET,
 };
