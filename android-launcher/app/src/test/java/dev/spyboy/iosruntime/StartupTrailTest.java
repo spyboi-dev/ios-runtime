@@ -74,6 +74,24 @@ public class StartupTrailTest {
     }
 
     @Test
+    public void crashedPreviousLaunchEngagesSafeModeAutomatically() {
+        Context context = RuntimeEnvironment.getApplication();
+        StartupTrail.setSafeMode(context, false);
+        StartupTrail.PreviousLaunch crashed =
+                StartupTrail.parse("process start\ngpu query start\nsignal 11 at gpu query start\n");
+        assertTrue(StartupTrail.autoEngageSafeMode(context, crashed));
+        assertTrue(StartupTrail.safeMode(context));
+        // Already on: no re-engage.
+        assertFalse(StartupTrail.autoEngageSafeMode(context, crashed));
+        // Clean and first-ever launches change nothing.
+        StartupTrail.setSafeMode(context, false);
+        assertFalse(StartupTrail.autoEngageSafeMode(context,
+                StartupTrail.parse("process start\nhome shown\nclean\n")));
+        assertFalse(StartupTrail.autoEngageSafeMode(context, StartupTrail.parse("")));
+        assertFalse(StartupTrail.safeMode(context));
+    }
+
+    @Test
     public void beginReadsPreviousCrashAndStartsFresh() {
         Context context = RuntimeEnvironment.getApplication();
         StartupTrail.begin(context, null);

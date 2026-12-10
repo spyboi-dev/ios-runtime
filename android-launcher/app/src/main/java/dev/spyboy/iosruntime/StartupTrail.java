@@ -135,6 +135,21 @@ public final class StartupTrail {
         return new PreviousLaunch(crashed, lastStage, signal);
     }
 
+    /**
+     * Engages safe mode automatically when the previous
+     * launch died before "home shown", so this launch reaches
+     * the home screen without user action. Returns true when
+     * safe mode was engaged by this call. A first-ever launch
+     * (no trail) and a clean previous launch change nothing.
+     */
+    public static boolean autoEngageSafeMode(Context context, PreviousLaunch previous) {
+        if (previous != null && previous.crashed && !safeMode(context)) {
+            setSafeMode(context, true);
+            return true;
+        }
+        return false;
+    }
+
     /** Safe mode skips the Vulkan query and the proof launch. */
     public static boolean safeMode(Context context) {
         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

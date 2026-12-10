@@ -92,12 +92,14 @@ public class MainActivity extends AppCompatActivity {
     private ProgressBar stageBar;
     private TextView retryButton;
     private View diagnosticsCard;
+    private TextView diagnosticsTitle;
     private TextView diagnosticsText;
     private TextView safeModeButton;
     private TextView continueButton;
-    /** Previous launch outcome; gates prepare() behind the diagnostics card. */
+    /** Previous launch outcome from the startup trail. */
     private StartupTrail.PreviousLaunch previousLaunch;
-    private volatile boolean startupChoiceMade;
+    /** True when safe mode engaged automatically this launch. */
+    private boolean autoSafeMode;
     private ImageView frameView;
     private TextView runnerTitle;
     private TextView tapChip;
@@ -130,7 +132,12 @@ public class MainActivity extends AppCompatActivity {
             // native signal line is unavailable.
         }
         StartupTrail.mark(StartupTrail.STAGE_LIBRARY_LOADED);
-        startupChoiceMade = !previousLaunch.crashed && !StartupTrail.safeMode(this);
+        // A previous launch that died before "home shown"
+        // engages safe mode automatically: this launch skips
+        // the Vulkan query and the proof launch and reaches
+        // the home screen without user action. The card
+        // offers "Retry normal launch" to clear it.
+        autoSafeMode = StartupTrail.autoEngageSafeMode(this, previousLaunch);
         library = new AppLibrary(this);
 
         FrameLayout root = new FrameLayout(this);
@@ -391,11 +398,11 @@ public class MainActivity extends AppCompatActivity {
         cardBg.setCornerRadius(dp(Design.RADIUS_ALERT));
         card.setBackground(cardBg);
 
-        TextView title = new TextView(this);
-        title.setText("Previous launch did not finish");
-        Design.text(title, 15, Design.TEXT_ON_DARK, true);
-        title.setGravity(Gravity.CENTER);
-        card.addView(title);
+        diagnosticsTitle = new TextView(this);
+        diagnosticsTitle.setText("Previous launch did not finish");
+        Design.text(diagnosticsTitle, 15, Design.TEXT_ON_DARK, true);
+        diagnosticsTitle.setGravity(Gravity.CENTER);
+        card.addView(diagnosticsTitle);
 
         diagnosticsText = new TextView(this);
         Design.text(diagnosticsText, 12, Design.TEXT_ON_DARK_SECONDARY, false);
@@ -436,51 +443,54 @@ public class MainActivity extends AppCompatActivity {
         return button;
     }
 
-    /** Shows the diagnostics card and waits for the user's choice. UI thread. */
+    /**
+     * Shows the diagnostics card. Safe mode has already
+     * engaged automatically when the previous launch
+     * crashed, so startup proceeds without waiting; the
+     * card explains what happened and offers a normal-launch
+     * retry. UI thread.
+     */
     private void showDiagnostics() {
-        boolean safe = StartupTrail.safeMode(this);
+        diagnosticsTitle.setText(previousLaunch != null && previousLaunch.crashed
+                ? "Previous launch did not finish"
+                : "Safe mode is on");
         StringBuilder text = new StringBuilder();
         if (previousLaunch != null && previousLaunch.crashed) {
             text.append(previousLaunch.describe()).append("\n");
         }
-        text.append(safe
-                ? "Safe mode is on: the GPU check and the guest proof are skipped."
-                : "Safe mode skips the GPU check and the guest proof.");
+        text.append("Safe mode is on: the GPU check and the guest proof are skipped.");
         diagnosticsText.setText(text.toString());
-        safeModeButton.setText(safe ? "Continue in safe mode" : "Launch in safe mode");
+        safeModeButton.setText("Retry normal launch");
         safeModeButton.setOnClickListener(v -> {
-            StartupTrail.setSafeMode(this, true);
-            startupChoiceMade = true;
-            diagnosticsCard.setVisibility(View.GONE);
-            worker.execute(this::prepare);
-        });
-        continueButton.setText(safe ? "Turn off safe mode" : "Continue normally");
-        continueButton.setOnClickListener(v -> {
             StartupTrail.setSafeMode(this, false);
-            startupChoiceMade = true;
+            autoSafeMode = false;
             diagnosticsCard.setVisibility(View.GONE);
+            // Re-run preparation normally (GPU query + proof).
+            // The single-thread worker serializes this behind
+            // any preparation already in flight.
+            worker.execute(() -> {
+                StartupTrail.mark(StartupTrail.STAGE_GPU_START);
+                GpuCheck.Result result = GpuCheck.run(this, true);
+                StartupTrail.mark(StartupTrail.STAGE_GPU_DONE);
+                gpuResult = result;
+                runOnUiThread(() -> homeView.setGpuResult(result));
+            });
             worker.execute(this::prepare);
         });
-        stageBar.setIndeterminate(false);
-        stageBar.setProgress(0);
+        continueButton.setText("Continue in safe mode");
+        continueButton.setOnClickListener(v -> diagnosticsCard.setVisibility(View.GONE));
         preparationBottom.setVisibility(View.VISIBLE);
         preparationBottom.setAlpha(1f);
         diagnosticsCard.setVisibility(View.VISIBLE);
     }
 
     private void prepare() {
-        if (!startupChoiceMade) {
-            // The previous launch crashed (or safe mode is
-            // on): show the diagnostics card and wait for the
-            // user's choice before running native stages.
-            runOnUiThread(() -> {
-                preparationScreen.setVisibility(View.VISIBLE);
-                homeView.setVisibility(View.GONE);
-                stageText.setText("Startup check");
-                stageDetail.setText("");
-                showDiagnostics();
-            });
-            return;
+        if (previousLaunch != null && (previousLaunch.crashed || StartupTrail.safeMode(this))) {
+            // Safe mode engaged automatically (previous crash)
+            // or was already on: show what happened, but keep
+            // startup moving — no user action needed to reach
+            // the home screen.
+            runOnUiThread(this::showDiagnostics);
         }
         runOnUiThread(() -> {
             preparationScreen.setVisibility(View.VISIBLE);
