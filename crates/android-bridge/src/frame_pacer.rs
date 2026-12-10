@@ -128,10 +128,24 @@ impl FramePacer {
         self.mode
     }
 
+    /// Switch pacing mode and reset all pacing state:
+    /// counters, fire history, and latencies describe the
+    /// current mode only, so a comparison run starts clean
+    /// (commits posted before the switch must not leak
+    /// into the new mode's dropped count).
     pub fn set_mode(&mut self, mode: PacerMode) {
         self.mode = mode;
         self.pending = None;
         self.queue.clear();
+        self.last_fire_ns = None;
+        self.next_seq = 0;
+        self.presented_seq = 0;
+        self.presented_count = 0;
+        self.dropped = 0;
+        self.fires_ns.clear();
+        self.latencies.clear();
+        self.last_link_fire_ns = None;
+        self.link_fires_skipped = 0;
     }
 
     pub fn set_period_ns(&mut self, period_ns: u64) {
@@ -487,6 +501,23 @@ mod tests {
             pacer.decide(100 * MS, true),
             Decision::WaitUntil(pacer.next_grid_after(100 * MS))
         );
+    }
+
+    #[test]
+    fn mode_switch_resets_stats() {
+        let mut pacer = FramePacer::new(PacerMode::CommitVsync, 0);
+        pacer.post_commit(MS, None);
+        pacer.post_commit(2 * MS, None);
+        assert_eq!(pacer.dropped(), 1);
+        pacer.set_mode(PacerMode::LegacyGrid);
+        assert_eq!(pacer.dropped(), 0);
+        assert_eq!(pacer.commit_seq(), 0);
+        assert_eq!(pacer.presented_count(), 0);
+        assert!(pacer.fires_ns().is_empty());
+        pacer.post_commit(3 * MS, None);
+        pacer.post_commit(4 * MS, None);
+        assert_eq!(pacer.dropped(), 0);
+        assert_eq!(pacer.commit_seq(), 2);
     }
 
     #[test]
