@@ -52,6 +52,17 @@ pub(crate) fn timing_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("IOS_RUNTIME_TIMING").is_some())
 }
 
+/// Damage-aware present is on unless IOS_RUNTIME_DAMAGE_PRESENT=0
+/// selects the legacy full-frame copy.
+pub(crate) fn damage_present_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("IOS_RUNTIME_DAMAGE_PRESENT")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
 /// Launch phase timer: `mark(name)` records the microseconds
 /// since the previous mark under `name`. Cheap when timing
 /// is off (marks still record; the vec stays tiny).
@@ -230,6 +241,12 @@ pub struct HleState {
     pub(crate) xpc: crate::guest_xpc::XpcState,
     /// Registered guest display links: address to paused.
     pub(crate) display_links: HashMap<u64, bool>,
+    /// Guest layer-mutation damage since the last present:
+    /// layer frames in window points (x, y, w, h), noted by
+    /// the QuartzCore bridge. Drained by each present.
+    pub(crate) present_damage_rects: Vec<(f32, f32, f32, f32)>,
+    /// A mutation with no usable rect forces full damage.
+    pub(crate) present_damage_full: bool,
     /// Guest gesture recognizer address to its host mirror
     /// handle (guest gestures slice).
     pub(crate) guest_gestures: HashMap<u64, u64>,
@@ -428,6 +445,8 @@ impl HleState {
             metal: crate::guest_metal::MetalState::default(),
             xpc: crate::guest_xpc::XpcState::default(),
             display_links: HashMap::new(),
+            present_damage_rects: Vec::new(),
+            present_damage_full: false,
             media_epoch: std::time::Instant::now(),
             guest_controllers: HashMap::new(),
             guest_cells: HashMap::new(),
@@ -18919,6 +18938,7 @@ pub fn launch_real_ipa_session_with_system(
         frames_rendered: 0,
         frame_total_us: 0,
         frame_dispatches: 0,
+        present_canvas: crate::damage_present::PresentCanvas::default(),
     })
 }
 
@@ -20742,6 +20762,8 @@ pub struct RealAppSession {
     /// (display-link ticks, draw delivery, layout): the
     /// per-frame dispatch cost.
     frame_dispatches: u64,
+    /// Retained frame + canvas for damage-aware presents.
+    present_canvas: crate::damage_present::PresentCanvas,
 }
 
 impl RealAppSession {
@@ -20788,6 +20810,13 @@ impl RealAppSession {
         )
     }
 
+    /// Damage-present statistics: presents, full presents,
+    /// bytes copied, bytes a full copy would have moved,
+    /// damage rects blitted.
+    pub fn present_stats(&self) -> crate::damage_present::PresentStats {
+        self.present_canvas.stats()
+    }
+
     pub fn render_frame(&mut self, width: u32, height: u32) -> Option<(u32, u32, Vec<u8>)> {
         let frame_start = std::time::Instant::now();
         let frame_calls_before = self.bridge.core.calls;
@@ -20806,27 +20835,67 @@ impl RealAppSession {
         crate::guest_media::tick_players(&self.state, &mut self.bridge.core);
         prepare_guest_draw(&self.state, &mut self.bridge.core, self.window_handle);
         drain_uikit_pending(&self.state, &mut self.bridge.core);
-        let state = self.state.borrow();
-        let frame = state
-            .uikit
-            .render_window_to_rgba(
-                uikit::WindowId(self.window_handle as u32),
-                render_w as usize,
-                render_h as usize,
-            )
-            .ok()?;
-        let mut canvas = vec![0u8; (width * height * 4) as usize];
-        for pixel in canvas.chunks_exact_mut(4) {
-            pixel[3] = 255;
-        }
+        let frame = {
+            let state = self.state.borrow();
+            state
+                .uikit
+                .render_window_to_rgba(
+                    uikit::WindowId(self.window_handle as u32),
+                    render_w as usize,
+                    render_h as usize,
+                )
+                .ok()?
+        };
         let offset_x = (width - render_w) / 2;
         let offset_y = (height - render_h) / 2;
-        for y in 0..render_h {
-            let src = (y * render_w * 4) as usize;
-            let dst = (((offset_y + y) * width + offset_x) * 4) as usize;
-            canvas[dst..dst + (render_w * 4) as usize]
-                .copy_from_slice(&frame.rgba[src..src + (render_w * 4) as usize]);
-        }
+        let canvas = if damage_present_enabled() {
+            // Drain guest-mutation damage noted since the
+            // last present; convert points to frame pixels.
+            let (noted_pts, noted_full) = {
+                let mut state = self.state.borrow_mut();
+                let rects = std::mem::take(&mut state.present_damage_rects);
+                let full = std::mem::take(&mut state.present_damage_full);
+                (rects, full)
+            };
+            let sx = render_w as f32 / win_w;
+            let sy = render_h as f32 / win_h;
+            let noted: Vec<crate::damage_present::DamageRect> = noted_pts
+                .iter()
+                .filter_map(|&(x, y, w, h)| {
+                    let px = (x * sx).floor().max(0.0) as u32;
+                    let py = (y * sy).floor().max(0.0) as u32;
+                    let pw = ((x + w) * sx).ceil().max(0.0) as u32;
+                    let ph = ((y + h) * sy).ceil().max(0.0) as u32;
+                    (pw > px && ph > py).then_some(crate::damage_present::DamageRect {
+                        x: px,
+                        y: py,
+                        w: pw - px,
+                        h: ph - py,
+                    })
+                })
+                .collect();
+            self.present_canvas.present(
+                &frame.rgba,
+                render_w,
+                render_h,
+                width,
+                height,
+                offset_x,
+                offset_y,
+                &noted,
+                noted_full,
+            )
+        } else {
+            crate::damage_present::present_full_copy(
+                &frame.rgba,
+                render_w,
+                render_h,
+                width,
+                height,
+                offset_x,
+                offset_y,
+            )
+        };
         let frame_us = frame_start.elapsed().as_micros() as u64;
         let frame_calls = self.bridge.core.calls - frame_calls_before;
         self.frames_rendered += 1;
