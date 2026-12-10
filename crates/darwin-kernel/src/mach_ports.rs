@@ -61,6 +61,25 @@ impl MachRight {
     }
 }
 
+/// `MACH_PORT_NULL` / `MACH_PORT_DEAD` (`mach/port.h`).
+pub const MACH_PORT_NULL: u32 = 0;
+pub const MACH_PORT_DEAD: u32 = u32::MAX;
+
+/// Notification kinds (`mach/notify.h` msgids).
+pub const MACH_NOTIFY_PORT_DELETED: u32 = 65;
+pub const MACH_NOTIFY_SEND_POSSIBLE: u32 = 66;
+pub const MACH_NOTIFY_PORT_DESTROYED: u32 = 69;
+pub const MACH_NOTIFY_NO_SENDERS: u32 = 70;
+pub const MACH_NOTIFY_SEND_ONCE: u32 = 71;
+pub const MACH_NOTIFY_DEAD_NAME: u32 = 72;
+
+/// `mach_port_type_t` bits (`mach/port.h`).
+pub const MACH_PORT_TYPE_SEND: u32 = 0x0001_0000;
+pub const MACH_PORT_TYPE_RECEIVE: u32 = 0x0002_0000;
+pub const MACH_PORT_TYPE_SEND_ONCE: u32 = 0x0004_0000;
+pub const MACH_PORT_TYPE_PORT_SET: u32 = 0x0008_0000;
+pub const MACH_PORT_TYPE_DEAD_NAME: u32 = 0x0010_0000;
+
 /// `mach_port_get_attributes` flavors, from `mach/port.h`.
 pub const MACH_PORT_LIMITS_INFO: u32 = 0;
 pub const MACH_PORT_RECEIVE_STATUS: u32 = 1;
@@ -98,6 +117,12 @@ pub struct NotificationRequest {
     pub msgid: i32,
     pub sync_port: u32,
     pub notify_type: u32,
+    /// The `sync` value the request carried.
+    pub sync: u32,
+    /// Dead-name detection armed with this request (a
+    /// send-possible request made with `sync == 0`): the
+    /// port dying delivers dead-name to `sync_port`.
+    pub dn_notify: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -273,6 +298,11 @@ impl MachPortRegistry {
     /// Deallocate a port: drop its rights, remove it from any
     /// set, and fire its dead-name notifications.
     pub fn deallocate(&mut self, port: u32) -> Result<(), MachPortError> {
+        // `mach_port_deallocate` on `MACH_PORT_NULL` or
+        // `MACH_PORT_DEAD` returns `KERN_SUCCESS`.
+        if port == MACH_PORT_NULL || port == MACH_PORT_DEAD {
+            return Ok(());
+        }
         if !self.ports.contains_key(&port) {
             return Err(MachPortError::UnknownPort(port));
         }
@@ -304,17 +334,47 @@ impl MachPortRegistry {
     }
 
     fn fire_notifications(&mut self, port: u32) {
+        // Deallocating removes the name and kills the
+        // port in this registry, so dead-name,
+        // port-destroyed, and port-deleted requests all
+        // fire; a send-possible request that armed
+        // dead-name detection delivers dead-name; other
+        // armed requests lapse. Requests armed through
+        // the legacy `request_notification` (unknown
+        // kind) fire as before.
         let mut i = 0;
         while i < self.notifications.len() {
-            if self.notifications[i].port == port {
-                let req = self.notifications.remove(i);
+            if self.notifications[i].port != port {
+                i += 1;
+                continue;
+            }
+            let mut req = self.notifications.remove(i);
+            let fire = if req.dn_notify {
+                req.msgid = MACH_NOTIFY_DEAD_NAME as i32;
+                true
+            } else {
+                matches!(
+                    req.notify_type,
+                    MACH_NOTIFY_DEAD_NAME | MACH_NOTIFY_PORT_DESTROYED | MACH_NOTIFY_PORT_DELETED
+                ) || !matches!(
+                    req.notify_type,
+                    MACH_NOTIFY_SEND_POSSIBLE | MACH_NOTIFY_NO_SENDERS | MACH_NOTIFY_SEND_ONCE
+                )
+            };
+            // Guard: a notification addressed to an
+            // already-dead notify port (a dead name, or
+            // `MACH_PORT_DEAD`) is dropped.
+            let notify_dead = req.sync_port == MACH_PORT_DEAD
+                || self
+                    .ports
+                    .get(&req.sync_port)
+                    .is_some_and(|r| r.rights.is_empty());
+            if fire && !notify_dead {
                 self.delivered.push(req);
                 self.log.push(format!(
                     "notify {} msgid {} to {}",
                     req.port, req.msgid, req.sync_port
                 ));
-            } else {
-                i += 1;
             }
         }
     }
@@ -327,6 +387,15 @@ impl MachPortRegistry {
         right: MachRight,
         delta: i32,
     ) -> Result<u32, MachPortError> {
+        // Send / send-once `mach_port_mod_refs` on
+        // `MACH_PORT_NULL` or `MACH_PORT_DEAD` is a
+        // no-op success.
+        if port == MACH_PORT_NULL || port == MACH_PORT_DEAD {
+            return match right {
+                MachRight::Send | MachRight::SendOnce => Ok(0),
+                _ => Err(MachPortError::InvalidRight(right as u32)),
+            };
+        }
         let record = self.record(port)?;
         let count = record.rights.get(&right).copied().unwrap_or(0);
         let new = count as i64 + delta as i64;
@@ -544,11 +613,143 @@ impl MachPortRegistry {
             msgid,
             sync_port,
             notify_type,
+            sync: 0,
+            dn_notify: false,
         });
         self.log.push(format!(
             "request_notification {port} msgid {msgid} -> {sync_port}"
         ));
         Ok(())
+    }
+
+    /// `mach_port_request_notification` with its real
+    /// arguments: `kind` is the `MACH_NOTIFY_*` msgid,
+    /// `sync` the synchronization value, `notify_port`
+    /// the port the notification is delivered to.
+    /// Returns the replaced or cancelled request's
+    /// notify port (the `*previous` send-once right),
+    /// or `MACH_PORT_NULL` when there was none. A
+    /// `notify_port` of `MACH_PORT_NULL` cancels the
+    /// armed request. Send-possible with `sync != 0`
+    /// fires immediately; with `sync == 0` it arms
+    /// dead-name detection, so the port dying delivers
+    /// dead-name to `notify_port`.
+    pub fn request_notification_sync(
+        &mut self,
+        port: u32,
+        kind: u32,
+        sync: u32,
+        notify_port: u32,
+    ) -> Result<u32, MachPortError> {
+        if !matches!(
+            kind,
+            MACH_NOTIFY_PORT_DELETED
+                | MACH_NOTIFY_SEND_POSSIBLE
+                | MACH_NOTIFY_PORT_DESTROYED
+                | MACH_NOTIFY_NO_SENDERS
+                | MACH_NOTIFY_SEND_ONCE
+                | MACH_NOTIFY_DEAD_NAME
+        ) {
+            return Err(MachPortError::InvalidRight(kind));
+        }
+        if port == MACH_PORT_DEAD {
+            // Already a dead name: dead-name fires now.
+            if kind == MACH_NOTIFY_DEAD_NAME && notify_port != MACH_PORT_NULL {
+                self.delivered.push(NotificationRequest {
+                    port,
+                    msgid: kind as i32,
+                    sync_port: notify_port,
+                    notify_type: kind,
+                    sync,
+                    dn_notify: false,
+                });
+                return Ok(MACH_PORT_NULL);
+            }
+            return Err(MachPortError::InvalidRight(kind));
+        }
+        if !self.ports.contains_key(&port) {
+            return Err(MachPortError::UnknownPort(port));
+        }
+        let mut previous = MACH_PORT_NULL;
+        self.notifications.retain(|req| {
+            if req.port == port && req.notify_type == kind {
+                previous = req.sync_port;
+                false
+            } else {
+                true
+            }
+        });
+        if notify_port == MACH_PORT_NULL {
+            self.log
+                .push(format!("request_notification {port} kind {kind} cancelled"));
+            return Ok(previous);
+        }
+        if kind == MACH_NOTIFY_SEND_POSSIBLE && sync != 0 {
+            self.delivered.push(NotificationRequest {
+                port,
+                msgid: kind as i32,
+                sync_port: notify_port,
+                notify_type: kind,
+                sync,
+                dn_notify: false,
+            });
+            self.log.push(format!(
+                "request_notification {port} kind {kind} sync {sync} fired -> {notify_port}"
+            ));
+            return Ok(previous);
+        }
+        self.notifications.push(NotificationRequest {
+            port,
+            msgid: kind as i32,
+            sync_port: notify_port,
+            notify_type: kind,
+            sync,
+            dn_notify: kind == MACH_NOTIFY_SEND_POSSIBLE && sync == 0,
+        });
+        self.log.push(format!(
+            "request_notification {port} kind {kind} sync {sync} -> {notify_port}"
+        ));
+        Ok(previous)
+    }
+
+    /// `mach_port_type`: rights a name holds.
+    /// `MACH_PORT_DEAD` reports the dead-name type with
+    /// success, never an invalid-name error.
+    pub fn port_type(&self, port: u32) -> Result<u32, MachPortError> {
+        if port == MACH_PORT_DEAD {
+            return Ok(MACH_PORT_TYPE_DEAD_NAME);
+        }
+        let record = self
+            .ports
+            .get(&port)
+            .ok_or(MachPortError::UnknownPort(port))?;
+        if record.rights.is_empty() {
+            return Ok(MACH_PORT_TYPE_DEAD_NAME);
+        }
+        let mut ty = 0;
+        for right in record.rights.keys() {
+            ty |= match right {
+                MachRight::Send => MACH_PORT_TYPE_SEND,
+                MachRight::Receive => MACH_PORT_TYPE_RECEIVE,
+                MachRight::SendOnce => MACH_PORT_TYPE_SEND_ONCE,
+                MachRight::PortSet => MACH_PORT_TYPE_PORT_SET,
+                MachRight::DeadName => MACH_PORT_TYPE_DEAD_NAME,
+            };
+        }
+        Ok(ty)
+    }
+
+    /// `mach_port_get_refs`: urefs held for one right.
+    /// `MACH_PORT_DEAD` answers zero with success.
+    pub fn get_refs(&self, port: u32, right: MachRight) -> Result<u32, MachPortError> {
+        if port == MACH_PORT_DEAD {
+            return Ok(0);
+        }
+        let record = self
+            .ports
+            .get(&port)
+            .ok_or(MachPortError::UnknownPort(port))?;
+        Ok(record.rights.get(&right).copied().unwrap_or(0))
     }
 }
 
@@ -650,5 +851,74 @@ mod tests {
             reg.request_notification(9999, 1, sync, 1),
             Err(MachPortError::UnknownPort(_))
         ));
+    }
+
+    #[test]
+    fn probe_mach_notify_sync_semantics() {
+        // Probe gate (verify/mach-notify) on the rights
+        // registry: send-possible sync=0 arms dead-name,
+        // sync!=0 fires at once, cancel/replace returns
+        // previous, PORT_DELETED fires on name removal,
+        // NULL/DEAD deallocate and mod_refs succeed.
+        let mut reg = MachPortRegistry::new();
+        let port = reg.allocate();
+        let notify = reg.allocate();
+        // sync=0 arms dn_notify.
+        let prev = reg
+            .request_notification_sync(port, MACH_NOTIFY_SEND_POSSIBLE, 0, notify)
+            .unwrap();
+        assert_eq!(prev, MACH_PORT_NULL);
+        assert!(reg.delivered().is_empty());
+        // Replacing returns the previous notify port.
+        let notify2 = reg.allocate();
+        let prev = reg
+            .request_notification_sync(port, MACH_NOTIFY_SEND_POSSIBLE, 0, notify2)
+            .unwrap();
+        assert_eq!(prev, notify);
+        // Killing the port delivers DEAD_NAME to the
+        // send-possible watcher.
+        reg.deallocate(port).unwrap();
+        assert_eq!(reg.delivered().len(), 1);
+        assert_eq!(reg.delivered()[0].msgid, MACH_NOTIFY_DEAD_NAME as i32);
+        assert_eq!(reg.delivered()[0].sync_port, notify2);
+        // sync!=0 fires immediately.
+        let port2 = reg.allocate();
+        reg.request_notification_sync(port2, MACH_NOTIFY_SEND_POSSIBLE, 5, notify)
+            .unwrap();
+        assert_eq!(reg.delivered().len(), 2);
+        assert_eq!(reg.delivered()[1].msgid, MACH_NOTIFY_SEND_POSSIBLE as i32);
+        // Cancel returns the armed notify right.
+        reg.request_notification_sync(port2, MACH_NOTIFY_NO_SENDERS, 0, notify)
+            .unwrap();
+        let prev = reg
+            .request_notification_sync(port2, MACH_NOTIFY_NO_SENDERS, 0, MACH_PORT_NULL)
+            .unwrap();
+        assert_eq!(prev, notify);
+        // PORT_DELETED on armed name removal.
+        reg.request_notification_sync(port2, MACH_NOTIFY_PORT_DELETED, 0, notify)
+            .unwrap();
+        reg.deallocate(port2).unwrap();
+        assert!(reg
+            .delivered()
+            .iter()
+            .any(|d| d.msgid == MACH_NOTIFY_PORT_DELETED as i32));
+        // NULL/DEAD success paths.
+        reg.deallocate(MACH_PORT_NULL).unwrap();
+        reg.deallocate(MACH_PORT_DEAD).unwrap();
+        assert_eq!(
+            reg.mod_refs(MACH_PORT_DEAD, MachRight::Send, -1).unwrap(),
+            0
+        );
+        assert_eq!(
+            reg.mod_refs(MACH_PORT_NULL, MachRight::SendOnce, 1)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            reg.port_type(MACH_PORT_DEAD).unwrap(),
+            MACH_PORT_TYPE_DEAD_NAME
+        );
+        assert!(reg.port_type(MACH_PORT_NULL).is_err());
+        assert_eq!(reg.get_refs(MACH_PORT_DEAD, MachRight::Send).unwrap(), 0);
     }
 }

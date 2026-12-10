@@ -15,6 +15,39 @@
 
 use std::collections::HashMap;
 
+/// IOSurface property alignment. Surfaces are handed to
+/// the GPU/display path, which requires 64-byte aligned
+/// plane offsets and row strides; the alignment masks
+/// IOSurface reports for both properties are 63, so
+/// `IOSurfaceAlignProperty` rounds to a 64-byte
+/// boundary.
+pub const IOSURFACE_ALIGN_MASK: usize = 63;
+
+/// Alignment masks for (plane offset, bytes per row).
+pub fn iosurface_property_alignment() -> (usize, usize) {
+    (IOSURFACE_ALIGN_MASK, IOSURFACE_ALIGN_MASK)
+}
+
+/// `IOSurfaceAlignProperty`: round `value` up to the
+/// boundary `mask` describes.
+pub fn iosurface_align_property(value: usize, mask: usize) -> usize {
+    (value + mask) & !mask
+}
+
+/// Aligned bytes-per-row for a plane `width` pixels wide
+/// with `bytes_per_element` bytes per pixel: always a
+/// multiple of 64.
+pub fn iosurface_bytes_per_row(width: usize, bytes_per_element: usize) -> usize {
+    let (_, row_mask) = iosurface_property_alignment();
+    iosurface_align_property(width * bytes_per_element, row_mask)
+}
+
+/// Aligned plane offset: always a multiple of 64.
+pub fn iosurface_plane_offset(offset: usize) -> usize {
+    let (offset_mask, _) = iosurface_property_alignment();
+    iosurface_align_property(offset, offset_mask)
+}
+
 /// One registered device: name, IOKit class, string properties,
 /// and its place in the tree.
 #[derive(Debug, Clone)]
@@ -208,5 +241,23 @@ mod tests {
         reg.register(IOService::new("display-1", "IODisplay"));
         assert_eq!(reg.service_count(), 5);
         assert_eq!(reg.service_names()[4], "display-1");
+    }
+
+    #[test]
+    fn probe_iosurface_stride_alignment_is_64() {
+        // Probe gate (verify/mach-notify): IOSurface
+        // answers 64-byte masks for plane offset and
+        // bytes-per-row, so aligned strides and offsets
+        // are multiples of 64.
+        assert_eq!(iosurface_property_alignment(), (63, 63));
+        for width in [1usize, 3, 17, 100, 333, 1920] {
+            for bpe in [1usize, 2, 4, 8] {
+                assert_eq!(iosurface_bytes_per_row(width, bpe) % 64, 0);
+                assert!(iosurface_bytes_per_row(width, bpe) >= width * bpe);
+            }
+        }
+        assert_eq!(iosurface_plane_offset(1), 64);
+        assert_eq!(iosurface_plane_offset(4096), 4096);
+        assert_eq!(iosurface_align_property(65, 63), 128);
     }
 }

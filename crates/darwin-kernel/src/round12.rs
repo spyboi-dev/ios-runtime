@@ -69,6 +69,24 @@ pub const NOTIFY_NO_SENDERS12: u32 = 70;
 pub const NOTIFY_SEND_ONCE12: u32 = 71;
 pub const NOTIFY_DEAD_NAME12: u32 = 72;
 
+/// `MACH_PORT_NULL` / `MACH_PORT_DEAD` (`mach/port.h`).
+pub const MACH_PORT_NULL12: u32 = 0;
+pub const MACH_PORT_DEAD12: u32 = u32::MAX;
+
+/// `mach_port_type_t` bits (`mach/port.h`).
+pub const PORT_TYPE_SEND12: u32 = 0x0001_0000;
+pub const PORT_TYPE_RECEIVE12: u32 = 0x0002_0000;
+pub const PORT_TYPE_SEND_ONCE12: u32 = 0x0004_0000;
+pub const PORT_TYPE_PORT_SET12: u32 = 0x0008_0000;
+pub const PORT_TYPE_DEAD_NAME12: u32 = 0x0010_0000;
+
+/// `mach_port_right_t` values for `mod_refs12`/`get_refs12`.
+pub const RIGHT_SEND12: u32 = 0;
+pub const RIGHT_RECEIVE12: u32 = 1;
+pub const RIGHT_SEND_ONCE12: u32 = 2;
+pub const RIGHT_PORT_SET12: u32 = 3;
+pub const RIGHT_DEAD_NAME12: u32 = 4;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotifyDelivery12 {
     /// The port the notification is about.
@@ -89,6 +107,11 @@ pub struct NotifyStats12 {
     pub immediate: usize,
     pub dead_names_created: usize,
     pub send_once_destroyed: usize,
+    /// Deliveries dropped because the notify port was
+    /// already dead when the notification fired.
+    pub dropped_dead_notify: usize,
+    /// Ports rescued by an armed port-destroyed request.
+    pub rescued: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +136,11 @@ pub struct RequestOutcome12 {
 #[derive(Debug)]
 struct Port12 {
     alive: bool,
+    /// Whether this task still holds the receive
+    /// right. A port-destroyed rescue transfers it to
+    /// the requesting task, so task teardown must not
+    /// destroy it a second time.
+    receive_held: bool,
     send_refs: u32,
     /// Reply ports of outstanding send-once rights.
     send_once: Vec<u32>,
@@ -125,6 +153,12 @@ struct Port12 {
 struct Request12 {
     notify_port: u32,
     sync: u32,
+    /// Dead-name detection armed alongside this request:
+    /// a send-possible request made with `sync == 0`
+    /// registers `dn_notify`, so the port dying before
+    /// send becomes possible delivers a dead-name
+    /// notification instead of lapsing silently.
+    dn_notify: bool,
 }
 
 /// Mach port names with one-shot notification
@@ -169,6 +203,17 @@ impl MachNotify12 {
     }
 
     fn fire12(&mut self, watched: u32, notify_port: u32, kind: u32, sync: u32) {
+        // A notification addressed to a port that is
+        // itself already dead is dropped: the kernel
+        // checks the notify port still holds a receive
+        // right before delivering (and before bumping
+        // any dead-name uref for the delivery).
+        if notify_port == MACH_PORT_DEAD12
+            || self.ports.get(&notify_port).is_some_and(|p| !p.alive)
+        {
+            self.stats.dropped_dead_notify += 1;
+            return;
+        }
         self.deliveries.push(NotifyDelivery12 {
             watched,
             notify_port,
@@ -199,6 +244,7 @@ impl MachNotify12 {
             port,
             Port12 {
                 alive: true,
+                receive_held: true,
                 send_refs: 0,
                 send_once: Vec::new(),
                 dead_refs: 0,
@@ -212,6 +258,12 @@ impl MachNotify12 {
     /// Add send-right references. On a dead port the
     /// references are dead-name references.
     pub fn add_send12(&mut self, port: u32, count: u32) -> Result<(), DarwinError> {
+        // `mach_port_mod_refs` on `MACH_PORT_NULL` or
+        // `MACH_PORT_DEAD` for a send right is a no-op
+        // success in XNU, not an invalid-name error.
+        if port == MACH_PORT_NULL12 || port == MACH_PORT_DEAD12 {
+            return Ok(());
+        }
         let record = self.port_mut12(port)?;
         if record.alive {
             record.send_refs += count;
@@ -225,6 +277,9 @@ impl MachNotify12 {
     /// no-senders request whose sync threshold the
     /// count reaches. Returns deliveries fired.
     pub fn drop_send12(&mut self, port: u32, count: u32) -> Result<usize, DarwinError> {
+        if port == MACH_PORT_NULL12 || port == MACH_PORT_DEAD12 {
+            return Ok(0);
+        }
         let before = self.deliveries.len();
         {
             let record = self.port_mut12(port)?;
@@ -324,6 +379,20 @@ impl MachNotify12 {
         ) {
             return Err(errno("mach_port_request_notification", EINVAL));
         }
+        // A dead-name request on `MACH_PORT_DEAD` itself
+        // fires at once; the name is already a dead name.
+        if port == MACH_PORT_DEAD12 {
+            if kind == NOTIFY_DEAD_NAME12 && notify_port != MACH_PORT_NULL12 {
+                self.stats.requests += 1;
+                self.fire12(port, notify_port, kind, sync);
+                self.stats.immediate += 1;
+                return Ok(RequestOutcome12 {
+                    previous: 0,
+                    fired_immediately: true,
+                });
+            }
+            return Err(errno("mach_port_request_notification", EINVAL));
+        }
         let state = self
             .state12(port)
             .ok_or_else(|| mach_err(format!("unknown Mach port {port}")))?;
@@ -333,10 +402,28 @@ impl MachNotify12 {
             .remove(&(port, kind))
             .map(|r| r.notify_port)
             .unwrap_or(0);
+        // `notify_port == MACH_PORT_NULL` cancels the
+        // armed request: the cancelled request's
+        // send-once notify right comes back to the
+        // caller through `previous`, nothing fires.
+        if notify_port == MACH_PORT_NULL12 {
+            return Ok(RequestOutcome12 {
+                previous,
+                fired_immediately: false,
+            });
+        }
         let holds = match kind {
             NOTIFY_DEAD_NAME12 => !state.alive,
             NOTIFY_NO_SENDERS12 => state.alive && state.send_refs <= sync,
-            NOTIFY_SEND_POSSIBLE12 => state.alive && state.queue_len < state.queue_limit,
+            // Send-possible: a non-zero `sync` means the
+            // caller's queue-full observation is stale
+            // and the request fires at once; `sync == 0`
+            // fires at once only when the queue already
+            // has room, and otherwise arms (with
+            // dead-name detection, below).
+            NOTIFY_SEND_POSSIBLE12 => {
+                state.alive && (sync != 0 || state.queue_len < state.queue_limit)
+            }
             _ => false,
         };
         if holds {
@@ -352,6 +439,7 @@ impl MachNotify12 {
             Request12 {
                 notify_port,
                 sync,
+                dn_notify: kind == NOTIFY_SEND_POSSIBLE12 && sync == 0,
             },
         );
         Ok(RequestOutcome12 {
@@ -370,6 +458,23 @@ impl MachNotify12 {
     /// Returns deliveries fired.
     pub fn destroy_receive12(&mut self, port: u32) -> Result<usize, DarwinError> {
         let before = self.deliveries.len();
+        // An armed port-destroyed request rescues the
+        // port: the notification fires and the receive
+        // right survives (transferred to the requesting
+        // task), so send rights stay send rights and
+        // dead-name requests do not fire.
+        if self
+            .requests
+            .contains_key(&(port, NOTIFY_PORT_DESTROYED12))
+            && self.ports.get(&port).is_some_and(|p| p.alive)
+        {
+            self.fire_armed12(port, NOTIFY_PORT_DESTROYED12);
+            if let Some(record) = self.ports.get_mut(&port) {
+                record.receive_held = false;
+            }
+            self.stats.rescued += 1;
+            return Ok(self.deliveries.len() - before);
+        }
         let (send_once, converted) = {
             let record = self.port_mut12(port)?;
             if !record.alive {
@@ -388,9 +493,16 @@ impl MachNotify12 {
             self.fire12(port, reply_port, NOTIFY_SEND_ONCE12, 0);
         }
         self.fire_armed12(port, NOTIFY_DEAD_NAME12);
-        self.fire_armed12(port, NOTIFY_PORT_DESTROYED12);
+        // A send-possible request armed with `sync == 0`
+        // registered dead-name detection: the port
+        // dying delivers dead-name to its notify port
+        // instead of the request lapsing.
+        if let Some(request) = self.requests.remove(&(port, NOTIFY_SEND_POSSIBLE12)) {
+            if request.dn_notify {
+                self.fire12(port, request.notify_port, NOTIFY_DEAD_NAME12, request.sync);
+            }
+        }
         self.requests.remove(&(port, NOTIFY_NO_SENDERS12));
-        self.requests.remove(&(port, NOTIFY_SEND_POSSIBLE12));
         if self.ports[&port].dead_refs == 0 {
             self.delete_name12(port);
         }
@@ -402,6 +514,11 @@ impl MachNotify12 {
     /// then a send reference, then the receive right.
     /// Returns deliveries fired.
     pub fn deallocate12(&mut self, port: u32) -> Result<usize, DarwinError> {
+        // `mach_port_deallocate` on `MACH_PORT_NULL` or
+        // `MACH_PORT_DEAD` returns `KERN_SUCCESS`.
+        if port == MACH_PORT_NULL12 || port == MACH_PORT_DEAD12 {
+            return Ok(0);
+        }
         let state = self
             .state12(port)
             .ok_or_else(|| mach_err(format!("unknown Mach port {port}")))?;
@@ -410,6 +527,146 @@ impl MachNotify12 {
         } else {
             self.destroy_receive12(port)
         }
+    }
+
+    /// `mach_port_mod_refs`: adjust one right's uref
+    /// count. Send and send-once adjustments on
+    /// `MACH_PORT_NULL`/`MACH_PORT_DEAD` succeed as
+    /// no-ops; dropping the last receive reference
+    /// destroys the receive right. Returns deliveries
+    /// fired.
+    pub fn mod_refs12(&mut self, port: u32, right: u32, delta: i32) -> Result<usize, DarwinError> {
+        if port == MACH_PORT_NULL12 || port == MACH_PORT_DEAD12 {
+            return match right {
+                RIGHT_SEND12 | RIGHT_SEND_ONCE12 => Ok(0),
+                _ => Err(errno("mach_port_mod_refs", EINVAL)),
+            };
+        }
+        match right {
+            RIGHT_SEND12 => {
+                if delta >= 0 {
+                    self.add_send12(port, delta as u32)?;
+                    Ok(0)
+                } else {
+                    self.drop_send12(port, (-delta) as u32)
+                }
+            }
+            RIGHT_SEND_ONCE12 => {
+                if delta > 0 {
+                    Err(errno("mach_port_mod_refs", EINVAL))
+                } else if delta < 0 {
+                    // Dropping a send-once uref destroys
+                    // the right, notifying its reply port.
+                    let before = self.deliveries.len();
+                    let reply = {
+                        let record = self.port_mut12(port)?;
+                        record.send_once.pop()
+                    };
+                    match reply {
+                        Some(reply_port) => {
+                            self.stats.send_once_destroyed += 1;
+                            self.fire12(port, reply_port, NOTIFY_SEND_ONCE12, 0);
+                            Ok(self.deliveries.len() - before)
+                        }
+                        None => Err(errno("mach_port_mod_refs", EINVAL)),
+                    }
+                } else {
+                    Ok(0)
+                }
+            }
+            RIGHT_RECEIVE12 => {
+                if delta < 0 {
+                    self.destroy_receive12(port)
+                } else {
+                    Ok(0)
+                }
+            }
+            RIGHT_DEAD_NAME12 => {
+                if delta >= 0 {
+                    self.add_send12(port, delta as u32)?;
+                    Ok(0)
+                } else {
+                    self.drop_send12(port, (-delta) as u32)
+                }
+            }
+            _ => Err(errno("mach_port_mod_refs", EINVAL)),
+        }
+    }
+
+    /// `mach_port_type`: the rights a name holds.
+    /// `MACH_PORT_DEAD` reports the dead-name type with
+    /// success, never `KERN_INVALID_NAME`; only
+    /// `MACH_PORT_NULL` and unknown names are invalid.
+    pub fn port_type12(&self, port: u32) -> Result<u32, DarwinError> {
+        if port == MACH_PORT_DEAD12 {
+            return Ok(PORT_TYPE_DEAD_NAME12);
+        }
+        let state = self
+            .state12(port)
+            .ok_or_else(|| mach_err(format!("unknown Mach port {port}")))?;
+        if !state.alive {
+            return Ok(PORT_TYPE_DEAD_NAME12);
+        }
+        let mut ty = PORT_TYPE_RECEIVE12;
+        if state.send_refs > 0 {
+            ty |= PORT_TYPE_SEND12;
+        }
+        if state.send_once_count > 0 {
+            ty |= PORT_TYPE_SEND_ONCE12;
+        }
+        Ok(ty)
+    }
+
+    /// `mach_port_get_refs`: urefs held for one right.
+    /// `MACH_PORT_DEAD` answers zero refs with success.
+    pub fn get_refs12(&self, port: u32, right: u32) -> Result<u32, DarwinError> {
+        if port == MACH_PORT_DEAD12 {
+            return Ok(0);
+        }
+        let state = self
+            .state12(port)
+            .ok_or_else(|| mach_err(format!("unknown Mach port {port}")))?;
+        Ok(match right {
+            RIGHT_SEND12 => state.send_refs,
+            RIGHT_RECEIVE12 => u32::from(state.alive),
+            RIGHT_SEND_ONCE12 => state.send_once_count as u32,
+            RIGHT_DEAD_NAME12 => state.dead_refs,
+            _ => return Err(errno("mach_port_get_refs", EINVAL)),
+        })
+    }
+
+    /// Task teardown: every name the task holds is
+    /// released. Send urefs drop first — including on
+    /// ports a port-destroyed request then rescues,
+    /// whose receive right survives in the requesting
+    /// task with this task's send urefs already gone —
+    /// then receive rights are destroyed and dead
+    /// names deleted (firing port-deleted). Returns
+    /// deliveries fired.
+    pub fn task_destroy12(&mut self) -> usize {
+        let before = self.deliveries.len();
+        let names: Vec<u32> = self.ports.keys().copied().collect();
+        for port in names {
+            let Some(state) = self.state12(port) else {
+                continue;
+            };
+            if state.alive {
+                if state.send_refs > 0 {
+                    let _ = self.drop_send12(port, state.send_refs);
+                }
+                // A rescued port's receive right belongs
+                // to the requesting task now; this
+                // task's teardown drops only its sends.
+                if self.ports.get(&port).is_some_and(|p| p.receive_held) {
+                    let _ = self.destroy_receive12(port);
+                }
+            } else if state.dead_refs > 0 {
+                let _ = self.drop_send12(port, state.dead_refs);
+            } else {
+                self.delete_name12(port);
+            }
+        }
+        self.deliveries.len() - before
     }
 
     fn delete_name12(&mut self, port: u32) {
@@ -1443,6 +1700,148 @@ mod tests {
         assert_eq!(center.deliveries12()[0].kind, NOTIFY_PORT_DELETED12);
         assert!(center.request12(10, NOTIFY_DEAD_NAME12, 1, 0).is_err());
         assert!(center.request12(99, 12345, 1, 0).is_err());
+    }
+
+    // Probe gate (verify/mach-notify): iDroid round-5
+    // Mach notification semantics, oracle only.
+
+    #[test]
+    fn probe_send_possible_sync0_arms_dead_name() {
+        let mut center = MachNotify12::new12();
+        center.allocate12(10, 1).unwrap();
+        center.add_send12(10, 1).unwrap();
+        center.enqueue12(10).unwrap();
+        // Queue full, sync=0: arms, with dn_notify.
+        let outcome = center.request12(10, NOTIFY_SEND_POSSIBLE12, 60, 0).unwrap();
+        assert!(!outcome.fired_immediately);
+        // Kill the receiver: DEAD_NAME reaches the
+        // send-possible watcher.
+        center.destroy_receive12(10).unwrap();
+        assert_eq!(center.deliveries12().len(), 1);
+        assert_eq!(center.deliveries12()[0].kind, NOTIFY_DEAD_NAME12);
+        assert_eq!(center.deliveries12()[0].notify_port, 60);
+    }
+
+    #[test]
+    fn probe_send_possible_sync_nonzero_fires_immediately() {
+        let mut center = MachNotify12::new12();
+        center.allocate12(10, 1).unwrap();
+        center.enqueue12(10).unwrap();
+        let outcome = center.request12(10, NOTIFY_SEND_POSSIBLE12, 60, 3).unwrap();
+        assert!(outcome.fired_immediately);
+        assert_eq!(center.deliveries12()[0].kind, NOTIFY_SEND_POSSIBLE12);
+        // Not armed: draining does not re-fire.
+        assert_eq!(center.dequeue12(10).unwrap(), 0);
+    }
+
+    #[test]
+    fn probe_cancel_returns_previous_send_once_right() {
+        let mut center = MachNotify12::new12();
+        center.allocate12(10, 4).unwrap();
+        center.add_send12(10, 2).unwrap();
+        center.request12(10, NOTIFY_NO_SENDERS12, 50, 0).unwrap();
+        // Cancel with a null notify port: the armed
+        // request's notify right returns via previous.
+        let outcome = center
+            .request12(10, NOTIFY_NO_SENDERS12, MACH_PORT_NULL12, 0)
+            .unwrap();
+        assert_eq!(outcome.previous, 50);
+        assert!(!outcome.fired_immediately);
+        assert_eq!(center.drop_send12(10, 2).unwrap(), 0);
+        assert!(center.deliveries12().is_empty());
+    }
+
+    #[test]
+    fn probe_port_deleted_on_armed_name_removal() {
+        let mut center = MachNotify12::new12();
+        center.allocate12(10, 4).unwrap();
+        center.add_send12(10, 1).unwrap();
+        center.request12(10, NOTIFY_PORT_DELETED12, 70, 0).unwrap();
+        // Removing the name (last uref drops after the
+        // port dies) delivers PORT_DELETED.
+        center.destroy_receive12(10).unwrap();
+        assert!(center.deliveries12().is_empty());
+        center.deallocate12(10).unwrap();
+        assert_eq!(center.deliveries12().len(), 1);
+        assert_eq!(center.deliveries12()[0].kind, NOTIFY_PORT_DELETED12);
+        assert_eq!(center.deliveries12()[0].notify_port, 70);
+    }
+
+    #[test]
+    fn probe_port_destroyed_rescue_and_task_destroy_drops_sends() {
+        let mut center = MachNotify12::new12();
+        center.allocate12(10, 4).unwrap();
+        center.add_send12(10, 2).unwrap();
+        center
+            .request12(10, NOTIFY_PORT_DESTROYED12, 80, 0)
+            .unwrap();
+        center.request12(10, NOTIFY_DEAD_NAME12, 81, 0).unwrap();
+        // Destroy is rescued: PORT_DESTROYED fires, the
+        // port lives, DEAD_NAME does not.
+        center.destroy_receive12(10).unwrap();
+        assert!(center.state12(10).unwrap().alive);
+        assert_eq!(center.deliveries12().len(), 1);
+        assert_eq!(center.deliveries12()[0].kind, NOTIFY_PORT_DESTROYED12);
+        assert_eq!(center.stats12().rescued, 1);
+        // Task teardown drops this task's send urefs
+        // even though the port was rescued.
+        center.task_destroy12();
+        let state = center.state12(10).unwrap();
+        assert!(state.alive);
+        assert_eq!(state.send_refs, 0);
+    }
+
+    #[test]
+    fn probe_null_and_dead_names_succeed() {
+        let mut center = MachNotify12::new12();
+        center.allocate12(10, 4).unwrap();
+        center.add_send12(10, 1).unwrap();
+        assert_eq!(center.deallocate12(MACH_PORT_NULL12).unwrap(), 0);
+        assert_eq!(center.deallocate12(MACH_PORT_DEAD12).unwrap(), 0);
+        assert_eq!(
+            center
+                .mod_refs12(MACH_PORT_DEAD12, RIGHT_SEND12, -1)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            center
+                .mod_refs12(MACH_PORT_NULL12, RIGHT_SEND_ONCE12, 1)
+                .unwrap(),
+            0
+        );
+        // DEAD in port_type is a dead name, never an
+        // invalid-name error; NULL is invalid.
+        assert_eq!(
+            center.port_type12(MACH_PORT_DEAD12).unwrap(),
+            PORT_TYPE_DEAD_NAME12
+        );
+        assert!(center.port_type12(MACH_PORT_NULL12).is_err());
+        assert_eq!(
+            center.get_refs12(MACH_PORT_DEAD12, RIGHT_SEND12).unwrap(),
+            0
+        );
+        assert_eq!(
+            center.port_type12(10).unwrap(),
+            PORT_TYPE_RECEIVE12 | PORT_TYPE_SEND12
+        );
+        assert_eq!(center.get_refs12(10, RIGHT_SEND12).unwrap(), 1);
+    }
+
+    #[test]
+    fn probe_dead_notify_port_drops_delivery() {
+        let mut center = MachNotify12::new12();
+        center.allocate12(10, 4).unwrap();
+        center.add_send12(10, 1).unwrap();
+        center.allocate12(20, 4).unwrap();
+        center.add_send12(20, 1).unwrap();
+        center.request12(10, NOTIFY_DEAD_NAME12, 20, 0).unwrap();
+        // The notify port dies first; the dead-name
+        // delivery to it is dropped, not delivered.
+        center.destroy_receive12(20).unwrap();
+        center.destroy_receive12(10).unwrap();
+        assert!(center.deliveries12().is_empty());
+        assert_eq!(center.stats12().dropped_dead_notify, 1);
     }
 
     // VM inheritance
