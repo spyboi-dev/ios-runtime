@@ -119,3 +119,37 @@ source returns a Mach error instead of faulting the kernel). Our VM
 layer's copy/remap paths should return the same typed errors rather
 than trusting guest arguments; folded into multiproc probe
 expectations.
+
+## Update 2026-12-10: display pool, backdrop compute, IPC reply cost (PR #102, PR #111)
+
+Three measured speed fixes, oracle semantics for our display and
+multiproc paths:
+
+1. **Display image pool sized for in-flight frames (PR #102,
+   9854646).** At 120 Hz with asynchronous release-fence feedback,
+   5–6 acquired images can legitimately be in flight; a pool of 5
+   forced reclaim of the oldest image while the compositor still
+   held it (flicker, 50 ms present stalls). Raising the pool to 8
+   took forced reclamations from 41/s to 0 on device. Rule for our
+   present path: pool depth must cover refresh rate × release
+   latency, and a displayed image is never force-reclaimed — stall
+   or drop the new frame instead. Folded into `verify/commit-vsync`
+   expectations.
+2. **Backdrop compute budget (PR #102).** Even with compute blur
+   disabled, Core Animation submitted 220–556 backdrop compute
+   encoders/sec (850–1007 ms GPU time per second on Mali-G925).
+   `CA_DISABLE_BACKDROP_COMPUTE=1` cut peak encoders to 83–222/s.
+   Our QuartzCore stores filters without rendering them today; when
+   backdrop filters land, they need a per-frame compute budget and a
+   capability-gated disable, not unconditional submission. Folded
+   into metal-depth expectations.
+3. **Small-reply stack buffer for IPC exchange (PR #111, 95b3ab9).**
+   Their GPU IPC `exchange()` allocated and zeroed a ~64 KiB vector
+   per call (~1,200 calls/s while scrolling); >99% of replies carry
+   0 bytes of struct output. Receiving small replies
+   (`struct_out_max <= 256`, not the hello op) into an uninitialized
+   stack buffer, with a `MSG_TRUNC` check, cut kernel sys CPU
+   16.5% and CPU/frame 8.4% measured on device. Our multiproc
+   exchange path should carry the same shape: no heap allocation or
+   zeroing on the steady-state reply path, truncation rejected
+   cleanly. Folded into multiproc probe expectations.

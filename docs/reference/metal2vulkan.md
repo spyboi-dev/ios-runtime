@@ -105,3 +105,19 @@ worth matching in our renderer:
 
 Folded into `verify/metal-depth` probe expectations; no separate
 slice.
+
+## Update 2026-12-10: one-queue present and its lock cost (8858b3d, 24496bd)
+
+The runtime now asks for one queue on every device and runs presents
+on it under the submission lock, where a multi-queue family
+previously gave presenting its own queue. Their recorded known gap,
+with A/B figures: a present that blocks in the driver holds every
+submission behind the lock — 3D lock waits 0.042–0.152 ms/s with
+single waits of 7.2 and 12.3 ms beside the longest presents, frame
+rate and p99 gap unchanged or better. Semantics for our renderer:
+prefer a separate present queue when the family offers one; when
+present must share the submission queue, never hold the submission
+lock across a blocking present call — release, present, reacquire,
+or budget the hold and record it as a known gap with figures, as
+they do. Folded into `verify/metal-depth` and `verify/vulkancap`
+expectations; no separate slice.
