@@ -27,5 +27,12 @@
                 <data android:mimeType="application/octet-stream" />
             </intent-filter>
         </activity>
+        <!-- Sacrificial process for the native GPU capability
+             query: a driver fault there cannot kill the
+             launcher at startup. -->
+        <service
+            android:name=".GpuCheckService"
+            android:exported="false"
+            android:process=":gpucheck" />
     </application>
 </manifest>

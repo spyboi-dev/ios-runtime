@@ -1,7 +1,21 @@
 package dev.spyboy.iosruntime;
 
+import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
+import android.content.ServiceConnection;
 import android.content.SharedPreferences;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.Message;
+import android.os.Messenger;
+import android.os.RemoteException;
+
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * GPU capability check for Metal apps, run before the user needs it.
@@ -141,20 +155,115 @@ public final class GpuCheck {
     /**
      * Returns the GPU verdict, querying the native bridge and caching the
      * answer. With {@code force} false a cached answer is returned as-is.
-     * Safe to call off the main thread; the native query is quick.
+     * The query runs in the sacrificial {@code :gpucheck} process so a
+     * driver fault cannot kill the launcher; in safe mode the query is
+     * skipped entirely. Safe to call off the main thread.
      */
     public static Result run(Context context, boolean force) {
+        if (StartupTrail.safeMode(context)) {
+            Result hit = cached(context);
+            return hit != null ? hit : parse(null);
+        }
         if (!force) {
             Result hit = cached(context);
             if (hit != null) {
                 return hit;
             }
         }
-        Result result = parse(callNative());
+        String raw = queryIsolated(context);
+        if (raw == null) {
+            // The query process died or timed out: verdict
+            // unknown, and not cached, so the next launch
+            // retries instead of pinning a failure.
+            return parse(null);
+        }
+        Result result = parse(raw);
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putString(KEY_RAW, result.raw)
                 .putLong(KEY_AT, System.currentTimeMillis())
                 .apply();
         return result;
+    }
+
+    /**
+     * Runs the native query in the {@code :gpucheck} process.
+     * Returns the raw capability line ("" when the service is
+     * unavailable or the native side has no answer), or null
+     * when the query process died or timed out.
+     */
+    static String queryIsolated(Context context) {
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicReference<String> answer = new AtomicReference<>(null);
+        // Replies land on a dedicated thread so the wait works
+        // from any calling thread, main included.
+        android.os.HandlerThread replyThread = new android.os.HandlerThread("gpucheck-reply");
+        replyThread.start();
+        Messenger replyTo = new Messenger(new Handler(replyThread.getLooper()) {
+            @Override
+            public void handleMessage(Message msg) {
+                if (msg.what == GpuCheckService.MSG_RESULT) {
+                    Bundle data = msg.getData();
+                    answer.set(data == null ? "" : data.getString(GpuCheckService.KEY_RAW, ""));
+                    done.countDown();
+                }
+            }
+        });
+        ServiceConnection connection = new ServiceConnection() {
+            @Override
+            public void onServiceConnected(ComponentName name, IBinder service) {
+                Message query = Message.obtain(null, GpuCheckService.MSG_QUERY);
+                query.replyTo = replyTo;
+                try {
+                    new Messenger(service).send(query);
+                } catch (RemoteException e) {
+                    done.countDown();
+                }
+            }
+
+            @Override
+            public void onServiceDisconnected(ComponentName name) {
+                done.countDown();
+            }
+
+            @Override
+            public void onBindingDied(ComponentName name) {
+                done.countDown();
+            }
+
+            @Override
+            public void onNullBinding(ComponentName name) {
+                answer.set("");
+                done.countDown();
+            }
+        };
+        Intent intent = new Intent(context, GpuCheckService.class);
+        boolean bound;
+        try {
+            bound = context.bindService(intent, connection, Context.BIND_AUTO_CREATE);
+        } catch (RuntimeException e) {
+            return "";
+        }
+        if (!bound) {
+            // Service unavailable (unit tests, manifest
+            // problems): cache UNKNOWN like a missing library.
+            replyThread.quitSafely();
+            return "";
+        }
+        try {
+            if (!done.await(10, TimeUnit.SECONDS)) {
+                return null;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
+        } finally {
+            replyThread.quitSafely();
+            try {
+                context.unbindService(connection);
+            } catch (RuntimeException ignored) {
+                // Already unbound after a disconnect.
+            }
+        }
+        return answer.get();
     }
 }
