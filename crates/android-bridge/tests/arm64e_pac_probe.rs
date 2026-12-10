@@ -147,6 +147,7 @@ mod gate {
         assert!(pid >= 0, "fork for failure case");
         if pid == 0 {
             let ret = run(code, x1, x2);
+            eprintln!("arm64e_pac: failure-case child ret={ret} x1=0x{x1:x} x2=0x{x2:x}");
             unsafe { libc::_exit(ret as i32) };
         }
         let mut status: i32 = 0;
@@ -186,10 +187,46 @@ mod gate {
         let ret = run(&AUTH_AND_CALL, signed, diversifier);
         assert_eq!(ret, 42, "autia + call through fixup-signed pointer");
 
+        // The PAC field is 8 bits, so a fixed wrong
+        // diversifier collides with the signing PAC about
+        // 1 run in 256 (CI run 48595977990 hit it: autia
+        // succeeded and the guest returned 42). Pick the
+        // failure inputs by re-signing first (pacia never
+        // traps; a failing autia traps on some qemu
+        // builds): a diversifier fails against `signed`
+        // exactly when re-signing the plain pointer under
+        // it produces a different PAC, and the plain
+        // pointer fails under a diversifier exactly when
+        // signing it there changes it.
+        let resign = |div: u64| {
+            guest_memory::pac::sign_unauthenticated(
+                answer.addr(),
+                guest_memory::pac::KEY_IA,
+                div,
+            )
+        };
+        let wrong_diversifier = if pac_live {
+            [0x5a5au64, 0x1234, 0xffff, 0x1, 0x8000, 0x4242]
+                .into_iter()
+                .map(|mask| diversifier ^ mask)
+                .find(|div| resign(*div) != signed)
+                .expect("a diversifier that fails authentication")
+        } else {
+            diversifier ^ 0x5a5a
+        };
+        let plain_diversifier = if pac_live {
+            [diversifier, diversifier ^ 0x1111, diversifier ^ 0x2222, diversifier ^ 0x3333]
+                .into_iter()
+                .find(|div| resign(*div) != answer.addr())
+                .expect("a diversifier the plain pointer fails under")
+        } else {
+            diversifier
+        };
+
         // 2. Wrong diversifier: authentication fails when
         //    PAC is live (guest detects the poison and
         //    returns 7, or the failure traps).
-        let ret = run_failure_case(&AUTH_CHECK_POISON, signed, diversifier ^ 0x5a5a);
+        let ret = run_failure_case(&AUTH_CHECK_POISON, signed, wrong_diversifier);
         if pac_live {
             assert!(
                 ret == Some(7) || ret.is_none(),
@@ -202,7 +239,7 @@ mod gate {
         // 3. A plain (stripped) pointer fails authentication
         //    when PAC is live: this is why stripped fixups
         //    fault in arm64e guest code.
-        let ret = run_failure_case(&AUTH_CHECK_POISON, answer.addr(), diversifier);
+        let ret = run_failure_case(&AUTH_CHECK_POISON, answer.addr(), plain_diversifier);
         if pac_live {
             assert!(
                 ret == Some(7) || ret.is_none(),
