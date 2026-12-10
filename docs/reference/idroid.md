@@ -74,3 +74,48 @@ no hypervisor, no XNU: a small program, `ikernel`, stands in for the kernel.
 - Their kernel surface is iOS 27's; ours is iOS 15-18 userspace. Oracle
   value for Mach/BSD semantics, not a surface to clone.
 - GPL-3.0: read for behavior, write our own.
+
+## Update 2026-12-10: WebKit IPC kernel work (PR #97, merged 10b7099)
+
+"Support WebKit IPC, JIT aliases and IOSurface lifetimes" — the kernel
+changes needed to run WebKit's multi-process model. Verified at the PR
+and its diffs. Semantics that transfer to our multiproc/XPC and
+network-web-loads gaps:
+
+1. **Semaphore state lives with the shared port.** WebKit transfers
+   Mach semaphore rights between processes, so semaphore count/waiters
+   moved out of a per-process table into the shared IPC arena, keyed
+   by the port. A semaphore created in one task must signal/wait
+   correctly from another task holding the right.
+2. **Wake-one vs wake-all.** Their batched wake list now carries a
+   per-address flag: semaphore waiters wake one, message arrival wakes
+   all. Collapsing both to wake-all convoyed receivers.
+3. **`mach_port_get_refs` implemented**, and **IOSurface lifetime tied
+   to send rights**: when the last send right to a surface's port goes
+   away, the retained surface is released (collected during the IPC
+   critical section, freed after it).
+4. **JSC JIT aliases.** JavaScriptCore gets a shared backing for
+   anonymous JIT aliases (remap-share semantics) plus enough
+   contiguous address space for its Gigacage reservation. Our guest
+   WebKit/JS path will hit the same two requirements.
+5. **Refuse-and-retry for compressed IOSurface formats.** Creation in
+   Apple's lossless formats (`&w3r`, `&b38`) returns
+   `kIOReturnUnsupported`; WebKit retries with a linear format (78
+   refusals during one Safari page load). A typed refusal beats a
+   blank surface — the same discipline as metal2vulkan's refusals.
+6. **Guest probe tests as the gate:** `semshare`, `surfaceport`,
+   `remapshare`, `portsets` — cross-task semaphore, surface lifetime,
+   JIT alias, port reference checks, run against base and patched
+   kernels. The multiproc slice's probe gate should carry equivalents.
+
+## Update 2026-12-10: mach_vm_copy destination checks (PR #90, merged 4a37ed8)
+
+Every `mach_vm_copy` destination is now classified before writing:
+unallocated ranges return `KERN_INVALID_ADDRESS`, read-only ranges
+`KERN_PROTECTION_FAILURE`, the destination's protection is preserved
+in a snapshot (a copy must not silently make read-only memory
+writable or drop `PROT_EXEC`), and byte copies are fault-safe (a bad
+source returns a Mach error instead of faulting the kernel). Our VM
+layer's copy/remap paths should return the same typed errors rather
+than trusting guest arguments; folded into multiproc probe
+expectations.
