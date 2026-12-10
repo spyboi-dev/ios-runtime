@@ -1,0 +1,76 @@
+# iDroid (tiann) — reference notes
+
+Checked 2026-12-10 from a fresh clone of
+[tiann/iDroid](https://github.com/tiann/iDroid) (2,707 stars, GPL-3.0,
+v0.2 released 2026-12-10; tiann is silike/Twoyi's author). Behavior and
+architecture oracle only; GPL-3.0 code is not copied into this project.
+
+## What it is
+
+The unmodified iOS 27.2.1 userspace on Android, no root: launchd, ~200
+daemons, backboardd and SpringBoard to the Home Screen. No CPU emulation,
+no hypervisor, no XNU: a small program, `ikernel`, stands in for the kernel.
+
+- **Trap shape:** every guest `svc #0x80` is trapped by a seccomp filter
+  keyed on the instruction address and answered by ikernel: BSD syscalls,
+  Mach traps, Mach IPC (ports, rights, messages, MIG), kqueue/kevent,
+  pthread workqueue, IOKit.
+- **Process shape:** each iOS process is a Linux process made by `fork`.
+  Shared kernel state (ports, messages, process table) lives in one shared
+  memory arena.
+- **Cache preparation:** the dyld shared cache is prepared once ahead of
+  boots (`fwprep cache`): rebased at slide 0, thread-pointer reads
+  rewritten, arm64e authenticated branches/loads rewritten to plain ones
+  (PAC keys off via Linux 5.13 where present; LDAPR→LDAR without RCpc).
+  Boots after the first take under a minute.
+- **Hardware described, not emulated:** IOKit registry built from the
+  phone's device tree; display is a framebuffer service Core Animation
+  draws into; touch/buttons are HID services; audio is iDroid's own driver
+  inside iOS (`guest/audio`) handing mixed sound to ikernel, played by the
+  app's AudioTrack.
+- **GPU:** Metal through reims-vgpu to Vulkan, zero-copy frames at refresh
+  rate (Adreno mostly supported; `VK_EXT_attachment_feedback_loop_layout`
+  needed by one SpringBoard pipeline).
+- **IPA install:** share an .ipa to the app; an in-iOS installer daemon
+  (`guest/installer`, launchd job `dev.idroid.installd`) creates containers
+  and rebuilds the app database. Only unencrypted apps run.
+- **Requirements:** arm64 with LSE atomics, Linux 5.13+, 8 GB RAM, 50 GB
+  storage; firmware (~11 GB) downloaded from Apple on device, prepared in
+  ~2 minutes. First-run guide checks CPU/kernel/RAM/storage and probes GPU.
+
+## What transfers to iOS Runtime
+
+1. **Mach IPC arena.** Our Mach/XPC are in-process stubs. ikernel's
+   shared-memory arena (ports, rights, messages, process table) plus
+   fork-per-process is the concrete shape for our multi-process slice;
+   `kernel/ipc.cpp`, `mach.cpp`, `mig.cpp` are the semantics oracle for
+   port rights and MIG message layout.
+2. **Prepared-image fast launch.** Their cache is rebased and rewritten
+   once, so boots skip per-launch fixup work. Our analog: prebind the
+   guest system image at packaging time (P3 EROFS) — pre-rebased dylibs,
+   pre-resolved bind slots — so app launch does no symbol fixup for system
+   images.
+3. **arm64e handling.** Authenticated branches/loads rewritten to plain
+   ones at preparation time, PAC keys off where the kernel allows. Our
+   loader is arm64-only today; arm64e slices in modern IPAs need exactly
+   this treatment or a typed refusal.
+4. **Guest audio driver pattern.** A driver inside the guest hands mixed
+   PCM to the host, which plays it (AudioTrack). Our audio ends at a WAV
+   sink; the same split (guest mixes, host plays) fits our AVFoundation
+   bridge.
+5. **Trap-cost lesson.** seccomp traps on every svc are their syscall
+   cost; they keep hot paths (rendering, audio) out of the trap path.
+   Our dispatch optimization should likewise keep per-frame and per-sample
+   work guest-side or batched.
+6. **Installer daemon shape.** Inbox + in-guest installd that builds
+   containers and the app database. Our launcher installs host-side;
+   container creation semantics (data containers, group containers) are
+   the part worth matching.
+
+## What does not transfer
+
+- Booting all of iOS: 50 GB storage, 11 GB firmware download, hundreds of
+  processes. Our per-app model stays.
+- Their kernel surface is iOS 27's; ours is iOS 15-18 userspace. Oracle
+  value for Mach/BSD semantics, not a surface to clone.
+- GPL-3.0: read for behavior, write our own.
