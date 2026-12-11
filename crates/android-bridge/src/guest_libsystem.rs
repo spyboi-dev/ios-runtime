@@ -8237,7 +8237,9 @@ mod tests {
         // Same elapsed source: agreement to one tick
         // (41.67 ns) plus the gap between the two calls.
         assert!((media - mono).abs() < 0.01, "media {media} mono {mono}");
-        assert!(media > 1.5, "media {media}");
+        // Tick truncation can land media exactly on the
+        // 1.5 s advance.
+        assert!(media >= 1.5, "media {media}");
     }
 
     #[test]

@@ -117,7 +117,8 @@ fn media_and_monotonic_clocks_agree() {
         (media - mono).abs() < 0.01,
         "media {media} monotonic {mono}"
     );
-    assert!(media > 1.5, "media {media}");
+    // Tick truncation can land media exactly on 1.5.
+    assert!(media >= 1.5, "media {media}");
     // Media time also matches the tick conversion a guest
     // would compute from mach_absolute_time.
     let ticks = clock.ticks();
