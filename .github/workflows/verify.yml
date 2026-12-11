@@ -69,6 +69,7 @@ jobs:
           - lifeline_probe
           - damage_tiles_probe
           - surface_repaint_probe
+          - audio_drift_probe
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
