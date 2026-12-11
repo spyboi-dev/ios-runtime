@@ -399,7 +399,10 @@ const STUB_FRAME: u32 = 400;
 /// rounded up to a 16-byte slot.
 const STUB_SLOT: usize = 272;
 /// C-function stub slots pre-emitted for the caller's table.
-pub const C_FN_SLOTS: u64 = 1024;
+/// 1536 since the network-egress slice: the libSystem table
+/// filled 396..=989 and the socket family sits at 1024..=1053,
+/// past the QuartzCore/nib/media/metal/swift_once slots.
+pub const C_FN_SLOTS: u64 = 1536;
 /// Bulk-trap stub slots pre-emitted for unimplemented imports.
 /// Each slot is assigned to one symbol name at bind time.
 pub const BULK_SLOTS: u64 = 512;
