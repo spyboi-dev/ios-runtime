@@ -68,7 +68,8 @@ pub use driver_floor::{
     resolve_tu_debug, resolve_turnip_loader, timing_mode, turnip_loader_path,
     write_driver_selection, DrawRefusal, DrawRequirements, DriverChoice, DriverDecision,
     DriverFeatures, EffectiveDriver, FloorEvaluation, FloorFeature, FloorTier, TimingMode,
-    ADRENOTOOLS_FILE_NAME, CA_DISABLE_ASYNCHRONOUS, FLOOR_FEATURES, MIN_WORKGROUP_INVOCATIONS,
+    ADRENOTOOLS_FILE_NAME, CA_DISABLE_ASYNCHRONOUS, FLOOR_FEATURES, KERNEL_WORKGROUP_SIZE,
+    MIN_WORKGROUP_INVOCATIONS,
     TURNIP_DEBUG_DEFAULT, TURNIP_DRIVER_FILE_NAME, TURNIP_SHIM_FILE_NAME,
 };
 
