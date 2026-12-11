@@ -575,7 +575,10 @@ impl DarwinLayer {
         io_registry.publish_network_stack();
         let configd = configd::Configd::boot();
         let mut dynamic_store = round2::DynamicStore::new();
-        configd.publish_interface_namer(&mut dynamic_store);
+        // Publish the joined Wi-Fi state with the namer key:
+        // en0 IPv4, the primary interface, and the AirPort
+        // entry, so the guest boots connected at full signal.
+        configd.publish_network_state(&mut dynamic_store);
         Self {
             mappings: HashMap::new(),
             next_port: 1,
