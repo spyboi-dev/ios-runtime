@@ -329,11 +329,6 @@ pub const OPTIONAL_FEATURES: [OptionalFeature; 5] = [
     OptionalFeature::VertexPipelineStoresAndAtomics,
 ];
 
-/// Typed result of evaluating one driver against the floor,
-/// split by tier: missing-required gates the device,
-/// missing-optional travels with the capability report and
-/// refuses individual pipelines.
-
 /// Every extension device creation may enable, in enable
 /// order. This is the single creation-extensions source
 /// list: required, optional, tile-image, and calibrated
@@ -500,8 +495,10 @@ pub fn floor_table_check() -> FloorTableCheck {
     check_floor_table(&CREATION_EXTENSIONS, &FLOOR_TABLE)
 }
 
-/// Typed result of evaluating one driver against the floor.
->>>>>>> origin/verify/floor-table-completeness
+/// Typed result of evaluating one driver against the floor,
+/// split by tier: missing-required gates the device,
+/// missing-optional travels with the capability report and
+/// refuses individual pipelines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FloorEvaluation {
     /// Required features the driver lacks, in report order.
