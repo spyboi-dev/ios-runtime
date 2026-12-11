@@ -8,6 +8,9 @@ description = "Native ARM64 guest execution state and ABI bridge"
 [dependencies]
 guest-memory = { path = "../guest-memory" }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 macho-parser = { path = "../macho-parser" }
 macho-loader = { path = "../macho-loader" }
