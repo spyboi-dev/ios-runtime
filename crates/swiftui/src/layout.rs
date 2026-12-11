@@ -253,7 +253,10 @@ pub(crate) fn measure_ctx(node: &ViewNode, proposal: Proposal, font: Option<f32>
         | ViewNode::OutlineGroup { .. }
         | ViewNode::Gauge { .. }
         | ViewNode::AsyncImage { .. }
-        | ViewNode::Alert { .. } => greedy_size(proposal),
+        | ViewNode::Alert { .. }
+        // A scroll-position wrapper renders a scroll view,
+        // which takes the offered size like `ScrollView`.
+        | ViewNode::ScrollPosition { .. } => greedy_size(proposal),
         // Wrappers that size exactly as their child.
         ViewNode::Environment { child, .. }
         | ViewNode::PreferenceKey { child, .. }
@@ -262,7 +265,6 @@ pub(crate) fn measure_ctx(node: &ViewNode, proposal: Proposal, font: Option<f32>
         | ViewNode::ConfirmationDialog { child, .. }
         | ViewNode::Searchable { child, .. }
         | ViewNode::Refreshable { child, .. }
-        | ViewNode::ScrollPosition { child, .. }
         | ViewNode::OnChange { child, .. }
         | ViewNode::Task { child, .. }
         | ViewNode::OnAppear { child, .. }

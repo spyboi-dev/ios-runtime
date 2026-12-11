@@ -4327,21 +4327,21 @@ impl SwiftUIRuntime {
                 self.render_node(child, frame)
             }
             ViewNode::GeometryReader { size, child } => {
-                // The child is proposed the reader's size,
-                // chooses its own size, and sits at the
-                // reader's top-leading corner.
+                // The reader takes the offered size; the child
+                // is proposed that size, chooses its own, and
+                // sits at the reader's top-leading corner. The
+                // wrapper view carries the reader's frame so
+                // rendered geometry matches the measured size.
+                let id = self.ui.create_view("UIView", frame)?;
                 let child_size = layout::measure_ctx(
                     child,
                     layout::Proposal::new(size.width, size.height),
                     self.render_font,
                 );
-                let child_frame = CGRect::new(
-                    frame.x(),
-                    frame.y(),
-                    child_size.width,
-                    child_size.height,
-                );
-                let id = self.render_node(child, child_frame)?;
+                let child_frame =
+                    CGRect::new(0.0, 0.0, child_size.width, child_size.height);
+                let child_id = self.render_node(child, child_frame)?;
+                self.ui.add_subview(id, child_id)?;
                 self.geometry_sizes.insert(id, *size);
                 Ok(id)
             }
@@ -5005,6 +5005,22 @@ impl SwiftUIRuntime {
         }
     }
 
+    /// Every label view id in the subtree rooted at `id`,
+    /// including `id` itself.
+    fn label_subtree(&self, id: ViewId) -> Vec<ViewId> {
+        let mut labels = Vec::new();
+        let mut stack = vec![id];
+        while let Some(current) = stack.pop() {
+            if self.ui.labels.contains_key(&current) {
+                labels.push(current);
+            }
+            if let Ok(view) = self.ui.view(current) {
+                stack.extend(view.subviews.iter().copied());
+            }
+        }
+        labels
+    }
+
     fn record_modifier(&mut self, id: ViewId, modifier: &Modifier) {
         self.applied_modifiers
             .entry(id)
@@ -5022,13 +5038,20 @@ impl SwiftUIRuntime {
                 self.ui.view_mut(id)?.background_color = Some(color.clone());
             }
             Modifier::ForegroundColor(color) => {
-                if let Some(label) = self.ui.labels.get_mut(&id) {
-                    label.text_color = color.clone();
+                // Applies to every label in the subtree: a
+                // layout wrapper (padding, frame) between the
+                // modifier and its text must not swallow it.
+                for label_id in self.label_subtree(id) {
+                    if let Some(label) = self.ui.labels.get_mut(&label_id) {
+                        label.text_color = color.clone();
+                    }
                 }
             }
             Modifier::Font(size) => {
-                if let Some(label) = self.ui.labels.get_mut(&id) {
-                    label.font = coregraphics::CGFont::test_font(*size);
+                for label_id in self.label_subtree(id) {
+                    if let Some(label) = self.ui.labels.get_mut(&label_id) {
+                        label.font = coregraphics::CGFont::test_font(*size);
+                    }
                 }
             }
             // Layout modifiers are handled by `render_modified`
@@ -5755,12 +5778,19 @@ mod tests {
             .foreground_color(CGColor::blue())
             .font(24.0);
         let root = rt.render(&node).unwrap();
-        let label = rt.ui.labels.get(&root).unwrap();
+        // Padding renders a wrapper view; the label sits
+        // inside it at the padding inset, and the background
+        // paints the wrapper.
+        let label_id = rt.ui.view(root).unwrap().subviews[0];
+        let label = rt.ui.labels.get(&label_id).unwrap();
         assert_eq!(label.text_color, CGColor::blue());
         assert_eq!(label.font.size, 24.0);
         assert_eq!(rt.ui.view(root).unwrap().background_color, Some(CGColor::red()));
-        let frame = rt.ui.view(root).unwrap().frame;
-        assert!((frame.x() - 10.0).abs() < 0.01);
+        let label_frame = rt.ui.view(label_id).unwrap().frame;
+        assert!((label_frame.x() - 10.0).abs() < 0.01);
+        assert!((label_frame.y() - 10.0).abs() < 0.01);
+        let root_frame = rt.ui.view(root).unwrap().frame;
+        assert!((root_frame.width() - (label_frame.width() + 20.0)).abs() < 0.01);
     }
 
     #[test]
@@ -5835,7 +5865,17 @@ mod tests {
         assert_eq!(rt.ui.view(root).unwrap().subviews.len(), 2);
         let first = rt.ui.view(root).unwrap().subviews[0];
         let second = rt.ui.view(root).unwrap().subviews[1];
-        assert_eq!(rt.ui.view(first).unwrap().frame, rt.ui.view(second).unwrap().frame);
+        let first_frame = rt.ui.view(first).unwrap().frame;
+        let second_frame = rt.ui.view(second).unwrap().frame;
+        // Children keep their own sizes and center on each
+        // other: "Front" (44.61 wide) sizes the stack, "Back"
+        // (41.27 wide) centers inside it.
+        assert!((first_frame.width() - 41.271484).abs() < 0.01);
+        assert!((second_frame.width() - 44.6084).abs() < 0.01);
+        assert!((first_frame.x() - 1.668457).abs() < 0.01);
+        assert_eq!(second_frame.x(), 0.0);
+        assert_eq!(first_frame.y(), second_frame.y());
+        assert_eq!(first_frame.height(), second_frame.height());
     }
 
     #[test]
@@ -5930,11 +5970,14 @@ mod tests {
             rt.ui.scroll_views[&root].content_offset,
             CGPoint::new(0.0, 500.0)
         );
-        // Offsets clamp to the content size minus the viewport.
+        // Offsets clamp to the content size minus the
+        // viewport. The root scroll view is proposed the
+        // safe area, so its viewport is 763 tall
+        // (844 - 47 top - 34 bottom), not the full screen.
         rt.scroll_to(root, 0.0, 5000.0).unwrap();
         assert_eq!(
             rt.ui.scroll_views[&root].content_offset.y,
-            2000.0 - 844.0
+            2000.0 - 763.0
         );
     }
 
@@ -6001,7 +6044,13 @@ mod tests {
         let node = ViewNode::geometry_reader(ViewNode::text("Measured"), 390.0, 100.0);
         let root = rt.render(&node).unwrap();
         assert_eq!(rt.geometry_size(root), Some(CGSize::new(390.0, 100.0)));
-        assert_eq!(rt.ui.labels[&root].text, "Measured");
+        // The reader view carries the offered size; the child
+        // label sits at its top-leading corner at its own size.
+        let label_id = rt.ui.view(root).unwrap().subviews[0];
+        assert_eq!(rt.ui.labels[&label_id].text, "Measured");
+        let label_frame = rt.ui.view(label_id).unwrap().frame;
+        assert_eq!(label_frame.x(), 0.0);
+        assert_eq!(label_frame.y(), 0.0);
         let frame = rt.ui.view(root).unwrap().frame;
         assert_eq!(frame.width(), 390.0);
         assert_eq!(frame.height(), 100.0);
@@ -6409,6 +6458,10 @@ mod tests {
         let frame = rt.ui.view(sized).unwrap().frame;
         assert_eq!(frame.width(), 100.0);
         assert_eq!(frame.height(), 50.0);
+        // Offset shifts the laid-out position (the root is
+        // centered in the safe area) by the offset amount.
+        let unmoved = rt.render(&ViewNode::text("Moved")).unwrap();
+        let unmoved_frame = rt.ui.view(unmoved).unwrap().frame;
         let moved = rt
             .render(&ViewNode::modified(
                 ViewNode::text("Moved"),
@@ -6416,8 +6469,11 @@ mod tests {
             ))
             .unwrap();
         let moved_frame = rt.ui.view(moved).unwrap().frame;
-        assert_eq!(moved_frame.x(), 10.0);
-        assert_eq!(moved_frame.y(), 20.0);
+        assert_eq!(moved_frame.x(), unmoved_frame.x() + 10.0);
+        assert_eq!(moved_frame.y(), unmoved_frame.y() + 20.0);
+        assert_eq!(moved_frame.width(), unmoved_frame.width());
+        // Position centers the content on the point in
+        // parent coordinates.
         let placed = rt
             .render(&ViewNode::modified(
                 ViewNode::text("Placed"),
@@ -6425,8 +6481,12 @@ mod tests {
             ))
             .unwrap();
         let placed_frame = rt.ui.view(placed).unwrap().frame;
-        assert_eq!(placed_frame.x(), 5.0);
-        assert_eq!(placed_frame.y(), 6.0);
+        let placed_child = rt.ui.view(placed).unwrap().subviews[0];
+        let child_frame = rt.ui.view(placed_child).unwrap().frame;
+        let center_x = placed_frame.x() + child_frame.x() + child_frame.width() / 2.0;
+        let center_y = placed_frame.y() + child_frame.y() + child_frame.height() / 2.0;
+        assert!((center_x - 5.0).abs() < 0.01, "center_x {center_x}");
+        assert!((center_y - 6.0).abs() < 0.01, "center_y {center_y}");
         // Effect modifiers on a stack of views.
         let node = ViewNode::vstack(vec![
             ViewNode::modified(ViewNode::text("Faded"), Modifier::Opacity(0.5)),
@@ -7305,7 +7365,8 @@ mod integration {
         let node = ViewNode::geometry_reader(ViewNode::text("Measured"), 390.0, 100.0);
         let root = rt.render(&node).unwrap();
         assert_eq!(rt.geometry_size(root), Some(CGSize::new(390.0, 100.0)));
-        assert_eq!(rt.ui.labels[&root].text, "Measured");
+        let label_id = rt.ui.view(root).unwrap().subviews[0];
+        assert_eq!(rt.ui.labels[&label_id].text, "Measured");
 
         // 3. A file-backed mmap reads 21 from a file.
         let dir = std::env::temp_dir().join("ios-runtime-m29-integration");
