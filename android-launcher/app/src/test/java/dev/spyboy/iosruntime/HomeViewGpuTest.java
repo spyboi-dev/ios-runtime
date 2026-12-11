@@ -102,9 +102,25 @@ public class HomeViewGpuTest {
         assertNotNull(findText(home, "GPU limited: Metal apps use CPU rendering"));
 
         View card = findByDescription(home,
-                "GPU limited: Metal apps use CPU rendering");
+                "GPU limited: Metal apps use CPU rendering. "
+                        + "Mali-G720 · Vulkan 1.3");
         assertNotNull(card);
         assertTrue(card.performClick());
         assertEquals(true, listener.rechecked);
+    }
+
+    @Test
+    public void gpuCardDetailLineNamesDeviceDepthTierAndMissing() {
+        Context context = RuntimeEnvironment.getApplication();
+        HomeView home = new HomeView(context, new Listener());
+        home.setGpuResult(GpuCheck.parse(
+                "device=Adreno 618;vulkan=1.1;d32=1;verdict=ready;"
+                        + "depth=D32_SFLOAT;"
+                        + "floor=small:shaderOutputLayer,shaderOutputViewportIndex;"
+                        + "tier=small;driver=system;timing=untimed"));
+        assertNotNull(findText(home, "GPU ready for Metal apps"));
+        assertNotNull(findText(home,
+                "Adreno 618 · Vulkan 1.1 · depth D32_SFLOAT · tier small"
+                        + " · missing shaderOutputLayer,shaderOutputViewportIndex"));
     }
 }

@@ -113,15 +113,53 @@ impl From<DrawRefusal> for VulkanError {
 /// scan is word-exact on the decoration instruction, so
 /// other built-ins and unrelated words never match.
 fn spirv_uses_layer_output(words: &[u32]) -> bool {
+    spirv_uses_builtin(words, 9)
+}
+
+/// True when the module decorates a variable with the
+/// `ViewportIndex` built-in (SPIR-V BuiltIn 10), which
+/// needs `shaderOutputViewportIndex`.
+fn spirv_uses_viewport_index_output(words: &[u32]) -> bool {
+    spirv_uses_builtin(words, 10)
+}
+
+fn spirv_uses_builtin(words: &[u32], builtin: u32) -> bool {
     const OP_DECORATE: u32 = 71;
     const DECORATION_BUILT_IN: u32 = 11;
-    const BUILT_IN_LAYER: u32 = 9;
     words.windows(4).any(|w| {
         w[0] & 0xffff == OP_DECORATE
             && w[0] >> 16 == 4
             && w[2] == DECORATION_BUILT_IN
-            && w[3] == BUILT_IN_LAYER
+            && w[3] == builtin
     })
+}
+
+/// True when the module declares the `Int64` capability
+/// (OpCapability 17, operand 11), which needs
+/// `shaderInt64`.
+fn spirv_uses_int64(words: &[u32]) -> bool {
+    const OP_CAPABILITY: u32 = 17;
+    const CAPABILITY_INT64: u32 = 11;
+    words
+        .windows(2)
+        .any(|w| w[0] & 0xffff == OP_CAPABILITY && w[0] >> 16 == 2 && w[1] == CAPABILITY_INT64)
+}
+
+/// Floor requirements a vertex+fragment pair declares, from
+/// its SPIR-V: layer and viewport-index outputs, int64.
+/// Point size is never emitted (triangle pipelines), so
+/// `large_points` stays unneeded.
+fn shader_requirements(vert_spv: &[u32], frag_spv: &[u32]) -> DrawRequirements {
+    DrawRequirements {
+        shader_output_layer: spirv_uses_layer_output(vert_spv)
+            || spirv_uses_layer_output(frag_spv),
+        layered_framebuffer: false,
+        shader_output_viewport_index: spirv_uses_viewport_index_output(vert_spv)
+            || spirv_uses_viewport_index_output(frag_spv),
+        shader_int64: spirv_uses_int64(vert_spv) || spirv_uses_int64(frag_spv),
+        large_points: false,
+        workgroup_invocations: 0,
+    }
 }
 
 fn spv_words(bytes: &[u8]) -> Vec<u32> {
@@ -456,12 +494,15 @@ impl GpuCapabilityReport {
                 floor.missing_names()
             ))
         } else {
-            // The small tier renders on the GPU but refuses
-            // layered work typed; the verdict says so instead
-            // of claiming full capability.
+            // The small tier renders on the GPU; draws
+            // needing a missing feature refuse typed. The
+            // verdict names the missing features instead of
+            // claiming full capability.
             let small = (floor.tier == FloorTier::Small).then(|| {
-                "small Vulkan floor (missing shaderOutputLayer); layered rendering refused"
-                    .to_string()
+                format!(
+                    "small Vulkan floor (missing {}); draws needing a missing feature are refused",
+                    floor.missing_names()
+                )
             });
             match depth_format {
                 Some(f) if f.full_precision() => {
@@ -590,9 +631,10 @@ impl GpuCapabilityReport {
                 .join(",")
         };
         format!(
-            "device={name};vulkan={vulkan};d32={};verdict={verdict};depth={format};detail={};floor={floor};optional={optional};driver={};driverid={};workarounds={workarounds};timing={};fetch={};roa={};tile={};ext={ext}",
+            "device={name};vulkan={vulkan};d32={};verdict={verdict};depth={format};detail={};floor={floor};tier={};optional={optional};driver={};driverid={};workarounds={workarounds};timing={};fetch={};roa={};tile={};ext={ext}",
             u8::from(d32),
             self.verdict.detail(),
+            self.floor.tier.name(),
             self.driver.name(),
             self.driver_identity.driver_id.name(),
             self.timing.name(),
@@ -702,6 +744,9 @@ fn creation_extension_name(extension: CreationExtension) -> &'static std::ffi::C
         }
         CreationExtension::ShaderTileImage => vk::EXT_SHADER_TILE_IMAGE_NAME,
         CreationExtension::Robustness2 => vk::EXT_ROBUSTNESS2_NAME,
+        CreationExtension::ShaderViewportIndexLayer => {
+            vk::EXT_SHADER_VIEWPORT_INDEX_LAYER_NAME
+        }
     }
 }
 
@@ -811,19 +856,18 @@ fn calibrated_timestamps_extension(
 /// `shaderTessellationAndGeometryPointSize`,
 /// `multiViewport`, `vertexPipelineStoresAndAtomics`).
 /// `shaderOutputLayer` and `shaderOutputViewportIndex` come
-/// from the Vulkan 1.2 feature struct, read only on 1.2+
-/// devices through a 1.1+ instance
-/// (`vkGetPhysicalDeviceFeatures2`); the compute workgroup
-/// limit comes from `VkPhysicalDeviceLimits`. Older devices
-/// read the output features absent and fail the full floor
-/// (and the small floor when anything else is missing too),
-/// the conservative verdict. `robustImageAccess2` and
-/// `nullDescriptor` come from
+/// from the Vulkan 1.2 feature struct on 1.2+ devices, and
+/// on older devices from `VK_EXT_shader_viewport_index_layer`
+/// presence (the extension's features are implicit: a
+/// device offering the extension supports both outputs,
+/// and enabling the extension enables them); the compute
+/// workgroup limit comes from `VkPhysicalDeviceLimits`.
+/// `robustImageAccess2` and `nullDescriptor` come from
 /// `VkPhysicalDeviceRobustness2FeaturesEXT`, chained only
 /// when `VK_EXT_robustness2` is offered; without the
-/// extension both read absent, so `nullDescriptor` fails
-/// the required tier. Rasterization-order color access is
-/// chained the same way when its extension is offered.
+/// extension both read absent. Rasterization-order color
+/// access is chained the same way when its extension is
+/// offered.
 fn query_driver_features(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
@@ -875,6 +919,13 @@ fn query_driver_features(
         if read_v12 {
             features.shader_output_layer = v12.shader_output_layer != vk::FALSE;
             features.shader_output_viewport_index = v12.shader_output_viewport_index != vk::FALSE;
+        } else if device_offers_extension(
+            instance,
+            physical,
+            CreationExtension::ShaderViewportIndexLayer,
+        ) {
+            features.shader_output_layer = true;
+            features.shader_output_viewport_index = true;
         }
         if read_robustness2 {
             features.robust_image_access2 = robustness2.robust_image_access2 != vk::FALSE;
@@ -884,6 +935,13 @@ fn query_driver_features(
             features.rasterization_order_color_attachment_access =
                 raster_order.rasterization_order_color_attachment_access != vk::FALSE;
         }
+    } else if device_offers_extension(
+        instance,
+        physical,
+        CreationExtension::ShaderViewportIndexLayer,
+    ) {
+        features.shader_output_layer = true;
+        features.shader_output_viewport_index = true;
     }
     features
 }
@@ -1187,6 +1245,18 @@ impl VulkanSoftwareDevice {
                 }
                 CreationExtension::ShaderTileImage => tile_enabled,
                 CreationExtension::Robustness2 => robustness2_offered,
+                // Pre-1.2 devices carry the output features
+                // in this extension; enabling it enables
+                // both outputs (the 1.2 feature struct
+                // covers newer devices).
+                CreationExtension::ShaderViewportIndexLayer => {
+                    props.api_version < vk::make_api_version(0, 1, 2, 0)
+                        && device_offers_extension(
+                            &instance,
+                            physical,
+                            CreationExtension::ShaderViewportIndexLayer,
+                        )
+                }
             })
             .collect();
         let extension_names: Vec<*const std::ffi::c_char> = enabled_extensions
@@ -1299,16 +1369,15 @@ impl VulkanSoftwareDevice {
     }
 
     /// Gate one draw or pipeline on this device's floor
-    /// tier. On the small tier, layered work (shader output
-    /// layer or layered framebuffer attachments) returns a
-    /// typed [`VulkanError::DrawRefused`] so the caller
-    /// falls back for that work instead of mis-rendering;
-    /// non-layered work proceeds.
+    /// evaluation. Work needing a feature the driver lacks
+    /// returns a typed [`VulkanError::DrawRefused`] so the
+    /// caller falls back for that work instead of
+    /// mis-rendering; base work proceeds on either tier.
     pub fn check_draw_requirements(
         &self,
         requirements: DrawRequirements,
     ) -> Result<(), VulkanError> {
-        check_draw_requirements(self.floor_tier(), requirements).map_err(VulkanError::from)
+        check_draw_requirements(self.floor_evaluation(), requirements).map_err(VulkanError::from)
     }
 
     /// The driver selection outcome for this device.
@@ -1514,14 +1583,10 @@ impl VulkanSoftwareDevice {
         // This pipeline uses one viewport, so multiViewport
         // is never required.
         self.check_pipeline_requirements(vert_spv, frag_spv, 1)?;
-        // Floor gate before any pipeline work: a shader
-        // writing the layer output needs the full tier. The
-        // framebuffer here is single-layer.
-        self.check_draw_requirements(DrawRequirements {
-            shader_output_layer: spirv_uses_layer_output(vert_spv)
-                || spirv_uses_layer_output(frag_spv),
-            layered_framebuffer: false,
-        })?;
+        // Floor gate before any pipeline work: shaders
+        // using a feature this driver lacks refuse typed.
+        // The framebuffer here is single-layer.
+        self.check_draw_requirements(shader_requirements(vert_spv, frag_spv))?;
         let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let device = &self.device;
         let format = vk::Format::R8G8B8A8_UNORM;
@@ -1925,6 +1990,13 @@ impl VulkanSoftwareDevice {
         constants: &[(u32, f32)],
     ) -> Result<Vec<f32>, VulkanError> {
         use crate::compute::COMPUTE_LOCAL_SIZE;
+        // Floor gate: the kernel workgroup and any int64 use
+        // must fit this driver, refused typed otherwise.
+        self.check_draw_requirements(DrawRequirements {
+            shader_int64: spirv_uses_int64(compute_spv),
+            workgroup_invocations: COMPUTE_LOCAL_SIZE,
+            ..DrawRequirements::BASE
+        })?;
         if output_len == 0 {
             return Err(VulkanError::LoadFailed(
                 "compute dispatch needs at least one output element".to_string(),
@@ -2363,14 +2435,10 @@ impl VulkanSoftwareDevice {
                 "push constants must be a multiple of 4 bytes".to_string(),
             ));
         }
-        // Floor gate: the scene framebuffer is single-layer,
-        // but its shaders may write the layer output, which
-        // needs the full tier.
-        self.check_draw_requirements(DrawRequirements {
-            shader_output_layer: spirv_uses_layer_output(scene.vert_spv)
-                || spirv_uses_layer_output(scene.frag_spv),
-            layered_framebuffer: false,
-        })?;
+        // Floor gate: the scene framebuffer is single-layer;
+        // its shaders may still use a feature this driver
+        // lacks, which refuses typed.
+        self.check_draw_requirements(shader_requirements(scene.vert_spv, scene.frag_spv))?;
         let (width, height) = (scene.width.max(1), scene.height.max(1));
         let pixel_count = (width as usize) * (height as usize);
         if scene.initial_rgba.len() != pixel_count * 4
@@ -4728,7 +4796,7 @@ mod tests {
         assert_eq!(full.verdict, GpuVerdict::Full);
         assert_eq!(
             full.compact(),
-            "device=Test GPU;vulkan=1.3;d32=1;verdict=ready;depth=D32_SFLOAT;detail=full;floor=pass;optional=none;driver=system;driverid=qualcomm-proprietary;workarounds=adreno840-flexrender-two-subpass;timing=calibrated;fetch=none;roa=0;tile=0;ext=VK_EXT_calibrated_timestamps"
+            "device=Test GPU;vulkan=1.3;d32=1;verdict=ready;depth=D32_SFLOAT;detail=full;floor=pass;tier=full;optional=none;driver=system;driverid=qualcomm-proprietary;workarounds=adreno840-flexrender-two-subpass;timing=calibrated;fetch=none;roa=0;tile=0;ext=VK_EXT_calibrated_timestamps"
         );
 
         let packed = GpuCapabilityReport::from_device(
@@ -4753,7 +4821,7 @@ mod tests {
         assert!(packed_compact.contains("depth=D24_UNORM_S8_UINT;"));
         assert!(packed_compact.contains("detail=limited:depth precision reduced"));
         assert!(packed_compact
-            .contains("floor=pass;optional=none;driver=system;driverid=unknown;workarounds=none;timing=untimed"));
+            .contains("floor=pass;tier=full;optional=none;driver=system;driverid=unknown;workarounds=none;timing=untimed"));
 
         let none = GpuCapabilityReport::from_device(
             "Test GPU".to_string(),
@@ -4805,14 +4873,14 @@ mod tests {
         // workgroup limit, named as a shortfall.
         assert_eq!(
             report.floor.missing_names(),
-            "shaderInt64,shaderOutputLayer,shaderOutputViewportIndex,largePoints,nullDescriptor,maxComputeWorkGroupInvocations<512"
+            "shaderInt64,shaderOutputLayer,shaderOutputViewportIndex,largePoints,nullDescriptor,maxComputeWorkGroupInvocations<64"
         );
         assert!(matches!(report.verdict, GpuVerdict::Limited(_)));
         let compact = report.compact();
         assert!(compact.contains("verdict=limited;"));
         assert!(compact.contains("detail=limited:below Vulkan floor (missing shaderInt64"));
         assert!(compact.contains(
-            "floor=fail:shaderInt64,shaderOutputLayer,shaderOutputViewportIndex,largePoints,nullDescriptor,maxComputeWorkGroupInvocations<512;optional=missing:robustImageAccess2,shaderClipDistance,shaderTessellationAndGeometryPointSize,multiViewport,vertexPipelineStoresAndAtomics;driver=cpu;driverid=unknown;workarounds=none;timing=calibrated"
+            "floor=fail:shaderInt64,shaderOutputLayer,shaderOutputViewportIndex,largePoints,nullDescriptor,maxComputeWorkGroupInvocations<64;tier=none;optional=missing:robustImageAccess2,shaderClipDistance,shaderTessellationAndGeometryPointSize,multiViewport,vertexPipelineStoresAndAtomics;driver=cpu;driverid=unknown;workarounds=none;timing=calibrated"
         ));
 
         // The same device through Turnip (floor cleared,
@@ -4836,7 +4904,7 @@ mod tests {
         );
         assert_eq!(turnip.verdict, GpuVerdict::Full);
         assert!(turnip.compact().contains(
-            "verdict=ready;depth=D32_SFLOAT;detail=full;floor=pass;optional=none;driver=turnip;driverid=mesa-turnip;workarounds=none;timing=untimed"
+            "verdict=ready;depth=D32_SFLOAT;detail=full;floor=pass;tier=full;optional=none;driver=turnip;driverid=mesa-turnip;workarounds=none;timing=untimed"
         ));
     }
 
@@ -4876,6 +4944,7 @@ mod tests {
         assert!(compact.contains("floor=pass;optional=missing:robustImageAccess2,shaderClipDistance,shaderTessellationAndGeometryPointSize,multiViewport,vertexPipelineStoresAndAtomics;"), "{compact}");
         assert!(compact.contains("detail=limited:optional Vulkan features absent (robustImageAccess2"), "{compact}");
         assert!(compact.contains("driverid=arm-proprietary;workarounds=none;"), "{compact}");
+
     }
 
     #[test]
@@ -4911,14 +4980,123 @@ mod tests {
         assert!(compact.contains("verdict=ready;"), "{compact}");
         assert!(
             compact.contains(
-                "detail=limited:small Vulkan floor (missing shaderOutputLayer); layered rendering refused"
+                "detail=limited:small Vulkan floor (missing shaderOutputLayer); draws needing a missing feature are refused"
             ),
             "{compact}"
         );
         assert!(
-            compact.contains("floor=small:shaderOutputLayer;optional=none;driver=system;"),
+            compact.contains("floor=small:shaderOutputLayer;tier=small;optional=none;driver=system;"),
             "{compact}"
         );
+    }
+
+    #[test]
+    fn adreno_618_shape_ready_on_small_tier() {
+        // The device behind the 2026-12-12 "GPU limited"
+        // report: Snapdragon 720G, Adreno 618, Vulkan 1.1.
+        // Core floor present (shaderInt64, largePoints,
+        // D32 depth); the 1.2 output features absent and
+        // VK_EXT_shader_viewport_index_layer not offered.
+        // The verdict is ready on the small tier, layered
+        // draws refuse typed, and the missing features are
+        // named for the GPU card.
+        let features = DriverFeatures {
+            shader_output_layer: false,
+            shader_output_viewport_index: false,
+            max_compute_workgroup_invocations: 256,
+            ..DriverFeatures::full_floor()
+        };
+        let report = GpuCapabilityReport::from_device(
+            "Adreno 618".to_string(),
+            (1, 1),
+            DepthFormatSupport {
+                d32_sfloat: true,
+                ..DepthFormatSupport::default()
+            },
+            features,
+            EffectiveDriver::System,
+        );
+        assert_eq!(report.floor.tier, FloorTier::Small);
+        assert!(report.floor.gpu_usable());
+        let compact = report.compact();
+        assert!(compact.contains("verdict=ready;"), "{compact}");
+        assert!(compact.contains("depth=D32_SFLOAT;"), "{compact}");
+        assert!(compact.contains("tier=small;"), "{compact}");
+        assert!(
+            compact.contains("floor=small:shaderOutputLayer,shaderOutputViewportIndex;"),
+            "{compact}"
+        );
+        // Layered and viewport-indexed draws refuse typed;
+        // base draws proceed.
+        assert!(check_draw_requirements(
+            &report.floor,
+            DrawRequirements::BASE
+        )
+        .is_ok());
+        assert!(matches!(
+            check_draw_requirements(
+                &report.floor,
+                DrawRequirements {
+                    shader_output_layer: true,
+                    ..DrawRequirements::BASE
+                }
+            ),
+            Err(DrawRefusal::LayeredRendering { .. })
+        ));
+        assert!(matches!(
+            check_draw_requirements(
+                &report.floor,
+                DrawRequirements {
+                    shader_output_viewport_index: true,
+                    ..DrawRequirements::BASE
+                }
+            ),
+            Err(DrawRefusal::MissingFeature {
+                feature: crate::FloorFeature::ShaderOutputViewportIndex,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn viewport_index_layer_extension_shape_full_ready() {
+        // Same 1.1 device with VK_EXT_shader_viewport_index_layer
+        // offered: query_driver_features reads both outputs
+        // as present, so the floor clears in full.
+        let features = DriverFeatures {
+            max_compute_workgroup_invocations: 256,
+            ..DriverFeatures::full_floor()
+        };
+        let report = GpuCapabilityReport::from_device(
+            "Adreno 618".to_string(),
+            (1, 1),
+            DepthFormatSupport {
+                d32_sfloat: true,
+                ..DepthFormatSupport::default()
+            },
+            features,
+            EffectiveDriver::System,
+        );
+        assert_eq!(report.floor.tier, FloorTier::Full);
+        assert_eq!(report.verdict, GpuVerdict::Full);
+        assert!(report.compact().contains("verdict=ready;"));
+        assert!(report.compact().contains("tier=full;"));
+    }
+
+    #[test]
+    fn spirv_feature_scans_match_only_their_feature() {
+        // OpDecorate %id BuiltIn ViewportIndex: (4<<16)|71, id, 11, 10.
+        let viewport = [(4 << 16) | 71, 7, 11, 10];
+        assert!(spirv_uses_viewport_index_output(&viewport));
+        assert!(!spirv_uses_layer_output(&viewport));
+        // OpCapability Int64: (2<<16)|17, 11.
+        let int64 = [(2 << 16) | 17, 11];
+        assert!(spirv_uses_int64(&int64));
+        // OpCapability Shader (1) is not int64.
+        let shader = [(2 << 16) | 17, 1];
+        assert!(!spirv_uses_int64(&shader));
+        assert!(!spirv_uses_int64(&spv_words(VERT_SPV)));
+        assert!(!spirv_uses_viewport_index_output(&spv_words(FRAG_SPV)));
     }
 
     #[test]

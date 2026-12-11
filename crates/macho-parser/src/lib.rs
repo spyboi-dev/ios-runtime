@@ -576,10 +576,17 @@ fn parse_load_command(
             image.chained_fixups = Some(Region { offset: off, size });
             Ok(())
         }
-        LC_ENCRYPTION_INFO_64 => {
-            // encryption_info_command_64 is 24 bytes: cmd, cmdsize,
-            // cryptoff, cryptsize, cryptid, pad.
-            if cmdsize < 24 {
+        LC_ENCRYPTION_INFO | LC_ENCRYPTION_INFO_64 => {
+            // encryption_info_command is 20 bytes (cmd, cmdsize,
+            // cryptoff, cryptsize, cryptid); the 64-bit form adds
+            // a pad word. Both record into `encryption_info` so
+            // callers see one shape. The encrypted region is
+            // bounds-checked only when encryption is active
+            // (cryptid nonzero): decrypted dumps keep the command
+            // with cryptid 0 and a stale region that may point
+            // past the rebuilt file.
+            let min_size = if cmd == LC_ENCRYPTION_INFO_64 { 24 } else { 20 };
+            if cmdsize < min_size {
                 return Err(MachOError::InvalidCommandSize { cmd, size: cmdsize });
             }
             let mut r = Reader::new(data, pos + 8);
@@ -992,6 +999,32 @@ mod tests {
         let image = Parser::parse(&data).expect("synthetic Mach-O should parse");
         let info = image.encryption_info.expect("encryption info recorded");
         assert!(info.is_encrypted());
+    }
+
+    #[test]
+    fn encryption_info_32_records_cryptid() {
+        // LC_ENCRYPTION_INFO (0x21), 20 bytes, no pad word.
+        let mut cmd = Vec::new();
+        push_u32(&mut cmd, LC_ENCRYPTION_INFO);
+        push_u32(&mut cmd, 20);
+        push_u32(&mut cmd, 32);
+        push_u32(&mut cmd, 16);
+        push_u32(&mut cmd, 1);
+        let data = synthetic_macho_with_commands(&[&cmd]);
+        let image = Parser::parse(&data).expect("synthetic Mach-O should parse");
+        let info = image.encryption_info.expect("encryption info recorded");
+        assert_eq!(info.cryptid, 1);
+        assert!(info.is_encrypted());
+    }
+
+    #[test]
+    fn encryption_info_cryptid_zero_skips_region_check() {
+        // Decrypted dump shape: cryptid 0 with a stale region
+        // past the end of the rebuilt file still parses.
+        let cmd = encryption_cmd(0x1_0000, 0x1000, 0);
+        let data = synthetic_macho_with_commands(&[&cmd]);
+        let image = Parser::parse(&data).expect("cryptid 0 dump should parse");
+        assert!(!image.encryption_info.expect("recorded").is_encrypted());
     }
 
     #[test]

@@ -40,15 +40,48 @@ public final class GpuCheck {
         public final String deviceName;
         public final String vulkanVersion;
         public final boolean d32Depth;
+        /** Depth format the GPU path selected ("none" when depth falls back). */
+        public final String depthFormat;
+        /** Floor tier: "full", "small", "none", or "" when unreported. */
+        public final String tier;
+        /** Floor features the driver lacks, comma-joined; "" when none. */
+        public final String missingFeatures;
+        /** Native detail text (the reduction reason), "" when none. */
+        public final String detail;
         public final String raw;
 
         Result(Verdict verdict, String deviceName, String vulkanVersion,
                boolean d32Depth, String raw) {
+            this(verdict, deviceName, vulkanVersion, d32Depth, "", "", "", "", raw);
+        }
+
+        Result(Verdict verdict, String deviceName, String vulkanVersion,
+               boolean d32Depth, String depthFormat, String tier,
+               String missingFeatures, String detail, String raw) {
             this.verdict = verdict;
             this.deviceName = deviceName;
             this.vulkanVersion = vulkanVersion;
             this.d32Depth = d32Depth;
+            this.depthFormat = depthFormat;
+            this.tier = tier;
+            this.missingFeatures = missingFeatures;
+            this.detail = detail;
             this.raw = raw;
+        }
+
+        /**
+         * True when Metal work renders on the GPU (full or
+         * small tier with a usable depth path, or a small
+         * tier whose only reduction is CPU depth passes).
+         * The CPU-rendering note belongs only to devices
+         * where this is false.
+         */
+        public boolean gpuUsable() {
+            if (verdict == Verdict.READY) {
+                return true;
+            }
+            return verdict == Verdict.LIMITED
+                    && (tier.equals("full") || tier.equals("small"));
         }
 
         /** The one line the home screen shows. */
@@ -57,10 +90,45 @@ public final class GpuCheck {
                 case READY:
                     return "GPU ready for Metal apps";
                 case LIMITED:
-                    return "GPU limited: Metal apps use CPU rendering";
+                    return gpuUsable()
+                            ? "GPU ready: depth passes use CPU"
+                            : "GPU limited: Metal apps use CPU rendering";
                 default:
                     return "GPU check unavailable";
             }
+        }
+
+        /**
+         * The self-diagnosing second line: device, Vulkan
+         * version, depth format, tier, and missing features,
+         * so a screenshot names the exact condition.
+         */
+        public String detailLine() {
+            StringBuilder out = new StringBuilder();
+            appendPart(out, deviceName);
+            if (!vulkanVersion.isEmpty() && !vulkanVersion.equalsIgnoreCase("none")) {
+                appendPart(out, "Vulkan " + vulkanVersion);
+            }
+            if (!depthFormat.isEmpty()) {
+                appendPart(out, "depth " + depthFormat);
+            }
+            if (!tier.isEmpty()) {
+                appendPart(out, "tier " + tier);
+            }
+            if (!missingFeatures.isEmpty()) {
+                appendPart(out, "missing " + missingFeatures);
+            }
+            return out.toString();
+        }
+
+        private static void appendPart(StringBuilder out, String part) {
+            if (part == null || part.isEmpty()) {
+                return;
+            }
+            if (out.length() > 0) {
+                out.append(" · ");
+            }
+            out.append(part);
         }
     }
 
@@ -94,6 +162,10 @@ public final class GpuCheck {
         String vulkan = "";
         boolean d32 = false;
         String verdictField = "";
+        String depth = "";
+        String tier = "";
+        String floor = "";
+        String detail = "";
         for (String part : raw.split(";")) {
             int eq = part.indexOf('=');
             if (eq < 0) {
@@ -114,6 +186,18 @@ public final class GpuCheck {
                 case "verdict":
                     verdictField = value;
                     break;
+                case "depth":
+                    depth = value;
+                    break;
+                case "tier":
+                    tier = value;
+                    break;
+                case "floor":
+                    floor = value;
+                    break;
+                case "detail":
+                    detail = value;
+                    break;
                 default:
                     break;
             }
@@ -128,7 +212,20 @@ public final class GpuCheck {
         } else {
             verdict = d32 ? Verdict.READY : Verdict.LIMITED;
         }
-        return new Result(verdict, device, vulkan, d32, raw);
+        // floor=pass | small:<missing> | fail:<missing>
+        String missing = "";
+        int colon = floor.indexOf(':');
+        if (colon >= 0) {
+            missing = floor.substring(colon + 1).trim();
+            if (tier.isEmpty()) {
+                String head = floor.substring(0, colon).trim();
+                tier = head.equals("fail") ? "none" : head;
+            }
+        } else if (floor.equals("pass") && tier.isEmpty()) {
+            tier = "full";
+        }
+        return new Result(verdict, device, vulkan, d32, depth, tier,
+                missing, detail, raw);
     }
 
     /** Calls the native query; null when the native side is unavailable. */

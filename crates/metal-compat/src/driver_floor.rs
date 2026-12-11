@@ -28,20 +28,19 @@
 //!   pipeline with a typed error naming the feature (see
 //!   [`PipelineRequirements`]). `VK_EXT_robustness2`
 //!   `nullDescriptor` stays required.
-//! - Required-feature misses split into two tiers. The full
-//!   tier requires every required feature plus at least
-//!   [`MIN_WORKGROUP_INVOCATIONS`] compute workgroup
-//!   invocations. The small tier drops `shaderOutputLayer`
-//!   and keeps the same workgroup minimum: a device missing
-//!   only layer output (the Mali-G78 / Pixel 6 shape) still
-//!   GPU-renders every non-layered draw, while draws and
-//!   pipelines that need layered rendering are refused typed
-//!   ([`check_draw_requirements`]) instead of silently
-//!   mis-rendering. Any other required miss, or a workgroup
-//!   limit under the minimum, is below both tiers and falls
-//!   back to the CPU rasterizer. (iDroid 4d6d72d, #346,
-//!   GPL-3.0 oracle only; see `docs/reference/idroid.md`,
-//!   round 26.)
+//! - Required-feature misses split by what gates what. The
+//!   full tier requires every required feature. The core
+//!   floor (`shaderInt64`, `largePoints`, workgroup limit
+//!   at or above [`KERNEL_WORKGROUP_SIZE`]) gates the GPU
+//!   path itself; the layer and viewport-index outputs
+//!   gate only the draws that use them, so a device
+//!   missing just those (the Mali-G78 / Pixel 6 shape)
+//!   still GPU-renders everything else while layered or
+//!   viewport-indexed draws refuse typed per draw
+//!   ([`check_draw_requirements`]). A core miss falls back
+//!   to the CPU rasterizer. (iDroid 4d6d72d, #346, GPL-3.0
+//!   oracle only; see `docs/reference/idroid.md`, round
+//!   26; core/per-draw split from the device-import round.)
 //! - Vendor workarounds key on the
 //!   `VkPhysicalDeviceDriverProperties` driver id alone
 //!   (see [`VendorWorkaround`]), never on device name or
@@ -108,9 +107,16 @@ pub const ADRENOTOOLS_FILE_NAME: &str = "libadrenotools.so";
 /// environment does not already carry one.
 pub const TURNIP_DEBUG_DEFAULT: &str = "noubwc";
 
-/// Minimum `maxComputeWorkGroupInvocations` both floor
-/// tiers require. The Mali-G78 reports exactly 512; 511 or
-/// fewer is below the small floor too.
+/// Workgroup size the translation's compute kernels use.
+/// A driver whose `maxComputeWorkGroupInvocations` is
+/// under this cannot run the kernels at all; anything at
+/// or above it renders, with larger guest dispatches
+/// refused per dispatch instead of gating the whole GPU.
+pub const KERNEL_WORKGROUP_SIZE: u32 = 64;
+
+/// Historical full-tier workgroup reference (the Mali-G78
+/// reports exactly 512). Kept for report wording; the tier
+/// gate itself is [`KERNEL_WORKGROUP_SIZE`].
 pub const MIN_WORKGROUP_INVOCATIONS: u32 = 512;
 
 /// Device features the floor gate reads. `vulkan.rs` fills
@@ -302,6 +308,11 @@ pub enum CreationExtension {
     /// (`robustImageAccess2` optional, `nullDescriptor`
     /// required).
     Robustness2,
+    /// `VK_EXT_shader_viewport_index_layer`, enabled on
+    /// pre-1.2 devices that offer it; its presence carries
+    /// both output features (`shaderOutputLayer`,
+    /// `shaderOutputViewportIndex`).
+    ShaderViewportIndexLayer,
 }
 
 impl CreationExtension {
@@ -316,6 +327,7 @@ impl CreationExtension {
             }
             Self::ShaderTileImage => "VK_EXT_shader_tile_image",
             Self::Robustness2 => "VK_EXT_robustness2",
+            Self::ShaderViewportIndexLayer => "VK_EXT_shader_viewport_index_layer",
         }
     }
 }
@@ -336,12 +348,13 @@ pub const OPTIONAL_FEATURES: [OptionalFeature; 5] = [
 /// swapchain entry because creation enables neither (the
 /// Android loader provides the swapchain; rendering is
 /// offscreen).
-pub const CREATION_EXTENSIONS: [CreationExtension; 5] = [
+pub const CREATION_EXTENSIONS: [CreationExtension; 6] = [
     CreationExtension::CalibratedTimestampsExt,
     CreationExtension::CalibratedTimestampsKhr,
     CreationExtension::RasterizationOrderAttachmentAccess,
     CreationExtension::ShaderTileImage,
     CreationExtension::Robustness2,
+    CreationExtension::ShaderViewportIndexLayer,
 ];
 
 /// Where one creation extension sits in the floor table:
@@ -368,6 +381,11 @@ pub enum ExtensionPlacement {
     /// the former and fails the required tier on the
     /// latter.
     OptionalRobustness,
+    /// Optional layer/viewport outputs: absence on a
+    /// pre-1.2 device leaves `shaderOutputLayer` and
+    /// `shaderOutputViewportIndex` absent; draws needing
+    /// them refuse typed per draw.
+    OptionalLayerViewport,
 }
 
 impl ExtensionPlacement {
@@ -391,7 +409,7 @@ pub struct FloorTableEntry {
 /// The floor gate and the capability report read their
 /// placed set from here; the completeness test asserts
 /// this set equals the creation set exactly.
-pub const FLOOR_TABLE: [FloorTableEntry; 5] = [
+pub const FLOOR_TABLE: [FloorTableEntry; 6] = [
     FloorTableEntry {
         extension: CreationExtension::CalibratedTimestampsExt,
         placement: ExtensionPlacement::OptionalTiming,
@@ -411,6 +429,10 @@ pub const FLOOR_TABLE: [FloorTableEntry; 5] = [
     FloorTableEntry {
         extension: CreationExtension::Robustness2,
         placement: ExtensionPlacement::OptionalRobustness,
+    },
+    FloorTableEntry {
+        extension: CreationExtension::ShaderViewportIndexLayer,
+        placement: ExtensionPlacement::OptionalLayerViewport,
     },
 ];
 
@@ -515,20 +537,29 @@ pub struct FloorEvaluation {
 }
 
 /// Which floor tier a driver clears.
+///
+/// The floor splits in two. The core floor
+/// (`shaderInt64`, `largePoints`, workgroup limit at or
+/// above the kernel size) gates the GPU path itself: a
+/// driver under it renders on the CPU. The layer and
+/// viewport-index outputs gate only the draws that use
+/// them: a driver missing just those renders everything
+/// else on the GPU, and layered or viewport-indexed draws
+/// refuse typed per draw (see [`check_draw_requirements`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FloorTier {
-    /// Every floor feature present and the workgroup limit
-    /// at or above [`MIN_WORKGROUP_INVOCATIONS`]: all GPU
-    /// rendering, layered included, is available.
+    /// Every floor feature present: all GPU rendering is
+    /// available.
     Full,
-    /// Everything but `shaderOutputLayer`, workgroup limit
-    /// at or above the minimum: non-layered GPU rendering
-    /// proceeds; layered draws and pipelines are refused
-    /// typed (see [`check_draw_requirements`]).
+    /// Core floor met; `shaderOutputLayer` and/or
+    /// `shaderOutputViewportIndex` missing: GPU rendering
+    /// proceeds, draws needing a missing output refuse
+    /// typed.
     Small,
-    /// Some other floor feature is missing, or the workgroup
-    /// limit is under the minimum: no GPU rendering, the CPU
-    /// rasterizer takes over.
+    /// Core floor missed (`shaderInt64` or `largePoints`
+    /// absent, or the workgroup limit under the kernel
+    /// size): no GPU rendering, the CPU rasterizer takes
+    /// over.
     BelowFloor,
 }
 
@@ -562,19 +593,24 @@ impl FloorEvaluation {
     }
 
     /// `(have, need)` when the workgroup limit is under the
-    /// floor minimum, else `None`.
+    /// kernel workgroup size, else `None`.
     pub fn workgroup_shortfall(&self) -> Option<(u32, u32)> {
-        (self.max_compute_workgroup_invocations < MIN_WORKGROUP_INVOCATIONS).then_some((
+        (self.max_compute_workgroup_invocations < KERNEL_WORKGROUP_SIZE).then_some((
             self.max_compute_workgroup_invocations,
-            MIN_WORKGROUP_INVOCATIONS,
+            KERNEL_WORKGROUP_SIZE,
         ))
     }
 
+    /// True when `feature` is present on this driver.
+    pub fn has(&self, feature: FloorFeature) -> bool {
+        !self.missing_required.contains(&feature)
+    }
+
     /// Comma-joined missing item names for logs and the
-    /// capability line: the missing required features, plus
-    /// `maxComputeWorkGroupInvocations<512` when the
-    /// workgroup limit falls short. Empty only on the full
-    /// tier.
+    /// capability line: the missing full-floor features,
+    /// plus `maxComputeWorkGroupInvocations<64` when the
+    /// workgroup limit falls under the kernel size. Empty
+    /// only on the full tier.
     pub fn missing_names(&self) -> String {
         let mut names: Vec<String> = self
             .missing_required
@@ -583,7 +619,7 @@ impl FloorEvaluation {
             .collect();
         if self.workgroup_shortfall().is_some() {
             names.push(format!(
-                "maxComputeWorkGroupInvocations<{MIN_WORKGROUP_INVOCATIONS}"
+                "maxComputeWorkGroupInvocations<{KERNEL_WORKGROUP_SIZE}"
             ));
         }
         names.join(",")
@@ -601,9 +637,13 @@ impl FloorEvaluation {
     }
 }
 
-/// Evaluate `features` against the translation floor.
-/// Calibrated timestamps and rasterization-order access
-/// never affect the outcome.
+/// Evaluate `features` against the floor tiers. Pure: the
+/// verdict depends only on the feature set. Calibrated
+/// timestamps and rasterization-order access never affect
+/// the outcome. Missing only the layer/viewport outputs
+/// lands on the small tier (per-draw refusals); missing a
+/// core feature (`shaderInt64`, `largePoints`) or a
+/// workgroup limit under the kernel size is below floor.
 pub fn evaluate_floor(features: &DriverFeatures) -> FloorEvaluation {
     let missing_required: Vec<FloorFeature> = FLOOR_FEATURES
         .iter()
@@ -615,10 +655,11 @@ pub fn evaluate_floor(features: &DriverFeatures) -> FloorEvaluation {
         .copied()
         .filter(|f| !f.present(features))
         .collect();
-    let workgroups_ok = features.max_compute_workgroup_invocations >= MIN_WORKGROUP_INVOCATIONS;
+    let workgroups_ok = features.max_compute_workgroup_invocations >= KERNEL_WORKGROUP_SIZE;
+    let core_ok = workgroups_ok && features.shader_int64 && features.large_points;
     let tier = if missing_required.is_empty() && workgroups_ok {
         FloorTier::Full
-    } else if missing_required == [FloorFeature::ShaderOutputLayer] && workgroups_ok {
+    } else if core_ok {
         FloorTier::Small
     } else {
         FloorTier::BelowFloor
@@ -926,11 +967,12 @@ pub fn active_workarounds(identity: &DriverIdentity) -> Vec<VendorWorkaround> {
         .collect()
 }
 
-/// What one draw or pipeline needs from the floor. The
-/// current GPU paths render single-layer framebuffers with
-/// shaders that never write the layer output, so they pass
-/// [`DrawRequirements::NON_LAYERED`]; a future layered path
-/// declares its need here and the small tier refuses it.
+/// What one draw, pipeline, or dispatch needs from the
+/// floor. The current GPU paths render single-layer
+/// framebuffers with shaders that use none of the floor
+/// features, so they pass [`DrawRequirements::BASE`]; a
+/// path that needs a feature declares it here and a driver
+/// missing that feature refuses the draw typed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DrawRequirements {
     /// The shader writes the layer output
@@ -940,14 +982,36 @@ pub struct DrawRequirements {
     /// array layers above 1, or a framebuffer layer count
     /// above 1).
     pub layered_framebuffer: bool,
+    /// The shader writes the viewport-index output
+    /// (`shaderOutputViewportIndex`, SPIR-V
+    /// `ViewportIndex` built-in).
+    pub shader_output_viewport_index: bool,
+    /// The shader uses 64-bit integers (`shaderInt64`,
+    /// SPIR-V `Int64` capability).
+    pub shader_int64: bool,
+    /// Point primitives larger than one pixel
+    /// (`largePoints`).
+    pub large_points: bool,
+    /// Compute workgroup invocations the dispatch needs;
+    /// 0 for non-compute work.
+    pub workgroup_invocations: u32,
 }
 
 impl DrawRequirements {
-    /// Single-layer rendering: available on both tiers.
-    pub const NON_LAYERED: Self = Self {
+    /// Base rendering the translation emits today: no
+    /// floor feature needed.
+    pub const BASE: Self = Self {
         shader_output_layer: false,
         layered_framebuffer: false,
+        shader_output_viewport_index: false,
+        shader_int64: false,
+        large_points: false,
+        workgroup_invocations: 0,
     };
+
+    /// Single-layer rendering (kept name for existing
+    /// callers): same as [`DrawRequirements::BASE`].
+    pub const NON_LAYERED: Self = Self::BASE;
 
     /// True when the draw needs layered rendering support.
     pub fn needs_layered_rendering(&self) -> bool {
@@ -955,19 +1019,27 @@ impl DrawRequirements {
     }
 }
 
-/// Typed refusal of a draw the selected tier cannot render.
-/// The caller falls back (CPU rasterizer for that work, or
-/// a named guest error) instead of the draw silently
-/// mis-rendering without layer output.
+/// Typed refusal of a draw the selected driver cannot
+/// render. The caller falls back (CPU rasterizer for that
+/// work, or a named guest error) instead of the draw
+/// silently mis-rendering without the missing feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawRefusal {
-    /// Layered rendering was requested on a tier without
-    /// `shaderOutputLayer` (small tier, or below floor).
+    /// Layered rendering was requested on a driver without
+    /// `shaderOutputLayer`.
     LayeredRendering {
         tier: FloorTier,
         shader_output_layer: bool,
         layered_framebuffer: bool,
     },
+    /// The draw needs a floor feature this driver lacks.
+    MissingFeature {
+        tier: FloorTier,
+        feature: FloorFeature,
+    },
+    /// The dispatch needs more workgroup invocations than
+    /// the driver allows.
+    WorkgroupTooSmall { have: u32, need: u32 },
 }
 
 impl std::fmt::Display for DrawRefusal {
@@ -992,30 +1064,61 @@ impl std::fmt::Display for DrawRefusal {
                     needs.join(" and ")
                 )
             }
+            Self::MissingFeature { tier, feature } => write!(
+                f,
+                "draw refused on {} GPU floor (missing {}; draw needs it)",
+                tier.name(),
+                feature.name()
+            ),
+            Self::WorkgroupTooSmall { have, need } => write!(
+                f,
+                "compute dispatch refused (needs {need} workgroup invocations, driver allows {have})"
+            ),
         }
     }
 }
 
 impl std::error::Error for DrawRefusal {}
 
-/// Gate one draw or pipeline on the selected tier. The full
-/// tier allows everything; the small tier allows only
-/// non-layered work; below floor nothing GPU-renders, so a
-/// layered request refuses here too (callers on that tier
-/// never reach the GPU path, and the refusal keeps the
-/// verdict typed if one does).
+/// Gate one draw, pipeline, or dispatch on the evaluated
+/// floor. A draw passes when every feature it declares is
+/// present and its workgroup fits; anything else refuses
+/// typed naming the missing piece. Below floor (workgroup
+/// under the kernel size) compute refuses here too, so the
+/// verdict stays typed if a caller reaches the GPU path.
 pub fn check_draw_requirements(
-    tier: FloorTier,
+    floor: &FloorEvaluation,
     requirements: DrawRequirements,
 ) -> Result<(), DrawRefusal> {
-    if tier == FloorTier::Full || !requirements.needs_layered_rendering() {
-        return Ok(());
+    if requirements.needs_layered_rendering() && !floor.has(FloorFeature::ShaderOutputLayer) {
+        return Err(DrawRefusal::LayeredRendering {
+            tier: floor.tier,
+            shader_output_layer: requirements.shader_output_layer,
+            layered_framebuffer: requirements.layered_framebuffer,
+        });
     }
-    Err(DrawRefusal::LayeredRendering {
-        tier,
-        shader_output_layer: requirements.shader_output_layer,
-        layered_framebuffer: requirements.layered_framebuffer,
-    })
+    for (needed, feature) in [
+        (
+            requirements.shader_output_viewport_index,
+            FloorFeature::ShaderOutputViewportIndex,
+        ),
+        (requirements.shader_int64, FloorFeature::ShaderInt64),
+        (requirements.large_points, FloorFeature::LargePoints),
+    ] {
+        if needed && !floor.has(feature) {
+            return Err(DrawRefusal::MissingFeature {
+                tier: floor.tier,
+                feature,
+            });
+        }
+    }
+    if requirements.workgroup_invocations > floor.max_compute_workgroup_invocations {
+        return Err(DrawRefusal::WorkgroupTooSmall {
+            have: floor.max_compute_workgroup_invocations,
+            need: requirements.workgroup_invocations,
+        });
+    }
+    Ok(())
 }
 
 /// How GPU timestamps are handled on the selected driver.
@@ -1651,22 +1754,29 @@ mod tests {
         assert_eq!(mali_eval.missing_names(), "shaderOutputLayer");
         assert_eq!(mali_eval.workgroup_shortfall(), None);
 
-        // 511 invocations is under the small floor too, with
-        // or without layer output, and the shortfall is named.
+        // Under the 64-wide kernel size is below floor too,
+        // with or without layer output, and the shortfall is
+        // named. 511 invocations clears the kernel-size bar:
+        // the 512 figure is a report reference, not the gate.
         for layer in [false, true] {
             let short = DriverFeatures {
                 shader_output_layer: layer,
-                max_compute_workgroup_invocations: 511,
+                max_compute_workgroup_invocations: 63,
                 ..full
             };
             let eval = evaluate_floor(&short);
             assert_eq!(eval.tier, FloorTier::BelowFloor);
             assert!(!eval.gpu_usable());
-            assert_eq!(eval.workgroup_shortfall(), Some((511, 512)));
+            assert_eq!(eval.workgroup_shortfall(), Some((63, 64)));
             assert!(eval
                 .missing_names()
-                .contains("maxComputeWorkGroupInvocations<512"));
+                .contains("maxComputeWorkGroupInvocations<64"));
         }
+        let five_eleven = DriverFeatures {
+            max_compute_workgroup_invocations: 511,
+            ..full
+        };
+        assert_eq!(evaluate_floor(&five_eleven).tier, FloorTier::Full);
 
         // Any other missing feature is below the small floor
         // even at 512 invocations with layer output present.
@@ -1705,17 +1815,29 @@ mod tests {
     fn layered_draws_refused_typed_under_small_floor() {
         let layered_shader = DrawRequirements {
             shader_output_layer: true,
-            layered_framebuffer: false,
+            ..DrawRequirements::BASE
         };
         let layered_framebuffer = DrawRequirements {
-            shader_output_layer: false,
             layered_framebuffer: true,
+            ..DrawRequirements::BASE
         };
+        let full = evaluate_floor(&DriverFeatures::full_floor());
+        let small = evaluate_floor(&DriverFeatures {
+            shader_output_layer: false,
+            ..DriverFeatures::full_floor()
+        });
+        assert_eq!(small.tier, FloorTier::Small);
+        let below = evaluate_floor(&DriverFeatures {
+            shader_int64: false,
+            shader_output_layer: false,
+            ..DriverFeatures::full_floor()
+        });
+        assert_eq!(below.tier, FloorTier::BelowFloor);
 
         // Small tier: layered work refused typed, naming the
         // missing feature and the need; non-layered proceeds.
         for requirements in [layered_shader, layered_framebuffer] {
-            let refusal = check_draw_requirements(FloorTier::Small, requirements)
+            let refusal = check_draw_requirements(&small, requirements)
                 .expect_err("layered draw under small floor must refuse");
             assert_eq!(
                 refusal,
@@ -1730,23 +1852,20 @@ mod tests {
             assert!(text.contains("small"), "{text}");
         }
         assert_eq!(
-            check_draw_requirements(FloorTier::Small, DrawRequirements::NON_LAYERED),
+            check_draw_requirements(&small, DrawRequirements::NON_LAYERED),
             Ok(())
         );
 
         // Full tier: layered work proceeds.
+        assert_eq!(check_draw_requirements(&full, layered_shader), Ok(()));
         assert_eq!(
-            check_draw_requirements(FloorTier::Full, layered_shader),
-            Ok(())
-        );
-        assert_eq!(
-            check_draw_requirements(FloorTier::Full, layered_framebuffer),
+            check_draw_requirements(&full, layered_framebuffer),
             Ok(())
         );
 
         // Below floor: layered work refuses typed as well;
         // the tier name keeps the verdict honest.
-        let refusal = check_draw_requirements(FloorTier::BelowFloor, layered_shader)
+        let refusal = check_draw_requirements(&below, layered_shader)
             .expect_err("layered draw below floor must refuse");
         assert!(refusal.to_string().contains("none"), "{refusal}");
     }
