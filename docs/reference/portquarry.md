@@ -189,3 +189,35 @@ end and dispose/unknown-ID refusals.
   into ARGB. Folded into QuartzCore/UIKit bitmap
   expectations: bitmapInfo byte order and alpha position
   honored at context creation and window capture.
+
+## Round 34 update (2026-12-11): v0.5.36–v0.5.38
+
+- Duplicate frames halve fixed-step games (0.5.36): each
+  frame reached the screen twice, so a game stepping once
+  per refresh got every other refresh and ran at half speed
+  while fps looked smooth. Present exactly once per guest
+  frame. Ours: `FramePacer` CommitVsync consumes the pending
+  commit on `begin_present`, and damage-present skips
+  unchanged copies; the surface-wiring stage must keep the
+  presented sequence monotonic and never re-present a seq
+  (link-only fires included).
+- AudioQueue offline rendering is the compressed-music path
+  (0.5.37): FMOD decodes music through
+  `AudioQueueOfflineRender`, pulling decoded frames at the
+  guest's pace with no realtime clock; effects and music
+  share one output (0.5.36). Ours: the AudioQueue symbols
+  are registry entries only. Adopted as
+  `verify/audioqueue-offline`.
+- Intro movies run for their length and complete even when
+  frames are not displayed (0.5.37): completion is
+  duration-driven, independent of frame display. Folded
+  into mp4-playback expectations.
+- Guest `idleTimerDisabled` keeps the host screen on
+  (0.5.37). Ours: registry entry only, no
+  `FLAG_KEEP_SCREEN_ON` wiring. Deferred: keep-screen-on
+  slice.
+- Alpha-last window bitmaps (dd6ef70): recorded in the
+  round 30 update above.
+- Removing an app deletes its per-app data folder (0.5.35):
+  saves, settings, and caches go with the app. Folded into
+  launcher lifecycle expectations.

@@ -76,3 +76,50 @@ with the layout above, a full-register-preserving thunk
 (x0/x16/x17 excepted), per-thread block allocation with
 init-function execution once per thread, and a probe proving
 thread-local values stay isolated across guest threads.
+
+## Round 34 update (2026-12-11): image APIs and initializer discovery (e5b160e)
+
+Oracle semantics from mldr's entry/image work, verified there
+against native execution (a Bun/JSC AOT binary that validates
+its own code ranges):
+
+- The guest must see its own images: `__NSGetMachExecuteHeader`
+  returns the guest main header, and `_dyld_get_image_*`
+  enumerates guest-loaded images starting at index 0 (the
+  guest main), with the host process's image 0 hidden.
+  Exposing the host header makes the target inspect the
+  loader's own Mach-O and fail at startup.
+- `getsegbyname` / `getsectbyname` / `getsectdata` follow
+  unslid libmacho semantics (addresses as recorded in the
+  header, slide applied by the caller where the API says so).
+- `LC_MAIN.entryoff` is validated against the executable
+  segments relative to `header_vmaddr`, matching dyld; an
+  entry offset outside an executable segment is refused, not
+  called.
+- Initializers are discovered by section **type**
+  (`S_INIT_FUNC_OFFSETS`, `S_MOD_INIT_FUNC_POINTERS`) across
+  all mapped readable segments in load-command order, not by
+  section name within one segment. A split `__TEXT` …
+  `__TEXT.6` image with `__init_offsets` in `__TEXT.3` ran
+  0 of 7 initializers under name/segment-scoped scanning.
+  `__init_offsets` entries are u32 offsets from the mach
+  header address.
+- Classic rebases write `*slot + slide` into the slot; writing
+  the slot's own address is the caught bug shape.
+
+Our audit: `_dyld_image_count`, `_dyld_get_image_{name,
+header,vmaddr_slide,uuid}`, and `__NSGetMachExecuteHeader`
+are implemented in `guest_libsystem.rs` over
+`core.dyld_images`. Initializer collection in
+`hle_dispatch.rs` matches section names (`__init_offsets`,
+`__mod_init_func`) and bases offsets on the first `__TEXT`
+segment's vmaddr. A renamed or type-only init section is
+missed, and a split `__TEXT` whose header segment differs
+from the first `__TEXT` vmaddr mis-bases every offset. No
+`LC_MAIN.entryoff` executable-segment validation found.
+
+Adopted as `verify/init-section-types`: type-based
+initializer discovery across segments in load-command order,
+mach-header base for `__init_offsets`, entryoff validation;
+probe with a split-`__TEXT` synthetic image whose init
+section is renamed, proving all initializers run in order.

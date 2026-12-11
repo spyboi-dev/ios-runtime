@@ -394,3 +394,21 @@ refuses typed with no crash while existing shader tests
 pass unchanged. The numeric bounds are ours to pick for
 our grammar; the naming and classification discipline is
 the adoption.
+
+## Round 34 update (2026-12-11): forget_idle_contents is hold-aware (2242e8d)
+
+Idle forgetting must skip contents a live state holds.
+Forgetting a held content frees nothing (the state keeps
+it) and a later state of the same content compiles a
+second copy beside the first; on device, live contents
+were forgotten along with ended apps'. The rule: forget
+only unheld contents; a held content goes at the next
+forget call once unheld. Idle eviction keys on live-state
+holds, never on recency alone.
+
+Ours: no forget-idle surface exists; the LRU pipeline
+cache evicts by recency, which costs a recompile rather
+than duplicating a live copy because compiled pipelines
+are separate objects. Folded into metal-depth/cache
+expectations for any future shader/pipeline content
+forgetting.
