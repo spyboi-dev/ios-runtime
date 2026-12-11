@@ -1999,7 +1999,6 @@ impl Drop for RealMapping {
                 });
             }
         }
-        }
     }
 }
 

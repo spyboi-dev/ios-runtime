@@ -28,7 +28,7 @@ use std::rc::Rc;
 
 use app_environment::{ApplicationState, UIApplication};
 use coregraphics::CGRect;
-use dyld_compat::{apply_dyld_info_fixups, nopauth, prepare_image_for_host};
+use dyld_compat::{apply_dyld_info_fixups, apply_fixups_to_file, nopauth, prepare_image_for_host};
 use foundation::{FoundationRuntime, FoundationValue, ObjectId};
 use guest_memory::RealMapping;
 use ipa_loader::parse_ipa;
@@ -18705,13 +18705,21 @@ pub fn launch_real_ipa_session_with_system(
     // dylibs replace per-image export walks and intra-system
     // binds. Any verification failure leaves `prebind` empty
     // and the classic path runs unchanged.
-    let prebind = system_root_owned.as_deref().and_then(|root| {
+    // Prebound bytes carry build-host fixup signatures; on a
+    // host without FEAT_PAuth the classic path must run so
+    // authenticated fixups store plain pointers and PAC
+    // instructions rewrite to plain forms.
+    let prebind = if guest_memory::pac::host_has_pauth() {
+        system_root_owned.as_deref().and_then(|root| {
         let surviving: Vec<&ShippedImage> = all_images
             .iter()
             .filter(|s| system_names.contains(&s.install_name))
             .collect();
         load_prebind(root, &surviving)
-    });
+        })
+    } else {
+        None
+    };
     let mut stub_images: HashSet<String> = HashSet::new();
     let mut exports_cache: HashMap<String, ImageExports> = HashMap::new();
     for shipped in &all_images {
