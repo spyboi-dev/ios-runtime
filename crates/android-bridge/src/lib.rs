@@ -45,6 +45,7 @@ pub mod guest_media;
 pub mod guest_metal;
 pub mod snapshot;
 pub mod guest_uikit;
+pub mod haptics;
 pub mod guest_xpc;
 pub mod hle_dispatch;
 pub mod lifeline;
@@ -1208,6 +1209,52 @@ pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeAudioVolumeMill
     _class: *mut std::ffi::c_void,
 ) -> c_int {
     ios_runtime_audio_volume_milli()
+}
+
+/// Reports the device motor's capabilities for the haptics
+/// fallback ladder. Masks carry one bit per primitive /
+/// predefined-effect id.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeSetHapticCaps(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    primitive_mask: c_int,
+    effect_mask: c_int,
+    amplitude_control: c_int,
+    has_vibrator: c_int,
+) {
+    crate::haptics::set_caps(uikit::haptics::MotorCaps {
+        has_vibrator: has_vibrator != 0,
+        primitive_mask: primitive_mask as u32,
+        effect_mask: effect_mask as u32,
+        amplitude_control: amplitude_control != 0,
+    });
+}
+
+/// Pulls the next guest haptic request into `out` (encoding:
+/// see `crate::haptics::encode`). Returns the number of ints
+/// written, 0 when no request is pending. The launcher polls
+/// once per frame and plays what it gets through Vibrator.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativePullHaptic<'local>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JClass<'local>,
+    out: jni::objects::JIntArray<'local>,
+) -> c_int {
+    let encoded = {
+        let mut state = STATE.lock().unwrap();
+        if let Some(session) = state.real_session.as_mut() {
+            crate::haptics::push_intents(session.0.take_haptic_intents());
+        }
+        crate::haptics::next_encoded()
+    };
+    if encoded == [0] {
+        return 0;
+    }
+    match env.set_int_array_region(&out, 0, &encoded) {
+        Ok(()) => encoded.len() as c_int,
+        Err(_) => 0,
+    }
 }
 
 #[cfg(test)]

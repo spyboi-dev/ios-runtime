@@ -42,6 +42,17 @@ public class RuntimeBridge {
     /** Guest AVAudioSession output volume in thousandths (0..1000). */
     public native int nativeAudioVolumeMilli();
 
+    /** Reports motor capability masks for the haptics ladder. */
+    public native void nativeSetHapticCaps(int primitiveMask, int effectMask,
+            int amplitudeControl, int hasVibrator);
+
+    /**
+     * Pulls the next guest haptic request into {@code out}
+     * (encoding in Haptics.decode). Returns ints written,
+     * 0 when nothing is pending.
+     */
+    public native int nativePullHaptic(int[] out);
+
     public native int nativeTouchDown(float x, float y);
 
     public native int nativeTouchMove(float x, float y);

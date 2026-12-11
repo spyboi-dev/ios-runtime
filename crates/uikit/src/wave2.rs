@@ -231,6 +231,13 @@ pub struct Wave2State {
     pub coordinate_spaces: HashMap<u64, u64>,
     pub activity_objects: HashMap<u64, ActivityObjectState>,
     pub feedback: HashMap<u64, i64>,
+    /// Guest haptic intents awaiting the bridge drain.
+    /// Bounded and coalescing; see `crate::haptics::enqueue`.
+    pub haptic_queue: std::collections::VecDeque<crate::haptics::HapticIntent>,
+    /// Generators that called `prepare`. Android's Vibrator
+    /// needs no warm-up, so prepare only records readiness;
+    /// the flag keeps the call observable to probes.
+    pub haptic_prepared: std::collections::HashSet<u64>,
     pub effects: HashMap<u64, EffectState>,
     pub animators: HashMap<u64, AnimatorState>,
     pub print_formatters: HashMap<u64, FormatterState>,
