@@ -320,3 +320,14 @@ constant-buffer pointer and float arithmetic raises
 nothing. Folded into metal-depth shader-validation
 expectations: classify aggregate member reads per member,
 not per aggregate.
+
+## Round 29 update (2026-12-11)
+
+- Returned-pack handles (e4ccc33 + 65ddb6e + 5607136): an
+  argument buffer's texture returned from an out-of-line
+  helper in a nested pack (typed twin of ubh-returned-pack)
+  compiles and lowers as the direct load, qualified on
+  M3 Max; a handle a helper returns from two branches lowers
+  as its load. Folded into argument-buffers Tier 2
+  expectations: returned-pack handles lower member-by-member
+  to their loads.

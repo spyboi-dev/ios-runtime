@@ -1141,3 +1141,87 @@ non-OK-status-only rule. No separate slice.
   host statvfs of the guest data directory as the single source
   for total and free, free clamped to total, fixed-geometry
   fallback when host statvfs is unavailable.
+
+## Round 29 update (2026-12-11)
+
+- IOSurface cross-context import ordering (644d828, #435): WebKit
+  submitted a render pass for a shared FP16 surface and the
+  compositor sampled the imported view before the writer
+  completed (first read ~77 ms early; page body black in 288/295
+  frames). Fix: for a shader-read-only IOSurface import, snapshot
+  writers already registered by other contexts and wait for those
+  queue submissions before creating the view; release the surface
+  lock before waiting; imports with no recorded external writer
+  continue at once; wait bounded at 500 ms with a verbose timeout
+  log; writes registered later are out of scope. Our gap: IOSurface
+  allocation core exists but there is no cross-context writer
+  registry and no import ordering. Adopted as
+  verify/iosurface-import-order (stacked on
+  verify/iosurface-rgba16f).
+- Displayed-surface lifetime (1bf0f10, #434): a stalled block
+  release can clear the currently displayed IOSurface before the
+  Android window copies it (clear 0.088 ms after submission, no
+  copy ack; an idle guest may send no replacement frame). Fix:
+  remember the backing block of a known in-place surface while it
+  is displayed; an unrelated block release leaves it in place;
+  releases of its own block, unknown mappings and explicit
+  teardown keep the old behavior. If the latest replacement
+  present is refused, mark the mapping unknown so a stalled
+  release can clear it; a late refusal for an older sequence
+  leaves the newer mapping intact. Our gap: nothing keys a
+  release to the displayed surface's backing identity. Adopted as
+  verify/displayed-surface-lifetime (stacked on
+  verify/surface-repaint).
+
+## Round 30 update (2026-12-11)
+
+- Mach eventlinks and task identity tokens (8878b0a, #491):
+  every compressed sound is decoded by an AudioConverter in
+  another process, and converter and client meet on an
+  os_eventlink. mach_eventlink_create missing (MIG_BAD_ID) made
+  os_eventlink_activate fail, so no AudioQueue could be made and
+  nothing played; the converter's shared memory then needs
+  task_create_identity_token. Semantics: create
+  (MELC_OPTION_NO_COPYIN), destroy, associate, disassociate;
+  traps mach_eventlink_signal (496), mach_eventlink_wait_until
+  (497), mach_eventlink_signal_wait_until (498) with the
+  firmware stub encoding (count in the low 56 bits of x0,
+  kern_return_t in the high 8); when one end is destroyed or
+  loses its last send right, both names stay valid and every
+  call returns KERN_TERMINATED — ending them as dead names
+  makes libdispatch's os_eventlink assert on KERN_INVALID_NAME.
+  Plus task_create_identity_token and
+  task_identity_token_get_task_port. Our gap: all six symbols
+  are api-registry entries only. Adopted as
+  verify/mach-eventlink.
+- Haptics on the device motor (8c9e2b6, #448): the audio server
+  renders taps as a waveform on an Actuator audio device
+  (48 kHz, 1 channel); its haptic server waits for
+  AHSFirmwareReadyNotifier in the IOKit registry. Android
+  cannot play a waveform on a motor, so taps and vibrations
+  are detected in the waveform and played through Vibrator:
+  primitives when available, else per-strength predefined
+  effects the motor natively supports, else a short
+  amplitude-controlled pulse. Haptics start 3 s after Home is
+  up so the charger found at boot is not taken for a fresh
+  plug-in. Our gap: feedback generators return Void no-ops,
+  CoreHaptics is registry-only, no Vibrator bridge. Adopted as
+  verify/haptics (feedback-generator surface first: impact
+  styles + intensity, selection tick, notification patterns,
+  primitives -> predefined -> amplitude fallback ladder).
+- Buffer handle cache identity (c273395, #483, folded):
+  SurfaceFlinger caches a layer's buffers by buffer id; when
+  the host resends the same AHardwareBuffer after a surface
+  loss, destroying the old handle uncaches the id while the
+  new handle is sent as already cached, so every frame in
+  that buffer is lost. Fix: on a known id keep the held
+  handle (update size only) and release the duplicate.
+  Folded into present-wiring expectations: buffer identity,
+  not handle identity, keys the cache.
+- Ring/silent switch (0ebc138, #492, folded): backboardd
+  reads the telephony HID device (usage page 0x0B, usage
+  0x01) Ringer key 0x2E via IOHIDEventServiceUserClient
+  copyEvent; without the device it keeps its silent default.
+  Android Normal maps to ring, silent/vibrate to silent.
+  Folded into audio expectations for when our HID surface
+  lands.

@@ -159,3 +159,33 @@ sound ends, and the two route properties. Probe: synthetic
 fixtures in each container measuring decoded sample count,
 rate, channels, and peak, plus completion timing at sound
 end and dispose/unknown-ID refusals.
+
+## Round 29 update (2026-12-11)
+
+- Guest network state visible and live (v0.5.37): the config
+  store serves en0 IPv4 state, the primary interface and the
+  AirPort entry and notifies watchers, so the guest sees a
+  joined Wi-Fi network with full signal instead of searching;
+  SCNetworkReachability finds the internet through Wi-Fi via
+  a routing socket + SIOCGIFFLAGS for en0; toggling guest
+  network access reaches the running guest at once (power/
+  link events, store notifications, status bar follow in
+  every process); with access off, app lookups/connections
+  past loopback fail and are counted (daemons not counted,
+  idle boot counts nothing) and the host hints once per
+  launch. Our gap: network-stack publishes configd lo0/en0 +
+  InterfaceNamer, but SCNetworkReachability is registry-only,
+  with no joined-Wi-Fi state, no watcher notification, no
+  live toggle. Deferred: network-state slice.
+
+## Round 30 update (2026-12-11)
+
+- Alpha-last window bitmaps (dd6ef70, v0.5.38): an app linked
+  before iOS 6 gets a kCGImageAlphaPremultipliedLast |
+  kCGBitmapByteOrder32Little context (red in the top byte of
+  each word, alpha in the bottom). Reading every such bitmap
+  as BGRA turned green purple and took red for alpha. Fix:
+  read the context's bitmap info and rotate alpha-last words
+  into ARGB. Folded into QuartzCore/UIKit bitmap
+  expectations: bitmapInfo byte order and alpha position
+  honored at context creation and window capture.
