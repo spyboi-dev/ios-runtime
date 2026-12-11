@@ -160,7 +160,7 @@ pub(crate) fn measure_ctx(node: &ViewNode, proposal: Proposal, font: Option<f32>
             )
         }
         ViewNode::ControlGroup { children } => {
-            layout_stack(children, false, 0.0, StackAlignment::Center, proposal, font).size
+            layout_stack(children, false, Some(0.0), StackAlignment::Center, proposal, font).size
         }
         ViewNode::ScrollView { content_size, .. } => CGSize::new(
             finite_or(proposal.width, content_size.width),
@@ -214,20 +214,20 @@ pub(crate) fn measure_ctx(node: &ViewNode, proposal: Proposal, font: Option<f32>
             CGSize::new(finite_or(proposal.width, 100.0), 20.0)
         }
         ViewNode::Group { children } => {
-            layout_stack(children, true, 8.0, StackAlignment::Center, proposal, font).size
+            layout_stack(children, true, Some(8.0), StackAlignment::Center, proposal, font).size
         }
         ViewNode::Section { children, .. } => {
             // Header and footer are recorded, not laid out as
             // views, so the section measures as its body stack.
-            layout_stack(children, true, 0.0, StackAlignment::Center, proposal, font).size
+            layout_stack(children, true, Some(0.0), StackAlignment::Center, proposal, font).size
         }
         ViewNode::ForEach { items, content } => {
             let children: Vec<ViewNode> = items.iter().map(|item| content(item)).collect();
-            layout_stack(&children, true, 8.0, StackAlignment::Center, proposal, font).size
+            layout_stack(&children, true, Some(8.0), StackAlignment::Center, proposal, font).size
         }
         ViewNode::DisclosureGroup { children, .. } => {
             let body =
-                layout_stack(children, true, 8.0, StackAlignment::Center, proposal, font).size;
+                layout_stack(children, true, Some(8.0), StackAlignment::Center, proposal, font).size;
             let line = CGFont::test_font(17.0).line_height();
             CGSize::new(body.width, body.height + line)
         }
@@ -390,12 +390,17 @@ pub struct ContainerLayout {
 pub fn layout_stack(
     children: &[ViewNode],
     vertical: bool,
-    spacing: f32,
+    spacing: Option<f32>,
     alignment: StackAlignment,
     proposal: Proposal,
     font: Option<f32>,
 ) -> ContainerLayout {
-    let gaps = vec![spacing; children.len().saturating_sub(1)];
+    let axis = if vertical {
+        crate::StackAxis::Vertical
+    } else {
+        crate::StackAxis::Horizontal
+    };
+    let gaps = crate::stack_gaps(children, axis, spacing);
     layout_stack_ctx(children, vertical, &gaps, alignment, proposal, font)
 }
 
@@ -803,7 +808,7 @@ mod tests {
         let layout = layout_stack(
             &children,
             false,
-            8.0,
+            Some(8.0),
             StackAlignment::Center,
             Proposal::new(600.0, 100.0),
             None,
@@ -821,7 +826,7 @@ mod tests {
         let layout = layout_stack(
             &children,
             false,
-            8.0,
+            Some(8.0),
             StackAlignment::Center,
             Proposal::unbounded(),
             None,

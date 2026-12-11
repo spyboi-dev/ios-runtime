@@ -2034,13 +2034,6 @@ impl ViewNode {
         }
     }
 
-    pub fn frame(self, width: Option<f32>, height: Option<f32>) -> Self {
-        Self::Modified {
-            child: Box::new(self),
-            modifier: Modifier::Frame { width, height },
-        }
-    }
-
     pub fn border(self, color: CGColor, width: f32) -> Self {
         Self::Modified {
             child: Box::new(self),
