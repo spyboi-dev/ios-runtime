@@ -56,3 +56,50 @@ Non-show events (focus, touch, key) never force one. The
 probe presents an unchanged frame across a surface event and
 requires a full copy, then an unchanged frame with no event
 and requires no copy.
+
+## Round 17 update (2026-12-11): timing mapping teardowns
+
+Commit ac0dbbe, license NOASSERTION, oracle only. The
+views' let-go worker unmaps a view's runs once its last
+hold goes. On Linux that unmap walks a MiB at a time, each
+step holding the process's lock on its mappings, which
+every thread that maps or faults in a page waits on. A
+large teardown can therefore stall work that never touched
+the view. Their motivating evidence: on an RTX 3090 a
+Private make of 175.8 ms and a pages view's import of
+170.8 ms ended within 14 ms of each other, 38 ms after a
+cached view of 0x22328000 bytes over 79,248 runs was let
+go; the unmap is one candidate holder of both waits, and
+nothing timed it.
+
+The fix is measurement only. A boot's counts now carry the
+teardown count, their total nanoseconds, the longest
+teardown's nanoseconds, and that teardown's view bytes and
+runs. The longest's three values are set together under
+one hold of the counts, so a counts line never mixes two
+teardowns; they are values of the longest event, not
+counters, and fall when a longer teardown is of fewer
+bytes. A teardown of 20 ms or more also writes one dated
+debug line with its time, bytes, and runs, because the
+counts line repeats at most once a minute and only a dated
+line places a long unmap beside the makes and imports it
+may have held up, to the millisecond. Teardowns run one at
+a time on the worker, bounding those lines to 50 a second.
+Nothing decides on the numbers; they exist so a stall
+hypothesis can be checked instead of guessed.
+
+Our audit: guest-memory unmaps inline on the calling guest
+thread. RealMapping's drop and the unmap paths call munmap
+directly, with no timing, no counts, and no longest
+record. A guest mach_vm_deallocate of a large region, or
+a surface teardown during present, stalls invisibly; our
+launch and frame measurements cannot attribute the wait.
+Adopted as verify/teardown-timing: host unmaps in
+guest-memory are timed with the same discipline — count,
+total nanoseconds, longest with its bytes and runs set
+atomically, one dated line at 20 ms or more. The probe
+drives a synthetic slow unmap and requires the counts to
+carry it as the longest with its own bytes and runs, then
+a shorter, larger unmap and requires the longest to stay.
+Whether teardowns should also move off the guest thread
+onto a worker is a later decision the numbers will inform.
