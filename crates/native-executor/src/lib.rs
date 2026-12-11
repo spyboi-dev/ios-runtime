@@ -616,11 +616,11 @@ guest_trampoline:
     ldr x20, [sp, #0]
     ldr x19, [sp, #16]
     add sp, sp, #32
-    // Strip any PAC from the guest pc before branching to it
-    // raw: enter_guest strips in Rust, and xpaci here keeps
-    // the trampoline safe for any state that reaches it.
-    // xpaci x18 = 0xdac143f2 (FEAT_PAuth 1-source group).
-    .inst 0xdac143f2
+    // The guest pc in x18 is canonical: enter_guest strips
+    // PAC in Rust (gated on FEAT_PAuth; xpaci is
+    // UNALLOCATED and SIGILLs on CPUs without it, so the
+    // trampoline must not carry one) and validate_entry
+    // rejects a non-canonical pc before this runs.
     // Enter the guest. blr sets x30 to the return label, which is
     // what the guest `ret` jumps back to.
     blr x18
@@ -1061,15 +1061,30 @@ mod tests {
             matches!(state.validate_entry(), Err(ExecutorError::InvalidState(_))),
             "validate_entry must reject a pc carrying PAC bits"
         );
-        // On this host enter_guest stops at UnsupportedHost,
-        // but the strip happens before that check, so the
-        // state must carry the canonical pc afterwards.
-        let _ = enter_guest(&mut state);
-        assert_eq!(
-            state.pc,
-            signed_pc & VA_MASK,
-            "enter_guest must strip PAC from the guest pc"
-        );
+        // The strip happens before validation in enter_guest.
+        // Off AArch64 enter_guest then stops at
+        // UnsupportedHost, so the state carries the canonical
+        // pc afterwards. On AArch64 enter_guest would branch
+        // to the stripped pc (0x2000, unmapped), so assert
+        // the strip directly there; the signed-pc entry gate
+        // below covers the real trampoline path.
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = enter_guest(&mut state);
+            assert_eq!(
+                state.pc,
+                signed_pc & VA_MASK,
+                "enter_guest must strip PAC from the guest pc"
+            );
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert_eq!(
+                guest_memory::pac::strip_pac(state.pc),
+                signed_pc & VA_MASK,
+                "boundary strip must canonicalize the guest pc"
+            );
+        }
     }
 
     /// Guest execution proof. AArch64 only: the trampoline is compiled
@@ -1112,7 +1127,7 @@ mod tests {
         /// PAC probe on real hardware semantics: enter at a
         /// PAC-signed pc (the shape a guest block invoke or
         /// IMP takes after arm64e guest code signs it). The
-        /// boundary strip in `enter_guest` and the `xpaci`
+        /// boundary strip in `enter_guest` (FEAT_PAuth-gated)
         /// in the trampoline make the raw branch land on the
         /// canonical address.
         #[test]

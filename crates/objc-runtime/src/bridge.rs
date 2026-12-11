@@ -2454,7 +2454,7 @@ mod integration {
             graph
                 .load_dependency(&image, file, slide)
                 .expect("dylib loads into graph");
-            let (patched, _) = apply_fixups_to_file(&image, file, slide, &|name| {
+            let (patched, _) = apply_fixups_to_file(&image, file, slide, &|name, _, _| {
                 graph.resolve_symbol(name).ok()
             })
             .expect("fixups apply");

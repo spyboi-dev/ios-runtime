@@ -179,3 +179,93 @@ untimed fallback. Refinement folded into metal-depth/turnip
 expectations: keep elapsed durations from timestamp queries
 even uncalibrated, report zero host endpoints, never invent a
 host correlation.
+
+## Round 13 update (2026-12-11): GPU times of an errored command buffer (140383d)
+
+A command buffer that ends with an error reports GPU times
+of 0. The timestamps it placed are dropped before storage
+rather than reported, because Metal names no times for a
+command buffer whose status is Error. Such a buffer also
+does not move its queue's latest GPU end (its reported end
+is 0), while its timestamps still feed clock pairing and
+the queue's expected-run accounting, which are the GPU's
+own facts.
+
+Our MTLCommandBuffer gpuStartTime/gpuEndTime are registry
+stubs; no command-buffer timing surface exists yet. Folded
+into metal-depth expectations for when it lands: error
+status zeroes both times and leaves the queue's latest end
+unchanged, and uncalibrated devices keep elapsed durations
+with zero host endpoints (round 11).
+
+## Round 15 update (2026-12-11): errored command buffers keep their run's GPU times (c0a4e39, aaf6827; reims-vgpu 98b5ae5, 142e517)
+
+This corrects the round 13 update above. Measured on real
+Metal (M3 Max, Radeon Pro 5300M, Intel UHD 630): a command
+buffer that ends with an error after the GPU ran its work
+reports that run's GPU times — start and end apart by the
+run's span. Only a watchdog-ended buffer spans 0. The round
+13 change (140383d) dropped those times; c0a4e39 restores
+them:
+
+- `retire()` places the times of every command buffer whose
+  timestamps were read, error or not. An error decided at
+  retirement (e.g. a memoryless texture's InvalidResource)
+  keeps the times of the work that ran.
+- The errored run moves the queue's `last_end`, so a later
+  nothing-for-the-GPU buffer is placed no earlier than its
+  reported end, as Metal places one at its queue's previous
+  buffer's end.
+- Stage histograms count it: they are filled from the times
+  a buffer reports, and `gpu_run` then equals
+  `gpu_end_time - gpu_start_time` for that buffer.
+- GPU times stay 0 only where no timestamp was read: the
+  device was lost, the submission failed, the buffer ended
+  before its work was submitted, or the buffer errored with
+  nothing for the GPU (no commands, no event wait/signal —
+  it writes no timestamp; Metal's answer for that case is
+  unmeasured and the pre-PR-43 form is kept).
+
+reims-vgpu adds the diagnostic half: every completion record
+posted to the guest with an error status is counted by code
+(internal, timeout, page-fault, access-revoked,
+out-of-memory, invalid-resource, other), a buffer committed
+in parts counts once for its merged record, and each code's
+first record logs at warn once a boot. It counts what the
+guest was told; the guest sees nothing new.
+
+Our MTLCommandBuffer gpuStartTime/gpuEndTime are registry
+stubs. The round 13 expectation ("error zeroes both times,
+queue end unchanged") is replaced: when the timing surface
+lands, an errored-after-run buffer reports its run's times,
+moves the queue's latest end, and counts in stage metrics;
+zero only when no timestamp was read. Uncalibrated devices
+keep elapsed durations with zero host endpoints (round 11).
+Folded into metal-depth expectations.
+
+## Round 18 update (2026-12-11): reads through a function-constant-removed argument (2f150de, f348e98)
+
+MSL 5.8.1.2 defines no read of an argument a function
+constant removes from the signature, so such reads are
+undefined Metal behaviour; hardware answers differ
+(measured on an M3 Max under macOS 27.0.1: the texture
+member does not read as null, the sample leaves the
+output untouched, the nested buffer read does not land).
+The ruling there keeps the null reading and pins it with
+fixtures: a pointer member loaded through the removed
+argument is the null pointer, a texture or sampler member
+is the null handle (is_null_texture true, sample and read
+return 0, writes dropped), and a gated-off argument
+buffer's loads read no memory at all, checked by the
+plan's census. Failing the command buffer was considered
+and ruled out; the null reading keeps the program running
+where Metal completes the buffer.
+
+Our argument buffers are Tier 1: encoder layout,
+encoded length, and residency are implemented, but the
+shader path does not chase GPU pointers yet. Folded into
+the argument-buffers Tier 2 expectations: when descriptor
+wiring lands, a function-constant-removed argument reads
+as null in all three forms, gated-off loads touch no
+memory, and fixtures pin each form the way the census
+does there.

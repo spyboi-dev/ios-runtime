@@ -34,6 +34,34 @@
 pub const VA_BITS: u32 = 48;
 const VA_MASK: u64 = (1u64 << VA_BITS) - 1;
 
+/// Whether the hardware can execute the FEAT_PAuth
+/// instructions. The register forms (`pacia`, `autia`,
+/// `xpaci`) are UNALLOCATED on CPUs without FEAT_PAuth —
+/// they raise SIGILL, they are not NOPs (only the
+/// SP-implicit hint forms are) — so every hardware path
+/// below is gated on this. Detected once from AT_HWCAP
+/// (HWCAP_PACA / HWCAP_PACG). Always false off AArch64,
+/// where the software model carries the semantics.
+pub fn pauth_available() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            // AT_HWCAP = 16; HWCAP_PACA = 1<<30,
+            // HWCAP_PACG = 1<<31 (asm/hwcap.h).
+            const AT_HWCAP: libc::c_ulong = 16;
+            const HWCAP_PACA: libc::c_ulong = 1 << 30;
+            const HWCAP_PACG: libc::c_ulong = 1 << 31;
+            let hwcap = unsafe { libc::getauxval(AT_HWCAP) };
+            hwcap & (HWCAP_PACA | HWCAP_PACG) != 0
+        })
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
 /// Authentication key bits, per `ptrauth.h`.
 pub const KEY_IA: u8 = 0;
 pub const KEY_IB: u8 = 1;
@@ -48,7 +76,7 @@ pub const KEY_DB: u8 = 3;
 /// shape would otherwise keep garbage above the VA.
 pub fn strip_pac(ptr: u64) -> u64 {
     #[cfg(target_arch = "aarch64")]
-    let ptr = {
+    let ptr = if pauth_available() {
         let mut out = ptr;
         // xpaci x0 (0xdac143e0) with the operand in x0.
         unsafe {
@@ -59,6 +87,10 @@ pub fn strip_pac(ptr: u64) -> u64 {
             );
         }
         out
+    } else {
+        // No FEAT_PAuth: xpaci would SIGILL. The software
+        // canonicalization below is the whole strip.
+        ptr
     };
     // Sign-extend from bit 47 so kernel-style addresses keep
     // their top bits; user addresses zero them.
@@ -92,6 +124,13 @@ pub fn sign_unauthenticated(ptr: u64, key: u8, diversifier: u64) -> u64 {
     let stripped = strip_pac(ptr);
     #[cfg(target_arch = "aarch64")]
     {
+        if !pauth_available() {
+            // No FEAT_PAuth: pacia would SIGILL. The plain
+            // canonical pointer is the signed form here;
+            // guest code on such silicon cannot execute
+            // arm64e authentication either.
+            return stripped;
+        }
         let mut out = stripped;
         // pacia/pacib/pacda/pacdb x0, x1 with the pointer in
         // x0 and the diversifier in x1.
@@ -129,27 +168,26 @@ pub fn sign_unauthenticated(ptr: u64, key: u8, diversifier: u64) -> u64 {
 pub fn authenticate(ptr: u64, key: u8, diversifier: u64) -> u64 {
     #[cfg(target_arch = "aarch64")]
     {
-        let mut out = ptr;
-        // autia/autib/autda/autdb x0, x1.
-        macro_rules! aut {
-            ($enc:literal) => {
-                unsafe {
-                    core::arch::asm!(
-                        concat!(".inst ", $enc),
-                        inout("x0") out,
-                        in("x1") diversifier,
-                        options(nostack, nomem)
-                    );
-                }
-            };
+        if !pauth_available() {
+            // No FEAT_PAuth: autia would SIGILL. Pointers
+            // carry no PAC on this silicon, so the strip is
+            // the authentication.
+            return strip_pac(ptr);
         }
-        match key & 3 {
-            KEY_IB => aut!("0xdac11420"),
-            KEY_DA => aut!("0xdac11820"),
-            KEY_DB => aut!("0xdac11c20"),
-            _ => aut!("0xdac11020"),
+        // Authenticate by re-signing instead of executing
+        // autia/autib/autda/autdb: on FEAT_FPAC silicon a
+        // failed AUT* raises SIGILL instead of poisoning,
+        // which would crash the runtime on a bad guest
+        // fixup. Signing never traps, and the comparison
+        // gives the same verdict on FPAC and classic
+        // PAuth hardware.
+        let stripped = strip_pac(ptr);
+        let expected = sign_unauthenticated(stripped, key, diversifier);
+        if expected == ptr {
+            stripped
+        } else {
+            stripped | (1u64 << 63)
         }
-        out
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -211,9 +249,9 @@ mod tests {
     fn authenticate_rejects_wrong_diversifier_and_key() {
         let signed = sign_unauthenticated(0x2000, KEY_IA, 0x1234);
         // Hardware poisons the pointer on failure: bit 63.
-        // (On a PAC-disabled AArch64 process the instructions
-        // are NOPs and authentication cannot fail; the model
-        // hosts always run the check.)
+        // (On AArch64 without FEAT_PAuth the hardware path
+        // is gated off and authentication cannot fail; the
+        // model hosts always run the check.)
         #[cfg(not(target_arch = "aarch64"))]
         {
             assert_eq!(authenticate(signed, KEY_IA, 0x9999), 0x2000 | (1u64 << 63));
@@ -226,12 +264,12 @@ mod tests {
 
     #[test]
     fn authenticate_wrong_diversifier_poisons_when_pac_live() {
-        // On AArch64 with PAC enabled (qemu, PAC-enabled
-        // Android processes) signing changes the pointer and
-        // a wrong diversifier poisons it. With PAC disabled
-        // the instructions are NOPs and both stay plain.
-        // Either way the encodings must not corrupt the
-        // address.
+        // On AArch64 with FEAT_PAuth (qemu -cpu max,
+        // PAC-enabled Android processes) signing changes
+        // the pointer and a wrong diversifier poisons it.
+        // Without FEAT_PAuth the hardware instructions are
+        // gated off (they would SIGILL) and both stay
+        // plain. Either way the address is not corrupted.
         let signed = sign_unauthenticated(0x2000, KEY_IA, 0x1234);
         let checked = authenticate(signed, KEY_IA, 0x9999);
         if signed != 0x2000 {
@@ -241,8 +279,22 @@ mod tests {
                 "PAC live: wrong diversifier poisons"
             );
         } else {
-            assert_eq!(checked, 0x2000, "PAC disabled: instructions are NOPs");
+            assert_eq!(checked, 0x2000, "no FEAT_PAuth: gated plain path");
         }
+    }
+
+    #[test]
+    fn pauth_gate_matches_signing() {
+        // When the gate says no hardware PAC, signing is
+        // the identity on canonical pointers; when it says
+        // PAC is available on AArch64, signing changes the
+        // pointer. Off AArch64 the model always signs.
+        let signed = sign_unauthenticated(0x1_0000_2000, KEY_IA, 0x1234);
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(signed != 0x1_0000_2000, pauth_available());
+        #[cfg(not(target_arch = "aarch64"))]
+        assert!(!pauth_available());
+        assert_eq!(strip_pac(signed), 0x1_0000_2000);
     }
 
     #[test]

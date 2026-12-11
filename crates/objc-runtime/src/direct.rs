@@ -332,13 +332,22 @@ fn enc_xpaci(rd: u32) -> u32 {
 /// calls the guest entry address from the shim slot, then
 /// restores and returns. The literal pool (the shim slot
 /// address) sits after the 9 words, at byte 36; both
-/// `ldr` literals target it.
+/// `ldr` literals target it. Word 3 strips PAC from the
+/// entry address when the CPU has FEAT_PAuth; without it
+/// `xpaci` is UNALLOCATED (SIGILL), so the word is a NOP
+/// and the address is already canonical (host entries are
+/// embedded stripped, guest entries pass the boundary
+/// strip).
 fn entry_shim_words() -> [u32; 9] {
+    entry_shim_words_with(guest_memory::pac::pauth_available())
+}
+
+fn entry_shim_words_with(pauth: bool) -> [u32; 9] {
     [
         enc_ldr_literal(16, 36),
         enc_str_u64(30, 16, 8),
         enc_ldr_u64(16, 16, 0),
-        enc_xpaci(16),
+        if pauth { enc_xpaci(16) } else { enc_nop() },
         enc_blr(16),
         // Word 5 sits at byte 20; pool at byte 36.
         enc_ldr_literal(16, 16),
@@ -399,6 +408,10 @@ pub const HOST_BLOCK_SLOTS: u64 = 64;
 /// Emit one direct stub. `host_fn` is the address of
 /// `hle_direct_entry`.
 fn emit_direct_stub(kind: u64, index: u64, host_fn: u64) -> [u8; STUB_SLOT] {
+    emit_direct_stub_with(kind, index, host_fn, guest_memory::pac::pauth_available())
+}
+
+fn emit_direct_stub_with(kind: u64, index: u64, host_fn: u64, pauth: bool) -> [u8; STUB_SLOT] {
     let mut words: Vec<u32> = Vec::with_capacity(60);
     words.push(enc_sub_sp_imm(STUB_FRAME));
     for i in 0..5u32 {
@@ -432,8 +445,10 @@ fn emit_direct_stub(kind: u64, index: u64, host_fn: u64) -> [u8; STUB_SLOT] {
     words.push(enc_ldr_literal(16, pool + 16 - at(&words)));
     // The host entry address is embedded stripped; xpaci
     // keeps the raw branch safe even if a future toolchain
-    // signs the function pointer it was taken from.
-    words.push(enc_xpaci(16));
+    // signs the function pointer it was taken from. Without
+    // FEAT_PAuth xpaci SIGILLs, so the word is a NOP (the
+    // embedded address is canonical either way).
+    words.push(if pauth { enc_xpaci(16) } else { enc_nop() });
     words.push(enc_blr(16));
     // Restore x0-x8: x8 (the indirect-result register) must
     // survive the stub because ___chkstk_darwin callers keep
@@ -752,7 +767,7 @@ impl BridgeCore {
         // restore sequence is the abort target for fatal errors:
         // it works from any stack depth.
         //   ldr x16, pool; str x30, [x16, #8]; ldr x16, [x16]
-        //   xpaci x16; blr x16
+        //   xpaci x16 (NOP without FEAT_PAuth); blr x16
         //   ldr x16, pool; ldr x30, [x16, #8]; ret   <- abort target
         //   nop; pool: .quad shim_slot
         let shim_slot = data_base;
@@ -4571,10 +4586,13 @@ mod tests {
 
     #[test]
     fn stub_bytes_match_assembler() {
-        let stub = emit_direct_stub(
+        // The assembler words are the FEAT_PAuth variant
+        // (word 33 = xpaci x16).
+        let stub = emit_direct_stub_with(
             0x1122_3344_5566_7788,
             0x99aa_bbcc_ddee_ff00,
             0x0102_0304_0506_0708,
+            true,
         );
         for (i, want) in ASSEMBLER_WORDS.iter().enumerate() {
             let got = u32::from_le_bytes(stub[i * 4..i * 4 + 4].try_into().unwrap());
@@ -4595,17 +4613,43 @@ mod tests {
     }
 
     #[test]
+    fn stub_without_pauth_replaces_xpaci_with_nop() {
+        // Without FEAT_PAuth xpaci is UNALLOCATED (SIGILL);
+        // word 33 must be a NOP and every other word must
+        // match the assembler variant.
+        let stub = emit_direct_stub_with(
+            0x1122_3344_5566_7788,
+            0x99aa_bbcc_ddee_ff00,
+            0x0102_0304_0506_0708,
+            false,
+        );
+        for (i, want) in ASSEMBLER_WORDS.iter().enumerate() {
+            let got = u32::from_le_bytes(stub[i * 4..i * 4 + 4].try_into().unwrap());
+            let want = if i == 33 { enc_nop() } else { *want };
+            assert_eq!(got, want, "word {i}");
+        }
+    }
+
+    #[test]
     fn entry_shim_literals_target_the_pool() {
         // Both ldr literals must resolve to byte 36, where
         // the shim slot address is stored after the 9 words.
         // A wrong offset loads pool+4 (the address's high
-        // half) and the restore path faults.
-        let words = entry_shim_words();
-        for (i, w) in words.iter().enumerate() {
-            if w & 0xff00_0000 == 0x5800_0000 {
-                let imm19 = ((w >> 5) & 0x7_ffff) as i32;
-                let imm19 = (imm19 << 13) >> 13;
-                assert_eq!(i as i32 * 4 + imm19 * 4, 36, "word {i} ldr target");
+        // half) and the restore path faults. Word 3 is
+        // xpaci with FEAT_PAuth and a NOP without it.
+        for pauth in [true, false] {
+            let words = entry_shim_words_with(pauth);
+            assert_eq!(
+                words[3],
+                if pauth { enc_xpaci(16) } else { enc_nop() },
+                "pauth={pauth} word 3"
+            );
+            for (i, w) in words.iter().enumerate() {
+                if w & 0xff00_0000 == 0x5800_0000 {
+                    let imm19 = ((w >> 5) & 0x7_ffff) as i32;
+                    let imm19 = (imm19 << 13) >> 13;
+                    assert_eq!(i as i32 * 4 + imm19 * 4, 36, "word {i} ldr target");
+                }
             }
         }
     }

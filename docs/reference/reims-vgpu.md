@@ -1,0 +1,105 @@
+# reims-vgpu — surface repaint semantics (oracle)
+
+Source: https://github.com/steelbrain/reims-vgpu, commits
+`6a5c0d7` and `f4a6ae5` (2026-12-10). No license asserted
+(GitHub NOASSERTION); oracle only — behavior and architecture,
+our own code.
+
+reims-vgpu is a virtual GPU for QEMU guests (macOS/iOS guests
+among them). The guest scanout is drawn only where the host's
+dirty log saw the guest write it. That optimization has a hole:
+when the host window itself changes — resized, moved to a
+screen of another scale, or uncovered — the pixels on screen
+are gone or wrong even though the guest wrote nothing new, so
+nothing redraws them. An installer or Recovery waiting for
+input, or a still boot screen, stays blank or stale.
+
+## The rule
+
+The surface asks for a draw on show-type events only:
+
+- A window told it shows (SHOWN, EXPOSED, RESTORED) repaints
+  from the retained scanout. On X11 without a compositing
+  manager, EXPOSED arrives with no preceding hide when a
+  partly covered window is uncovered; the uncovered region
+  must paint again even while the guest is idle.
+- A resize and a new display scale each draw with no new
+  guest frame.
+- Focus, pointer, and key events never trigger a draw.
+- A window hidden and shown again inside one event batch,
+  whose hide the surface never saw, is drawn too: it lost its
+  pixels the same way. The batch rule reads the batch's last
+  show/hide event.
+
+Nothing changes for the guest; the repaint is host-side,
+from the retained frame.
+
+## What it means for us
+
+Our present path (verify/damage-present, verify/damage-tiles)
+retains the frame and the canvas host-side, diffs tiles, and
+skips the copy entirely for an unchanged frame. That skip is
+correct only while the Android surface holding the previous
+upload still exists. Android destroys and recreates surfaces
+on rotation, resize, background/foreground cycles, and
+multi-window changes. Wired naively, an unchanged guest frame
+after a surface recreation uploads nothing and the window
+stays blank until the guest happens to draw again.
+
+Adopted as `verify/surface-repaint` (stacked on
+verify/damage-tiles): surface lifecycle events become an
+input to the present path. Created/resized/scale-changed/
+exposed events force a full re-upload of the retained canvas
+on the next present regardless of the tile diff, and bump
+the damage epoch so a diff already hashing repairs in full.
+Non-show events (focus, touch, key) never force one. The
+probe presents an unchanged frame across a surface event and
+requires a full copy, then an unchanged frame with no event
+and requires no copy.
+
+## Round 17 update (2026-12-11): timing mapping teardowns
+
+Commit ac0dbbe, license NOASSERTION, oracle only. The
+views' let-go worker unmaps a view's runs once its last
+hold goes. On Linux that unmap walks a MiB at a time, each
+step holding the process's lock on its mappings, which
+every thread that maps or faults in a page waits on. A
+large teardown can therefore stall work that never touched
+the view. Their motivating evidence: on an RTX 3090 a
+Private make of 175.8 ms and a pages view's import of
+170.8 ms ended within 14 ms of each other, 38 ms after a
+cached view of 0x22328000 bytes over 79,248 runs was let
+go; the unmap is one candidate holder of both waits, and
+nothing timed it.
+
+The fix is measurement only. A boot's counts now carry the
+teardown count, their total nanoseconds, the longest
+teardown's nanoseconds, and that teardown's view bytes and
+runs. The longest's three values are set together under
+one hold of the counts, so a counts line never mixes two
+teardowns; they are values of the longest event, not
+counters, and fall when a longer teardown is of fewer
+bytes. A teardown of 20 ms or more also writes one dated
+debug line with its time, bytes, and runs, because the
+counts line repeats at most once a minute and only a dated
+line places a long unmap beside the makes and imports it
+may have held up, to the millisecond. Teardowns run one at
+a time on the worker, bounding those lines to 50 a second.
+Nothing decides on the numbers; they exist so a stall
+hypothesis can be checked instead of guessed.
+
+Our audit: guest-memory unmaps inline on the calling guest
+thread. RealMapping's drop and the unmap paths call munmap
+directly, with no timing, no counts, and no longest
+record. A guest mach_vm_deallocate of a large region, or
+a surface teardown during present, stalls invisibly; our
+launch and frame measurements cannot attribute the wait.
+Adopted as verify/teardown-timing: host unmaps in
+guest-memory are timed with the same discipline — count,
+total nanoseconds, longest with its bytes and runs set
+atomically, one dated line at 20 ms or more. The probe
+drives a synthetic slow unmap and requires the counts to
+carry it as the longest with its own bytes and runs, then
+a shorter, larger unmap and requires the longest to stay.
+Whether teardowns should also move off the guest thread
+onto a worker is a later decision the numbers will inform.

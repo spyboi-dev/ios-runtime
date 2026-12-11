@@ -43,7 +43,7 @@ mod gate {
             // for it so its synthetic pages behave the same
             // under both qemu generations.
             const PROT_BTI: i32 = 0x10;
-            let ptr = unsafe {
+            let mut ptr = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
                     len,
@@ -53,6 +53,21 @@ mod gate {
                     0,
                 )
             };
+            if ptr == libc::MAP_FAILED {
+                // CPUs without FEAT_BTI (cortex-a53) reject
+                // PROT_BTI with EINVAL; plain RWX is the
+                // right mapping there.
+                ptr = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        len,
+                        libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    )
+                };
+            }
             assert!(ptr != libc::MAP_FAILED, "mmap exec page");
             unsafe {
                 std::ptr::copy_nonoverlapping(code.as_ptr(), ptr.cast::<u8>(), code.len());
@@ -177,15 +192,36 @@ mod gate {
             diversifier,
         );
         let pac_live = signed != answer.addr();
+        // Without FEAT_PAuth the register-form PAC
+        // instructions are UNALLOCATED: guest `autia`
+        // SIGILLs instead of executing as a NOP. The
+        // runtime gates its own PAC use on the same
+        // detection; guest arm64e code cannot run on such
+        // silicon, and the gate asserts that outcome
+        // instead of the authentication results.
+        let pauth_hw = guest_memory::pac::pauth_available();
         eprintln!(
-            "arm64e_pac: pac_live={pac_live} signed=0x{signed:x} plain=0x{:x}",
+            "arm64e_pac: pac_live={pac_live} pauth_hw={pauth_hw} signed=0x{signed:x} plain=0x{:x}",
             answer.addr()
+        );
+        assert_eq!(
+            pac_live, pauth_hw,
+            "signing changes the pointer exactly when FEAT_PAuth is present"
         );
 
         // 1. Guest autia verifies the fixup-signed pointer
-        //    and calls through it.
-        let ret = run(&AUTH_AND_CALL, signed, diversifier);
-        assert_eq!(ret, 42, "autia + call through fixup-signed pointer");
+        //    and calls through it. Without FEAT_PAuth the
+        //    guest autia traps (SIGILL) in the forked child.
+        if pauth_hw {
+            let ret = run(&AUTH_AND_CALL, signed, diversifier);
+            assert_eq!(ret, 42, "autia + call through fixup-signed pointer");
+        } else {
+            let ret = run_failure_case(&AUTH_AND_CALL, signed, diversifier);
+            assert_eq!(
+                ret, None,
+                "no FEAT_PAuth: guest autia traps instead of executing"
+            );
+        }
 
         // The PAC field is 8 bits, so a fixed wrong
         // diversifier collides with the signing PAC about
@@ -233,7 +269,10 @@ mod gate {
                 "wrong diversifier fails authentication (got {ret:?})"
             );
         } else {
-            assert_eq!(ret, Some(42), "PAC disabled: autia is a NOP, call proceeds");
+            assert_eq!(
+                ret, None,
+                "no FEAT_PAuth: guest autia traps (SIGILL), call cannot proceed"
+            );
         }
 
         // 3. A plain (stripped) pointer fails authentication
@@ -246,7 +285,10 @@ mod gate {
                 "plain pointer fails autia under live PAC (got {ret:?})"
             );
         } else {
-            assert_eq!(ret, Some(42), "PAC disabled: plain pointer calls through");
+            assert_eq!(
+                ret, None,
+                "no FEAT_PAuth: guest autia traps (SIGILL) for plain pointers too"
+            );
         }
 
         // 4. Boundary strip: enter at the signed pc.

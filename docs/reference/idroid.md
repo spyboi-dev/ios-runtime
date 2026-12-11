@@ -306,3 +306,423 @@ calibrated timestamps optional with untimed fallback, and a Turnip
 packaging path via libadrenotools for below-floor Adreno devices,
 with `TU_DEBUG=noubwc` as the default. Adopted as
 verify/turnip-fallback.
+
+### Round 14 (2026-12-11): no-PAuth rewrite (#98), network egress (#96)
+
+PR #98, no-PAuth CPUs. After the earlier PAC rewrite (#68), two
+instruction kinds in the shared cache still trap on a CPU
+without pointer authentication, and profiling a Pixel 6 boot
+(Tensor G1, no PAuth) put most CPU time in signal delivery for
+them: `braa x16, x17` in the cache's stub files 28.9% of all
+CPU time, `xpaci` 7.3%, `rt_sigreturn` 17.9%. The stubs live in
+executable mappings of their own with no Mach-O header (10,322
+stubs in 36 files), so the image-walking rewrite never saw
+them; each ends `ldr x16, [x17]; braa x16, x17`. `xpaci` was
+left deliberately and sits on hot paths (`mov x17, x16; xpaci
+x17; cmp` before tail calls; 39,087 sites in image instruction
+sections). The fix applies only on a host without PAuth
+(`AT_HWCAP` `HWCAP_PACA`, fwprep `Options.NoPauth`):
+
+1. `rewriteStubs`: in an executable mapping holding no image,
+   the exact pair `ldr x16, [x17]; braa x16, x17` becomes
+   `ldr x16, [x17]; br x16`. Only the two instructions together
+   are matched (64 fixed bits) because these mappings have no
+   sections to tell code from data.
+2. `xpaci Xd` in image instruction sections becomes a NOP.
+   corecrypto is still skipped.
+3. The signal-based emulation stays for caches prepared
+   without the option and for code outside the cache.
+
+Measured on Pixel 6: first boot to Home Screen 314 s -> 95 s,
+later boots ~90 s -> ~22 s. v0.3 extends supported CPUs to
+those without PAuth, RCpc, or JSCVT (LSE atomics still
+required; Linux 5.10 suffices without PAuth).
+
+Our audit: arm64e-pac signs authenticated fixups with the host
+process's PAC keys and assumes PAuth is present. There is no
+XPACI or stub-pair handling and no no-PAuth detection in the
+crates; on a no-PAuth Android CPU, guest PAC instructions
+trap into the slow path or fault. Adopted as
+verify/nopauth-rewrite (stacked on verify/arm64e-pac): runtime
+PAuth detection, XPACI->NOP inside image `__text`, exact-pair
+stub rewrite in headerless executable mappings, probe on
+synthetic images.
+
+PR #96, guest networking (v0.3). Guest Internet sockets use
+Android's network access under the app's permissions, enabled
+by default for apps and daemons:
+
+1. Socket readiness is delivered to multiple knotes on the
+   same descriptor; a single NECP path is exposed to
+   Network.framework.
+2. A packaged DNS daemon answers Network.framework lookups
+   through Android's IPv4 resolver (guest probe via the
+   `net.idroid.resolve4` sysctl). The path model does not
+   report network changes.
+3. `listen`/`accept` bind the loopback interface only, so
+   services the firmware listens for on every interface
+   (lockdownd, remote pairing) are never exposed on the
+   device network. Without listen, launchd spun on its socket
+   jobs' unlistened sockets from boot.
+4. IPv4 UDP `connectx` to port 443 returns `ENETUNREACH`, so
+   WebKit Networking falls back from QUIC to TCP for HTTPS.
+
+Our audit: the network-stack slice covers configd (lo0/en0,
+InterfaceNamer) and SCNetworkInterfaceCopyAll; there is no
+NECP surface, no DNS bridge, no guest socket egress, and no
+loopback-only listen rule. Adopted in round 15 as verify/network-egress: guest socket
+egress over host sockets, readiness fanned to every knote on
+a descriptor, one NECP path, DNS answers through the host
+resolver, loopback-only listen/accept, and IPv4 UDP
+connectx to port 443 refused ENETUNREACH so HTTPS falls
+back from QUIC to TCP. Probe: loopback listener unreachable
+from a non-loopback address, two knotes on one socket both
+wake, connectx UDP/443 refusal, DNS answer shape.
+
+Round 16 update (2026-12-11): commits 14f511a (#204),
+77df9aa (#202), 2b1d2ed (#237).
+
+An SMC without keys (14f511a). Every device has the SMC's
+keys endpoint and the firmware's daemons open it without
+checking: libSMC matches "AppleSMC" and treats a failed
+open as an error of each call, and PerfPowerServices walks
+the keys by index (SMCGetKeyFromIndex) until the SMC
+answers that the index is out of range, so without the
+service it never stops. The fix publishes an endpoint with
+no keys:
+
+1. `AppleSMCKeysEndpoint` hangs below IOResources in the
+   IOService plane (the device tree's "smc" node is in
+   IODeviceTree's alone), class chain
+   AppleSMCKeysEndpoint > AppleSMC > IOService >
+   IORegistryEntry > OSObject, IOUserClientClass
+   AppleSMCClient. Publishing is skipped when a node
+   already conforms to AppleSMC.
+2. AppleSMCClient selectors: 0 open, 1 close, 2 a command
+   in libSMC's parameter block (0xa8 bytes: the SMC result
+   at 0x28, the command at 0x2a, its index at 0x2c).
+   GetKeyFromIndex (command 8) answers
+   kSMCKeyIndexRangeError (0xb8), so the index walk ends at
+   once; every other command names a key the endpoint does
+   not have and answers kSMCKeyNotFound (0x84). A selector
+   above 2 is kIOReturnUnsupported; a block shorter than
+   0xa8 (in or out) is kIOReturnBadArgument; the reply is
+   the full block whatever room the caller gave.
+
+Our audit: darwin-kernel iokit.rs publishes IONetworkStack
+under IOResources with the same shape (round 7), but no
+AppleSMC service and no SMC client command surface exist
+in the crates, so a guest power/SMC client hits the same
+never-stops walk. Adopted as verify/smc-endpoint: publish
+the endpoint at boot beside the network stack, answer
+selector 2 with the result codes above, probe that an
+index walk terminates at the first index and that keyed
+commands answer not-found.
+
+Core Animation's asynchronous layers on the CPU (77df9aa).
+Drawn on the CPU, going Home from an app can abort
+backboardd ("found != slist->end()", push_surface under
+CA::OGL::AsynchronousNode::retain_surface) and SpringBoard
+starts again. It depends on timing: a phone whose shared
+cache traps on few PAC instructions aborts every time, the
+same phone kept busy does not. Without Core Animation's
+asynchronous layers the path is not taken, so when no GPU
+host started, the guest environment carries
+CA_DISABLE_ASYNCHRONOUS=1. The variable is a guest env, not
+given to programs a run leaves out, and a later guest env
+of the same name replaces it, so a user override wins.
+
+Our audit: verify/turnip-fallback owns the
+EffectiveDriver::CpuFallback verdict for below-floor
+devices, but CA_DISABLE_ASYNCHRONOUS appears nowhere in
+the crates and no guest environment is keyed to the CPU
+verdict. Adopted as verify/ca-cpu-async-off (stacked on
+verify/turnip-fallback): the guest env carries
+CA_DISABLE_ASYNCHRONOUS=1 exactly when the effective
+driver is CpuFallback, an explicit same-name override
+wins, probe both states.
+
+Probe the PAC key-control prctl (2b1d2ed). Turning PAuth
+keys off needs PR_PAC_SET_ENABLED_KEYS (Linux 5.13), but
+Android 5.10 GKI kernels backport it, so a version gate
+refuses devices that work. The fix probes instead: prctl
+60 with no keys selected changes no state and succeeds
+where the prctl exists. PAuth presence is tri-state now:
+where the CPU features cannot be read it is unknown, not
+assumed. A failed probe with unknown PAuth falls back to
+the version check, because a non-PAuth 5.13 kernel fails
+the probe with EINVAL too; a known-PAuth CPU with no
+prctl is a real failure. The kernel-side fatal message
+names the backport as an alternative.
+
+Our audit: no kernel-version gate exists in the crates.
+host_has_pauth reads AT_HWCAP (verify/nopauth-rewrite),
+and a process whose PAC keys are disabled already counts
+as consistent there, since signing and authentication are
+then both NOPs. No adoption; the recorded principle for
+any future kernel-feature gate is to probe the capability
+and never version-check it.
+
+## Round 17 update (2026-12-11): immersive mode and side gesture exclusions
+
+Commit b70ce2a (#164), GPL-3.0, oracle only. Two host-side
+behaviors a guest window needs on Android.
+
+Immersive mode, hardened. On API 30+ both system bars hide
+with BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE, so an edge swipe
+reveals transient bars instead of leaving fullscreen. An
+insets listener watches for bars that stay visible: when
+status or navigation bars are visible, the IME is not, the
+window has focus, and the activity is not in multi-window,
+it posts a rehide 2000 ms out; the rehide rechecks the same
+conditions when it fires, so a transient peek that already
+ended and a keyboard that opened in the meantime are not
+fought. The listener removes the pending rehide whenever
+the conditions stop holding. Pre-30 uses the legacy sticky
+immersive flag set. Immersive reapplies on resume and on
+window-focus gain; pending rehides drop on pause and focus
+loss. The window draws into the display cutout:
+LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS on API 30+,
+SHORT_EDGES on 28-29, so the guest status bar renders
+edge-to-edge around the camera.
+
+Side gesture exclusions. Android's system Back gesture
+starts at the left and right screen edges, exactly where
+iOS puts its own edge gestures. While iOS is showing, the
+panel excludes the middle 200 dp of each side edge (the
+per-edge vertical cap Android enforces) at 48 dp wide via
+setSystemGestureExclusionRects. The rects refresh on
+layout, draw, power, connection, and ready changes, are
+deduped by (width, height, density), and marshal to the
+main thread with a queued flag so off-thread callers post
+at most one refresh. While iOS is unavailable (boot,
+sleep, disconnect) the exclusions clear, so Android Back
+still exits the task; the guest only owns the edges while
+it is actually on screen.
+
+Our audit: MainActivity hides only the status bar in guest
+frame mode. The navigation bar stays visible over the
+guest window, there is no transient-bars behavior, no
+rehide listener, no cutout mode, and no
+setSystemGestureExclusionRects call anywhere in the
+launcher, so an Android side Back swipe steals the start
+of every guest edge gesture. Adopted as
+verify/gesture-exclusion: exclusion rects keyed to guest
+frame visibility (set while a guest window shows, cleared
+otherwise), both bars hidden with transient behavior and
+the delayed, rechecked rehide, cutout mode set once.
+The rect computation lands as a pure function so the
+200 dp cap, centering, density scaling, and clear-on-hide
+cases carry a JVM probe; the immersive wiring itself is
+device-verified only.
+
+## Round 18 update (2026-12-11): lossless IOSurface refusal, multi-attachment blending, panel release, wake fan-out
+
+### Refuse every Apple lossless IOSurface format (#155, 4842dcc)
+
+A lossless IOSurface format ('&w3r', '&b38', '&RhA' and the
+rest of the family) is a compressed format. Nothing in the
+runtime compresses or decompresses it, so an allocation
+that succeeds leaves its tiles blank. WebKit asks for two
+of them and retries with a linear surface when refused.
+SBRendererService asks for a third ('&RhA', 16-bit float
+RGBA); the allocation succeeded there, the texture built
+over the surface was then refused for its geometry, and
+the renderer went nowhere. The fix refuses the whole
+lossless family at allocation, so every caller takes the
+linear retry at the point where it can still choose.
+
+Our audit: darwin-kernel `iokit.rs` carries the IOSurface
+alignment helpers ({63, 63} masks, 64-byte aligned strides
+and offsets) but no allocation surface and no format
+classification. Nothing refuses a lossless format and
+nothing allocates a linear one, so the first guest that
+allocates a surface has no surface to retry from.
+
+Adopted: verify/iosurface-lossless slice — an allocation
+core that classifies formats, refuses the lossless family
+with a typed error at allocation time, and allocates
+linear formats with the aligned geometry the existing
+helpers compute. Probe: every lossless family member
+refused, linear allocation strides/offsets 64-byte
+aligned, unknown formats refused typed rather than
+allocated blank.
+
+### Multi-attachment blending ignores the dual-source report (#154, 6a92751)
+
+A driver may report dual-source blending for several
+attachments (Mali-G715: maxFragmentDualSrcAttachments = 8)
+and still crash compiling Core Animation's
+[BGR10_XR, RGBA16Float, R32Float] passes. The BGR10_XR
+blend takes the first-alpha path whenever the pipeline has
+more than one color attachment; its factors are exact
+without a second output. A single attachment keeps
+dual-source blending. Capability reports describe what the
+driver claims, not what its compiler survives.
+
+Our round13 `validate_blend13` takes a reported
+`dual_source_supported` bool at face value. Folded into
+metal-depth expectations: blend planning for the XR path
+keys on attachment count — first-alpha factors when more
+than one color attachment is present, dual-source only
+for a single attachment — with a probe that the
+first-alpha factors reproduce the dual-source result.
+
+### Panel release gates display-image reuse (#149, 4dd9653)
+
+A display image is not reused until the panel releases
+it. Early surface reuse is matched to the draw that read
+the surface by control-ring sequence number: the notice
+fires at scheduling for GPU-ordered writes and at
+successful completion for other sources, a timed-out
+waiter is removed before a late notice can be accepted,
+and panel release stays independent of ordinary vblank
+completion. A command retired as NotRun leaves the notice
+pending, so a retry of the same source still completes
+the handshake. Measured there: 62 of 62 early releases
+matched a notice, 60 stale notices discarded while a
+different present waited.
+
+Our damage-present path has completion-before-reuse for
+its own copies but no panel-release input. Folded into
+damage-present/surface-repaint expectations for the
+Android surface wiring stage: sequence-matched release,
+stale-notice discard, NotRun preserves the notice.
+
+### Wake fan-out is per waiter class (#110, 21965d8)
+
+One shared condition variable notified on every IPC call
+(~850/s while scrolling) woke every idle WaitCompletions
+thread on each frame; the woken threads contended on the
+host lock and polled peer_gone while holding it. The fix
+splits the variable per waiter class (per-client wakes,
+replies, queues, events), notifies a class only when its
+predicate advanced, and checks peer_gone only on timeout
+after unlocking. Measured −19–21% sys CPU and SubmitBatch
+latency ~145 µs to ~90 µs.
+
+Our condition variables are per-job (`JobDone`) and
+per-object (`DarwinCondvar`), and the multiproc XPC path
+is socketpair-based; there is no shared-CV fan-out to
+split. The principle is recorded for any future host wake
+path: notify the waiter class whose predicate changed,
+never all classes, and never poll a peer while holding
+the lock the waiters need.
+
+### Framebuffer fetch prefers the attachment shadow (#85, 7f3a2b1)
+
+Rounded-corner artifacts on the subpass path come from
+in-place framebuffer fetches. The fix prefers the
+existing attachment shadow for fetches when the target
+can be sampled, retains the in-place path only for
+targets that cannot use a shadow, and keeps split
+framebuffer fetches in place. Folded into metal-depth
+expectations alongside the round 5 XR10 notes.
+
+`pwritev` forwarding (#220, d3cdbfc) needs no adoption:
+darwin-kernel round4 already implements pwritev
+(syscall 541) with a round-trip probe.
+
+## Round 19 update (2026-12-11): Mali optional floor, XNU ABI tests
+
+Sources: iDroid commits 905be2f (#163) and dfff333 (#262),
+checked 2026-12-11. GPL-3.0, oracle only: semantics and
+architecture, no code copied.
+
+### Five Vulkan features are optional, not floor (#163, 905be2f)
+
+ARM Mali-G715 and Mali-G2 Ultra NX lack five features the
+metal2vulkan runtime floor required, so devices were
+rejected at creation. The features are now optional:
+`robustImageAccess2`, `shaderClipDistance`,
+`shaderTessellationAndGeometryPointSize`, `multiViewport`,
+`vertexPipelineStoresAndAtomics`. A pipeline or draw that
+actually relies on an absent feature is refused per
+pipeline/draw. `VK_EXT_robustness2::nullDescriptor` stays
+required. Two companion rules in the same change:
+
+- With `VK_EXT_rasterization_order_attachment_access`
+  active, per-draw in-pass barriers beyond the
+  load-to-first-read barrier are redundant and skipped.
+  State is one flag (`in_place_first_pending`), reset on
+  pass begin and on `interrupt()`.
+- The Adreno 840 FlexRender two-subpass own-inputs
+  workaround applies only under the
+  `QUALCOMM_PROPRIETARY` driver id. A vendor workaround
+  keyed to anything looser (device name, vendor id alone)
+  runs on drivers that never had the defect.
+
+Our floor (`crates/metal-compat/src/driver_floor.rs`)
+requires four features and sends a device missing any of
+them to CPU fallback. There is no optional tier and no
+per-pipeline refusal. Adopted as
+`verify/mali-optional-floor`: required/optional tiers in
+`DriverFeatures` and `FloorEvaluation`, typed refusal at
+pipeline creation when the pipeline needs an absent
+optional feature, `nullDescriptor` required, first-read
+barrier skip under rasterization-order attachment access,
+and driver-id scoping for vendor workarounds.
+
+### ABI tests: same programs on XNU and under the kernel (#262, dfff333)
+
+`tests/abi` holds programs that assert nothing. Each
+records what the kernel answered, one line per
+observation. The same source runs on a Mac's XNU (records
+kept in `tests/abi/expected`) and under ikernel; the
+records must match. Intended differences live in
+`deviations.txt` with reasons, and the list is checked
+both ways: a deviation naming a test that is not there
+fails the run, and a test that exits non-zero fails both
+comparisons whatever it recorded. A re-record replaces a
+kept record only with a whole one.
+
+XNU answers the first tests pinned (macOS 27.2.1, arm64):
+
+- Port sets: `mps_pset` reports membership, not a count.
+  Inserting a member twice returns `KERN_ALREADY_IN_SET`;
+  inserting into a name that is not a set returns
+  `KERN_INVALID_RIGHT`.
+- Dead names: a name whose port died with a dead-name
+  request queued receives the notification's reference
+  even when the notification's own port died first.
+  Requesting a dead-name notification on a name that is
+  already dead returns `KERN_INVALID_ARGUMENT`; only a
+  send-possible request is answered at once. Taking a
+  dead-name request back from a dead name is not an
+  error.
+- Semaphores: `semaphore_create` refuses a negative
+  value and an unknown policy with
+  `KERN_INVALID_ARGUMENT`. Signalling or waiting a name
+  that holds no semaphore is classified by what the name
+  holds: nothing or a dead name is `KERN_INVALID_NAME`,
+  a receive right alone or a port set is
+  `KERN_INVALID_RIGHT`, a send right to something else
+  is `KERN_INVALID_CAPABILITY`.
+- `mincore` refuses no address. A page with nothing
+  mapped reads `0x80`; each page of a range is judged
+  against the address space by itself, so a range that
+  starts inside and ends past it still reports the
+  mapped pages. The result vector is written as a
+  copyout: an absent or unwritable vector is `EFAULT`
+  for the caller, never a fault of the kernel. A range
+  whose end wraps, by length or by page rounding, is
+  `EINVAL`; zero length is not an error.
+- `getattrlist` packs a volume's attributes in XNU's
+  order, which is not the order of their bits. A name is
+  placed against a fixed attribute by the position of
+  the reference to its own string.
+- `MACH_SEND_INVALID_RIGHT` is `0x1000000a`;
+  `0x10000007` is `MACH_SEND_INTERRUPTED`.
+
+Our state against this list: guest-memory and
+darwin-kernel `mincore` fail the whole call on an
+unmapped page and reject zero length;
+`mach_ports::insert_member` removes the port from its
+current set and re-adds it instead of returning
+`ALREADY_IN_SET`; `DarwinSemaphore::new` takes `u32`, so
+a negative create value and an unknown policy have no
+representation and no refusal; no
+`MACH_SEND_INVALID_RIGHT` constant exists in the crates.
+Adopted as `verify/abi-xnu-semantics`, including the
+probe discipline: observations recorded per case, a
+deviations list checked both ways.

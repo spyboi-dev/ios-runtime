@@ -91,6 +91,15 @@ public class MainActivity extends AppCompatActivity {
     private TextView stageDetail;
     private ProgressBar stageBar;
     private TextView retryButton;
+    private View diagnosticsCard;
+    private TextView diagnosticsTitle;
+    private TextView diagnosticsText;
+    private TextView safeModeButton;
+    private TextView continueButton;
+    /** Previous launch outcome from the startup trail. */
+    private StartupTrail.PreviousLaunch previousLaunch;
+    /** True when safe mode engaged automatically this launch. */
+    private boolean autoSafeMode;
     private ImageView frameView;
     private TextView runnerTitle;
     private TextView tapChip;
@@ -115,6 +124,20 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        previousLaunch = StartupTrail.begin(this, bridge);
+        try {
+            bridge.nativeTrailInit(StartupTrail.file(this).getAbsolutePath());
+        } catch (UnsatisfiedLinkError | RuntimeException ignored) {
+            // The trail file still records stages; only the
+            // native signal line is unavailable.
+        }
+        StartupTrail.mark(StartupTrail.STAGE_LIBRARY_LOADED);
+        // A previous launch that died before "home shown"
+        // engages safe mode automatically: this launch skips
+        // the Vulkan query and the proof launch and reaches
+        // the home screen without user action. The card
+        // offers "Retry normal launch" to clear it.
+        autoSafeMode = StartupTrail.autoEngageSafeMode(this, previousLaunch);
         library = new AppLibrary(this);
 
         FrameLayout root = new FrameLayout(this);
@@ -158,7 +181,9 @@ public class MainActivity extends AppCompatActivity {
             homeView.setGpuResult(cachedGpu);
         }
         worker.execute(() -> {
+            StartupTrail.mark(StartupTrail.STAGE_GPU_START);
             GpuCheck.Result result = GpuCheck.run(this, false);
+            StartupTrail.mark(StartupTrail.STAGE_GPU_DONE);
             gpuResult = result;
             runOnUiThread(() -> homeView.setGpuResult(result));
         });
@@ -327,6 +352,15 @@ public class MainActivity extends AppCompatActivity {
         retryParams.topMargin = dp(16);
         bottom.addView(retryButton, retryParams);
 
+        diagnosticsCard = buildDiagnosticsCard();
+        diagnosticsCard.setVisibility(View.GONE);
+        LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardParams.topMargin = dp(20);
+        cardParams.leftMargin = dp(24);
+        cardParams.rightMargin = dp(24);
+        bottom.addView(diagnosticsCard, cardParams);
+
         FrameLayout.LayoutParams bottomParams = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         bottomParams.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
@@ -347,7 +381,117 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
+    /**
+     * The card shown when the previous launch crashed (or
+     * safe mode is on): names the stage the last launch
+     * reached and offers safe mode, which skips the GPU
+     * check and the guest proof launch.
+     */
+    private View buildDiagnosticsCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setGravity(Gravity.CENTER_HORIZONTAL);
+        card.setPadding(dp(20), dp(16), dp(20), dp(16));
+        android.graphics.drawable.GradientDrawable cardBg =
+                new android.graphics.drawable.GradientDrawable();
+        cardBg.setColor(0x1FFFFFFF);
+        cardBg.setCornerRadius(dp(Design.RADIUS_ALERT));
+        card.setBackground(cardBg);
+
+        diagnosticsTitle = new TextView(this);
+        diagnosticsTitle.setText("Previous launch did not finish");
+        Design.text(diagnosticsTitle, 15, Design.TEXT_ON_DARK, true);
+        diagnosticsTitle.setGravity(Gravity.CENTER);
+        card.addView(diagnosticsTitle);
+
+        diagnosticsText = new TextView(this);
+        Design.text(diagnosticsText, 12, Design.TEXT_ON_DARK_SECONDARY, false);
+        diagnosticsText.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams textParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        textParams.topMargin = dp(8);
+        card.addView(diagnosticsText, textParams);
+
+        safeModeButton = diagnosticsButton(true);
+        LinearLayout.LayoutParams safeParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        safeParams.topMargin = dp(14);
+        card.addView(safeModeButton, safeParams);
+
+        continueButton = diagnosticsButton(false);
+        LinearLayout.LayoutParams continueParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        continueParams.topMargin = dp(8);
+        card.addView(continueButton, continueParams);
+        return card;
+    }
+
+    private TextView diagnosticsButton(boolean primary) {
+        TextView button = new TextView(this);
+        Design.text(button, 15, Color.WHITE, true);
+        button.setGravity(Gravity.CENTER);
+        button.setPadding(dp(28), dp(11), dp(28), dp(11));
+        button.setMinHeight(dp(48));
+        android.graphics.drawable.GradientDrawable bg =
+                new android.graphics.drawable.GradientDrawable();
+        bg.setColor(primary ? Design.ACCENT : 0x33FFFFFF);
+        bg.setCornerRadius(dp(Design.RADIUS_PILL));
+        button.setBackground(bg);
+        if (!Design.reducedMotion(this)) {
+            Design.addPressFeedback(button, Design.PRESS_SCALE_SOFT);
+        }
+        return button;
+    }
+
+    /**
+     * Shows the diagnostics card. Safe mode has already
+     * engaged automatically when the previous launch
+     * crashed, so startup proceeds without waiting; the
+     * card explains what happened and offers a normal-launch
+     * retry. UI thread.
+     */
+    private void showDiagnostics() {
+        diagnosticsTitle.setText(previousLaunch != null && previousLaunch.crashed
+                ? "Previous launch did not finish"
+                : "Safe mode is on");
+        StringBuilder text = new StringBuilder();
+        if (previousLaunch != null && previousLaunch.crashed) {
+            text.append(previousLaunch.describe()).append("\n");
+        }
+        text.append("Safe mode is on: the GPU check and the guest proof are skipped.");
+        diagnosticsText.setText(text.toString());
+        safeModeButton.setText("Retry normal launch");
+        safeModeButton.setOnClickListener(v -> {
+            StartupTrail.setSafeMode(this, false);
+            autoSafeMode = false;
+            diagnosticsCard.setVisibility(View.GONE);
+            // Re-run preparation normally (GPU query + proof).
+            // The single-thread worker serializes this behind
+            // any preparation already in flight.
+            worker.execute(() -> {
+                StartupTrail.mark(StartupTrail.STAGE_GPU_START);
+                GpuCheck.Result result = GpuCheck.run(this, true);
+                StartupTrail.mark(StartupTrail.STAGE_GPU_DONE);
+                gpuResult = result;
+                runOnUiThread(() -> homeView.setGpuResult(result));
+            });
+            worker.execute(this::prepare);
+        });
+        continueButton.setText("Continue in safe mode");
+        continueButton.setOnClickListener(v -> diagnosticsCard.setVisibility(View.GONE));
+        preparationBottom.setVisibility(View.VISIBLE);
+        preparationBottom.setAlpha(1f);
+        diagnosticsCard.setVisibility(View.VISIBLE);
+    }
+
     private void prepare() {
+        if (previousLaunch != null && (previousLaunch.crashed || StartupTrail.safeMode(this))) {
+            // Safe mode engaged automatically (previous crash)
+            // or was already on: show what happened, but keep
+            // startup moving — no user action needed to reach
+            // the home screen.
+            runOnUiThread(this::showDiagnostics);
+        }
         runOnUiThread(() -> {
             preparationScreen.setVisibility(View.VISIBLE);
             homeView.setVisibility(View.GONE);
@@ -386,10 +530,16 @@ public class MainActivity extends AppCompatActivity {
             });
             return;
         }
-        int proof = bridge.nativeLaunch();
-        runtimeStatus = proof == 42
-                ? "Runtime ready. Guest proof program returned 42."
-                : "Runtime started. Guest proof returned: " + proof;
+        StartupTrail.mark(StartupTrail.STAGE_INIT_DONE);
+        if (StartupTrail.safeMode(this)) {
+            runtimeStatus = "Safe mode: guest proof skipped.";
+        } else {
+            int proof = bridge.nativeLaunch();
+            runtimeStatus = proof == 42
+                    ? "Runtime ready. Guest proof program returned 42."
+                    : "Runtime started. Guest proof returned: " + proof;
+        }
+        StartupTrail.mark(StartupTrail.STAGE_PROOF_DONE);
 
         // Stage 3: the app library, including the legacy migration.
         setStage("Installing apps", "");
@@ -401,9 +551,11 @@ public class MainActivity extends AppCompatActivity {
             stageBar.setProgress(entries.size());
         });
         refreshHome();
+        StartupTrail.mark(StartupTrail.STAGE_PREPARE_DONE);
         runOnUiThread(() -> {
             preparationScreen.setVisibility(View.GONE);
             homeView.setVisibility(View.VISIBLE);
+            StartupTrail.markHomeShown();
             if (migrated) {
                 homeView.showNotice("App installed.");
             }

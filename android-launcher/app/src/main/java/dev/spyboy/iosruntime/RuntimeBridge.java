@@ -6,6 +6,12 @@ public class RuntimeBridge {
         System.loadLibrary("android_bridge");
     }
 
+    /** Opens the startup trail and installs crash-breadcrumb signal handlers. */
+    public native int nativeTrailInit(String path);
+
+    /** Records the current startup stage for the trail's signal handler. */
+    public native void nativeTrailStage(String stage);
+
     public native int nativeInit();
 
     public native int nativeLaunch();

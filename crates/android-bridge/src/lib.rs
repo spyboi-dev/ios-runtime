@@ -36,6 +36,7 @@ pub mod frame;
 pub mod frame_pacer;
 pub mod guest_image;
 pub mod prebind;
+pub mod startup_trail;
 pub mod guest_quartzcore;
 pub mod guest_libsystem;
 pub mod guest_nib;
@@ -736,6 +737,33 @@ pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeLaunch(
     _class: *mut std::ffi::c_void,
 ) -> c_int {
     ios_runtime_launch()
+}
+
+/// Open the startup trail and install the crash-breadcrumb
+/// signal handlers. Returns 0 on success.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeTrailInit<'local>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+    path: jni::objects::JString<'local>,
+) -> jni::sys::jint {
+    match jni_string(&mut env, &path) {
+        Some(path) if startup_trail::install(&path) => 0,
+        _ => ERR_INVALID_ARG,
+    }
+}
+
+/// Record the current startup stage for the trail's signal
+/// handler.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeTrailStage<'local>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+    stage: jni::objects::JString<'local>,
+) {
+    if let Some(stage) = jni_string(&mut env, &stage) {
+        startup_trail::set_stage(&stage);
+    }
 }
 
 #[no_mangle]
