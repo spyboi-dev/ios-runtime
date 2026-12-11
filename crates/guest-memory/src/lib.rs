@@ -786,22 +786,37 @@ impl GuestMemory {
         &self.madvise_log
     }
 
-    /// `mincore(addr, len)`: one byte per page, 1 when the page
-    /// is mapped. Any unmapped page fails the whole call, as the
-    /// real call does. Every mapped page is resident here: the
-    /// backing store is plain memory.
+    /// `mincore(addr, len)`: one byte per page. XNU
+    /// refuses no address (round 19 oracle): a page
+    /// with nothing mapped reads `0x80`, and each page
+    /// is judged by itself, so a range that starts
+    /// inside the address space and ends past it still
+    /// reports the mapped pages. Zero length is not an
+    /// error. A range whose end wraps, by length or by
+    /// page rounding, is `EINVAL`
+    /// (`MemoryError::InvalidRange`). Every mapped page
+    /// is resident here: the backing store is plain
+    /// memory.
     pub fn mincore(&self, addr: u64, len: u64) -> Result<Vec<u8>, MemoryError> {
         if len == 0 {
-            return Err(MemoryError::InvalidRange { addr, size: 0 });
+            return Ok(Vec::new());
         }
-        let pages = len.div_ceil(PAGE_SIZE);
+        let end = addr
+            .checked_add(len)
+            .ok_or(MemoryError::InvalidRange { addr, size: len })?;
+        // Page rounding of the end must not wrap either.
+        end.checked_add(PAGE_SIZE - 1)
+            .ok_or(MemoryError::InvalidRange { addr, size: len })?;
+        let start_page = addr & !(PAGE_SIZE - 1);
+        let pages = (end - start_page).div_ceil(PAGE_SIZE);
         let mut out = Vec::with_capacity(pages as usize);
         for i in 0..pages {
-            let page = addr + i * PAGE_SIZE;
-            if self.find_mapping(page).is_none() {
-                return Err(MemoryError::NotMapped { addr: page });
-            }
-            out.push(1);
+            let page = start_page + i * PAGE_SIZE;
+            out.push(if self.find_mapping(page).is_some() {
+                1
+            } else {
+                0x80
+            });
         }
         Ok(out)
     }
@@ -2137,16 +2152,33 @@ mod tests {
 
     #[test]
     fn mincore_reports_resident_pages_and_fails_unmapped() {
+        // XNU semantics (round 19 oracle): no address is
+        // refused, an unmapped page reads 0x80, each
+        // page is judged by itself, zero length is not
+        // an error, and a wrapping range is EINVAL.
         let mut mem = GuestMemory::new();
         let addr = mem.alloc(8192, PROT_READ, "__data").unwrap();
         assert_eq!(mem.mincore(addr.0, 8192).unwrap(), vec![1, 1]);
         assert_eq!(mem.mincore(addr.0, 4097).unwrap(), vec![1, 1]);
+        // A range running past the mapping still
+        // reports the mapped pages; the rest read 0x80.
+        let wide = mem.mincore(addr.0, 0x10000).unwrap();
+        assert_eq!(&wide[..2], &[1, 1]);
+        assert!(wide[2..].iter().all(|b| *b == 0x80));
+        assert_eq!(mem.mincore(0x5000, 4096).unwrap(), vec![0x80]);
+        assert_eq!(mem.mincore(addr.0, 0).unwrap(), Vec::<u8>::new());
+        // A range whose end wraps by length, and one
+        // whose page rounding wraps, are both EINVAL.
         assert!(matches!(
-            mem.mincore(addr.0, 0x10000),
-            Err(MemoryError::NotMapped { .. })
+            mem.mincore(u64::MAX - 0x100, 0x1000),
+            Err(MemoryError::InvalidRange { .. })
         ));
-        assert!(mem.mincore(0x5000, 4096).is_err());
-        assert!(mem.mincore(addr.0, 0).is_err());
+        assert!(matches!(
+            mem.mincore(u64::MAX - 0x100, 0x100),
+            Err(MemoryError::InvalidRange { .. })
+        ));
+        // An unaligned start judges the page it sits in.
+        assert_eq!(mem.mincore(addr.0 + 0x800, 0x1000).unwrap(), vec![1, 1]);
     }
 
     #[test]
