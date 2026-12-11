@@ -2764,27 +2764,130 @@ pub fn current_image_handle(rt: &UIKitRuntime, view: ViewId) -> u64 {
 // SF Symbols
 // ---------------------------------------------------------------------------
 
+/// A symbol name is filled when any dot-separated component
+/// is `fill`, not only a `.fill` suffix: `heart.fill.circle`
+/// and `star.circle.fill` are both filled forms. The glyph
+/// map is unchanged; the same glyph is drawn filled.
+pub fn symbol_is_filled(name: &str) -> bool {
+    name.split('.').any(|part| part == "fill")
+}
+
+/// The glyph name behind a symbol name: the name with every
+/// `fill` component removed, all other components preserved
+/// (`star.circle.fill` -> `star.circle`, `heart.fill.circle`
+/// -> `heart.circle`).
+pub fn symbol_base_name(name: &str) -> String {
+    name.split('.')
+        .filter(|part| !part.is_empty() && *part != "fill")
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Trailing components that mark a badge form of a base
+/// glyph. A badge name with no glyph of its own resolves to
+/// the base glyph (`star.circle` -> `star`).
+const SYMBOL_BADGE_COMPONENTS: [&str; 4] = ["circle", "square", "badge", "crop"];
+
+/// Resolve a base name to a glyph the map can draw: the name
+/// itself, or the name with trailing badge components
+/// stripped one at a time until a glyph exists.
+fn resolve_symbol_glyph(base: &str) -> Option<String> {
+    let mut candidate = base.to_string();
+    loop {
+        if symbol_glyph_exists(&candidate) {
+            return Some(candidate);
+        }
+        let (head, tail) = candidate.rsplit_once('.')?;
+        if !SYMBOL_BADGE_COMPONENTS.contains(&tail) {
+            return None;
+        }
+        candidate = head.to_string();
+    }
+}
+
+/// Whether the glyph map draws `name`. Probed on a scratch
+/// context so the map stays the single source of truth.
+fn symbol_glyph_exists(name: &str) -> bool {
+    match CGContext::new(8, 8) {
+        Ok(mut scratch) => draw_symbol(&mut scratch, name, 8.0, 8.0, false, 1.0),
+        Err(_) => false,
+    }
+}
+
+/// Glyph-space size per point of font size. Calibrated so
+/// the default star's ink measures 14.5x14 pt at the 17 pt
+/// body size (the macOS measure: symbol ink is about 1.1x
+/// the 13 pt default font size there).
+const SYMBOL_EM_SCALE: f32 = 1.035;
+
 /// Render an SF Symbol into a template image. Unknown names
 /// return None (nil), matching iOS.
+///
+/// The image box fits the glyph ink: the glyph is drawn in
+/// glyph space, its ink bounds are measured, and the image
+/// is the smallest box around the glyph's centering point
+/// (the ink bounds center) that holds all ink, so an
+/// off-center glyph stays whole and no padding inflates the
+/// box. `point_size` is the font size the symbol scales
+/// with; the symbol configuration's image scale (0.75 /
+/// 1.0 / 1.25) is applied to it by the caller, relative to
+/// this em.
 pub fn render_symbol(name: &str, point_size: f32, weight: f64) -> Option<coregraphics::CGImage> {
-    let filled = name.ends_with(".fill");
-    let base = name.strip_suffix(".fill").unwrap_or(name);
-    let (aspect_w, aspect_h) = symbol_aspect(base);
+    let filled = symbol_is_filled(name);
+    let glyph = resolve_symbol_glyph(&symbol_base_name(name))?;
+    let (aspect_w, aspect_h) = symbol_aspect(&glyph);
     let scale = 3.0f32;
-    let w = (point_size * aspect_w * scale).ceil().max(1.0) as usize;
-    let h = (point_size * aspect_h * scale).ceil().max(1.0) as usize;
+    let em = point_size * SYMBOL_EM_SCALE;
+    let pw = em * aspect_w;
+    let ph = em * aspect_h;
+    let w = (pw * scale).ceil().max(1.0) as usize;
+    let h = (ph * scale).ceil().max(1.0) as usize;
     let mut ctx = CGContext::new(w, h).ok()?;
     ctx.scale_ctm(scale, scale);
     let stroke = (point_size * 0.09 * (1.0 + weight as f32)).clamp(0.75, point_size * 0.3);
     ctx.set_line_width(stroke);
     ctx.set_fill_color(CGColor::black());
     ctx.set_stroke_color(CGColor::black());
-    let pw = point_size * aspect_w;
-    let ph = point_size * aspect_h;
-    if !draw_symbol(&mut ctx, base, pw, ph, filled, stroke) {
+    if !draw_symbol(&mut ctx, &glyph, pw, ph, filled, stroke) {
         return None;
     }
-    Some(coregraphics::CGImage::from_context(&ctx))
+    let image = coregraphics::CGImage::from_context(&ctx);
+    Some(ink_fit(image))
+}
+
+/// Crop an image to its ink bounds: the smallest box around
+/// the ink center holding every inked pixel. An image with
+/// no ink is returned unchanged.
+fn ink_fit(image: coregraphics::CGImage) -> coregraphics::CGImage {
+    let (width, height) = (image.width, image.height);
+    let pixels = image.pixels();
+    let mut min_x = width;
+    let mut min_y = height;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut found = false;
+    for y in 0..height {
+        for x in 0..width {
+            if pixels[(y * width + x) * 4 + 3] > 0 {
+                found = true;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if !found {
+        return image;
+    }
+    image
+        .cropped(CGRect::new(
+            min_x as f32,
+            min_y as f32,
+            (max_x - min_x + 1) as f32,
+            (max_y - min_y + 1) as f32,
+        ))
+        .unwrap_or(image)
 }
 
 fn symbol_aspect(name: &str) -> (f32, f32) {
@@ -2826,6 +2929,28 @@ fn stroke_ellipse(ctx: &mut CGContext, rect: CGRect) {
     let mut path = coregraphics::CGPath::new();
     path.add_ellipse_in_rect(rect);
     stroke_cgpath(ctx, &path);
+}
+
+/// Run `draw` as a knockout: destination-out, so the shapes
+/// it paints erase ink already on the canvas. Filled symbol
+/// forms knock their inner marks out of the filled body.
+fn erase(ctx: &mut CGContext, draw: impl FnOnce(&mut CGContext)) {
+    ctx.save_state();
+    ctx.set_blend_mode(coregraphics::CGBlendMode::Clear);
+    ctx.set_fill_color(CGColor::white());
+    ctx.set_stroke_color(CGColor::white());
+    draw(ctx);
+    ctx.restore_state();
+}
+
+/// Draw an inner mark: inked on the outlined form, knocked
+/// out of the body on the filled form.
+fn mark(ctx: &mut CGContext, filled: bool, draw: impl FnOnce(&mut CGContext)) {
+    if filled {
+        erase(ctx, draw);
+    } else {
+        draw(ctx);
+    }
 }
 
 fn draw_symbol(ctx: &mut CGContext, name: &str, w: f32, h: f32, filled: bool, stroke: f32) -> bool {
@@ -2966,7 +3091,12 @@ fn draw_symbol(ctx: &mut CGContext, name: &str, w: f32, h: f32, filled: bool, st
             true
         }
         "magnifyingglass" => {
-            stroke_ellipse(ctx, CGRect::new(inset, inset, w * 0.62, h * 0.62));
+            let lens = CGRect::new(inset, inset, w * 0.62, h * 0.62);
+            if filled {
+                ctx.fill_ellipse(lens);
+            } else {
+                stroke_ellipse(ctx, lens);
+            }
             ctx.stroke_line(coregraphics::CGPoint::new(w * 0.62, h * 0.62), coregraphics::CGPoint::new(w - inset, h - inset));
             true
         }
@@ -2982,22 +3112,31 @@ fn draw_symbol(ctx: &mut CGContext, name: &str, w: f32, h: f32, filled: bool, st
             } else {
                 stroke_ellipse(ctx, CGRect::new(cx - r * 0.75, cy - r * 0.75, r * 1.5, r * 1.5));
             }
-            ctx.set_fill_color(CGColor::clear());
-            ctx.fill_ellipse(CGRect::new(cx - r * 0.3, cy - r * 0.3, r * 0.6, r * 0.6));
+            erase(ctx, |ctx| {
+                ctx.fill_ellipse(CGRect::new(cx - r * 0.3, cy - r * 0.3, r * 0.6, r * 0.6));
+            });
             true
         }
         "person" | "person.crop.circle" => {
             let head = CGRect::new(cx - r * 0.32, cy - r * 0.75, r * 0.64, r * 0.64);
             let shoulders = CGRect::new(cx - r * 0.7, cy + r * 0.15, r * 1.4, r * 0.9);
-            if name == "person.crop.circle" {
-                stroke_ellipse(ctx, CGRect::new(inset, inset, w - 2.0 * inset, h - 2.0 * inset));
-            }
-            if filled {
-                ctx.fill_ellipse(head);
-                ctx.fill_ellipse(shoulders);
+            if name == "person.crop.circle" && filled {
+                ctx.fill_ellipse(CGRect::new(inset, inset, w - 2.0 * inset, h - 2.0 * inset));
+                erase(ctx, |ctx| {
+                    ctx.fill_ellipse(head);
+                    ctx.fill_ellipse(shoulders);
+                });
             } else {
-                stroke_ellipse(ctx, head);
-                stroke_ellipse(ctx, shoulders);
+                if name == "person.crop.circle" {
+                    stroke_ellipse(ctx, CGRect::new(inset, inset, w - 2.0 * inset, h - 2.0 * inset));
+                }
+                if filled {
+                    ctx.fill_ellipse(head);
+                    ctx.fill_ellipse(shoulders);
+                } else {
+                    stroke_ellipse(ctx, head);
+                    stroke_ellipse(ctx, shoulders);
+                }
             }
             true
         }
@@ -3020,7 +3159,11 @@ fn draw_symbol(ctx: &mut CGContext, name: &str, w: f32, h: f32, filled: bool, st
             ctx.stroke_line(coregraphics::CGPoint::new(inset, h * 0.25), coregraphics::CGPoint::new(w - inset, h * 0.25));
             ctx.stroke_line(coregraphics::CGPoint::new(cx - r * 0.2, h * 0.25), coregraphics::CGPoint::new(cx - r * 0.2, inset));
             ctx.stroke_line(coregraphics::CGPoint::new(cx + r * 0.2, h * 0.25), coregraphics::CGPoint::new(cx + r * 0.2, inset));
-            ctx.stroke_rect(CGRect::new(w * 0.2, h * 0.25, w * 0.6, h * 0.65));
+            if filled {
+                ctx.fill_rect(CGRect::new(w * 0.2, h * 0.25, w * 0.6, h * 0.65));
+            } else {
+                ctx.stroke_rect(CGRect::new(w * 0.2, h * 0.25, w * 0.6, h * 0.65));
+            }
             true
         }
         "pencil" => {
@@ -3038,21 +3181,38 @@ fn draw_symbol(ctx: &mut CGContext, name: &str, w: f32, h: f32, filled: bool, st
             true
         }
         "camera" => {
-            ctx.stroke_rect(CGRect::new(inset, h * 0.3, w - 2.0 * inset, h * 0.55));
-            stroke_ellipse(ctx, CGRect::new(cx - r * 0.28, cy - r * 0.28 + h * 0.05, r * 0.56, r * 0.56));
+            let body = CGRect::new(inset, h * 0.3, w - 2.0 * inset, h * 0.55);
+            let lens = CGRect::new(cx - r * 0.28, cy - r * 0.28 + h * 0.05, r * 0.56, r * 0.56);
+            if filled {
+                ctx.fill_rect(body);
+                erase(ctx, |ctx| ctx.fill_ellipse(lens));
+            } else {
+                ctx.stroke_rect(body);
+                stroke_ellipse(ctx, lens);
+            }
             ctx.fill_rect(CGRect::new(cx - r * 0.2, h * 0.18, r * 0.4, h * 0.12));
             true
         }
         "photo" => {
-            ctx.stroke_rect(CGRect::new(inset, inset, w - 2.0 * inset, h - 2.0 * inset));
-            ctx.fill_ellipse(CGRect::new(w * 0.22, h * 0.2, r * 0.3, r * 0.3));
+            let frame = CGRect::new(inset, inset, w - 2.0 * inset, h - 2.0 * inset);
+            let sun = CGRect::new(w * 0.22, h * 0.2, r * 0.3, r * 0.3);
             let mut path = coregraphics::CGPath::new();
             path.move_to(pt(inset, h - inset));
             path.add_line_to(pt(w * 0.4, h * 0.55));
             path.add_line_to(pt(w * 0.6, h * 0.7));
             path.add_line_to(pt(w * 0.75, h * 0.55));
             path.add_line_to(pt(w - inset, h - inset));
-            stroke_cgpath(ctx, &path);
+            if filled {
+                ctx.fill_rect(frame);
+                erase(ctx, |ctx| {
+                    ctx.fill_ellipse(sun);
+                    stroke_cgpath(ctx, &path);
+                });
+            } else {
+                ctx.stroke_rect(frame);
+                ctx.fill_ellipse(sun);
+                stroke_cgpath(ctx, &path);
+            }
             true
         }
         "bell" => {
@@ -3071,12 +3231,18 @@ fn draw_symbol(ctx: &mut CGContext, name: &str, w: f32, h: f32, filled: bool, st
             true
         }
         "envelope" => {
-            ctx.stroke_rect(CGRect::new(inset, h * 0.25, w - 2.0 * inset, h * 0.5));
+            let body = CGRect::new(inset, h * 0.25, w - 2.0 * inset, h * 0.5);
             let mut path = coregraphics::CGPath::new();
             path.move_to(pt(inset, h * 0.25));
             path.add_line_to(pt(cx, cy + r * 0.1));
             path.add_line_to(pt(w - inset, h * 0.25));
-            stroke_cgpath(ctx, &path);
+            if filled {
+                ctx.fill_rect(body);
+                erase(ctx, |ctx| stroke_cgpath(ctx, &path));
+            } else {
+                ctx.stroke_rect(body);
+                stroke_cgpath(ctx, &path);
+            }
             true
         }
         "phone" => {
@@ -3099,14 +3265,28 @@ fn draw_symbol(ctx: &mut CGContext, name: &str, w: f32, h: f32, filled: bool, st
             true
         }
         "clock" => {
-            stroke_ellipse(ctx, CGRect::new(inset, inset, w - 2.0 * inset, h - 2.0 * inset));
-            ctx.stroke_line(coregraphics::CGPoint::new(cx, cy), coregraphics::CGPoint::new(cx, cy - r * 0.55));
-            ctx.stroke_line(coregraphics::CGPoint::new(cx, cy), coregraphics::CGPoint::new(cx + r * 0.4, cy));
+            let face = CGRect::new(inset, inset, w - 2.0 * inset, h - 2.0 * inset);
+            if filled {
+                ctx.fill_ellipse(face);
+            } else {
+                stroke_ellipse(ctx, face);
+            }
+            mark(ctx, filled, |ctx| {
+                ctx.stroke_line(coregraphics::CGPoint::new(cx, cy), coregraphics::CGPoint::new(cx, cy - r * 0.55));
+                ctx.stroke_line(coregraphics::CGPoint::new(cx, cy), coregraphics::CGPoint::new(cx + r * 0.4, cy));
+            });
             true
         }
         "calendar" => {
-            ctx.stroke_rect(CGRect::new(inset, h * 0.2, w - 2.0 * inset, h * 0.7));
-            ctx.stroke_line(coregraphics::CGPoint::new(inset, h * 0.38), coregraphics::CGPoint::new(w - inset, h * 0.38));
+            let body = CGRect::new(inset, h * 0.2, w - 2.0 * inset, h * 0.7);
+            if filled {
+                ctx.fill_rect(body);
+            } else {
+                ctx.stroke_rect(body);
+            }
+            mark(ctx, filled, |ctx| {
+                ctx.stroke_line(coregraphics::CGPoint::new(inset, h * 0.38), coregraphics::CGPoint::new(w - inset, h * 0.38));
+            });
             ctx.stroke_line(coregraphics::CGPoint::new(w * 0.3, inset), coregraphics::CGPoint::new(w * 0.3, h * 0.3));
             ctx.stroke_line(coregraphics::CGPoint::new(w * 0.7, inset), coregraphics::CGPoint::new(w * 0.7, h * 0.3));
             true
@@ -3170,21 +3350,43 @@ fn draw_symbol(ctx: &mut CGContext, name: &str, w: f32, h: f32, filled: bool, st
             path.add_line_to(pt(w - inset, h - inset));
             path.add_line_to(pt(inset, h - inset));
             path.close();
-            stroke_cgpath(ctx, &path);
-            ctx.stroke_line(coregraphics::CGPoint::new(cx, h * 0.4), coregraphics::CGPoint::new(cx, h * 0.68));
-            ctx.fill_ellipse(CGRect::new(cx - stroke * 0.8, h * 0.74, stroke * 1.6, stroke * 1.6));
+            if filled {
+                fill_cgpath(ctx, &path);
+            } else {
+                stroke_cgpath(ctx, &path);
+            }
+            mark(ctx, filled, |ctx| {
+                ctx.stroke_line(coregraphics::CGPoint::new(cx, h * 0.4), coregraphics::CGPoint::new(cx, h * 0.68));
+                ctx.fill_ellipse(CGRect::new(cx - stroke * 0.8, h * 0.74, stroke * 1.6, stroke * 1.6));
+            });
             true
         }
         "info.circle" => {
-            stroke_ellipse(ctx, CGRect::new(inset, inset, w - 2.0 * inset, h - 2.0 * inset));
-            ctx.fill_ellipse(CGRect::new(cx - stroke * 0.8, h * 0.28, stroke * 1.6, stroke * 1.6));
-            ctx.stroke_line(coregraphics::CGPoint::new(cx, h * 0.45), coregraphics::CGPoint::new(cx, h * 0.72));
+            let disc = CGRect::new(inset, inset, w - 2.0 * inset, h - 2.0 * inset);
+            if filled {
+                ctx.fill_ellipse(disc);
+            } else {
+                stroke_ellipse(ctx, disc);
+            }
+            mark(ctx, filled, |ctx| {
+                ctx.fill_ellipse(CGRect::new(cx - stroke * 0.8, h * 0.28, stroke * 1.6, stroke * 1.6));
+                ctx.stroke_line(coregraphics::CGPoint::new(cx, h * 0.45), coregraphics::CGPoint::new(cx, h * 0.72));
+            });
             true
         }
         "questionmark.circle" => {
-            stroke_ellipse(ctx, CGRect::new(inset, inset, w - 2.0 * inset, h - 2.0 * inset));
+            let disc = CGRect::new(inset, inset, w - 2.0 * inset, h - 2.0 * inset);
+            if filled {
+                ctx.fill_ellipse(disc);
+            } else {
+                stroke_ellipse(ctx, disc);
+            }
             let font = CGFont::test_font(h * 0.55);
-            ctx.draw_text("?", coregraphics::CGPoint::new(cx - font.measure_text("?") / 2.0, h * 0.22), &font, CGColor::black());
+            let origin = coregraphics::CGPoint::new(cx - font.measure_text("?") / 2.0, h * 0.22);
+            let ink = if filled { CGColor::white() } else { CGColor::black() };
+            mark(ctx, filled, |ctx| {
+                ctx.draw_text("?", origin, &font, ink);
+            });
             true
         }
         "play" => {
@@ -3228,12 +3430,19 @@ fn draw_symbol(ctx: &mut CGContext, name: &str, w: f32, h: f32, filled: bool, st
             true
         }
         "lock" => {
-            ctx.stroke_rect(CGRect::new(w * 0.2, h * 0.42, w * 0.6, h * 0.5));
+            let body = CGRect::new(w * 0.2, h * 0.42, w * 0.6, h * 0.5);
+            if filled {
+                ctx.fill_rect(body);
+            } else {
+                ctx.stroke_rect(body);
+            }
             let mut path = coregraphics::CGPath::new();
             path.move_to(pt(w * 0.35, h * 0.42));
             path.add_curve_to(pt(w * 0.35, h * 0.1), pt(w * 0.65, h * 0.1), pt(w * 0.65, h * 0.42));
             stroke_cgpath(ctx, &path);
-            ctx.fill_ellipse(CGRect::new(cx - stroke, cy, stroke * 2.0, stroke * 2.0));
+            mark(ctx, filled, |ctx| {
+                ctx.fill_ellipse(CGRect::new(cx - stroke, cy, stroke * 2.0, stroke * 2.0));
+            });
             true
         }
         "eye" => {
@@ -3241,8 +3450,14 @@ fn draw_symbol(ctx: &mut CGContext, name: &str, w: f32, h: f32, filled: bool, st
             path.move_to(pt(inset, cy));
             path.add_curve_to(pt(w * 0.3, h * 0.15), pt(w * 0.7, h * 0.15), pt(w - inset, cy));
             path.add_curve_to(pt(w * 0.7, h * 0.85), pt(w * 0.3, h * 0.85), pt(inset, cy));
-            stroke_cgpath(ctx, &path);
-            ctx.fill_ellipse(CGRect::new(cx - r * 0.22, cy - r * 0.22, r * 0.44, r * 0.44));
+            if filled {
+                fill_cgpath(ctx, &path);
+            } else {
+                stroke_cgpath(ctx, &path);
+            }
+            mark(ctx, filled, |ctx| {
+                ctx.fill_ellipse(CGRect::new(cx - r * 0.22, cy - r * 0.22, r * 0.44, r * 0.44));
+            });
             true
         }
         "bookmark" => {
@@ -3283,14 +3498,26 @@ fn draw_symbol(ctx: &mut CGContext, name: &str, w: f32, h: f32, filled: bool, st
             path.add_line_to(pt(w * 0.85, h * 0.65));
             path.add_line_to(pt(w * 0.9, h * 0.3));
             path.add_line_to(pt(w * 0.25, h * 0.3));
-            stroke_cgpath(ctx, &path);
+            if filled {
+                path.close();
+                fill_cgpath(ctx, &path);
+            } else {
+                stroke_cgpath(ctx, &path);
+            }
             ctx.fill_ellipse(CGRect::new(w * 0.3, h * 0.8, stroke * 2.0, stroke * 2.0));
             ctx.fill_ellipse(CGRect::new(w * 0.75, h * 0.8, stroke * 2.0, stroke * 2.0));
             true
         }
         "creditcard" => {
-            ctx.stroke_rect(CGRect::new(inset, h * 0.25, w - 2.0 * inset, h * 0.5));
-            ctx.stroke_line(coregraphics::CGPoint::new(inset, h * 0.42), coregraphics::CGPoint::new(w - inset, h * 0.42));
+            let body = CGRect::new(inset, h * 0.25, w - 2.0 * inset, h * 0.5);
+            if filled {
+                ctx.fill_rect(body);
+            } else {
+                ctx.stroke_rect(body);
+            }
+            mark(ctx, filled, |ctx| {
+                ctx.stroke_line(coregraphics::CGPoint::new(inset, h * 0.42), coregraphics::CGPoint::new(w - inset, h * 0.42));
+            });
             true
         }
         "location" => {
@@ -3303,8 +3530,9 @@ fn draw_symbol(ctx: &mut CGContext, name: &str, w: f32, h: f32, filled: bool, st
             } else {
                 stroke_cgpath(ctx, &path);
             }
-            ctx.set_fill_color(CGColor::clear());
-            ctx.fill_ellipse(CGRect::new(cx - r * 0.2, cy - r * 0.35, r * 0.4, r * 0.4));
+            erase(ctx, |ctx| {
+                ctx.fill_ellipse(CGRect::new(cx - r * 0.2, cy - r * 0.35, r * 0.4, r * 0.4));
+            });
             true
         }
         "map" => {
@@ -3318,9 +3546,15 @@ fn draw_symbol(ctx: &mut CGContext, name: &str, w: f32, h: f32, filled: bool, st
             path.add_line_to(pt(w * 0.35, h * 0.75));
             path.add_line_to(pt(inset, h * 0.85));
             path.close();
-            stroke_cgpath(ctx, &path);
-            ctx.stroke_line(coregraphics::CGPoint::new(w * 0.35, h * 0.15), coregraphics::CGPoint::new(w * 0.35, h * 0.75));
-            ctx.stroke_line(coregraphics::CGPoint::new(w * 0.65, h * 0.3), coregraphics::CGPoint::new(w * 0.65, h * 0.9));
+            if filled {
+                fill_cgpath(ctx, &path);
+            } else {
+                stroke_cgpath(ctx, &path);
+            }
+            mark(ctx, filled, |ctx| {
+                ctx.stroke_line(coregraphics::CGPoint::new(w * 0.35, h * 0.15), coregraphics::CGPoint::new(w * 0.35, h * 0.75));
+                ctx.stroke_line(coregraphics::CGPoint::new(w * 0.65, h * 0.3), coregraphics::CGPoint::new(w * 0.65, h * 0.9));
+            });
             true
         }
         "sun.max" => {
@@ -3348,9 +3582,18 @@ fn draw_symbol(ctx: &mut CGContext, name: &str, w: f32, h: f32, filled: bool, st
             true
         }
         "cloud" => {
-            stroke_ellipse(ctx, CGRect::new(w * 0.25, h * 0.3, w * 0.5, h * 0.45));
-            stroke_ellipse(ctx, CGRect::new(inset, h * 0.45, w * 0.45, h * 0.35));
-            stroke_ellipse(ctx, CGRect::new(w * 0.5, h * 0.45, w * 0.45, h * 0.35));
+            let puffs = [
+                CGRect::new(w * 0.25, h * 0.3, w * 0.5, h * 0.45),
+                CGRect::new(inset, h * 0.45, w * 0.45, h * 0.35),
+                CGRect::new(w * 0.5, h * 0.45, w * 0.45, h * 0.35),
+            ];
+            for puff in puffs {
+                if filled {
+                    ctx.fill_ellipse(puff);
+                } else {
+                    stroke_ellipse(ctx, puff);
+                }
+            }
             true
         }
         "bolt" => {
@@ -3379,13 +3622,25 @@ fn draw_symbol(ctx: &mut CGContext, name: &str, w: f32, h: f32, filled: bool, st
             true
         }
         "globe" => {
-            stroke_ellipse(ctx, CGRect::new(inset, inset, w - 2.0 * inset, h - 2.0 * inset));
-            stroke_ellipse(ctx, CGRect::new(cx - r * 0.45, inset, r * 0.9, h - 2.0 * inset));
-            ctx.stroke_line(coregraphics::CGPoint::new(inset, cy), coregraphics::CGPoint::new(w - inset, cy));
+            let disc = CGRect::new(inset, inset, w - 2.0 * inset, h - 2.0 * inset);
+            if filled {
+                ctx.fill_ellipse(disc);
+            } else {
+                stroke_ellipse(ctx, disc);
+            }
+            mark(ctx, filled, |ctx| {
+                stroke_ellipse(ctx, CGRect::new(cx - r * 0.45, inset, r * 0.9, h - 2.0 * inset));
+                ctx.stroke_line(coregraphics::CGPoint::new(inset, cy), coregraphics::CGPoint::new(w - inset, cy));
+            });
             true
         }
         "mic" => {
-            ctx.stroke_rect(CGRect::new(cx - r * 0.25, inset, r * 0.5, h * 0.55));
+            let capsule = CGRect::new(cx - r * 0.25, inset, r * 0.5, h * 0.55);
+            if filled {
+                ctx.fill_rect(capsule);
+            } else {
+                ctx.stroke_rect(capsule);
+            }
             let mut path = coregraphics::CGPath::new();
             path.move_to(pt(cx - r * 0.5, h * 0.45));
             path.add_curve_to(pt(cx - r * 0.5, h * 0.85), pt(cx + r * 0.5, h * 0.85), pt(cx + r * 0.5, h * 0.45));
@@ -3394,14 +3649,20 @@ fn draw_symbol(ctx: &mut CGContext, name: &str, w: f32, h: f32, filled: bool, st
             true
         }
         "video" => {
-            ctx.stroke_rect(CGRect::new(inset, h * 0.25, w * 0.6, h * 0.5));
+            let body = CGRect::new(inset, h * 0.25, w * 0.6, h * 0.5);
             let mut path = coregraphics::CGPath::new();
             path.move_to(pt(w * 0.68, h * 0.42));
             path.add_line_to(pt(w - inset, h * 0.28));
             path.add_line_to(pt(w - inset, h * 0.72));
             path.add_line_to(pt(w * 0.68, h * 0.58));
             path.close();
-            stroke_cgpath(ctx, &path);
+            if filled {
+                ctx.fill_rect(body);
+                fill_cgpath(ctx, &path);
+            } else {
+                ctx.stroke_rect(body);
+                stroke_cgpath(ctx, &path);
+            }
             true
         }
         "message" => {
@@ -3444,7 +3705,12 @@ fn draw_symbol(ctx: &mut CGContext, name: &str, w: f32, h: f32, filled: bool, st
             true
         }
         "hand.thumbsup" => {
-            ctx.stroke_rect(CGRect::new(w * 0.15, h * 0.45, w * 0.2, h * 0.45));
+            let cuff = CGRect::new(w * 0.15, h * 0.45, w * 0.2, h * 0.45);
+            if filled {
+                ctx.fill_rect(cuff);
+            } else {
+                ctx.stroke_rect(cuff);
+            }
             let mut path = coregraphics::CGPath::new();
             path.move_to(pt(w * 0.35, h * 0.9));
             path.add_line_to(pt(w * 0.35, h * 0.5));
@@ -3463,19 +3729,25 @@ fn draw_symbol(ctx: &mut CGContext, name: &str, w: f32, h: f32, filled: bool, st
         }
         "plus.circle" => {
             circle_symbol(ctx, w, h, filled, inset);
-            ctx.stroke_line(coregraphics::CGPoint::new(cx, cy - r * 0.4), coregraphics::CGPoint::new(cx, cy + r * 0.4));
-            ctx.stroke_line(coregraphics::CGPoint::new(cx - r * 0.4, cy), coregraphics::CGPoint::new(cx + r * 0.4, cy));
+            mark(ctx, filled, |ctx| {
+                ctx.stroke_line(coregraphics::CGPoint::new(cx, cy - r * 0.4), coregraphics::CGPoint::new(cx, cy + r * 0.4));
+                ctx.stroke_line(coregraphics::CGPoint::new(cx - r * 0.4, cy), coregraphics::CGPoint::new(cx + r * 0.4, cy));
+            });
             true
         }
         "minus.circle" => {
             circle_symbol(ctx, w, h, filled, inset);
-            ctx.stroke_line(coregraphics::CGPoint::new(cx - r * 0.4, cy), coregraphics::CGPoint::new(cx + r * 0.4, cy));
+            mark(ctx, filled, |ctx| {
+                ctx.stroke_line(coregraphics::CGPoint::new(cx - r * 0.4, cy), coregraphics::CGPoint::new(cx + r * 0.4, cy));
+            });
             true
         }
         "xmark.circle" => {
             circle_symbol(ctx, w, h, filled, inset);
-            ctx.stroke_line(coregraphics::CGPoint::new(cx - r * 0.3, cy - r * 0.3), coregraphics::CGPoint::new(cx + r * 0.3, cy + r * 0.3));
-            ctx.stroke_line(coregraphics::CGPoint::new(cx + r * 0.3, cy - r * 0.3), coregraphics::CGPoint::new(cx - r * 0.3, cy + r * 0.3));
+            mark(ctx, filled, |ctx| {
+                ctx.stroke_line(coregraphics::CGPoint::new(cx - r * 0.3, cy - r * 0.3), coregraphics::CGPoint::new(cx + r * 0.3, cy + r * 0.3));
+                ctx.stroke_line(coregraphics::CGPoint::new(cx + r * 0.3, cy - r * 0.3), coregraphics::CGPoint::new(cx - r * 0.3, cy + r * 0.3));
+            });
             true
         }
         "checkmark.circle" => {
@@ -3484,13 +3756,13 @@ fn draw_symbol(ctx: &mut CGContext, name: &str, w: f32, h: f32, filled: bool, st
             path.move_to(pt(cx - r * 0.35, cy));
             path.add_line_to(pt(cx - r * 0.1, cy + r * 0.3));
             path.add_line_to(pt(cx + r * 0.4, cy - r * 0.3));
-            stroke_cgpath(ctx, &path);
+            mark(ctx, filled, |ctx| stroke_cgpath(ctx, &path));
             true
         }
         "heart.circle" => {
             circle_symbol(ctx, w, h, filled, inset);
             let path = heart_path(cx, cy, r * 0.5);
-            fill_cgpath(ctx, &path);
+            mark(ctx, filled, |ctx| fill_cgpath(ctx, &path));
             true
         }
         "slider.horizontal.3" => {
@@ -3521,7 +3793,12 @@ fn draw_symbol(ctx: &mut CGContext, name: &str, w: f32, h: f32, filled: bool, st
             true
         }
         "rectangle" => {
-            ctx.stroke_rect(CGRect::new(inset, h * 0.25, w - 2.0 * inset, h * 0.5));
+            let body = CGRect::new(inset, h * 0.25, w - 2.0 * inset, h * 0.5);
+            if filled {
+                ctx.fill_rect(body);
+            } else {
+                ctx.stroke_rect(body);
+            }
             true
         }
         "triangle" => {
@@ -3568,42 +3845,50 @@ fn draw_symbol(ctx: &mut CGContext, name: &str, w: f32, h: f32, filled: bool, st
         }
         "download" | "arrow.down.circle" => {
             circle_symbol(ctx, w, h, filled, inset);
-            ctx.stroke_line(coregraphics::CGPoint::new(cx, cy - r * 0.4), coregraphics::CGPoint::new(cx, cy + r * 0.35));
             let mut path = coregraphics::CGPath::new();
             path.move_to(pt(cx - r * 0.25, cy + r * 0.1));
             path.add_line_to(pt(cx, cy + r * 0.4));
             path.add_line_to(pt(cx + r * 0.25, cy + r * 0.1));
-            stroke_cgpath(ctx, &path);
+            mark(ctx, filled, |ctx| {
+                ctx.stroke_line(coregraphics::CGPoint::new(cx, cy - r * 0.4), coregraphics::CGPoint::new(cx, cy + r * 0.35));
+                stroke_cgpath(ctx, &path);
+            });
             true
         }
         "arrow.up.circle" => {
             circle_symbol(ctx, w, h, filled, inset);
-            ctx.stroke_line(coregraphics::CGPoint::new(cx, cy + r * 0.4), coregraphics::CGPoint::new(cx, cy - r * 0.35));
             let mut path = coregraphics::CGPath::new();
             path.move_to(pt(cx - r * 0.25, cy - r * 0.1));
             path.add_line_to(pt(cx, cy - r * 0.4));
             path.add_line_to(pt(cx + r * 0.25, cy - r * 0.1));
-            stroke_cgpath(ctx, &path);
+            mark(ctx, filled, |ctx| {
+                ctx.stroke_line(coregraphics::CGPoint::new(cx, cy + r * 0.4), coregraphics::CGPoint::new(cx, cy - r * 0.35));
+                stroke_cgpath(ctx, &path);
+            });
             true
         }
         "arrow.left.circle" => {
             circle_symbol(ctx, w, h, filled, inset);
-            ctx.stroke_line(coregraphics::CGPoint::new(cx + r * 0.4, cy), coregraphics::CGPoint::new(cx - r * 0.35, cy));
             let mut path = coregraphics::CGPath::new();
             path.move_to(pt(cx - r * 0.1, cy - r * 0.25));
             path.add_line_to(pt(cx - r * 0.4, cy));
             path.add_line_to(pt(cx - r * 0.1, cy + r * 0.25));
-            stroke_cgpath(ctx, &path);
+            mark(ctx, filled, |ctx| {
+                ctx.stroke_line(coregraphics::CGPoint::new(cx + r * 0.4, cy), coregraphics::CGPoint::new(cx - r * 0.35, cy));
+                stroke_cgpath(ctx, &path);
+            });
             true
         }
         "arrow.right.circle" => {
             circle_symbol(ctx, w, h, filled, inset);
-            ctx.stroke_line(coregraphics::CGPoint::new(cx - r * 0.4, cy), coregraphics::CGPoint::new(cx + r * 0.35, cy));
             let mut path = coregraphics::CGPath::new();
             path.move_to(pt(cx + r * 0.1, cy - r * 0.25));
             path.add_line_to(pt(cx + r * 0.4, cy));
             path.add_line_to(pt(cx + r * 0.1, cy + r * 0.25));
-            stroke_cgpath(ctx, &path);
+            mark(ctx, filled, |ctx| {
+                ctx.stroke_line(coregraphics::CGPoint::new(cx - r * 0.4, cy), coregraphics::CGPoint::new(cx + r * 0.35, cy));
+                stroke_cgpath(ctx, &path);
+            });
             true
         }
         "list.bullet" => {
@@ -3633,12 +3918,19 @@ fn draw_symbol(ctx: &mut CGContext, name: &str, w: f32, h: f32, filled: bool, st
             true
         }
         "text.bubble" | "bubble.left" => {
-            ctx.stroke_rect(CGRect::new(inset, h * 0.15, w - 2.0 * inset, h * 0.6));
+            let body = CGRect::new(inset, h * 0.15, w - 2.0 * inset, h * 0.6);
             let mut path = coregraphics::CGPath::new();
             path.move_to(pt(w * 0.3, h * 0.75));
             path.add_line_to(pt(w * 0.25, h * 0.95));
             path.add_line_to(pt(w * 0.5, h * 0.75));
-            stroke_cgpath(ctx, &path);
+            if filled {
+                ctx.fill_rect(body);
+                path.close();
+                fill_cgpath(ctx, &path);
+            } else {
+                ctx.stroke_rect(body);
+                stroke_cgpath(ctx, &path);
+            }
             true
         }
         "arrowshape.turn.up.left" => {
@@ -3683,7 +3975,6 @@ fn circle_symbol(ctx: &mut CGContext, w: f32, h: f32, filled: bool, inset: f32) 
     let rect = CGRect::new(inset, inset, w - 2.0 * inset, h - 2.0 * inset);
     if filled {
         ctx.fill_ellipse(rect);
-        ctx.set_fill_color(CGColor::clear());
     } else {
         stroke_ellipse(ctx, rect);
     }
@@ -3707,10 +3998,12 @@ fn star_path(cx: f32, cy: f32, outer: f32, inner: f32) -> coregraphics::CGPath {
 }
 
 fn heart_path(cx: f32, cy: f32, r: f32) -> coregraphics::CGPath {
+    // Full lobes and a deep tip, at SF heart proportions
+    // (ink about as wide as it is tall).
     let mut path = coregraphics::CGPath::new();
-    path.move_to(pt(cx, cy + r * 0.85));
-    path.add_curve_to(pt(cx - r * 1.1, cy + r * 0.1), pt(cx - r * 0.75, cy - r * 0.95), pt(cx, cy - r * 0.35));
-    path.add_curve_to(pt(cx + r * 0.75, cy - r * 0.95), pt(cx + r * 1.1, cy + r * 0.1), pt(cx, cy + r * 0.85));
+    path.move_to(pt(cx, cy + r * 1.0));
+    path.add_curve_to(pt(cx - r * 1.6, cy + r * 0.15), pt(cx - r * 0.85, cy - r * 1.0), pt(cx, cy - r * 0.35));
+    path.add_curve_to(pt(cx + r * 0.85, cy - r * 1.0), pt(cx + r * 1.6, cy + r * 0.15), pt(cx, cy + r * 1.0));
     path.close();
     path
 }
@@ -4833,11 +5126,204 @@ pub fn setup_aux_state(rt: &mut UIKitRuntime, handle: u64, class_name: &str) {
 
 #[cfg(test)]
 mod symbol_tests {
+    use super::*;
+    use crate::wave2::{image_point_size, SymbolConfig};
+    use crate::UIKitRuntime;
+
+    fn ink(image: &coregraphics::CGImage) -> usize {
+        image.pixels().chunks_exact(4).filter(|px| px[3] > 0).count()
+    }
+
+    fn render(name: &str) -> coregraphics::CGImage {
+        render_symbol(name, 17.0, 0.0).unwrap_or_else(|| panic!("{name} renders"))
+    }
+
+    fn point_size(image: &coregraphics::CGImage) -> (f32, f32) {
+        (image.width as f32 / 3.0, image.height as f32 / 3.0)
+    }
+
     #[test]
     fn gearshape_renders() {
-        let img = super::render_symbol("gearshape", 17.0, 0.0);
-        assert!(img.is_some());
-        let img = super::render_symbol("house.fill", 17.0, 0.0);
-        assert!(img.is_some());
+        assert!(render_symbol("gearshape", 17.0, 0.0).is_some());
+        assert!(render_symbol("house.fill", 17.0, 0.0).is_some());
+    }
+
+    #[test]
+    fn fill_component_detection() {
+        // Suffix, mid-name, and leading fill components count.
+        assert!(symbol_is_filled("heart.fill"));
+        assert!(symbol_is_filled("star.circle.fill"));
+        assert!(symbol_is_filled("heart.fill.circle"));
+        assert!(symbol_is_filled("fill"));
+        // No fill component, or a component that merely
+        // contains the letters, does not.
+        assert!(!symbol_is_filled("heart"));
+        assert!(!symbol_is_filled("heart.circle"));
+        assert!(!symbol_is_filled("heart.filling"));
+        assert!(!symbol_is_filled(""));
+    }
+
+    #[test]
+    fn base_name_resolution() {
+        assert_eq!(symbol_base_name("heart.fill"), "heart");
+        assert_eq!(symbol_base_name("star.circle.fill"), "star.circle");
+        assert_eq!(symbol_base_name("heart.fill.circle"), "heart.circle");
+        assert_eq!(symbol_base_name("heart"), "heart");
+        assert_eq!(symbol_base_name("fill"), "");
+        // Badge forms resolve to their base glyph.
+        assert_eq!(resolve_symbol_glyph("star.circle").as_deref(), Some("star"));
+        assert_eq!(resolve_symbol_glyph("heart.circle").as_deref(), Some("heart.circle"));
+        assert_eq!(resolve_symbol_glyph("bell.badge").as_deref(), Some("bell"));
+        assert_eq!(
+            resolve_symbol_glyph("person.crop.circle").as_deref(),
+            Some("person.crop.circle")
+        );
+        // A trailing component that is not a badge modifier
+        // does not resolve, and unknown names stay unknown.
+        assert_eq!(resolve_symbol_glyph("star.foo"), None);
+        assert_eq!(resolve_symbol_glyph("nosuch"), None);
+        assert!(render_symbol("nosuch.fill", 17.0, 0.0).is_none());
+        assert!(render_symbol("star.foo", 17.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn mid_name_fill_renders_filled() {
+        // heart.fill.circle: filled disc with the heart
+        // knocked out, where the outlined form inks the heart.
+        let filled = render("heart.fill.circle");
+        let outlined = render("heart.circle");
+        assert!(ink(&filled) > ink(&outlined));
+        let center = |img: &coregraphics::CGImage| {
+            img.pixel(img.width / 2, img.height / 2).map(|px| px[3]).unwrap_or(0)
+        };
+        assert_eq!(center(&filled), 0, "heart knocked out of the filled disc");
+        assert!(center(&outlined) > 0, "heart inked on the outlined form");
+        // star.circle.fill resolves to the star glyph, filled:
+        // its center is inked where the outlined star's is
+        // hollow, and it carries more ink overall.
+        let star_filled = render("star.circle.fill");
+        let star_outlined = render("star");
+        assert!(ink(&star_filled) > ink(&star_outlined));
+        assert!(center(&star_filled) > 0, "filled star center inked");
+        assert_eq!(center(&star_outlined), 0, "outlined star center hollow");
+    }
+
+    #[test]
+    fn star_box_is_ink_fit() {
+        // The macOS measure for a default star: 14.5x14 pt.
+        let (w, h) = point_size(&render("star"));
+        assert!((w - 14.5).abs() <= 0.75, "star width {w} pt");
+        assert!((h - 14.0).abs() <= 0.75, "star height {h} pt");
+        // The box holds the ink with no padding: ink reaches
+        // every edge of the cropped image.
+        let star = render("star");
+        let edge_ink = |img: &coregraphics::CGImage, x: usize, y: usize| {
+            img.pixel(x, y).map(|px| px[3] > 0).unwrap_or(false)
+        };
+        assert!((0..star.height).any(|y| edge_ink(&star, 0, y)));
+        assert!((0..star.height).any(|y| edge_ink(&star, star.width - 1, y)));
+        assert!((0..star.width).any(|x| edge_ink(&star, x, 0)));
+        assert!((0..star.width).any(|x| edge_ink(&star, x, star.height - 1)));
+        // An off-center glyph stays whole and ink-fit: the
+        // minus box is a thin line, not a square.
+        let (mw, mh) = point_size(&render("minus"));
+        assert!(mw > 10.0 && mh < 4.0, "minus box {mw}x{mh} pt");
+    }
+
+    #[test]
+    fn filled_heart_has_more_than_twice_the_ink() {
+        let outlined = ink(&render("heart"));
+        let filled = ink(&render("heart.fill"));
+        assert!(filled > outlined * 2, "filled {filled} vs outlined {outlined}");
+        // Resizing keeps the filled form.
+        let big_outlined = ink(&render_symbol("heart", 34.0, 0.0).unwrap());
+        let big_filled = ink(&render_symbol("heart.fill", 34.0, 0.0).unwrap());
+        assert!(big_filled > big_outlined * 2);
+    }
+
+    #[test]
+    fn filled_forms_fill_closed_shapes() {
+        // Symbols whose glyphs are closed shapes fill the
+        // shape on the filled form instead of stroking it.
+        for name in ["clock", "calendar", "eye", "rectangle", "cloud", "trash", "envelope"] {
+            let outlined = ink(&render(name));
+            let filled = ink(&render(&format!("{name}.fill")));
+            assert!(filled > outlined, "{name}.fill ink {filled} vs {outlined}");
+        }
+        // The filled clock knocks its hands out: the center
+        // pixel is clear, the outlined clock inks it.
+        let clock = render("clock.fill");
+        let center_alpha = clock
+            .pixel(clock.width / 2, clock.height / 2)
+            .map(|px| px[3])
+            .unwrap_or(0);
+        assert_eq!(center_alpha, 0);
+    }
+
+    fn symbol_size(rt: &mut UIKitRuntime, name: &str, config: SymbolConfig) -> (f32, f32) {
+        let handle = rt.system_image(name, config).expect("symbol image");
+        let size = image_point_size(&rt.wave2.images[&handle]);
+        (size.width, size.height)
+    }
+
+    #[test]
+    fn image_scale_scales_relative_to_the_em() {
+        let mut rt = UIKitRuntime::new();
+        let config = |scale: i64| SymbolConfig {
+            point_size: 17.0,
+            weight: 0.0,
+            scale,
+            font_handle: 0,
+            text_style: String::new(),
+        };
+        let (mw, _) = symbol_size(&mut rt, "star", config(2));
+        let (sw, _) = symbol_size(&mut rt, "star", config(1));
+        let (lw, _) = symbol_size(&mut rt, "star", config(3));
+        assert!((sw / mw - 0.75).abs() < 0.08, "small {sw} vs medium {mw}");
+        assert!((lw / mw - 1.25).abs() < 0.08, "large {lw} vs medium {mw}");
+    }
+
+    #[test]
+    fn body_font_gives_the_default_symbol() {
+        let mut rt = UIKitRuntime::new();
+        let default_config = rt.default_symbol_config();
+        let default = symbol_size(&mut rt, "star", default_config);
+        // .font(.body): a configuration carrying the body
+        // text style, no explicit point size.
+        let body = symbol_size(
+            &mut rt,
+            "star",
+            SymbolConfig {
+                point_size: 0.0,
+                weight: 0.0,
+                scale: 2,
+                font_handle: 0,
+                text_style: "UICTFontTextStyleBody".to_string(),
+            },
+        );
+        assert_eq!(default, body);
+        // A 17 pt font configuration matches too.
+        let font = rt.register_font(CGFont::styled(".SFUI-Regular", 17.0, 0.0, false, false, false));
+        let by_font = symbol_size(
+            &mut rt,
+            "star",
+            SymbolConfig {
+                point_size: 0.0,
+                weight: 0.0,
+                scale: 2,
+                font_handle: font,
+                text_style: String::new(),
+            },
+        );
+        assert_eq!(default, by_font);
+    }
+
+    #[test]
+    fn only_headline_is_weighted() {
+        // SwiftUI text styles: regular except headline.
+        assert!(text_style_metrics("headline").unwrap().1 > 0.0);
+        for style in ["largeTitle", "title1", "title2", "title3", "subheadline", "body", "callout", "footnote", "caption1", "caption2"] {
+            assert_eq!(text_style_metrics(style).unwrap().1, 0.0, "{style}");
+        }
     }
 }
