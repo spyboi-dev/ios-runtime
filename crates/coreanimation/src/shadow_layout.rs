@@ -321,14 +321,20 @@ mod tests {
 
     #[test]
     fn tree_damage_unions_shadow_and_respects_clips() {
+        // Card at x=70: its shadow footprint reaches
+        // 70 + 3 (offset) + 12 (3 sigma) + 40 = 125, past
+        // the root's right edge, so tree damage grows.
         let mut root = CALayer::new(LayerId(1), "root", CGRect::new(0.0, 0.0, 100.0, 100.0));
-        root.sublayers.push(card(true));
+        let mut child = card(true);
+        child.set_frame_geometry(CGRect::new(70.0, 20.0, 40.0, 30.0));
+        root.sublayers.push(child);
         let damage = tree_damage_rect(&root);
-        assert_eq!(damage.x(), 11.0);
-        assert_eq!(damage.max_x(), 100.0);
+        assert_eq!(damage.x(), 0.0);
+        assert_eq!(damage.max_x(), 125.0);
+        // A clipping root cuts the child's shadow damage
+        // at its own bounds.
         root.masks_to_bounds = true;
-        root.frame = CGRect::new(0.0, 0.0, 50.0, 100.0);
         let clipped = tree_damage_rect(&root);
-        assert_eq!(clipped.max_x(), 50.0);
+        assert_eq!(clipped.max_x(), 100.0);
     }
 }

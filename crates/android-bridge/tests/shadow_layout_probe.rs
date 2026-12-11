@@ -61,12 +61,17 @@ fn shadow_layout_probe() {
     assert!(damage.max_x() > layout_bounds(&shadowed).max_x());
     assert_eq!(damage_rect(&plain), plain.frame);
 
-    // Tree damage unions the halo in root space.
+    // Tree damage unions the halo in root space: a card
+    // at x=70 throws its shadow footprint to 125, past
+    // the root's right edge; a clipping root cuts it
+    // back to 100.
     let mut root = CALayer::new(LayerId(1), "root", CGRect::new(0.0, 0.0, 100.0, 100.0));
-    root.sublayers.push(card(2, 20.0, true));
+    root.sublayers.push(card(2, 70.0, true));
     let tree = tree_damage_rect(&root);
-    assert_eq!(tree.x(), 11.0);
-    assert_eq!(tree.max_x(), 100.0);
+    assert_eq!(tree.x(), 0.0);
+    assert_eq!(tree.max_x(), 125.0);
+    root.masks_to_bounds = true;
+    assert_eq!(tree_damage_rect(&root).max_x(), 100.0);
 
     // Pixels, unclipped ancestor: halo shows past bounds.
     let render = |ancestors: &[AncestorClip]| -> CGContext {
