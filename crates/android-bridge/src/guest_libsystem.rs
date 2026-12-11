@@ -8403,9 +8403,16 @@ mod tests {
             root.join("relescape"),
         )
         .unwrap();
-        let (host, _) = libsys.resolve_path_checked("/escape", true).unwrap();
-        assert!(host.starts_with(&root), "escape stays in sandbox: {host:?}");
-        assert_ne!(std::fs::read(&host).ok().as_deref(), Some(b"SECRET".as_slice()));
+        // The host-absolute target names a guest path under
+        // the root; its missing intermediates are ENOENT.
+        // Either way the outside file is never reached.
+        match libsys.resolve_path_checked("/escape", true) {
+            Ok((host, _)) => {
+                assert!(host.starts_with(&root), "escape stays in sandbox: {host:?}");
+                assert_ne!(std::fs::read(&host).ok().as_deref(), Some(b"SECRET".as_slice()));
+            }
+            Err(e) => assert_eq!(e, ENOENT),
+        }
         assert_eq!(ok(&mut libsys, "/relescape/secret"), Err(ENOENT));
         let _ = std::fs::remove_dir_all(&outside);
         let _ = std::fs::remove_dir_all(&root);
