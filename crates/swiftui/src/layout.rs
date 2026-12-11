@@ -54,7 +54,7 @@
 //! stack spacing.
 
 use crate::{FrameAlignment, Modifier, StackAlignment, ViewNode};
-use coregraphics::{CGFont, CGRect, CGSize};
+use coregraphics::{CGColor, CGFont, CGRect, CGSize};
 
 /// A size proposed by a parent. `f32::INFINITY` on an axis
 /// means the parent places no bound on that axis (for example
@@ -93,6 +93,31 @@ pub const SAFE_AREA_TOP: f32 = 47.0;
 pub const SAFE_AREA_BOTTOM: f32 = 34.0;
 /// Divider thickness.
 pub const DIVIDER_THICKNESS: f32 = 1.0;
+/// Width a `Slider` chooses where nothing offers one: its
+/// intrinsic width under an unbounded proposal. Under a
+/// finite proposal the slider is flexible and takes what it
+/// is offered (in a stack, the row's remaining width after
+/// fixed siblings).
+pub const SLIDER_INTRINSIC_WIDTH: f32 = 200.0;
+/// Slider height.
+pub const SLIDER_HEIGHT: f32 = 31.0;
+/// A `Divider` renders as black at this fraction over the
+/// inherited background, not as a fixed gray: the same
+/// divider reads differently on different surfaces.
+pub const DIVIDER_BLACK_FRACTION: f32 = 0.10;
+
+/// The separator color of a `Divider` over `background`:
+/// black at [`DIVIDER_BLACK_FRACTION`] composited over the
+/// inherited background.
+pub fn divider_color(background: CGColor) -> CGColor {
+    let keep = 1.0 - DIVIDER_BLACK_FRACTION;
+    CGColor::new(
+        background.r * keep,
+        background.g * keep,
+        background.b * keep,
+        background.a,
+    )
+}
 
 const EPS: f32 = 0.001;
 
@@ -179,7 +204,11 @@ pub(crate) fn measure_ctx(node: &ViewNode, proposal: Proposal, font: Option<f32>
             let text = text_size(label, font.unwrap_or(17.0), proposal.width);
             CGSize::new(text.width + 8.0 + 51.0, text.height.max(31.0))
         }
-        ViewNode::Slider { .. } => CGSize::new(finite_or(proposal.width, 100.0), 31.0),
+        // Flexible: takes the offered width; 200 only where
+        // nothing offers one (unbounded proposal).
+        ViewNode::Slider { .. } => {
+            CGSize::new(finite_or(proposal.width, SLIDER_INTRINSIC_WIDTH), SLIDER_HEIGHT)
+        }
         ViewNode::Stepper { .. } => CGSize::new(94.0, 29.0),
         ViewNode::ProgressView { .. } => {
             CGSize::new(finite_or(proposal.width, 100.0), 20.0)
@@ -733,5 +762,97 @@ fn shrink_axis(value: f32, amount: f32) -> f32 {
         (value - amount).max(0.0)
     } else {
         value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slider() -> ViewNode {
+        ViewNode::slider(0.0, 1.0, 0.5)
+    }
+
+    #[test]
+    fn slider_intrinsic_width_is_200_when_unconstrained() {
+        // Nothing offers a width: the slider chooses its
+        // intrinsic 200, not the proposal-tracking width.
+        let size = measure(&slider(), Proposal::unbounded());
+        assert_eq!(size.width, SLIDER_INTRINSIC_WIDTH);
+        assert_eq!(size.height, SLIDER_HEIGHT);
+    }
+
+    #[test]
+    fn slider_takes_the_offered_width() {
+        let size = measure(&slider(), Proposal::new(600.0, 100.0));
+        assert_eq!(size.width, 600.0);
+    }
+
+    #[test]
+    fn slider_takes_remaining_row_width_beside_fixed_text() {
+        // HStack { Slider; Text("50").frame(width: 32) } in a
+        // 600-wide row, spacing 8: the slider is flexible and
+        // takes 600 - 32 - 8 = 560 (>500), the text keeps 32.
+        let children = vec![
+            slider(),
+            ViewNode::text("50").frame(Some(32.0), None),
+        ];
+        let layout = layout_stack(
+            &children,
+            false,
+            8.0,
+            StackAlignment::Center,
+            Proposal::new(600.0, 100.0),
+            None,
+        );
+        assert_eq!(layout.size.width, 600.0);
+        assert_eq!(layout.child_frames[0].width(), 560.0);
+        assert!(layout.child_frames[0].width() > 500.0);
+        assert_eq!(layout.child_frames[1].x(), 568.0);
+        assert_eq!(layout.child_frames[1].width(), 32.0);
+    }
+
+    #[test]
+    fn slider_in_unbounded_row_keeps_intrinsic_width() {
+        let children = vec![slider(), ViewNode::text("50").frame(Some(32.0), None)];
+        let layout = layout_stack(
+            &children,
+            false,
+            8.0,
+            StackAlignment::Center,
+            Proposal::unbounded(),
+            None,
+        );
+        assert_eq!(layout.child_frames[0].width(), SLIDER_INTRINSIC_WIDTH);
+        assert_eq!(layout.size.width, 240.0);
+    }
+
+    #[test]
+    fn divider_color_is_ten_percent_black_over_background() {
+        // Measured oracle value: 214 on a 237 background
+        // (237 * 0.9 = 213.3, within a step of 214).
+        let background = CGColor::from_rgba_u8(237, 237, 237, 255);
+        let separator = divider_color(background);
+        for channel in [separator.r, separator.g, separator.b] {
+            assert!(
+                (channel * 255.0 - 214.0).abs() <= 1.0,
+                "channel {} not within a step of 214",
+                channel * 255.0
+            );
+        }
+        assert_eq!(separator.a, 1.0);
+    }
+
+    #[test]
+    fn divider_color_tracks_the_surface() {
+        // The same divider reads differently on different
+        // surfaces: white gives 229.5, red keeps its hue at
+        // 90% strength. A fixed gray would fail both.
+        let on_white = divider_color(CGColor::white());
+        assert!((on_white.r * 255.0 - 229.5).abs() < 0.01);
+        let on_red = divider_color(CGColor::red());
+        assert!((on_red.r - 0.9).abs() < 0.001);
+        assert_eq!(on_red.g, 0.0);
+        assert_eq!(on_red.b, 0.0);
     }
 }

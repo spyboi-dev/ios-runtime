@@ -264,6 +264,7 @@ fn node_name(rt: &SwiftUIRuntime, id: ViewId) -> String {
         crate::TAG_GRID => return "Grid".to_string(),
         crate::TAG_COLOR => return "Color".to_string(),
         crate::TAG_POSITION => return "Position".to_string(),
+        crate::TAG_DIVIDER => return "Divider".to_string(),
         _ => {}
     }
     if let Some(label) = rt.ui.labels.get(&id) {
@@ -282,6 +283,80 @@ fn node_name(rt: &SwiftUIRuntime, id: ViewId) -> String {
         return "ScrollView".to_string();
     }
     view.class_name.clone()
+}
+
+/// Extract the rendered background color of every node,
+/// keyed by the same node paths the geometry differ uses
+/// (`root`, `root/0`, ...). A node whose view paints no
+/// background maps to `None`.
+pub fn extract_backgrounds(rt: &SwiftUIRuntime) -> HashMap<String, Option<CGColor>> {
+    let mut backgrounds = HashMap::new();
+    if let Some(root) = rt.root_view() {
+        extract_background_node(rt, root, "root", &mut backgrounds);
+    }
+    backgrounds
+}
+
+fn extract_background_node(
+    rt: &SwiftUIRuntime,
+    id: ViewId,
+    path: &str,
+    backgrounds: &mut HashMap<String, Option<CGColor>>,
+) {
+    let view = rt.ui.view(id).expect("extracted view exists");
+    backgrounds.insert(path.to_string(), view.background_color);
+    for (index, child) in view.subviews.iter().enumerate() {
+        extract_background_node(rt, *child, &format!("{path}/{index}"), backgrounds);
+    }
+}
+
+/// One expected rendered color: the background of the node
+/// at `path` must equal `expected` (channels in 0-255)
+/// within `tolerance` per channel. Color expectations live
+/// in the fixture's `color_checks` list; geometry alone
+/// cannot express separator or label-background parity.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColorCheck {
+    pub path: String,
+    pub expected: [f32; 4],
+    pub tolerance: f32,
+}
+
+/// Check `checks` against extracted `backgrounds`. Returns
+/// one readable line per failure; empty means every check
+/// held.
+pub fn diff_colors(
+    checks: &[ColorCheck],
+    backgrounds: &HashMap<String, Option<CGColor>>,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    for check in checks {
+        let actual = match backgrounds.get(&check.path) {
+            Some(Some(color)) => [color.r * 255.0, color.g * 255.0, color.b * 255.0, color.a * 255.0],
+            Some(None) => {
+                failures.push(format!(
+                    "{}: expected background {:?}, node paints none",
+                    check.path, check.expected
+                ));
+                continue;
+            }
+            None => {
+                failures.push(format!("{}: no such node path", check.path));
+                continue;
+            }
+        };
+        let channels = ["r", "g", "b", "a"];
+        for (index, channel) in channels.iter().enumerate() {
+            let delta = (actual[index] - check.expected[index]).abs();
+            if delta > check.tolerance {
+                failures.push(format!(
+                    "{}: background {channel} expected {:.1}, actual {:.1} (delta {:.1})",
+                    check.path, check.expected[index], actual[index], delta
+                ));
+            }
+        }
+    }
+    failures
 }
 
 /// One parity scenario: a name (its fixture file is
@@ -491,6 +566,44 @@ pub fn scenarios() -> Vec<Scenario> {
                 )
             },
         },
+        Scenario {
+            name: "slider_flexible_row",
+            build: || {
+                // HStack { Slider; Text("50").frame(width: 32) }
+                // in a 600-wide row: the slider is flexible
+                // and takes the remaining width (560 with
+                // spacing 8), the text keeps its 32.
+                ViewNode::hstack_aligned(
+                    8.0,
+                    StackAlignment::Center,
+                    vec![
+                        ViewNode::slider(0.0, 1.0, 0.5),
+                        ViewNode::text("50").frame(Some(32.0), None),
+                    ],
+                )
+                .frame(Some(600.0), None)
+            },
+        },
+        Scenario {
+            name: "divider_separator_color",
+            build: || {
+                // A divider on a 237-gray surface renders as
+                // black at 10% over that background (214),
+                // not as a fixed gray.
+                ViewNode::vstack(vec![ViewNode::divider()])
+                    .background(CGColor::from_rgba_u8(237, 237, 237, 255))
+            },
+        },
+        Scenario {
+            name: "stepper_label_background",
+            build: || {
+                // A stepper inside a red background shows
+                // that background behind its label; it paints
+                // no dialog-gray box of its own.
+                ViewNode::vstack(vec![ViewNode::stepper(0.0, 10.0, 1.0, 5.0)])
+                    .background(CGColor::red())
+            },
+        },
     ]
 }
 
@@ -615,5 +728,48 @@ mod tests {
         assert!(!report.passed());
         assert_eq!(report.deltas.len(), 1);
         assert_eq!(report.deltas[0].field, "x");
+    }
+
+    #[test]
+    fn color_differ_accepts_matching_background() {
+        let mut backgrounds = HashMap::new();
+        backgrounds.insert(
+            "root/0".to_string(),
+            Some(CGColor::from_rgba_u8(214, 214, 214, 255)),
+        );
+        let checks = vec![ColorCheck {
+            path: "root/0".to_string(),
+            expected: [214.0, 214.0, 214.0, 255.0],
+            tolerance: 1.0,
+        }];
+        assert!(diff_colors(&checks, &backgrounds).is_empty());
+    }
+
+    #[test]
+    fn color_differ_catches_wrong_and_missing_backgrounds() {
+        let mut backgrounds = HashMap::new();
+        backgrounds.insert("root/0".to_string(), Some(CGColor::red()));
+        backgrounds.insert("root/1".to_string(), None);
+        let checks = vec![
+            ColorCheck {
+                path: "root/0".to_string(),
+                expected: [214.0, 214.0, 214.0, 255.0],
+                tolerance: 1.0,
+            },
+            ColorCheck {
+                path: "root/1".to_string(),
+                expected: [255.0, 0.0, 0.0, 255.0],
+                tolerance: 1.0,
+            },
+            ColorCheck {
+                path: "root/9".to_string(),
+                expected: [0.0, 0.0, 0.0, 255.0],
+                tolerance: 1.0,
+            },
+        ];
+        let failures = diff_colors(&checks, &backgrounds);
+        // Red vs 214-gray: r, g, b all drift. root/1 paints
+        // none. root/9 does not exist.
+        assert_eq!(failures.len(), 5, "{failures:?}");
     }
 }

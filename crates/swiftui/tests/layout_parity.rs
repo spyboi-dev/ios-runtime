@@ -15,7 +15,8 @@
 
 use std::collections::HashMap;
 use swiftui::parity::{
-    diff_geometry, extract_geometry, scenarios, GeometryNode, PinnedNode, PARITY_TOLERANCE,
+    diff_colors, diff_geometry, extract_backgrounds, extract_geometry, scenarios, ColorCheck,
+    GeometryNode, PinnedNode, PARITY_TOLERANCE,
 };
 use swiftui::SwiftUIRuntime;
 
@@ -38,6 +39,7 @@ struct Fixture {
     tolerance: f32,
     expected: GeometryNode,
     pins: HashMap<String, PinnedNode>,
+    color_checks: Vec<ColorCheck>,
 }
 
 fn load_fixture(name: &str) -> Fixture {
@@ -68,10 +70,23 @@ fn load_fixture(name: &str) -> Fixture {
             );
         }
     }
+    let mut color_checks = Vec::new();
+    if let Some(checks) = doc["color_checks"].as_array() {
+        for check in checks {
+            let expected = check["expected"].as_array().expect("color check expected");
+            let channel = |index: usize| expected[index].as_f64().unwrap_or(0.0) as f32;
+            color_checks.push(ColorCheck {
+                path: check["path"].as_str().unwrap_or("").to_string(),
+                expected: [channel(0), channel(1), channel(2), channel(3)],
+                tolerance: check["tolerance"].as_f64().unwrap_or(1.0) as f32,
+            });
+        }
+    }
     Fixture {
         tolerance: doc["tolerance"].as_f64().unwrap_or(PARITY_TOLERANCE as f64) as f32,
         expected: parse_node(&doc["root"]),
         pins,
+        color_checks,
     }
 }
 
@@ -98,6 +113,26 @@ fn layout_parity_gate() {
         }
         if !report.passed() {
             failures.push(report.summary(scenario.name));
+        }
+        if !fixture.color_checks.is_empty() {
+            let backgrounds = extract_backgrounds(&rt);
+            let color_failures = diff_colors(&fixture.color_checks, &backgrounds);
+            if color_failures.is_empty() {
+                summaries.push(format!(
+                    "{}: colors PASS ({} check(s))",
+                    scenario.name,
+                    fixture.color_checks.len()
+                ));
+            } else {
+                for failure in &color_failures {
+                    summaries.push(format!("{}: color FAIL {failure}", scenario.name));
+                }
+                failures.push(format!(
+                    "{}: color checks failed:\n{}",
+                    scenario.name,
+                    color_failures.join("\n")
+                ));
+            }
         }
     }
     for line in &summaries {
@@ -131,4 +166,56 @@ fn parity_gate_catches_a_wrong_expectation() {
     assert_eq!(report.deltas[0].path, "root/0");
     assert_eq!(report.deltas[0].field, "y");
     assert!((report.deltas[0].delta() + 5.0).abs() < 0.001);
+}
+
+#[test]
+fn slider_intrinsic_width_when_nothing_offers_one() {
+    // The geometry scenarios render at the root, which
+    // always offers the safe-area width, so the
+    // unconstrained case is asserted at the measure level:
+    // a slider under an unbounded proposal chooses 200,
+    // and keeps 200 in an unbounded row.
+    use swiftui::layout::{layout_stack, measure, Proposal, SLIDER_INTRINSIC_WIDTH};
+    use swiftui::{StackAlignment, ViewNode};
+
+    let slider = ViewNode::slider(0.0, 1.0, 0.5);
+    assert_eq!(measure(&slider, Proposal::unbounded()).width, 200.0);
+    assert_eq!(SLIDER_INTRINSIC_WIDTH, 200.0);
+
+    let children = vec![slider, ViewNode::text("50").frame(Some(32.0), None)];
+    let layout = layout_stack(
+        &children,
+        false,
+        8.0,
+        StackAlignment::Center,
+        Proposal::unbounded(),
+        None,
+    );
+    assert_eq!(layout.child_frames[0].width(), 200.0);
+}
+
+#[test]
+fn slider_flexible_row_geometry_exceeds_500() {
+    // Direct assertion behind the slider_flexible_row
+    // fixture: in the 600-wide row the rendered slider
+    // takes the remaining width (>500 beside the 32pt
+    // text), it does not sit at a fixed width.
+    let scenario = scenarios()
+        .into_iter()
+        .find(|scenario| scenario.name == "slider_flexible_row")
+        .expect("slider scenario exists");
+    let mut rt = SwiftUIRuntime::new();
+    rt.render(&(scenario.build)()).unwrap();
+    let geometry = extract_geometry(&rt).unwrap();
+    let row = &geometry.children[0];
+    let slider = &row.children[0];
+    let text_frame = &row.children[1];
+    assert_eq!(slider.name, "UISlider");
+    assert!(
+        slider.width > 500.0,
+        "slider width {} not >500 in a 600 row",
+        slider.width
+    );
+    assert_eq!(slider.width, 560.0);
+    assert_eq!(text_frame.width, 32.0);
 }

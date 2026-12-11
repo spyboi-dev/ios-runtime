@@ -2262,6 +2262,14 @@ pub struct SwiftUIRuntime {
     /// Font size imposed by an enclosing `.font` modifier
     /// while rendering its subtree.
     render_font: Option<f32>,
+    /// Background imposed by an enclosing `.background`
+    /// modifier while rendering its subtree. Controls that
+    /// paint against their surroundings (a `Divider`'s
+    /// separator color, a `Stepper`'s label) read it: they
+    /// inherit the surface around them instead of painting
+    /// a fixed color of their own. The root surface is the
+    /// system background (white).
+    render_background: CGColor,
     stack_paths: HashMap<NavigationControllerId, Vec<String>>,
     presented_sheet: Option<(ControllerId, ViewId)>,
     tab_view: Option<TabBarControllerId>,
@@ -2455,6 +2463,7 @@ pub(crate) const TAG_ZSTACK: i32 = 0x5357_0104;
 pub(crate) const TAG_GRID: i32 = 0x5357_0105;
 pub(crate) const TAG_COLOR: i32 = 0x5357_0106;
 pub(crate) const TAG_POSITION: i32 = 0x5357_0107;
+pub(crate) const TAG_DIVIDER: i32 = 0x5357_0108;
 
 impl SwiftUIRuntime {
     pub fn new() -> Self {
@@ -2466,6 +2475,7 @@ impl SwiftUIRuntime {
             nav_controller: None,
             render_count: 0,
             render_font: None,
+            render_background: CGColor::white(),
             stack_paths: HashMap::new(),
             presented_sheet: None,
             tab_view: None,
@@ -3961,6 +3971,7 @@ impl SwiftUIRuntime {
         self.alert_choices.clear();
         self.context_menus.clear();
         self.context_menu_choices.clear();
+        self.render_background = CGColor::white();
         // `@State` survives a re-render: a value changed through
         // `set_state` must still be there after `update`.
         // The root is proposed the safe area (or the full
@@ -4567,6 +4578,12 @@ impl SwiftUIRuntime {
             ViewNode::Divider => {
                 let thin = CGRect::new(frame.x(), frame.y(), frame.width(), 1.0);
                 let id = self.ui.create_view("UIView", thin)?;
+                let view = self.ui.view_mut(id)?;
+                view.tag = TAG_DIVIDER;
+                // Black at 10% over the inherited background,
+                // not a fixed gray: the separator tracks the
+                // surface it sits on.
+                view.background_color = Some(layout::divider_color(self.render_background));
                 Ok(id)
             }
             ViewNode::Toggle { label, is_on } => {
@@ -4594,6 +4611,11 @@ impl SwiftUIRuntime {
                     .ui
                     .create_stepper(*minimum, *maximum, *step, false, *value)?;
                 self.ui.set_frame(id, frame)?;
+                // The label inherits the background around it:
+                // the stepper paints no box of its own behind
+                // its label, so on a colored surface the label
+                // shows that surface.
+                self.ui.view_mut(id)?.background_color = Some(self.render_background);
                 Ok(id)
             }
             ViewNode::Picker {
@@ -4960,6 +4982,17 @@ impl SwiftUIRuntime {
                 let previous = self.render_font.replace(*size);
                 let rendered = self.render_node(child, frame);
                 self.render_font = previous;
+                let id = rendered?;
+                self.apply_modifier(id, modifier)?;
+                Ok(id)
+            }
+            Modifier::Background(color) => {
+                // The subtree paints against this background:
+                // dividers and stepper labels inside inherit
+                // it while they render.
+                let previous = std::mem::replace(&mut self.render_background, *color);
+                let rendered = self.render_node(child, frame);
+                self.render_background = previous;
                 let id = rendered?;
                 self.apply_modifier(id, modifier)?;
                 Ok(id)
