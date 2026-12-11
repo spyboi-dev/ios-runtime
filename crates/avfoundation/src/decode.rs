@@ -98,8 +98,16 @@ pub fn make_audio_decoder(track: &Track) -> R<Box<dyn AudioDecoder>> {
         Codec::Aac => {
             #[cfg(target_os = "android")]
             {
-                mediacodec::AacCodec::new(track)
-                    .map(|c| Box::new(c) as Box<dyn AudioDecoder>)
+                if mediacodec::available() {
+                    mediacodec::AacCodec::new(track)
+                        .map(|c| Box::new(c) as Box<dyn AudioDecoder>)
+                } else {
+                    Ok(Box::new(AacValidatingStub {
+                        rate: track.sample_rate,
+                        channels: track.channels.max(1),
+                        validated: 0,
+                    }))
+                }
             }
             #[cfg(not(target_os = "android"))]
             {
@@ -197,7 +205,11 @@ pub fn make_video_decoder(track: &Track) -> R<Box<dyn VideoDecoder>> {
     }
     #[cfg(target_os = "android")]
     {
-        mediacodec::H264Codec::new(track).map(|c| Box::new(c) as Box<dyn VideoDecoder>)
+        if mediacodec::available() {
+            mediacodec::H264Codec::new(track).map(|c| Box::new(c) as Box<dyn VideoDecoder>)
+        } else {
+            H264ValidatingStub::new(track).map(|s| Box::new(s) as Box<dyn VideoDecoder>)
+        }
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -251,11 +263,15 @@ pub fn yuv420_to_rgba(
 
 #[cfg(target_os = "android")]
 mod mediacodec {
-    //! AMediaCodec backend (NDK mediandk). Compile-proven
-    //! for aarch64-android; device execution is the gate
-    //! that proves pixels/audio on hardware.
+    //! AMediaCodec backend (NDK mediandk), resolved by
+    //! dlopen at runtime so statically-linked probe
+    //! binaries still link and run (dlopen failure falls
+    //! back to the validating stubs). Compile-proven for
+    //! aarch64-android; device execution is the gate that
+    //! proves pixels/audio on hardware.
     use super::*;
     use std::ffi::{c_char, c_void, CString};
+    use std::sync::OnceLock;
 
     #[repr(C)]
     struct AMediaCodec {
@@ -274,56 +290,88 @@ mod mediacodec {
         flags: u32,
     }
 
-    #[link(name = "mediandk")]
-    extern "C" {
-        fn AMediaCodec_createDecoderByType(mime: *const c_char) -> *mut AMediaCodec;
-        fn AMediaCodec_delete(codec: *mut AMediaCodec) -> i32;
-        fn AMediaCodec_configure(
-            codec: *mut AMediaCodec,
-            format: *const AMediaFormat,
-            surface: *mut c_void,
-            crypto: *mut c_void,
-            flags: u32,
-        ) -> i32;
-        fn AMediaCodec_start(codec: *mut AMediaCodec) -> i32;
-        fn AMediaCodec_stop(codec: *mut AMediaCodec) -> i32;
-        fn AMediaCodec_dequeueInputBuffer(codec: *mut AMediaCodec, timeout_us: i64) -> i64;
-        fn AMediaCodec_getInputBuffer(
-            codec: *mut AMediaCodec,
-            idx: usize,
-            out_size: *mut usize,
-        ) -> *mut u8;
-        fn AMediaCodec_queueInputBuffer(
-            codec: *mut AMediaCodec,
-            idx: usize,
-            offset: usize,
-            size: usize,
-            time_us: u64,
-            flags: u32,
-        ) -> i32;
-        fn AMediaCodec_dequeueOutputBuffer(
-            codec: *mut AMediaCodec,
-            info: *mut AMediaCodecBufferInfo,
-            timeout_us: i64,
-        ) -> i64;
-        fn AMediaCodec_getOutputBuffer(
-            codec: *mut AMediaCodec,
-            idx: usize,
-            out_size: *mut usize,
-        ) -> *mut u8;
-        fn AMediaCodec_releaseOutputBuffer(codec: *mut AMediaCodec, idx: usize, render: bool) -> i32;
-        fn AMediaCodec_getOutputFormat(codec: *mut AMediaCodec) -> *mut AMediaFormat;
-        fn AMediaFormat_new() -> *mut AMediaFormat;
-        fn AMediaFormat_delete(format: *mut AMediaFormat) -> i32;
-        fn AMediaFormat_setString(format: *mut AMediaFormat, name: *const c_char, value: *const c_char);
-        fn AMediaFormat_setInt32(format: *mut AMediaFormat, name: *const c_char, value: i32);
-        fn AMediaFormat_setBuffer(
-            format: *mut AMediaFormat,
-            name: *const c_char,
-            data: *const c_void,
-            size: usize,
-        );
-        fn AMediaFormat_getInt32(format: *const AMediaFormat, name: *const c_char, out: *mut i32) -> bool;
+    type CreateFn = unsafe extern "C" fn(*const c_char) -> *mut AMediaCodec;
+    type DeleteCodecFn = unsafe extern "C" fn(*mut AMediaCodec) -> i32;
+    type ConfigureFn = unsafe extern "C" fn(*mut AMediaCodec, *const AMediaFormat, *mut c_void, *mut c_void, u32) -> i32;
+    type SimpleCodecFn = unsafe extern "C" fn(*mut AMediaCodec) -> i32;
+    type DequeueInputFn = unsafe extern "C" fn(*mut AMediaCodec, i64) -> i64;
+    type GetBufferFn = unsafe extern "C" fn(*mut AMediaCodec, usize, *mut usize) -> *mut u8;
+    type QueueInputFn = unsafe extern "C" fn(*mut AMediaCodec, usize, usize, usize, u64, u32) -> i32;
+    type DequeueOutputFn = unsafe extern "C" fn(*mut AMediaCodec, *mut AMediaCodecBufferInfo, i64) -> i64;
+    type ReleaseOutputFn = unsafe extern "C" fn(*mut AMediaCodec, usize, bool) -> i32;
+    type GetOutputFormatFn = unsafe extern "C" fn(*mut AMediaCodec) -> *mut AMediaFormat;
+    type FormatNewFn = unsafe extern "C" fn() -> *mut AMediaFormat;
+    type FormatDeleteFn = unsafe extern "C" fn(*mut AMediaFormat) -> i32;
+    type FormatSetStringFn = unsafe extern "C" fn(*mut AMediaFormat, *const c_char, *const c_char);
+    type FormatSetInt32Fn = unsafe extern "C" fn(*mut AMediaFormat, *const c_char, i32);
+    type FormatSetBufferFn = unsafe extern "C" fn(*mut AMediaFormat, *const c_char, *const c_void, usize);
+    type FormatGetInt32Fn = unsafe extern "C" fn(*const AMediaFormat, *const c_char, *mut i32) -> bool;
+
+    struct Api {
+        create: CreateFn,
+        delete: DeleteCodecFn,
+        configure: ConfigureFn,
+        start: SimpleCodecFn,
+        stop: SimpleCodecFn,
+        dequeue_input: DequeueInputFn,
+        get_input: GetBufferFn,
+        queue_input: QueueInputFn,
+        dequeue_output: DequeueOutputFn,
+        get_output: GetBufferFn,
+        release_output: ReleaseOutputFn,
+        get_output_format: GetOutputFormatFn,
+        format_new: FormatNewFn,
+        format_delete: FormatDeleteFn,
+        format_set_string: FormatSetStringFn,
+        format_set_int32: FormatSetInt32Fn,
+        format_set_buffer: FormatSetBufferFn,
+        format_get_int32: FormatGetInt32Fn,
+    }
+
+    fn api() -> Option<&'static Api> {
+        static API: OnceLock<Option<Api>> = OnceLock::new();
+        API.get_or_init(|| unsafe {
+            let lib_name = CString::new("libmediandk.so").ok()?;
+            let handle = libc::dlopen(lib_name.as_ptr(), libc::RTLD_NOW);
+            if handle.is_null() {
+                return None;
+            }
+            macro_rules! sym {
+                ($name:literal, $ty:ty) => {{
+                    let c = CString::new($name).ok()?;
+                    let p = libc::dlsym(handle, c.as_ptr());
+                    if p.is_null() {
+                        return None;
+                    }
+                    std::mem::transmute::<*mut c_void, $ty>(p)
+                }};
+            }
+            Some(Api {
+                create: sym!("AMediaCodec_createDecoderByType", CreateFn),
+                delete: sym!("AMediaCodec_delete", DeleteCodecFn),
+                configure: sym!("AMediaCodec_configure", ConfigureFn),
+                start: sym!("AMediaCodec_start", SimpleCodecFn),
+                stop: sym!("AMediaCodec_stop", SimpleCodecFn),
+                dequeue_input: sym!("AMediaCodec_dequeueInputBuffer", DequeueInputFn),
+                get_input: sym!("AMediaCodec_getInputBuffer", GetBufferFn),
+                queue_input: sym!("AMediaCodec_queueInputBuffer", QueueInputFn),
+                dequeue_output: sym!("AMediaCodec_dequeueOutputBuffer", DequeueOutputFn),
+                get_output: sym!("AMediaCodec_getOutputBuffer", GetBufferFn),
+                release_output: sym!("AMediaCodec_releaseOutputBuffer", ReleaseOutputFn),
+                get_output_format: sym!("AMediaCodec_getOutputFormat", GetOutputFormatFn),
+                format_new: sym!("AMediaFormat_new", FormatNewFn),
+                format_delete: sym!("AMediaFormat_delete", FormatDeleteFn),
+                format_set_string: sym!("AMediaFormat_setString", FormatSetStringFn),
+                format_set_int32: sym!("AMediaFormat_setInt32", FormatSetInt32Fn),
+                format_set_buffer: sym!("AMediaFormat_setBuffer", FormatSetBufferFn),
+                format_get_int32: sym!("AMediaFormat_getInt32", FormatGetInt32Fn),
+            })
+        })
+        .as_ref()
+    }
+
+    pub fn available() -> bool {
+        api().is_some()
     }
 
     const AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED: i64 = -2;
@@ -336,24 +384,24 @@ mod mediacodec {
 
     struct Codec {
         ptr: *mut AMediaCodec,
+        api: &'static Api,
     }
-    // MediaCodec handles are used from one thread at a time
-    // by the player; the raw pointer is never shared.
     unsafe impl Send for Codec {}
 
     impl Codec {
         fn new(mime: &str, format: *mut AMediaFormat) -> R<Self> {
+            let api = api().ok_or(DecodeError::NoDecoder("mediandk unavailable"))?;
             unsafe {
                 let mime_c = cstr(mime);
-                let ptr = AMediaCodec_createDecoderByType(mime_c.as_ptr());
+                let ptr = (api.create)(mime_c.as_ptr());
                 if ptr.is_null() {
                     return Err(DecodeError::CodecFailed(format!("create {mime}")));
                 }
-                let codec = Codec { ptr };
-                if AMediaCodec_configure(ptr, format, std::ptr::null_mut(), std::ptr::null_mut(), 0) != 0 {
+                let codec = Codec { ptr, api };
+                if (api.configure)(ptr, format, std::ptr::null_mut(), std::ptr::null_mut(), 0) != 0 {
                     return Err(DecodeError::CodecFailed("configure".into()));
                 }
-                if AMediaCodec_start(ptr) != 0 {
+                if (api.start)(ptr) != 0 {
                     return Err(DecodeError::CodecFailed("start".into()));
                 }
                 Ok(codec)
@@ -361,73 +409,99 @@ mod mediacodec {
         }
         fn feed(&self, data: &[u8], pts_us: u64, keyframe: bool) -> R<()> {
             unsafe {
-                let idx = AMediaCodec_dequeueInputBuffer(self.ptr, 10_000);
+                let idx = (self.api.dequeue_input)(self.ptr, 10_000);
                 if idx < 0 {
                     return Err(DecodeError::CodecFailed("no input buffer".into()));
                 }
                 let mut cap = 0usize;
-                let buf = AMediaCodec_getInputBuffer(self.ptr, idx as usize, &mut cap);
+                let buf = (self.api.get_input)(self.ptr, idx as usize, &mut cap);
                 if buf.is_null() || data.len() > cap {
                     return Err(DecodeError::CodecFailed("input buffer size".into()));
                 }
                 std::ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len());
                 let flags = if keyframe { BUFFER_FLAG_KEY_FRAME } else { 0 };
-                if AMediaCodec_queueInputBuffer(self.ptr, idx as usize, 0, data.len(), pts_us, flags) != 0 {
+                if (self.api.queue_input)(self.ptr, idx as usize, 0, data.len(), pts_us, flags) != 0 {
                     return Err(DecodeError::CodecFailed("queue input".into()));
                 }
                 Ok(())
             }
         }
-        /// Drain ready outputs; callback gets (bytes, pts_us, keyframe).
         fn drain<F: FnMut(&[u8], i64, bool)>(&self, mut cb: F) {
             unsafe {
                 loop {
                     let mut info = AMediaCodecBufferInfo { offset: 0, size: 0, presentation_time_us: 0, flags: 0 };
-                    let idx = AMediaCodec_dequeueOutputBuffer(self.ptr, &mut info, 0);
-                    if idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER || idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED {
-                        if idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER {
-                            break;
-                        }
+                    let idx = (self.api.dequeue_output)(self.ptr, &mut info, 0);
+                    if idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER {
+                        break;
+                    }
+                    if idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED {
                         continue;
                     }
                     if idx < 0 {
                         break;
                     }
                     let mut cap = 0usize;
-                    let buf = AMediaCodec_getOutputBuffer(self.ptr, idx as usize, &mut cap);
+                    let buf = (self.api.get_output)(self.ptr, idx as usize, &mut cap);
                     if !buf.is_null() && info.size > 0 {
                         let start = info.offset.max(0) as usize;
                         let slice = std::slice::from_raw_parts(buf.add(start), info.size as usize);
                         cb(slice, info.presentation_time_us, info.flags & BUFFER_FLAG_KEY_FRAME != 0);
                     }
-                    AMediaCodec_releaseOutputBuffer(self.ptr, idx as usize, false);
+                    (self.api.release_output)(self.ptr, idx as usize, false);
                 }
             }
         }
         fn output_int(&self, name: &str) -> Option<i32> {
             unsafe {
-                let format = AMediaCodec_getOutputFormat(self.ptr);
+                let format = (self.api.get_output_format)(self.ptr);
                 if format.is_null() {
                     return None;
                 }
                 let name_c = cstr(name);
                 let mut out = 0i32;
-                let ok = AMediaFormat_getInt32(format, name_c.as_ptr(), &mut out);
-                AMediaFormat_delete(format);
-                if ok {
-                    Some(out)
-                } else {
-                    None
-                }
+                let ok = (self.api.format_get_int32)(format, name_c.as_ptr(), &mut out);
+                (self.api.format_delete)(format);
+                if ok { Some(out) } else { None }
             }
         }
     }
     impl Drop for Codec {
         fn drop(&mut self) {
             unsafe {
-                AMediaCodec_stop(self.ptr);
-                AMediaCodec_delete(self.ptr);
+                (self.api.stop)(self.ptr);
+                (self.api.delete)(self.ptr);
             }
+        }
+    }
+
+    fn make_format() -> R<*mut AMediaFormat> {
+        let api = api().ok_or(DecodeError::NoDecoder("mediandk unavailable"))?;
+        let format = unsafe { (api.format_new)() };
+        if format.is_null() {
+            return Err(DecodeError::CodecFailed("format".into()));
+        }
+        Ok(format)
+    }
+    fn drop_format(format: *mut AMediaFormat) {
+        if let Some(api) = api() {
+            unsafe { (api.format_delete)(format) };
+        }
+    }
+    fn set_string(format: *mut AMediaFormat, name: &str, value: &str) {
+        if let Some(api) = api() {
+            unsafe { (api.format_set_string)(format, cstr(name).as_ptr(), cstr(value).as_ptr()) };
+        }
+    }
+    fn set_int32(format: *mut AMediaFormat, name: &str, value: i32) {
+        if let Some(api) = api() {
+            unsafe { (api.format_set_int32)(format, cstr(name).as_ptr(), value) };
+        }
+    }
+    fn set_buffer(format: *mut AMediaFormat, name: &str, data: &[u8]) {
+        if let Some(api) = api() {
+            unsafe {
+                (api.format_set_buffer)(format, cstr(name).as_ptr(), data.as_ptr() as *const c_void, data.len())
+            };
         }
     }
 
@@ -439,29 +513,18 @@ mod mediacodec {
     }
     impl AacCodec {
         pub fn new(track: &Track) -> R<Self> {
-            unsafe {
-                let format = AMediaFormat_new();
-                if format.is_null() {
-                    return Err(DecodeError::CodecFailed("format".into()));
-                }
-                AMediaFormat_setString(format, cstr("mime").as_ptr(), cstr("audio/mp4a-latm").as_ptr());
-                AMediaFormat_setInt32(format, cstr("sample-rate").as_ptr(), track.sample_rate as i32);
-                AMediaFormat_setInt32(format, cstr("channel-count").as_ptr(), track.channels.max(1) as i32);
-                // csd-0: AudioSpecificConfig (2 bytes for LC).
-                let asc: [u8; 2] = [
-                    (track.aac_object_type << 3) | (track.aac_sample_rate_index >> 1),
-                    ((track.aac_sample_rate_index & 1) << 7) | (track.aac_channels << 3),
-                ];
-                AMediaFormat_setBuffer(format, cstr("csd-0").as_ptr(), asc.as_ptr() as *const c_void, 2);
-                let codec = Codec::new("audio/mp4a-latm", format);
-                AMediaFormat_delete(format);
-                Ok(AacCodec {
-                    codec: codec?,
-                    rate: track.sample_rate,
-                    channels: track.channels.max(1),
-                    pts_us: 0,
-                })
-            }
+            let format = make_format()?;
+            set_string(format, "mime", "audio/mp4a-latm");
+            set_int32(format, "sample-rate", track.sample_rate as i32);
+            set_int32(format, "channel-count", track.channels.max(1) as i32);
+            let asc: [u8; 2] = [
+                (track.aac_object_type << 3) | (track.aac_sample_rate_index >> 1),
+                ((track.aac_sample_rate_index & 1) << 7) | (track.aac_channels << 3),
+            ];
+            set_buffer(format, "csd-0", &asc);
+            let codec = Codec::new("audio/mp4a-latm", format);
+            drop_format(format);
+            Ok(AacCodec { codec: codec?, rate: track.sample_rate, channels: track.channels.max(1), pts_us: 0 })
         }
     }
     impl AudioDecoder for AacCodec {
@@ -496,30 +559,19 @@ mod mediacodec {
             let sps_nal = track.sps.first().cloned().ok_or(DecodeError::BadStream("no sps".into()))?;
             let pps_nal = track.pps.first().cloned().ok_or(DecodeError::BadStream("no pps".into()))?;
             let sps = parse_sps(&sps_nal)?;
-            unsafe {
-                let format = AMediaFormat_new();
-                if format.is_null() {
-                    return Err(DecodeError::CodecFailed("format".into()));
-                }
-                AMediaFormat_setString(format, cstr("mime").as_ptr(), cstr("video/avc").as_ptr());
-                AMediaFormat_setInt32(format, cstr("width").as_ptr(), sps.width as i32);
-                AMediaFormat_setInt32(format, cstr("height").as_ptr(), sps.height as i32);
-                let mut csd0 = vec![0u8, 0, 0, 1];
-                csd0.extend_from_slice(&sps_nal);
-                let mut csd1 = vec![0u8, 0, 0, 1];
-                csd1.extend_from_slice(&pps_nal);
-                AMediaFormat_setBuffer(format, cstr("csd-0").as_ptr(), csd0.as_ptr() as *const c_void, csd0.len());
-                AMediaFormat_setBuffer(format, cstr("csd-1").as_ptr(), csd1.as_ptr() as *const c_void, csd1.len());
-                let codec = Codec::new("video/avc", format);
-                AMediaFormat_delete(format);
-                Ok(H264Codec {
-                    codec: codec?,
-                    sps,
-                    nal_length_size: track.nal_length_size,
-                    sps_nal,
-                    pps_nal,
-                })
-            }
+            let format = make_format()?;
+            set_string(format, "mime", "video/avc");
+            set_int32(format, "width", sps.width as i32);
+            set_int32(format, "height", sps.height as i32);
+            let mut csd0 = vec![0u8, 0, 0, 1];
+            csd0.extend_from_slice(&sps_nal);
+            let mut csd1 = vec![0u8, 0, 0, 1];
+            csd1.extend_from_slice(&pps_nal);
+            set_buffer(format, "csd-0", &csd0);
+            set_buffer(format, "csd-1", &csd1);
+            let codec = Codec::new("video/avc", format);
+            drop_format(format);
+            Ok(H264Codec { codec: codec?, sps, nal_length_size: track.nal_length_size, sps_nal, pps_nal })
         }
         fn annexb(&self, sample: &[u8], sync: bool) -> R<Vec<u8>> {
             let nals = split_nals(sample, self.nal_length_size)?;
@@ -554,13 +606,16 @@ mod mediacodec {
                     return;
                 }
                 let y_plane = &bytes[..y_len];
-                let semiplanar = color != 19; // 19 = YUV420Planar
+                let semiplanar = color != 19;
                 let rgba = if semiplanar {
                     let uv = &bytes[y_len..];
                     yuv420_to_rgba(y_plane, uv, &[], w, h, st, st, true)
                 } else {
                     let uv_stride = st / 2;
                     let u_len = uv_stride * (sh / 2);
+                    if bytes.len() < y_len + u_len {
+                        return;
+                    }
                     let u_plane = &bytes[y_len..y_len + u_len];
                     let v_plane = &bytes[y_len + u_len..];
                     yuv420_to_rgba(y_plane, u_plane, v_plane, w, h, st, uv_stride, false)

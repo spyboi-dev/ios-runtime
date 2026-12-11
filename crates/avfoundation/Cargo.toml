@@ -5,5 +5,8 @@ edition.workspace = true
 license.workspace = true
 description = "AVFoundation-compatible audio session, players, assets, and capture session backed by real Rust state (no audio output on this VM)"
 
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 foundation = { path = "../foundation" }
