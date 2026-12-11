@@ -175,3 +175,27 @@ verify/swiftui-flex-controls — parity scenarios for the
 200 unconstrained), divider rendered as 10% black over the
 inherited background, and stepper label background
 inheritance, stacked on verify/swiftui-layout-parity.
+
+## Round 23 update (2026-12-11): text styles are regular weight except headline
+
+Source: codelynx/SwiftOpenUI commit 380f104 (#408). MIT.
+
+SwiftUI draws every text style at regular weight except
+.headline. Their Win32 font tables made .subheadline,
+.title2 and .caption2 bold, so every gray section header
+in the parity examples (.subheadline) was bold only on
+Windows; found in the Mac recheck of the layout
+comparison. The three tables that must agree: the font a
+text control draws with, the font layout measures with,
+and the text format the renderer draws with — a weight
+that differs between measuring and drawing shifts layout
+and pixels independently.
+
+Our state: checked, no adoption. uikit's
+text_style_metrics already matches (only headline carries
+weight 0.3; title2, subheadline and caption2 are 0.0),
+and the host SwiftUI model has no text-style weight table
+to fix. Recorded as a SwiftUI rendering expectation: when
+text styles land in the SwiftUI surface, only headline is
+weighted, and the measuring and drawing tables are one
+table.
