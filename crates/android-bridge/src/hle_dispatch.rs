@@ -21559,6 +21559,16 @@ impl RealAppSession {
         }
     }
 
+    /// Takes the guest haptic intents queued since the last
+    /// call. The bridge maps them against the launcher's
+    /// motor capabilities; see `crate::haptics`.
+    pub fn take_haptic_intents(
+        &mut self,
+    ) -> std::collections::VecDeque<uikit::haptics::HapticIntent> {
+        let mut state = self.state.borrow_mut();
+        std::mem::take(&mut state.uikit.wave2.haptic_queue)
+    }
+
     /// Select the pacing mode (comparison flag; the env
     /// `IOS_RUNTIME_COMMIT_VSYNC=0` selects legacy).
     pub fn set_pacer_mode(&mut self, mode: crate::frame_pacer::PacerMode) {

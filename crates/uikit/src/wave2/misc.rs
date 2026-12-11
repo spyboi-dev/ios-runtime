@@ -3797,14 +3797,39 @@ fn stroke_path(context: &mut CGContext, path: &coregraphics::path::CGPath, width
 // ---------------------------------------------------------------
 
 fn feedback_dispatch(rt: &mut UIKitRuntime, handle: u64, selector: &str, args: &[DispatchArg]) -> Option<Result<DispatchValue, UIKitError>> {
+    use crate::haptics::{enqueue, HapticIntent, ImpactStyle, NotificationKind};
     let result = match selector {
         "initWithStyle:" => {
             rt.wave2.feedback.insert(handle, int_arg(args, 0));
             DispatchValue::Object(handle)
         }
-        "prepare" => DispatchValue::Void,
-        "impactOccurred" | "impactOccurredWithIntensity:" | "selectionChanged"
-        | "notificationOccurred:" => DispatchValue::Void,
+        // Android's Vibrator has no warm-up state to prime, so
+        // prepare records readiness only; the first real
+        // intent plays at full strength either way.
+        "prepare" => {
+            rt.wave2.haptic_prepared.insert(handle);
+            DispatchValue::Void
+        }
+        "impactOccurred" => {
+            let style = ImpactStyle::from_raw(rt.wave2.feedback.get(&handle).copied().unwrap_or(1));
+            enqueue(&mut rt.wave2.haptic_queue, HapticIntent::Impact { style, intensity: 1.0 });
+            DispatchValue::Void
+        }
+        "impactOccurredWithIntensity:" | "impactOccurredIntensity:" => {
+            let style = ImpactStyle::from_raw(rt.wave2.feedback.get(&handle).copied().unwrap_or(1));
+            let intensity = float_arg(args, 0).clamp(0.0, 1.0) as f32;
+            enqueue(&mut rt.wave2.haptic_queue, HapticIntent::Impact { style, intensity });
+            DispatchValue::Void
+        }
+        "selectionChanged" => {
+            enqueue(&mut rt.wave2.haptic_queue, HapticIntent::Selection);
+            DispatchValue::Void
+        }
+        "notificationOccurred:" => {
+            let kind = NotificationKind::from_raw(int_arg(args, 0));
+            enqueue(&mut rt.wave2.haptic_queue, HapticIntent::Notification { kind });
+            DispatchValue::Void
+        }
         _ => return None,
     };
     Some(Ok(result))
@@ -7163,6 +7188,7 @@ pub fn declared_methods(class_name: &str) -> Vec<(&'static str, &'static str)> {
             ("initWithStyle:", "@@:q"),
             ("impactOccurred", "v@:"),
             ("impactOccurredWithIntensity:", "v@:d"),
+            ("impactOccurredIntensity:", "v@:d"),
         ],
         "UISelectionFeedbackGenerator" => vec![
             ("selectionChanged", "v@:"),

@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 pub mod activity;
+pub mod haptics;
 pub mod round2;
 pub mod round3;
 pub mod round4;
@@ -3621,6 +3622,10 @@ impl UIKitRuntime {
             ("UITabBarItem", Some("UIBarItem")),
             ("UINavigationItem", Some("NSObject")),
             ("UIAlertAction", Some("NSObject")),
+            ("UIFeedbackGenerator", Some("NSObject")),
+            ("UIImpactFeedbackGenerator", Some("UIFeedbackGenerator")),
+            ("UISelectionFeedbackGenerator", Some("UIFeedbackGenerator")),
+            ("UINotificationFeedbackGenerator", Some("UIFeedbackGenerator")),
             ("UIGestureRecognizer", Some("NSObject")),
             ("UITapGestureRecognizer", Some("UIGestureRecognizer")),
             ("UIPanGestureRecognizer", Some("UIGestureRecognizer")),
@@ -8076,6 +8081,67 @@ mod tests {
             DispatchValue::Void
         );
         assert_eq!(rt.collections[&collection].reload_count, 1);
+    }
+
+    #[test]
+    fn feedback_generators_enqueue_haptic_intents() {
+        use crate::haptics::{HapticIntent, ImpactStyle, NotificationKind};
+        let mut rt = UIKitRuntime::new();
+        let impact = match rt.dispatch_class("UIImpactFeedbackGenerator", "alloc", &[]).unwrap() {
+            DispatchValue::Object(id) => id,
+            other => panic!("alloc returned {other:?}"),
+        };
+        rt.dispatch_value(
+            "UIImpactFeedbackGenerator",
+            "initWithStyle:",
+            impact,
+            &[DispatchArg::Int(2)],
+        )
+        .unwrap();
+        rt.dispatch_value("UIImpactFeedbackGenerator", "prepare", impact, &[]).unwrap();
+        assert!(rt.wave2.haptic_prepared.contains(&impact));
+        assert!(rt.wave2.haptic_queue.is_empty(), "prepare plays nothing");
+        rt.dispatch_value("UIImpactFeedbackGenerator", "impactOccurred", impact, &[]).unwrap();
+        rt.dispatch_value(
+            "UIImpactFeedbackGenerator",
+            "impactOccurredWithIntensity:",
+            impact,
+            &[DispatchArg::Number(0.5)],
+        )
+        .unwrap();
+        // The second impact coalesces into the pending slot.
+        assert_eq!(rt.wave2.haptic_queue.len(), 1);
+        assert_eq!(
+            rt.wave2.haptic_queue[0],
+            HapticIntent::Impact { style: ImpactStyle::Heavy, intensity: 0.5 }
+        );
+
+        let selection = match rt.dispatch_class("UISelectionFeedbackGenerator", "alloc", &[]).unwrap() {
+            DispatchValue::Object(id) => id,
+            other => panic!("alloc returned {other:?}"),
+        };
+        rt.dispatch_value("UISelectionFeedbackGenerator", "selectionChanged", selection, &[])
+            .unwrap();
+        assert_eq!(rt.wave2.haptic_queue.len(), 1, "selection coalesces with pending impact");
+        assert_eq!(rt.wave2.haptic_queue[0], HapticIntent::Selection);
+
+        let notification =
+            match rt.dispatch_class("UINotificationFeedbackGenerator", "alloc", &[]).unwrap() {
+                DispatchValue::Object(id) => id,
+                other => panic!("alloc returned {other:?}"),
+            };
+        rt.dispatch_value(
+            "UINotificationFeedbackGenerator",
+            "notificationOccurred:",
+            notification,
+            &[DispatchArg::Int(2)],
+        )
+        .unwrap();
+        assert_eq!(rt.wave2.haptic_queue.len(), 2, "notifications queue behind taps");
+        assert_eq!(
+            rt.wave2.haptic_queue[1],
+            HapticIntent::Notification { kind: NotificationKind::Error }
+        );
     }
 
     #[test]

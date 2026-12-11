@@ -102,6 +102,7 @@ public class MainActivity extends AppCompatActivity {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final RuntimeBridge bridge = new RuntimeBridge();
     private final AudioOutput audio = new AudioOutput(bridge, this);
+    private HapticPlayer haptics;
 
     private AppLibrary library;
     private FrameLayout rootView;
@@ -148,6 +149,8 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        haptics = new HapticPlayer(this, bridge);
+        haptics.start();
         previousLaunch = StartupTrail.begin(this, bridge);
         try {
             bridge.nativeTrailInit(StartupTrail.file(this).getAbsolutePath());
@@ -1680,6 +1683,9 @@ public class MainActivity extends AppCompatActivity {
     private void presentAttempt() {
         if (!guestFrameMode) {
             return;
+        }
+        if (haptics != null) {
+            haptics.poll();
         }
         if (bridge.nativePresentIfDue(GUEST_CANVAS_W, GUEST_CANVAS_H) != 1) {
             return;
