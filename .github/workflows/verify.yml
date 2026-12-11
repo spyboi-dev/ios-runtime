@@ -78,6 +78,7 @@ jobs:
           - pipe2_dup3_probe
           - guest_sockets_probe
           - dotdot_lookup_probe
+          - statfs_host_probe
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

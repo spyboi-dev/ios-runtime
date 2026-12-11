@@ -4717,6 +4717,7 @@ mod tests {
         table.add_file("/data.txt", b"0123456789");
         let fd = table.open("/data.txt", darwin_kernel::files::O_RDWR).unwrap();
         let mut batch = ProcessFileBatch::new();
+        batch.set_host_storage_dir(Some(crate::lifeline::guest_data_dir()));
         let fd_args = BatchArgs {
             fd,
             ..BatchArgs::default()

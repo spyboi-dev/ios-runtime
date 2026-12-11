@@ -428,6 +428,10 @@ pub struct IpcBatch5 {
     auditctl_path: String,
     owners: HashMap<String, (u32, u32)>,
     pub call_log: Vec<(u32, &'static str)>,
+    /// Host directory holding guest data; statfs64 reads
+    /// its host filesystem when set (same source as the
+    /// round-4 statfs surface).
+    host_storage_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for IpcBatch5 {
@@ -481,7 +485,14 @@ impl IpcBatch5 {
             auditctl_path: String::new(),
             owners: HashMap::new(),
             call_log: Vec::new(),
+            host_storage_dir: None,
         }
+    }
+
+    /// Point statfs64 at the host directory holding guest
+    /// data (the sandbox base).
+    pub fn set_host_storage_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        self.host_storage_dir = dir;
     }
 
     /// A fresh process instance over the same
@@ -1063,23 +1074,15 @@ impl IpcBatch5 {
     }
 
     fn statfs64(&self, table: &GuestFdTable) -> GuestStatfs {
-        let used: u64 = table
-            .file_names()
-            .iter()
-            .filter_map(|n| table.file_bytes(n))
-            .map(|b| b.len() as u64)
-            .sum();
-        let block_size = 4096u64;
-        let total_blocks = 1 << 20;
-        let used_blocks = used.div_ceil(block_size);
-        GuestStatfs {
-            block_size,
-            total_blocks,
-            free_blocks: total_blocks.saturating_sub(used_blocks),
-            available_blocks: total_blocks.saturating_sub(used_blocks),
-            total_files: 1 << 16,
-            free_files: (1 << 16) - table.file_names().len() as u64,
-        }
+        // Same host source as statfs; this surface's prior
+        // fixed geometry (2^20 blocks, 2^16 files) is the
+        // fallback when host storage is unavailable.
+        crate::round4::guest_statfs_for(
+            table,
+            self.host_storage_dir.as_deref(),
+            1 << 20,
+            1 << 16,
+        )
     }
 
     fn quotactl(&mut self, cmd: i32, uid: u32, table: &GuestFdTable) -> Result<i64, DarwinError> {

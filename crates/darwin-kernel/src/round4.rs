@@ -143,8 +143,18 @@ pub struct ChildProcess {
     pub exit_status: Option<i32>,
 }
 
-/// `statfs` result for the guest filesystem: fixed geometry,
-/// real free-block accounting from registered file sizes.
+/// `statfs` result for the guest filesystem.
+///
+/// Total and free come from one source: the host filesystem
+/// holding the guest data directory (`host_statfs`). Guests
+/// compute used space as total minus free, so mixing a fixed
+/// total with host free (or the reverse) makes used negative
+/// or wrong. Guest-registered file bytes already live on
+/// that host filesystem, so host free already accounts for
+/// them; nothing is subtracted twice. When the host query
+/// fails (or no data directory is known yet) the documented
+/// fixed geometry below stands in, with free reduced by
+/// registered file bytes so used stays within total.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GuestStatfs {
     pub block_size: u64,
@@ -153,6 +163,129 @@ pub struct GuestStatfs {
     pub available_blocks: u64,
     pub total_files: u64,
     pub free_files: u64,
+}
+
+/// Fallback geometry when host storage cannot be queried:
+/// 1,000,000 blocks of 4096 bytes, 100,000 files. Free is
+/// total minus registered file bytes, clamped at zero, so
+/// used = total - free is never negative and never exceeds
+/// total.
+pub const STATFS_FALLBACK_BLOCK_SIZE: u64 = 4096;
+pub const STATFS_FALLBACK_TOTAL_BLOCKS: u64 = 1_000_000;
+pub const STATFS_FALLBACK_TOTAL_FILES: u64 = 100_000;
+
+/// Raw host `statvfs` numbers before clamping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostStatfsRaw {
+    pub block_size: u64,
+    pub total_blocks: u64,
+    pub free_blocks: u64,
+    pub available_blocks: u64,
+    pub total_files: u64,
+    pub free_files: u64,
+}
+
+/// Clamp raw host numbers into a guest-consistent result:
+/// free <= total and available <= free, so used space
+/// (total - free) is always >= 0. A zero block size or zero
+/// total means the host numbers are unusable (`None`); a
+/// zero file count keeps the fallback file geometry.
+pub fn clamp_host_statfs(raw: HostStatfsRaw) -> Option<GuestStatfs> {
+    if raw.block_size == 0 || raw.total_blocks == 0 {
+        return None;
+    }
+    let free_blocks = raw.free_blocks.min(raw.total_blocks);
+    let available_blocks = raw.available_blocks.min(free_blocks);
+    let (total_files, free_files) = if raw.total_files == 0 {
+        (STATFS_FALLBACK_TOTAL_FILES, STATFS_FALLBACK_TOTAL_FILES / 2)
+    } else {
+        (raw.total_files, raw.free_files.min(raw.total_files))
+    };
+    Some(GuestStatfs {
+        block_size: raw.block_size,
+        total_blocks: raw.total_blocks,
+        free_blocks,
+        available_blocks,
+        total_files,
+        free_files,
+    })
+}
+
+/// Host storage for the directory holding guest data, via
+/// `statvfs`. `None` when the query fails (missing
+/// directory, unsupported host): callers fall back to the
+/// fixed geometry, never to zeros.
+pub fn host_statfs(dir: &std::path::Path) -> Option<GuestStatfs> {
+    host_statfs_raw(dir).and_then(clamp_host_statfs)
+}
+
+#[cfg(unix)]
+fn host_statfs_raw(dir: &std::path::Path) -> Option<HostStatfsRaw> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statvfs writes into the zeroed struct; the
+    // path is a live NUL-terminated string for the call.
+    let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut vfs) };
+    if rc != 0 {
+        return None;
+    }
+    // Block counts are in f_frsize units; f_bsize is the
+    // preferred I/O size and can differ.
+    let block_size = if vfs.f_frsize != 0 {
+        vfs.f_frsize as u64
+    } else {
+        vfs.f_bsize as u64
+    };
+    Some(HostStatfsRaw {
+        block_size,
+        total_blocks: vfs.f_blocks as u64,
+        free_blocks: vfs.f_bfree as u64,
+        available_blocks: vfs.f_bavail as u64,
+        total_files: vfs.f_files as u64,
+        free_files: vfs.f_ffree as u64,
+    })
+}
+
+#[cfg(not(unix))]
+fn host_statfs_raw(_dir: &std::path::Path) -> Option<HostStatfsRaw> {
+    None
+}
+
+/// The one statfs answer both guest surfaces share: host
+/// storage for `host_dir` when known and queryable, else
+/// the fixed fallback geometry with free reduced by the
+/// table's registered file bytes. `fallback_total_blocks`
+/// and `fallback_total_files` keep each surface's previous
+/// fixed geometry when host storage is unavailable.
+pub fn guest_statfs_for(
+    table: &GuestFdTable,
+    host_dir: Option<&std::path::Path>,
+    fallback_total_blocks: u64,
+    fallback_total_files: u64,
+) -> GuestStatfs {
+    if let Some(dir) = host_dir {
+        if let Some(fs) = host_statfs(dir) {
+            return fs;
+        }
+    }
+    let used: u64 = table
+        .file_names()
+        .iter()
+        .filter_map(|name| table.file_bytes(name))
+        .map(|bytes| bytes.len() as u64)
+        .sum();
+    let used_blocks = used.div_ceil(STATFS_FALLBACK_BLOCK_SIZE);
+    let free_blocks = fallback_total_blocks.saturating_sub(used_blocks);
+    GuestStatfs {
+        block_size: STATFS_FALLBACK_BLOCK_SIZE,
+        total_blocks: fallback_total_blocks,
+        free_blocks,
+        available_blocks: free_blocks,
+        total_files: fallback_total_files,
+        free_files: fallback_total_files
+            .saturating_sub(table.file_names().len() as u64),
+    }
 }
 
 /// Resource limits the batch tracks (`RLIMIT_*` indexes from
@@ -182,6 +315,9 @@ pub struct ProcessFileBatch {
     pub session_id: u64,
     pub sync_count: u64,
     pub call_log: Vec<(u32, &'static str)>,
+    /// Host directory holding guest data; statfs reads its
+    /// host filesystem when set.
+    host_storage_dir: Option<std::path::PathBuf>,
 }
 
 impl ProcessFileBatch {
@@ -203,7 +339,15 @@ impl ProcessFileBatch {
             session_id: 501,
             sync_count: 0,
             call_log: Vec::new(),
+            host_storage_dir: None,
         }
+    }
+
+    /// Point statfs at the host directory holding guest
+    /// data (the sandbox base). Total and free then come
+    /// from that one host filesystem.
+    pub fn set_host_storage_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        self.host_storage_dir = dir;
     }
 
     /// Register a directory prefix for a dirfd.
@@ -563,25 +707,16 @@ impl ProcessFileBatch {
         }
     }
 
-    /// The guest filesystem geometry.
+    /// The guest filesystem geometry: host storage for
+    /// the guest data directory when set, else the fixed
+    /// fallback geometry.
     pub fn statfs(&self, table: &GuestFdTable) -> GuestStatfs {
-        let used: u64 = table
-            .file_names()
-            .iter()
-            .filter_map(|name| table.file_bytes(name))
-            .map(|bytes| bytes.len() as u64)
-            .sum();
-        let block_size = 4096u64;
-        let total_blocks = 1_000_000u64;
-        let used_blocks = used.div_ceil(block_size);
-        GuestStatfs {
-            block_size,
-            total_blocks,
-            free_blocks: total_blocks.saturating_sub(used_blocks),
-            available_blocks: total_blocks.saturating_sub(used_blocks),
-            total_files: 100_000,
-            free_files: 100_000 - table.file_names().len() as u64,
-        }
+        guest_statfs_for(
+            table,
+            self.host_storage_dir.as_deref(),
+            STATFS_FALLBACK_TOTAL_BLOCKS,
+            STATFS_FALLBACK_TOTAL_FILES,
+        )
     }
 
     /// Deterministic entropy: xorshift64 seeded at batch
@@ -1098,6 +1233,79 @@ mod tests {
         let fs = batch.statfs(&table);
         assert_eq!(fs.block_size, 4096);
         assert_eq!(fs.free_blocks, fs.total_blocks - 1);
+    }
+
+    #[test]
+    fn statfs_clamp_and_fallback_hold() {
+        // Host numbers with free > total clamp so used
+        // (total - free) never goes negative.
+        let fs = clamp_host_statfs(HostStatfsRaw {
+            block_size: 4096,
+            total_blocks: 100,
+            free_blocks: 250,
+            available_blocks: 300,
+            total_files: 10,
+            free_files: 99,
+        })
+        .unwrap();
+        assert_eq!(fs.free_blocks, 100);
+        assert_eq!(fs.available_blocks, 100);
+        assert_eq!(fs.free_files, 10);
+        assert_eq!(fs.total_blocks - fs.free_blocks, 0);
+        // Available clamps to free, not to total.
+        let fs = clamp_host_statfs(HostStatfsRaw {
+            block_size: 512,
+            total_blocks: 100,
+            free_blocks: 40,
+            available_blocks: 90,
+            total_files: 0,
+            free_files: 0,
+        })
+        .unwrap();
+        assert_eq!(fs.available_blocks, 40);
+        assert_eq!(fs.total_files, STATFS_FALLBACK_TOTAL_FILES);
+        // Unusable host numbers are refused, never zeros.
+        assert!(clamp_host_statfs(HostStatfsRaw {
+            block_size: 0,
+            total_blocks: 100,
+            free_blocks: 1,
+            available_blocks: 1,
+            total_files: 1,
+            free_files: 1,
+        })
+        .is_none());
+        assert!(clamp_host_statfs(HostStatfsRaw {
+            block_size: 4096,
+            total_blocks: 0,
+            free_blocks: 0,
+            available_blocks: 0,
+            total_files: 0,
+            free_files: 0,
+        })
+        .is_none());
+        // Missing host directory falls back to the fixed
+        // geometry with registered bytes accounted.
+        let mut table = GuestFdTable::new();
+        table.add_file("/big.bin", &vec![0u8; 8192]);
+        let missing = std::path::Path::new("/nonexistent-ios-runtime-statfs-dir");
+        assert!(host_statfs(missing).is_none());
+        let fs = guest_statfs_for(
+            &table,
+            Some(missing),
+            STATFS_FALLBACK_TOTAL_BLOCKS,
+            STATFS_FALLBACK_TOTAL_FILES,
+        );
+        assert_eq!(fs.total_blocks, STATFS_FALLBACK_TOTAL_BLOCKS);
+        assert_eq!(fs.free_blocks, fs.total_blocks - 2);
+        assert!(fs.free_blocks <= fs.total_blocks);
+        // A real directory answers from host storage:
+        // total > 0, free <= total, used >= 0.
+        let dir = std::env::temp_dir();
+        if let Some(fs) = host_statfs(&dir) {
+            assert!(fs.block_size > 0 && fs.total_blocks > 0);
+            assert!(fs.free_blocks <= fs.total_blocks);
+            assert!(fs.available_blocks <= fs.free_blocks);
+        }
     }
 
     #[test]
