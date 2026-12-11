@@ -32,6 +32,24 @@ pub enum MslError {
     /// index outside the implemented surface). Refused
     /// typed; never served stale or zero data.
     FramebufferFetch(String),
+    /// A named work or depth bound refused the shader. Guest
+    /// shader source is untrusted input, so every recursive
+    /// walk over it runs under a bound and refuses typed,
+    /// naming the bound and the structure that fired it,
+    /// instead of overflowing the host stack. A refusal with
+    /// no bound behind it keeps its bare variant above: no
+    /// bound fired, so no bound is named.
+    BoundExceeded {
+        /// The bound that fired, e.g. `"parse depth"`.
+        bound: &'static str,
+        /// The structure being walked when it fired, e.g.
+        /// `"parenthesized expression"`.
+        structure: &'static str,
+        /// The bound's limit.
+        limit: usize,
+        /// The value observed when the bound fired.
+        observed: usize,
+    },
 }
 
 impl fmt::Display for MslError {
@@ -44,8 +62,131 @@ impl fmt::Display for MslError {
             MslError::FramebufferFetch(what) => {
                 write!(f, "MSL framebuffer fetch refused: {what}")
             }
+            MslError::BoundExceeded {
+                bound,
+                structure,
+                limit,
+                observed,
+            } => write!(
+                f,
+                "MSL bound exceeded: {structure} exceeds the {bound} bound of {limit} (observed {observed})"
+            ),
         }
     }
+}
+
+// Bounds on untrusted shader source. The subset is one return
+// expression per function, and real shaders in it nest a
+// handful of levels (a constructor over binary operations over
+// member accesses), so each bound sits far above real input
+// and far below anything that strains the host stack: the
+// parser spends three stack frames per nesting level, so
+// MAX_PARSE_DEPTH caps parser recursion at 192 frames, and a
+// tree at MAX_TREE_DEPTH costs the evaluator, the SPIR-V
+// emitters, and the tree's own drop the same small number of
+// frames. Node and step counts bound total work for wide,
+// shallow expressions (a constructor argument flood) that
+// depth bounds alone would pass.
+pub const MAX_PARSE_DEPTH: usize = 64;
+pub const MAX_TREE_DEPTH: usize = 256;
+pub const MAX_EXPR_NODES: usize = 8192;
+pub const MAX_EVAL_STEPS: usize = 8192;
+
+/// The structure name a bound refusal reports for one node.
+fn structure_name(expr: &Expr) -> &'static str {
+    match expr {
+        Expr::Number(_) => "number literal",
+        Expr::Ident(_) => "identifier",
+        Expr::Member(_, _) => "member access",
+        Expr::Constructor(_, _) => "constructor",
+        Expr::Binary(_, _, _) => "binary expression",
+        Expr::Index(_, _) => "index expression",
+        Expr::Sample(_, _) => "texture sample",
+    }
+}
+
+fn bound_exceeded(
+    bound: &'static str,
+    structure: &'static str,
+    limit: usize,
+    observed: usize,
+) -> MslError {
+    MslError::BoundExceeded {
+        bound,
+        structure,
+        limit,
+        observed,
+    }
+}
+
+/// Refuse a candidate tree depth past [`MAX_TREE_DEPTH`].
+/// Returns the depth unchanged when it fits.
+fn check_tree_depth(structure: &'static str, depth: usize) -> Result<usize, MslError> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(bound_exceeded(
+            "expression tree depth",
+            structure,
+            MAX_TREE_DEPTH,
+            depth,
+        ));
+    }
+    Ok(depth)
+}
+
+/// Walk a tree without recursion and refuse it past the tree
+/// depth or node-count bounds. The SPIR-V emitters recurse
+/// over the tree, so they run this first: a parsed tree
+/// already fits by construction, and a hand-built one refuses
+/// typed instead of overflowing emission.
+pub(crate) fn check_expr_bounds(expr: &Expr) -> Result<(), MslError> {
+    let mut nodes = 0usize;
+    // Each entry carries the structure that placed the node
+    // at its depth, so a depth refusal names the wrap that
+    // crossed the bound (the binary chain), not the leaf
+    // that happens to sit past it.
+    let mut stack: Vec<(&Expr, usize, &'static str)> = vec![(expr, 1, structure_name(expr))];
+    while let Some((node, depth, placed_by)) = stack.pop() {
+        if depth > MAX_TREE_DEPTH {
+            return Err(bound_exceeded(
+                "expression tree depth",
+                placed_by,
+                MAX_TREE_DEPTH,
+                depth,
+            ));
+        }
+        nodes += 1;
+        if nodes > MAX_EXPR_NODES {
+            return Err(bound_exceeded(
+                "expression node count",
+                structure_name(node),
+                MAX_EXPR_NODES,
+                nodes,
+            ));
+        }
+        let wrap = structure_name(node);
+        match node {
+            Expr::Number(_) | Expr::Ident(_) => {}
+            Expr::Member(inner, _) => stack.push((inner, depth + 1, wrap)),
+            Expr::Constructor(_, args) => {
+                for arg in args {
+                    stack.push((arg, depth + 1, wrap));
+                }
+            }
+            Expr::Binary(_, left, right) => {
+                stack.push((left, depth + 1, wrap));
+                stack.push((right, depth + 1, wrap));
+            }
+            Expr::Index(inner, index) => {
+                stack.push((inner, depth + 1, wrap));
+                stack.push((index, depth + 1, wrap));
+            }
+            Expr::Sample(base, uv) => {
+                stack.push((base, depth + 1, wrap));
+                stack.push((uv, depth + 1, wrap));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl std::error::Error for MslError {}
@@ -180,6 +321,8 @@ impl MslProgram {
         let mut parser = Parser {
             tokens,
             pos: 0,
+            depth: 0,
+            nodes: 0,
         };
         let mut vertex = None;
         let mut fragment = None;
@@ -442,6 +585,8 @@ impl MslLibrary {
         let mut parser = Parser {
             tokens,
             pos: 0,
+            depth: 0,
+            nodes: 0,
         };
         let mut vertex = None;
         let mut fragment = None;
@@ -536,6 +681,8 @@ impl MslKernel {
         let mut parser = Parser {
             tokens,
             pos: 0,
+            depth: 0,
+            nodes: 0,
         };
         let kernel = parser.parse_kernel()?;
         if parser.peek().is_some() {
@@ -740,9 +887,50 @@ fn tokenize(source: &str) -> Result<Vec<Token>, MslError> {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    /// Current recursive-descent nesting (parentheses, unary
+    /// minus, constructor/sample/index arguments).
+    depth: usize,
+    /// Expression nodes built for the current top-level
+    /// expression.
+    nodes: usize,
 }
 
 impl Parser {
+    /// Enter one recursive-descent level, refusing past
+    /// [`MAX_PARSE_DEPTH`] with the structure that nested.
+    fn enter(&mut self, structure: &'static str) -> Result<(), MslError> {
+        self.depth += 1;
+        if self.depth > MAX_PARSE_DEPTH {
+            let observed = self.depth;
+            self.depth -= 1;
+            return Err(bound_exceeded(
+                "parse depth",
+                structure,
+                MAX_PARSE_DEPTH,
+                observed,
+            ));
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth -= 1;
+    }
+
+    /// Count one built node, refusing past [`MAX_EXPR_NODES`].
+    fn count_node(&mut self, structure: &'static str) -> Result<(), MslError> {
+        self.nodes += 1;
+        if self.nodes > MAX_EXPR_NODES {
+            return Err(bound_exceeded(
+                "expression node count",
+                structure,
+                MAX_EXPR_NODES,
+                self.nodes,
+            ));
+        }
+        Ok(())
+    }
+
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.pos)
     }
@@ -846,7 +1034,8 @@ impl Parser {
                 "expected return, got {keyword}"
             )));
         }
-        let body = self.parse_expr()?;
+        self.nodes = 0;
+        let (body, _) = self.parse_expr()?;
         self.expect_sym(';')?;
         self.expect_sym('}')?;
         Ok(MslFunction {
@@ -928,7 +1117,8 @@ impl Parser {
         }
         self.expect_sym(')')?;
         self.expect_sym('{')?;
-        let target = self.parse_expr()?;
+        self.nodes = 0;
+        let (target, _) = self.parse_expr()?;
         let (target_buffer, target_index) = match target {
             Expr::Index(buffer, index) => match *buffer {
                 Expr::Ident(name) => (name, *index),
@@ -945,7 +1135,8 @@ impl Parser {
             }
         };
         self.expect_sym('=')?;
-        let value = self.parse_expr()?;
+        self.nodes = 0;
+        let (value, _) = self.parse_expr()?;
         self.expect_sym(';')?;
         self.expect_sym('}')?;
         let index_param = index_param
@@ -975,60 +1166,96 @@ impl Parser {
         })
     }
 
-    fn parse_expr(&mut self) -> Result<Expr, MslError> {
-        let mut left = self.parse_term()?;
+    // The expression parsers return the tree with its depth
+    // (a leaf is depth 1). Depth is tracked as the tree is
+    // built and refused past MAX_TREE_DEPTH at the wrap that
+    // crosses it, so no tree the parser hands back — or drops
+    // on an error path — is deeper than the bound. The
+    // iterative operator, member, and index loops build
+    // left-deep trees one wrap at a time; each wrap is
+    // checked, which is what bounds a long binary chain.
+
+    fn parse_expr(&mut self) -> Result<(Expr, usize), MslError> {
+        let (mut left, mut depth) = self.parse_term()?;
         while let Some(Token::Sym(op)) = self.peek() {
             let op = *op;
             if op != '+' && op != '-' {
                 break;
             }
             self.next();
-            let right = self.parse_term()?;
+            let (right, right_depth) = self.parse_term()?;
+            depth = check_tree_depth("binary expression", depth.max(right_depth) + 1)?;
+            self.count_node("binary expression")?;
             left = Expr::Binary(op, Box::new(left), Box::new(right));
         }
-        Ok(left)
+        Ok((left, depth))
     }
 
-    fn parse_term(&mut self) -> Result<Expr, MslError> {
-        let mut left = self.parse_factor()?;
+    fn parse_term(&mut self) -> Result<(Expr, usize), MslError> {
+        let (mut left, mut depth) = self.parse_factor()?;
         while let Some(Token::Sym(op)) = self.peek() {
             let op = *op;
             if op != '*' && op != '/' {
                 break;
             }
             self.next();
-            let right = self.parse_factor()?;
+            let (right, right_depth) = self.parse_factor()?;
+            depth = check_tree_depth("binary expression", depth.max(right_depth) + 1)?;
+            self.count_node("binary expression")?;
             left = Expr::Binary(op, Box::new(left), Box::new(right));
         }
-        Ok(left)
+        Ok((left, depth))
     }
 
-    fn parse_factor(&mut self) -> Result<Expr, MslError> {
+    fn parse_factor(&mut self) -> Result<(Expr, usize), MslError> {
         match self.next() {
-            Some(Token::Number(value)) => Ok(Expr::Number(value)),
+            Some(Token::Number(value)) => {
+                self.count_node("number literal")?;
+                Ok((Expr::Number(value), 1))
+            }
             Some(Token::Sym('-')) => {
-                let inner = self.parse_factor()?;
-                Ok(Expr::Binary(
-                    '-',
-                    Box::new(Expr::Number(0.0)),
-                    Box::new(inner),
+                self.enter("unary minus")?;
+                let inner = self.parse_factor();
+                self.leave();
+                let (inner, depth) = inner?;
+                let depth = check_tree_depth("unary minus", depth + 1)?;
+                self.count_node("number literal")?;
+                self.count_node("binary expression")?;
+                Ok((
+                    Expr::Binary('-', Box::new(Expr::Number(0.0)), Box::new(inner)),
+                    depth,
                 ))
             }
             Some(Token::Sym('(')) => {
-                let inner = self.parse_expr()?;
+                self.enter("parenthesized expression")?;
+                let inner = self.parse_expr();
+                self.leave();
+                let (inner, depth) = inner?;
                 self.expect_sym(')')?;
-                Ok(inner)
+                Ok((inner, depth))
             }
             Some(Token::Ident(name)) => {
-                let mut expr = if self.peek_sym('(') {
+                let (mut expr, mut depth) = if self.peek_sym('(') {
                     let ty = MslType::parse(&name).ok_or_else(|| {
                         MslError::Parse(format!("{name} is not a constructor"))
                     })?;
                     self.next();
+                    self.enter("constructor argument")?;
                     let mut args = Vec::new();
+                    let mut depth = 0;
+                    let mut parsed = Ok(());
                     if !self.peek_sym(')') {
                         loop {
-                            args.push(self.parse_expr()?);
+                            match self.parse_expr() {
+                                Ok((arg, arg_depth)) => {
+                                    depth = depth.max(arg_depth);
+                                    args.push(arg);
+                                }
+                                Err(e) => {
+                                    parsed = Err(e);
+                                    break;
+                                }
+                            }
                             if self.peek_sym(',') {
                                 self.next();
                             } else {
@@ -1036,19 +1263,35 @@ impl Parser {
                             }
                         }
                     }
+                    self.leave();
+                    parsed?;
                     self.expect_sym(')')?;
-                    Expr::Constructor(ty, args)
+                    let depth = check_tree_depth("constructor", depth + 1)?;
+                    self.count_node("constructor")?;
+                    (Expr::Constructor(ty, args), depth)
                 } else {
+                    self.count_node("identifier")?;
                     let mut expr = Expr::Ident(name);
+                    let mut depth = 1;
                     while self.peek_sym('.') {
                         self.next();
                         let member = self.expect_ident("a component (.x/.y/.z/.w)")?;
                         if member == "sample" && self.peek_sym('(') {
                             self.next();
-                            let _sampler = self.parse_expr()?;
-                            self.expect_sym(',')?;
-                            let uv = self.parse_expr()?;
+                            self.enter("texture sample argument")?;
+                            let sampler = self.parse_expr();
+                            let sampled = sampler.and_then(|_| {
+                                self.expect_sym(',')?;
+                                self.parse_expr()
+                            });
+                            self.leave();
+                            let (uv, uv_depth) = sampled?;
                             self.expect_sym(')')?;
+                            depth = check_tree_depth(
+                                "texture sample",
+                                depth.max(uv_depth) + 1,
+                            )?;
+                            self.count_node("texture sample")?;
                             expr = Expr::Sample(Box::new(expr), Box::new(uv));
                             continue;
                         }
@@ -1062,18 +1305,28 @@ impl Parser {
                         }
                         let indices: Vec<usize> =
                             member.chars().map(component_index).collect();
+                        depth = check_tree_depth("member access", depth + 1)?;
+                        self.count_node("member access")?;
                         expr = Expr::Member(Box::new(expr), indices);
                     }
-                    expr
+                    (expr, depth)
                 };
                 // Indexing: `a[gid]`. A constructor never indexes.
                 while self.peek_sym('[') {
                     self.next();
-                    let index = self.parse_expr()?;
+                    self.enter("index expression")?;
+                    let index = self.parse_expr();
+                    self.leave();
+                    let (index, index_depth) = index?;
                     self.expect_sym(']')?;
+                    depth = check_tree_depth(
+                        "index expression",
+                        depth.max(index_depth) + 1,
+                    )?;
+                    self.count_node("index expression")?;
                     expr = Expr::Index(Box::new(expr), Box::new(index));
                 }
-                Ok(expr)
+                Ok((expr, depth))
             }
             other => Err(MslError::Parse(format!(
                 "expected an expression, got {other:?}"
@@ -1116,6 +1369,41 @@ fn eval(
     buffers: &HashMap<String, usize>,
     texture: Option<(&str, &SampledTexture)>,
 ) -> Result<Vec<f32>, MslError> {
+    // A parsed tree already fits the parse bounds; the eval
+    // budget is the same discipline at this layer, so a
+    // hand-built tree past the bounds refuses typed here
+    // instead of recursing until the stack gives out. Depth
+    // is checked on entry, before recursing deeper, and
+    // steps count every node visited.
+    let mut steps = 0usize;
+    eval_budgeted(expr, env, buffers, texture, 1, &mut steps)
+}
+
+fn eval_budgeted(
+    expr: &Expr,
+    env: &HashMap<String, Vec<f32>>,
+    buffers: &HashMap<String, usize>,
+    texture: Option<(&str, &SampledTexture)>,
+    depth: usize,
+    steps: &mut usize,
+) -> Result<Vec<f32>, MslError> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(bound_exceeded(
+            "eval depth",
+            structure_name(expr),
+            MAX_TREE_DEPTH,
+            depth,
+        ));
+    }
+    *steps += 1;
+    if *steps > MAX_EVAL_STEPS {
+        return Err(bound_exceeded(
+            "eval work",
+            structure_name(expr),
+            MAX_EVAL_STEPS,
+            *steps,
+        ));
+    }
     match expr {
         Expr::Number(value) => Ok(vec![*value]),
         Expr::Ident(name) => env
@@ -1123,7 +1411,7 @@ fn eval(
             .cloned()
             .ok_or_else(|| MslError::UnknownName(name.clone())),
         Expr::Member(inner, indices) => {
-            let value = eval(inner, env, buffers, texture)?;
+            let value = eval_budgeted(inner, env, buffers, texture, depth + 1, steps)?;
             let mut out = Vec::with_capacity(indices.len());
             for &index in indices {
                 out.push(value.get(index).copied().ok_or_else(|| {
@@ -1147,7 +1435,7 @@ fn eval(
                     ))
                 }
             }
-            let uv = eval(uv, env, buffers, texture)?;
+            let uv = eval_budgeted(uv, env, buffers, texture, depth + 1, steps)?;
             if uv.len() < 2 {
                 return Err(MslError::Type(
                     "texture sample needs a float2 uv".to_string(),
@@ -1156,8 +1444,8 @@ fn eval(
             Ok(tex.sample(uv[0], uv[1]).to_vec())
         }
         Expr::Index(inner, index) => {
-            let values = eval(inner, env, buffers, texture)?;
-            let at = eval(index, env, buffers, texture)?;
+            let values = eval_budgeted(inner, env, buffers, texture, depth + 1, steps)?;
+            let at = eval_budgeted(index, env, buffers, texture, depth + 1, steps)?;
             let i = at.first().copied().ok_or_else(|| {
                 MslError::Type("empty index".to_string())
             })? as usize;
@@ -1165,9 +1453,15 @@ fn eval(
             // element is the parameter type's component count.
             if let Expr::Ident(name) = inner.as_ref() {
                 if let Some(size) = buffers.get(name) {
-                    let start = i * size;
-                    return values
-                        .get(start..start + size)
+                    // The index comes from guest arithmetic
+                    // and can saturate at usize::MAX; checked
+                    // arithmetic keeps it an out-of-bounds
+                    // error instead of an overflow panic.
+                    let range = i
+                        .checked_mul(*size)
+                        .and_then(|start| start.checked_add(*size).map(|end| start..end));
+                    return range
+                        .and_then(|range| values.get(range))
                         .map(|chunk| chunk.to_vec())
                         .ok_or_else(|| {
                             MslError::Type(format!(
@@ -1186,7 +1480,7 @@ fn eval(
         Expr::Constructor(ty, args) => {
             let mut flat = Vec::new();
             for arg in args {
-                flat.extend(eval(arg, env, buffers, texture)?);
+                flat.extend(eval_budgeted(arg, env, buffers, texture, depth + 1, steps)?);
             }
             let want = ty.components();
             if args.len() == 1 && flat.len() == 1 && want > 1 {
@@ -1201,8 +1495,8 @@ fn eval(
             Ok(flat)
         }
         Expr::Binary(op, left, right) => {
-            let l = eval(left, env, buffers, texture)?;
-            let r = eval(right, env, buffers, texture)?;
+            let l = eval_budgeted(left, env, buffers, texture, depth + 1, steps)?;
+            let r = eval_budgeted(right, env, buffers, texture, depth + 1, steps)?;
             let len = if l.len() == 1 {
                 r.len()
             } else if r.len() == 1 {
@@ -1225,7 +1519,14 @@ fn eval(
                     '-' => a - b,
                     '*' => a * b,
                     '/' => a / b,
-                    _ => unreachable!(),
+                    // The parser only builds the four
+                    // operators above; anything else is an
+                    // inconsistency to report, not a panic.
+                    other => {
+                        return Err(MslError::Type(format!(
+                            "unsupported operator {other}"
+                        )))
+                    }
                 });
             }
             Ok(out)
@@ -1544,5 +1845,299 @@ mod tests {
             }
         "#;
         assert!(MslKernel::parse(bad).is_err());
+    }
+
+    // Bound probes: guest shader source is untrusted, so
+    // deep or wide expressions refuse typed, naming the
+    // bound and the structure that fired it, instead of
+    // overflowing the host stack.
+
+    fn expect_bound(
+        result: Result<MslProgram, MslError>,
+        bound: &str,
+        structure: &str,
+    ) -> MslError {
+        match result {
+            Err(e @ MslError::BoundExceeded { .. }) => {
+                let MslError::BoundExceeded {
+                    bound: got_bound,
+                    structure: got_structure,
+                    limit,
+                    observed,
+                } = &e
+                else {
+                    unreachable!()
+                };
+                assert_eq!(*got_bound, bound);
+                assert_eq!(*got_structure, structure);
+                assert!(observed > limit, "observed {observed} <= limit {limit}");
+                let text = e.to_string();
+                assert!(text.contains(bound), "display names the bound: {text}");
+                assert!(
+                    text.contains(structure),
+                    "display names the structure: {text}"
+                );
+                e
+            }
+            Err(other) => panic!("expected BoundExceeded, got {other:?}"),
+            Ok(_) => panic!("expected BoundExceeded, parsed fine"),
+        }
+    }
+
+    fn fragment_source(body: &str) -> String {
+        format!(
+            "vertex float4 vmain(float2 position [[position]]) {{ \
+                return float4(position.x, position.y, 0.0, 1.0); }} \
+             fragment float4 fmain(float4 in [[stage_in]], constant float4 *color [[buffer(0)]], constant float4 *color2 [[buffer(1)]]) {{ {body} }}"
+        )
+    }
+
+    #[test]
+    fn deeply_nested_parens_refuse_typed() {
+        let body = format!(
+            "return float4({}in.x{}, 0.0, 0.0, 1.0);",
+            "(".repeat(5000),
+            ")".repeat(5000)
+        );
+        expect_bound(
+            MslProgram::parse(&fragment_source(&body)),
+            "parse depth",
+            "parenthesized expression",
+        );
+        // Shallow nesting still parses and evaluates.
+        let body = format!(
+            "return float4({}in.x{}, 0.0, 0.0, 1.0);",
+            "(".repeat(32),
+            ")".repeat(32)
+        );
+        let program = MslProgram::parse(&fragment_source(&body)).unwrap();
+        assert_eq!(
+            program
+                .run_fragment([0.25, 0.0, 0.0, 0.0], &Uniforms::default())
+                .unwrap(),
+            [0.25, 0.0, 0.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn deep_unary_minus_chain_refuses_typed() {
+        let body = format!("return float4({}in.x, 0.0, 0.0, 1.0);", "-".repeat(5000));
+        expect_bound(
+            MslProgram::parse(&fragment_source(&body)),
+            "parse depth",
+            "unary minus",
+        );
+        // An even, shallow chain evaluates to the value.
+        let body = format!("return float4({}in.x, 0.0, 0.0, 1.0);", "-".repeat(10));
+        let program = MslProgram::parse(&fragment_source(&body)).unwrap();
+        assert_eq!(
+            program
+                .run_fragment([0.5, 0.0, 0.0, 0.0], &Uniforms::default())
+                .unwrap(),
+            [0.5, 0.0, 0.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn deep_constructor_nesting_refuses_typed() {
+        let body = format!(
+            "return {}1.0{};",
+            "float4(".repeat(2000),
+            ")".repeat(2000)
+        );
+        expect_bound(
+            MslProgram::parse(&fragment_source(&body)),
+            "parse depth",
+            "constructor argument",
+        );
+    }
+
+    #[test]
+    fn long_binary_chain_refuses_at_the_tree_depth_bound() {
+        // A left-deep chain builds tree depth one wrap at a
+        // time: a 256-term chain is depth 256 and fits
+        // exactly (a kernel value has no constructor wrap
+        // above it); the 257th term refuses at the binary
+        // wrap that crosses the bound.
+        let kernel = |terms: usize| {
+            format!(
+                "kernel void k(device float *out [[buffer(0)]], uint gid [[thread_position_in_grid]]) {{ out[gid] = {}1.0; }}",
+                "1.0 + ".repeat(terms - 1)
+            )
+        };
+        let fits = MslKernel::parse(&kernel(256)).unwrap();
+        assert_eq!(fits.run(&HashMap::new(), 1).unwrap(), vec![256.0]);
+        match MslKernel::parse(&kernel(257)) {
+            Err(MslError::BoundExceeded {
+                bound,
+                structure,
+                limit,
+                observed,
+            }) => {
+                assert_eq!(bound, "expression tree depth");
+                assert_eq!(structure, "binary expression");
+                assert_eq!(limit, MAX_TREE_DEPTH);
+                assert_eq!(observed, MAX_TREE_DEPTH + 1);
+            }
+            other => panic!("expected BoundExceeded, got {other:?}"),
+        }
+        // Inside a constructor the same chain sits one level
+        // deeper: 255 terms fit under float4, the 256th term
+        // makes the constructor wrap cross the bound, and a
+        // 5000-term chain crosses it at a binary wrap long
+        // before the constructor closes.
+        let fits = format!("return float4({}1.0, 0.0, 0.0, 1.0);", "1.0 + ".repeat(254));
+        let program = MslProgram::parse(&fragment_source(&fits)).unwrap();
+        assert_eq!(
+            program
+                .run_fragment([0.0; 4], &Uniforms::default())
+                .unwrap(),
+            [255.0, 0.0, 0.0, 1.0]
+        );
+        let over = format!("return float4({}1.0, 0.0, 0.0, 1.0);", "1.0 + ".repeat(255));
+        expect_bound(
+            MslProgram::parse(&fragment_source(&over)),
+            "expression tree depth",
+            "constructor",
+        );
+        let huge = format!("return float4({}1.0, 0.0, 0.0, 1.0);", "1.0 + ".repeat(5000));
+        expect_bound(
+            MslProgram::parse(&fragment_source(&huge)),
+            "expression tree depth",
+            "binary expression",
+        );
+        // A moderate chain evaluates without overflow.
+        let body = format!("return float4({}in.x, 0.0, 0.0, 1.0);", "in.x + ".repeat(99));
+        let program = MslProgram::parse(&fragment_source(&body)).unwrap();
+        assert_eq!(
+            program
+                .run_fragment([0.5, 0.0, 0.0, 0.0], &Uniforms::default())
+                .unwrap(),
+            [50.0, 0.0, 0.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn long_member_and_index_chains_refuse_typed() {
+        let body = format!("return float4(in{}, 0.0, 0.0, 1.0);", ".x".repeat(5000));
+        expect_bound(
+            MslProgram::parse(&fragment_source(&body)),
+            "expression tree depth",
+            "member access",
+        );
+        let kernel = format!(
+            "kernel void k(device const float *a [[buffer(0)]], device float *out [[buffer(1)]], uint gid [[thread_position_in_grid]]) {{ out[gid] = a[gid]{}; }}",
+            "[gid]".repeat(5000)
+        );
+        match MslKernel::parse(&kernel) {
+            Err(MslError::BoundExceeded {
+                bound,
+                structure,
+                ..
+            }) => {
+                assert_eq!(bound, "expression tree depth");
+                assert_eq!(structure, "index expression");
+            }
+            other => panic!("expected BoundExceeded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn constructor_argument_flood_refuses_at_the_node_bound() {
+        let body = format!("return float4({}1.0);", "1.0, ".repeat(9000));
+        expect_bound(
+            MslProgram::parse(&fragment_source(&body)),
+            "expression node count",
+            "number literal",
+        );
+    }
+
+    #[test]
+    fn eval_refuses_hand_built_trees_past_the_bounds() {
+        // A 300-deep left-deep tree built without the parser:
+        // eval refuses at its depth bound before recursing
+        // deeper, and the SPIR-V pre-check refuses it too.
+        let mut deep = Expr::Number(1.0);
+        for _ in 0..300 {
+            deep = Expr::Binary('+', Box::new(deep), Box::new(Expr::Number(1.0)));
+        }
+        let env = HashMap::new();
+        let buffers = HashMap::new();
+        match eval(&deep, &env, &buffers, None) {
+            Err(MslError::BoundExceeded {
+                bound,
+                structure,
+                limit,
+                observed,
+            }) => {
+                assert_eq!(bound, "eval depth");
+                assert_eq!(structure, "binary expression");
+                assert_eq!(limit, MAX_TREE_DEPTH);
+                assert_eq!(observed, MAX_TREE_DEPTH + 1);
+            }
+            other => panic!("expected eval depth refusal, got {other:?}"),
+        }
+        match check_expr_bounds(&deep) {
+            Err(MslError::BoundExceeded {
+                bound,
+                structure,
+                ..
+            }) => {
+                assert_eq!(bound, "expression tree depth");
+                assert_eq!(structure, "binary expression");
+            }
+            other => panic!("expected tree depth refusal, got {other:?}"),
+        }
+        // A wide, shallow tree past the work bound: eval
+        // refuses on steps, the pre-check on node count.
+        let wide = Expr::Constructor(
+            MslType::Float4,
+            vec![Expr::Number(1.0); MAX_EVAL_STEPS + 100],
+        );
+        match eval(&wide, &env, &buffers, None) {
+            Err(MslError::BoundExceeded { bound, .. }) => {
+                assert_eq!(bound, "eval work");
+            }
+            other => panic!("expected eval work refusal, got {other:?}"),
+        }
+        match check_expr_bounds(&wide) {
+            Err(MslError::BoundExceeded { bound, .. }) => {
+                assert_eq!(bound, "expression node count");
+            }
+            other => panic!("expected node count refusal, got {other:?}"),
+        }
+        // A hand-built tree inside the bounds evaluates.
+        let small = Expr::Binary(
+            '+',
+            Box::new(Expr::Number(1.5)),
+            Box::new(Expr::Number(2.5)),
+        );
+        assert_eq!(eval(&small, &env, &buffers, None).unwrap(), vec![4.0]);
+        check_expr_bounds(&small).unwrap();
+    }
+
+    #[test]
+    fn eval_reports_inconsistencies_as_errors() {
+        let env = HashMap::new();
+        let buffers = HashMap::new();
+        // An operator the parser never builds.
+        let bad_op = Expr::Binary(
+            '%',
+            Box::new(Expr::Number(1.0)),
+            Box::new(Expr::Number(2.0)),
+        );
+        assert!(matches!(
+            eval(&bad_op, &env, &buffers, None),
+            Err(MslError::Type(_))
+        ));
+        // A saturating buffer index is out of bounds, not
+        // an arithmetic overflow.
+        let program = program_with_fragment(
+            "return color[999999999999999999999999999999999999999];",
+        );
+        assert!(matches!(
+            program.run_fragment([0.0; 4], &Uniforms::default()),
+            Err(MslError::Type(_))
+        ));
     }
 }
