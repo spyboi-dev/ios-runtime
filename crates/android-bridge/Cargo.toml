@@ -28,6 +28,7 @@ coreanimation = { path = "../coreanimation" }
 avfoundation = { path = "../avfoundation" }
 javascriptcore = { path = "../javascriptcore" }
 metal-compat = { path = "../metal-compat" }
+darwin-kernel = { path = "../darwin-kernel" }
 libc = "0.2"
 jni = "0.21"
 
