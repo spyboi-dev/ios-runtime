@@ -41,7 +41,7 @@ Guest time zone follows the host zone: Foundation locale and wave1 date code res
 
 XNU ABI semantics: port-set membership and dead-name classification (`is_member`/`is_dead_name`/`classify_name`), semaphore errors mapped to `kern_return` codes, and mincore/send-rights answers now match XNU behavior; `DarwinError` carries the `KernReturn { call, kern_return }` and `MachMsg` forms (round 19).
 
-SwiftUI default stack spacing is per neighbor pair: `layout_stack_ctx` takes a gap list, text-to-text neighbors touch, other pairs use the 8.0 default, and explicit spacing overrides per stack (round 24).
+SwiftUI stack spacing is per neighbor pair: text-to-text neighbors in a default `VStack` touch, no default gap sits beside a `Spacer`, sheets/alerts/empty views take no gap even under explicit spacing, `.font` keeps the content's edge, groups are transparent, and per-pair gaps record only where they differ from the stack's uniform spacing (rounds 24/36).
 
 SF Symbol sizing: symbols fill by name component with ink-fit boxes and filled closed shapes knock out correctly; includes a CGPath fill CTM fix (round 26).
 
