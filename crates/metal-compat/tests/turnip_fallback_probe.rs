@@ -36,6 +36,8 @@ fn adreno740_vendor_features() -> DriverFeatures {
         shader_output_viewport_index: false,
         large_points: false,
         calibrated_timestamps: true,
+        buffer_device_address: false,
+        physical_storage_buffer: false,
     }
 }
 

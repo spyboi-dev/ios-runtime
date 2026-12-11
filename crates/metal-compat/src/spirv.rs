@@ -167,8 +167,10 @@ pub fn compile_psb_probe() -> SpirvResult<Vec<u32>> {
         spirv::Decoration::ArrayStride,
         vec![Operand::LiteralBit32(4)],
     );
-    // The PSB pointee: a Block struct wrapping the runtime
-    // array, member at offset 0.
+    // The PSB pointee and the output buffer share one
+    // Block struct shape (runtime array at offset 0);
+    // rspirv deduplicates identical struct types, so one
+    // type id serves both and is decorated once.
     let psb_struct = b.type_struct(vec![runtime_array]);
     b.decorate(psb_struct, spirv::Decoration::Block, vec![]);
     b.member_decorate(
@@ -177,20 +179,12 @@ pub fn compile_psb_probe() -> SpirvResult<Vec<u32>> {
         spirv::Decoration::Offset,
         vec![Operand::LiteralBit32(0)],
     );
+    let out_struct = psb_struct;
     // The argument buffer: one u64 PSB slot at offset 0.
     let arg_struct = b.type_struct(vec![ulong]);
     b.decorate(arg_struct, spirv::Decoration::Block, vec![]);
     b.member_decorate(
         arg_struct,
-        0,
-        spirv::Decoration::Offset,
-        vec![Operand::LiteralBit32(0)],
-    );
-    // The output buffer: runtime array of u32.
-    let out_struct = b.type_struct(vec![runtime_array]);
-    b.decorate(out_struct, spirv::Decoration::Block, vec![]);
-    b.member_decorate(
-        out_struct,
         0,
         spirv::Decoration::Offset,
         vec![Operand::LiteralBit32(0)],
@@ -277,7 +271,17 @@ pub fn compile_psb_probe() -> SpirvResult<Vec<u32>> {
     let addr = build_err(b.load(ulong, None, addr_ptr, None, vec![]))?;
     let psb_ptr = build_err(b.convert_u_to_ptr(ptr_psb_struct, None, addr))?;
     let elem_ptr = build_err(b.access_chain(ptr_psb_uint, None, psb_ptr, vec![zero, gid]))?;
-    let value = build_err(b.load(uint, None, elem_ptr, None, vec![]))?;
+    // Physical-storage-buffer accesses must carry the
+    // Aligned memory operand (VUID-StandaloneSpirv-
+    // PhysicalStorageBuffer64-04708): u32 elements at
+    // 4-byte alignment.
+    let value = build_err(b.load(
+        uint,
+        None,
+        elem_ptr,
+        Some(spirv::MemoryAccess::ALIGNED),
+        vec![Operand::LiteralBit32(4)],
+    ))?;
     let sum = build_err(b.i_add(uint, None, value, gid))?;
     let out_ptr = build_err(b.access_chain(ptr_out_uint, None, outbuf, vec![zero, gid]))?;
     build_err(b.store(out_ptr, sum, None, vec![]))?;
@@ -1066,3 +1070,4 @@ mod tests {
         assert!(validate_spirv(&[]).is_err());
     }
 }
+

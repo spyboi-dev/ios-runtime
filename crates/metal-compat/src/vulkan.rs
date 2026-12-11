@@ -568,7 +568,8 @@ fn device_offers_extension(
     physical: vk::PhysicalDevice,
     extension: CreationExtension,
 ) -> bool {
-    let Ok(extensions) = unsafe { instance.enumerate_device_extension_properties(physical) }
+    let Ok(extensions) =
+        (unsafe { instance.enumerate_device_extension_properties(physical) })
     else {
         return false;
     };
