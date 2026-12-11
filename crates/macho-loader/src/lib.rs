@@ -66,7 +66,10 @@ impl fmt::Display for LoaderError {
             Self::MissingTextSegment => write!(f, "image has no __TEXT segment"),
             Self::MissingEntry => write!(f, "executable has no LC_MAIN entry point"),
             Self::InvalidEntryOffset(o) => {
-                write!(f, "entry offset 0x{o:x} does not land in an executable segment")
+                write!(
+                    f,
+                    "entry offset 0x{o:x} does not land in an executable segment"
+                )
             }
             Self::DependencyCycle(names) => {
                 write!(f, "dependency cycle among: {}", names.join(", "))
