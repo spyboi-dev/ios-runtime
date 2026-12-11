@@ -767,14 +767,25 @@ pub enum DisplayedMapping {
     /// cleared by a release or teardown).
     NotDisplayed,
     /// A surface is displayed but its backing block is
-    /// not known: a legacy present recorded no backing,
-    /// or the latest replacement present was refused.
-    /// Any backing-block release clears it.
+    /// not known (a legacy present recorded no backing),
+    /// or the displayed state is unknown because the
+    /// latest present was refused. A refusal-marked
+    /// unknown forces the next present to repaint in
+    /// full; a legacy unknown only means a release
+    /// cannot be proven unrelated.
     Unknown { sequence: u64 },
     /// A known in-place surface is displayed, backed by
     /// `block`. Only a release of `block` itself (or a
-    /// teardown) clears it.
+    /// teardown) affects it.
     Known { block: u64, sequence: u64 },
+    /// The displayed backing block was released, but
+    /// the displayed pixels are retained as a copy and
+    /// stay valid until the next successful present
+    /// replaces them (deferred free).
+    Retained {
+        block: Option<u64>,
+        sequence: u64,
+    },
 }
 
 /// Outcome of a backing-block release or an explicit
@@ -784,9 +795,13 @@ pub enum ReleaseOutcome {
     /// The release named an unrelated block: the
     /// displayed surface stays in place.
     KeptDisplayed,
-    /// The displayed surface was cleared: its own block
-    /// was released, its mapping was unknown, or an
-    /// explicit teardown ran. The next present is a
+    /// The displayed backing block was released (or a
+    /// release could not be proven unrelated): the
+    /// displayed pixels are retained as a copy and
+    /// stay valid until the next successful present.
+    RetainedDisplayed,
+    /// The displayed surface was cleared by an
+    /// explicit teardown. The next present is a
     /// full present.
     ClearedDisplayed,
     /// Nothing was displayed; the release or teardown
@@ -801,6 +816,15 @@ pub enum ReleaseOutcome {
 struct DisplayedSurface {
     block: Option<u64>,
     sequence: u64,
+    /// The latest present was refused: what is on
+    /// screen can no longer be trusted against the
+    /// retained frame, so the next present repaints
+    /// in full instead of trusting damage rects.
+    state_unknown: bool,
+    /// The backing block was released; the displayed
+    /// pixels survive as the retained copy until the
+    /// next successful present.
+    backing_released: bool,
 }
 
 /// Present statistics, cumulative over a canvas lifetime.
@@ -824,8 +848,17 @@ pub struct PresentStats {
     /// block and left the displayed surface in place.
     pub kept_releases: u64,
     /// Backing-block releases that cleared the displayed
-    /// surface (its own block, or an unknown mapping).
+    /// surface (kept for compatibility; releases now
+    /// retain, teardowns clear).
     pub cleared_releases: u64,
+    /// Backing-block releases of the displayed backing
+    /// (or unprovably unrelated) that retained the
+    /// displayed pixels as a copy.
+    pub retained_releases: u64,
+    /// Presents forced to a full repaint because a
+    /// refused latest present marked the displayed
+    /// state unknown.
+    pub unknown_full_presents: u64,
     /// Explicit teardowns that cleared a displayed
     /// surface.
     pub teardowns: u64,
@@ -951,15 +984,37 @@ impl PresentCanvas {
     pub fn displayed_mapping(&self) -> DisplayedMapping {
         match self.displayed {
             None => DisplayedMapping::NotDisplayed,
+            Some(d) if d.state_unknown => DisplayedMapping::Unknown {
+                sequence: d.sequence,
+            },
+            Some(d) if d.backing_released => DisplayedMapping::Retained {
+                block: d.block,
+                sequence: d.sequence,
+            },
             Some(DisplayedSurface {
                 block: Some(block),
                 sequence,
+                ..
             }) => DisplayedMapping::Known { block, sequence },
-            Some(DisplayedSurface {
-                block: None,
-                sequence,
-            }) => DisplayedMapping::Unknown { sequence },
+            Some(DisplayedSurface { sequence, .. }) => {
+                DisplayedMapping::Unknown { sequence }
+            }
         }
+    }
+
+    /// The pixels currently displayed (the retained
+    /// canvas), or `None` when nothing is displayed.
+    /// After a backing-block release these stay valid
+    /// until the next successful present replaces them.
+    pub fn displayed_pixels(&self) -> Option<&[u8]> {
+        self.displayed.map(|_| self.canvas.as_slice())
+    }
+
+    /// True when a refused latest present marked the
+    /// displayed state unknown: the next present
+    /// repaints in full.
+    pub fn displayed_state_unknown(&self) -> bool {
+        self.displayed.map(|d| d.state_unknown).unwrap_or(false)
     }
 
     /// The sequence of the present that displayed the
@@ -979,28 +1034,36 @@ impl PresentCanvas {
 
     /// Release one backing block (the host freeing a
     /// guest memory block; the release may be stalled
-    /// and arrive after newer presents). The displayed
-    /// surface clears only when the release names its
-    /// own known backing block or its mapping is
-    /// unknown; an unrelated block's release leaves the
-    /// displayed frame in place, retained frame and
-    /// all, so an idle guest's last frame survives
-    /// until the host window copies it. Clearing drops
-    /// the retained frame and canvas: the next present
-    /// is a full present.
+    /// and arrive after newer presents). An unrelated
+    /// block's release leaves the displayed surface in
+    /// place, retained frame and all, so an idle
+    /// guest's last frame survives until the host
+    /// window copies it. Releasing the displayed
+    /// backing itself (or a block that cannot be
+    /// proven unrelated) keeps the displayed pixels
+    /// valid as the retained copy until the next
+    /// successful present replaces them: the free is
+    /// deferred, the pixels are never dropped early.
+    /// Only an explicit teardown clears.
     pub fn release_backing_block(&mut self, block: u64) -> ReleaseOutcome {
         match self.displayed {
             None => ReleaseOutcome::NoDisplayedSurface,
             Some(DisplayedSurface {
-                block: Some(known), ..
+                block: Some(known),
+                state_unknown: false,
+                ..
             }) if known != block => {
                 self.stats.kept_releases += 1;
                 ReleaseOutcome::KeptDisplayed
             }
-            Some(_) => {
-                self.stats.cleared_releases += 1;
-                self.clear_displayed();
-                ReleaseOutcome::ClearedDisplayed
+            Some(d) => {
+                if !d.backing_released {
+                    self.stats.retained_releases += 1;
+                }
+                if let Some(displayed) = &mut self.displayed {
+                    displayed.backing_released = true;
+                }
+                ReleaseOutcome::RetainedDisplayed
             }
         }
     }
@@ -1020,14 +1083,17 @@ impl PresentCanvas {
 
     /// Note that the host refused the present with
     /// `sequence` (a replacement present the host would
-    /// not display). When the refused present is the
-    /// latest one, the displayed mapping becomes
-    /// unknown: what is on screen can no longer be
-    /// keyed to a backing block, so a stalled release
-    /// may clear it. A late refusal for an older
-    /// sequence leaves the newer mapping intact.
-    /// Returns true when the refusal was the latest
-    /// present and marked the mapping unknown.
+    /// not display, or a validation failure). When the
+    /// refused present is the latest one, the displayed
+    /// state becomes unknown: what is on screen can no
+    /// longer be trusted against the retained frame,
+    /// so the next present repaints in full instead of
+    /// trusting damage rects, and a stalled release
+    /// retains rather than trusts the mapping. A late
+    /// refusal for an older sequence leaves the newer
+    /// mapping intact. Returns true when the refusal
+    /// was the latest present and marked the state
+    /// unknown.
     pub fn note_present_refused(&mut self, sequence: u64) -> bool {
         if sequence < self.latest_sequence {
             return false;
@@ -1035,8 +1101,9 @@ impl PresentCanvas {
         self.latest_sequence = sequence;
         self.stats.refused_presents += 1;
         if let Some(displayed) = &mut self.displayed {
-            displayed.block = None;
+            displayed.state_unknown = true;
         }
+        self.epoch.bump();
         true
     }
 
@@ -1241,6 +1308,21 @@ impl PresentCanvas {
         self.latest_sequence += 1;
         let sequence = self.latest_sequence;
 
+        // A refused latest present marked the displayed
+        // state unknown: repaint in full instead of
+        // trusting damage rects against a retained
+        // frame that may not match what is on screen.
+        if self.displayed_state_unknown() {
+            self.stats.unknown_full_presents += 1;
+            return (
+                sequence,
+                self.present_full(
+                    fresh, frame_w, frame_h, canvas_w, canvas_h, offset_x, offset_y, backing,
+                    sequence,
+                ),
+            );
+        }
+
         // A surface repaint is owed: the host surface lost
         // the previous upload, so re-upload the full frame
         // regardless of the tile diff (a byte-identical
@@ -1348,6 +1430,8 @@ impl PresentCanvas {
         self.displayed = Some(DisplayedSurface {
             block: backing,
             sequence,
+            state_unknown: false,
+            backing_released: false,
         });
         (sequence, self.canvas.clone())
     }
@@ -1394,6 +1478,8 @@ impl PresentCanvas {
         self.displayed = Some(DisplayedSurface {
             block: backing,
             sequence,
+            state_unknown: false,
+            backing_released: false,
         });
         self.canvas.clone()
     }
@@ -2146,27 +2232,33 @@ mod tests {
     }
 
     #[test]
-    fn own_block_release_and_teardown_clear() {
+    fn own_block_release_retains_and_teardown_clears() {
         let (w, h) = (32, 24);
         let mut canvas = PresentCanvas::default();
         let f = frame(w, h, [7, 8, 9, 255]);
-        canvas.present_in_place(&f, w, h, w, h, 0, 0, &[], false, 41);
+        let (_, shown) = canvas.present_in_place(&f, w, h, w, h, 0, 0, &[], false, 41);
         assert_eq!(
             canvas.release_backing_block(41),
-            ReleaseOutcome::ClearedDisplayed
+            ReleaseOutcome::RetainedDisplayed
         );
-        assert!(!canvas.is_displayed());
-        assert_eq!(canvas.displayed_mapping(), DisplayedMapping::NotDisplayed);
-        assert_eq!(canvas.stats().cleared_releases, 1);
-        // Nothing displayed: further releases are no-ops.
+        // Deferred free: the displayed pixels stay valid.
+        assert!(canvas.is_displayed());
+        assert_eq!(canvas.displayed_pixels(), Some(shown.as_slice()));
+        assert!(matches!(
+            canvas.displayed_mapping(),
+            DisplayedMapping::Retained { block: Some(41), .. }
+        ));
+        assert_eq!(canvas.stats().retained_releases, 1);
+        // A repeat release of the same block retains again.
         assert_eq!(
             canvas.release_backing_block(41),
-            ReleaseOutcome::NoDisplayedSurface
+            ReleaseOutcome::RetainedDisplayed
         );
-        // The next present is full again.
-        let before = canvas.stats();
-        canvas.present(&f, w, h, w, h, 0, 0, &[], false);
-        assert_eq!(canvas.stats().full_presents, before.full_presents + 1);
+        assert_eq!(canvas.stats().retained_releases, 1);
+        // The next successful present replaces them and
+        // is byte-identical to the full-copy reference.
+        let out = canvas.present(&f, w, h, w, h, 0, 0, &[], false);
+        assert_eq!(out, present_full_copy(&f, w, h, w, h, 0, 0));
         // Explicit teardown clears whatever is displayed.
         canvas.present_in_place(&f, w, h, w, h, 0, 0, &[], false, 7);
         assert_eq!(
@@ -2182,7 +2274,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_mapping_release_clears() {
+    fn unknown_mapping_release_retains() {
         let (w, h) = (32, 24);
         let mut canvas = PresentCanvas::default();
         let f = frame(w, h, [7, 8, 9, 255]);
@@ -2194,32 +2286,46 @@ mod tests {
         ));
         assert_eq!(
             canvas.release_backing_block(1234),
-            ReleaseOutcome::ClearedDisplayed,
-            "unknown mappings keep the old clear behavior"
+            ReleaseOutcome::RetainedDisplayed,
+            "an unprovably-unrelated release retains the pixels"
         );
-        assert!(!canvas.is_displayed());
+        assert!(canvas.is_displayed());
+        assert_eq!(
+            canvas.displayed_pixels(),
+            Some(present_full_copy(&f, w, h, w, h, 0, 0).as_slice())
+        );
     }
 
     #[test]
-    fn refused_latest_present_makes_release_clear() {
+    fn refused_latest_present_forces_full_repaint() {
         let (w, h) = (32, 24);
         let mut canvas = PresentCanvas::default();
         let f = frame(w, h, [7, 8, 9, 255]);
         let (seq, _) = canvas.present_in_place(&f, w, h, w, h, 0, 0, &[], false, 41);
         // The host refuses that (latest) present: the
-        // mapping goes unknown, so a stalled release of
-        // an unrelated block can now clear the surface.
+        // displayed state goes unknown.
         assert!(canvas.note_present_refused(seq));
         assert_eq!(
             canvas.displayed_mapping(),
             DisplayedMapping::Unknown { sequence: seq }
         );
+        assert!(canvas.displayed_state_unknown());
         assert_eq!(canvas.stats().refused_presents, 1);
+        // A stalled release retains the pixels meanwhile.
         assert_eq!(
             canvas.release_backing_block(99),
-            ReleaseOutcome::ClearedDisplayed
+            ReleaseOutcome::RetainedDisplayed
         );
-        assert!(!canvas.is_displayed());
+        assert!(canvas.is_displayed());
+        // The next present repaints in full (even for an
+        // identical frame) and is byte-identical to the
+        // full-copy reference.
+        let before = canvas.stats();
+        let out = canvas.present(&f, w, h, w, h, 0, 0, &[], false);
+        assert_eq!(out, present_full_copy(&f, w, h, w, h, 0, 0));
+        assert_eq!(canvas.stats().full_presents, before.full_presents + 1);
+        assert_eq!(canvas.stats().unknown_full_presents, 1);
+        assert!(!canvas.displayed_state_unknown());
     }
 
     #[test]
@@ -2260,7 +2366,8 @@ mod tests {
         );
         assert_eq!(
             canvas.release_backing_block(42),
-            ReleaseOutcome::ClearedDisplayed
+            ReleaseOutcome::RetainedDisplayed
         );
+        assert!(canvas.is_displayed());
     }
 }

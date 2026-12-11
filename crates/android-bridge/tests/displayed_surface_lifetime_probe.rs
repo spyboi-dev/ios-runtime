@@ -1,37 +1,41 @@
 //! Displayed-surface lifetime proof: the backing block
 //! of a known in-place surface is remembered while it is
-//! displayed, so a stalled release of an unrelated block
-//! cannot clear the frame before the host window copies
-//! it. Releases of the surface's own block, releases
-//! against an unknown mapping, and explicit teardown
-//! keep the old clear behavior. A refused latest
-//! replacement present marks the mapping unknown (a
-//! stalled release may then clear it); a late refusal
+//! displayed, so releasing an unrelated block cannot
+//! clear or free the displayed surface, and releasing
+//! the displayed backing keeps the displayed pixels
+//! valid as the retained copy until the next
+//! successful present replaces them (deferred free).
+//! A refused latest present marks the displayed state
+//! unknown, and the next present repaints in full
+//! instead of trusting damage rects; a late refusal
 //! for an older sequence leaves the newer mapping
 //! intact (iDroid displayed-surface lifetime semantics,
 //! oracle only, our own code).
 //!
 //! Scenarios, all byte-identical to the full-copy path:
-//! - unrelated release while displayed keeps the frame
-//!   (retained frame survives: next unchanged present
-//!   copies zero bytes);
-//! - own-block release clears (next present is full);
+//! - present surface A, release unrelated surface B:
+//!   displayed pixels unchanged (retained frame
+//!   survives: next unchanged present copies zero
+//!   bytes);
+//! - own-block release retains the pixels until the
+//!   next successful present replaces them;
 //! - explicit teardown clears, known or unknown;
-//! - unknown mapping (legacy present) clears on any
-//!   release;
-//! - refused latest present -> mapping unknown -> a
-//!   stalled unrelated release clears;
+//! - unknown mapping (legacy present): an unprovably
+//!   unrelated release retains the pixels;
+//! - refuse a present: next present repaints fully,
+//!   byte-identical to the full-copy reference, even
+//!   for an identical frame with a tiny noted rect;
 //! - refused replacement attempt (sequence past the
-//!   displayed one) -> mapping unknown -> release
-//!   clears;
+//!   displayed one) marks the state unknown the same
+//!   way;
 //! - late refusal for an older sequence does not
 //!   disturb the newer mapping, and the old block's
 //!   release is then unrelated;
 //! - a kept surface still honors surface-repaint: a
 //!   show event after a kept release re-uploads in
 //!   full, and the repaint re-keys the mapping;
-//! - letterboxed in-place presents keep/clear the same
-//!   way at offset geometry.
+//! - letterboxed in-place presents keep/retain the
+//!   same way at offset geometry.
 
 use android_bridge::damage_present::{
     present_full_copy, DamageRect, DisplayedMapping, PresentCanvas, ReleaseOutcome, SurfaceEvent,
@@ -72,6 +76,7 @@ fn unrelated_release_while_displayed_keeps_frame() {
 
     let f = frame(w, h, [10, 20, 30, 255]);
     let (seq, out) = canvas.present_in_place(&f, w, h, w, h, 0, 0, &[], false, 1001);
+    let shown = out.clone();
     assert_eq!(out, present_full_copy(&f, w, h, w, h, 0, 0));
     assert_eq!(
         canvas.displayed_mapping(),
@@ -84,7 +89,8 @@ fn unrelated_release_while_displayed_keeps_frame() {
     assert_eq!(canvas.latest_sequence(), seq);
 
     // Stalled releases of other blocks land while the
-    // surface is displayed: it stays, every time.
+    // surface is displayed: it stays, pixels unchanged,
+    // every time.
     for block in [7, 1002, 0, u64::MAX] {
         assert_eq!(
             canvas.release_backing_block(block),
@@ -92,9 +98,14 @@ fn unrelated_release_while_displayed_keeps_frame() {
             "block {block}"
         );
         assert!(canvas.is_displayed(), "block {block}");
+        assert_eq!(
+            canvas.displayed_pixels(),
+            Some(shown.as_slice()),
+            "displayed pixels unchanged after releasing block {block}"
+        );
     }
     assert_eq!(canvas.stats().kept_releases, 4);
-    assert_eq!(canvas.stats().cleared_releases, 0);
+    assert_eq!(canvas.stats().retained_releases, 0);
 
     // The retained frame survived: an unchanged present
     // is still the zero-copy skip, byte-identical.
@@ -125,31 +136,47 @@ fn unrelated_release_while_displayed_keeps_frame() {
 }
 
 #[test]
-fn own_block_release_clears_and_next_present_is_full() {
+fn own_block_release_retains_pixels_until_next_present() {
     let (w, h) = (96, 72);
     let mut canvas = PresentCanvas::default();
     let f = frame(w, h, [1, 2, 3, 255]);
-    canvas.present_in_place(&f, w, h, w, h, 0, 0, &[], false, 55);
+    let (seq, shown) = canvas.present_in_place(&f, w, h, w, h, 0, 0, &[], false, 55);
 
+    // Deferred free: releasing the displayed backing
+    // keeps the displayed pixels valid.
     assert_eq!(
         canvas.release_backing_block(55),
-        ReleaseOutcome::ClearedDisplayed
+        ReleaseOutcome::RetainedDisplayed
     );
-    assert!(!canvas.is_displayed());
-    assert_eq!(canvas.displayed_mapping(), DisplayedMapping::NotDisplayed);
-    assert_eq!(canvas.displayed_sequence(), None);
-    assert_eq!(canvas.stats().cleared_releases, 1);
-
-    // The retained frame is gone: even the identical
-    // frame re-uploads in full.
-    let before = canvas.stats();
-    let out = canvas.present(&f, w, h, w, h, 0, 0, &[], false);
-    assert_eq!(out, present_full_copy(&f, w, h, w, h, 0, 0));
+    assert!(canvas.is_displayed());
+    assert_eq!(canvas.displayed_pixels(), Some(shown.as_slice()));
     assert_eq!(
-        canvas.stats().copied_bytes - before.copied_bytes,
-        full_bytes(w, h)
+        canvas.displayed_mapping(),
+        DisplayedMapping::Retained {
+            block: Some(55),
+            sequence: seq
+        }
     );
-    assert_eq!(canvas.stats().full_presents, before.full_presents + 1);
+    assert_eq!(canvas.stats().retained_releases, 1);
+
+    // The next successful present replaces them,
+    // byte-identical to the full-copy reference,
+    // diffing against the retained copy.
+    let mut f2 = f.clone();
+    paint(
+        &mut f2,
+        w,
+        DamageRect { x: 3, y: 3, w: 4, h: 4 },
+        [0, 0, 200, 255],
+    );
+    let before = canvas.stats();
+    let (seq2, out) = canvas.present_in_place(&f2, w, h, w, h, 0, 0, &[], false, 57);
+    assert_eq!(out, present_full_copy(&f2, w, h, w, h, 0, 0));
+    assert_eq!(canvas.stats().full_presents, before.full_presents);
+    assert_eq!(
+        canvas.displayed_mapping(),
+        DisplayedMapping::Known { block: 57, sequence: seq2 }
+    );
 }
 
 #[test]
@@ -196,23 +223,31 @@ fn teardown_clears_known_and_unknown() {
 }
 
 #[test]
-fn unknown_mapping_clears_on_any_release() {
+fn unknown_mapping_release_retains_pixels() {
     let (w, h) = (64, 48);
     let mut canvas = PresentCanvas::default();
     let f = frame(w, h, [8, 9, 10, 255]);
-    // Legacy present keys no backing: old behavior.
-    canvas.present(&f, w, h, w, h, 0, 0, &[], false);
+    // Legacy present keys no backing: a release cannot
+    // be proven unrelated, so the pixels are retained.
+    let shown = canvas.present(&f, w, h, w, h, 0, 0, &[], false);
     assert_eq!(
         canvas.release_backing_block(4242),
-        ReleaseOutcome::ClearedDisplayed
+        ReleaseOutcome::RetainedDisplayed
     );
-    assert!(!canvas.is_displayed());
+    assert!(canvas.is_displayed());
+    assert_eq!(canvas.displayed_pixels(), Some(shown.as_slice()));
     assert_eq!(canvas.stats().kept_releases, 0);
-    assert_eq!(canvas.stats().cleared_releases, 1);
+    assert_eq!(canvas.stats().retained_releases, 1);
+    // Not a refusal: the next present still diffs
+    // (zero-copy skip).
+    let before = canvas.stats();
+    let out = canvas.present(&f, w, h, w, h, 0, 0, &[], false);
+    assert_eq!(out, present_full_copy(&f, w, h, w, h, 0, 0));
+    assert_eq!(canvas.stats().copied_bytes, before.copied_bytes);
 }
 
 #[test]
-fn refused_latest_present_lets_stalled_release_clear() {
+fn refused_present_next_present_repaints_fully() {
     let (w, h) = (96, 72);
     let mut canvas = PresentCanvas::default();
     let f = frame(w, h, [10, 20, 30, 255]);
@@ -224,31 +259,48 @@ fn refused_latest_present_lets_stalled_release_clear() {
         ReleaseOutcome::KeptDisplayed
     );
 
-    // The host refuses the latest present: mapping
-    // unknown, frame still displayed until a release.
+    // Refuse the latest present: the displayed state
+    // becomes unknown; pixels stay up meanwhile.
     assert!(canvas.note_present_refused(seq));
     assert_eq!(
         canvas.displayed_mapping(),
         DisplayedMapping::Unknown { sequence: seq }
     );
+    assert!(canvas.displayed_state_unknown());
     assert!(canvas.is_displayed());
     assert_eq!(canvas.stats().refused_presents, 1);
 
-    // Now the stalled release clears it.
+    // A stalled release against the unknown state
+    // retains the pixels (never drops them early).
     assert_eq!(
         canvas.release_backing_block(78),
-        ReleaseOutcome::ClearedDisplayed
+        ReleaseOutcome::RetainedDisplayed
     );
-    assert!(!canvas.is_displayed());
+    assert!(canvas.is_displayed());
 
-    // And the next present starts full.
+    // The next present repaints fully instead of
+    // trusting damage rects: even an identical frame
+    // with only a tiny noted rect copies in full, and
+    // the result is byte-identical to the full-copy
+    // reference.
     let before = canvas.stats();
-    let out = canvas.present(&f, w, h, w, h, 0, 0, &[], false);
+    let noted = [DamageRect { x: 1, y: 1, w: 2, h: 2 }];
+    let out = canvas.present(&f, w, h, w, h, 0, 0, &noted, false);
     assert_eq!(out, present_full_copy(&f, w, h, w, h, 0, 0));
     assert_eq!(
         canvas.stats().copied_bytes - before.copied_bytes,
-        full_bytes(w, h)
+        full_bytes(w, h),
+        "refused present forces a full repaint"
     );
+    assert_eq!(canvas.stats().full_presents, before.full_presents + 1);
+    assert_eq!(canvas.stats().unknown_full_presents, 1);
+    assert!(!canvas.displayed_state_unknown());
+
+    // After the repaint the state is trusted again.
+    let before = canvas.stats();
+    let out = canvas.present(&f, w, h, w, h, 0, 0, &[], false);
+    assert_eq!(out, present_full_copy(&f, w, h, w, h, 0, 0));
+    assert_eq!(canvas.stats().copied_bytes, before.copied_bytes);
 }
 
 #[test]
@@ -260,21 +312,24 @@ fn refused_replacement_attempt_marks_mapping_unknown() {
 
     // A replacement present (next sequence) is refused
     // before it ever displays: it is the latest
-    // present, so the mapping goes unknown.
+    // present, so the displayed state goes unknown.
     assert!(canvas.note_present_refused(seq + 1));
     assert_eq!(canvas.latest_sequence(), seq + 1);
     assert_eq!(
         canvas.displayed_mapping(),
         DisplayedMapping::Unknown { sequence: seq }
     );
-    assert_eq!(
-        canvas.release_backing_block(32),
-        ReleaseOutcome::ClearedDisplayed
-    );
+    assert!(canvas.displayed_state_unknown());
 
-    // A fresh in-place present re-keys the mapping past
-    // the refused sequence.
-    let (seq2, _) = canvas.present_in_place(&f, w, h, w, h, 0, 0, &[], false, 33);
+    // The next present repaints in full and re-keys
+    // the mapping past the refused sequence.
+    let before = canvas.stats();
+    let (seq2, out) = canvas.present_in_place(&f, w, h, w, h, 0, 0, &[], false, 33);
+    assert_eq!(out, present_full_copy(&f, w, h, w, h, 0, 0));
+    assert_eq!(
+        canvas.stats().copied_bytes - before.copied_bytes,
+        full_bytes(w, h)
+    );
     assert!(seq2 > seq + 1);
     assert_eq!(
         canvas.displayed_mapping(),
@@ -337,15 +392,15 @@ fn late_refusal_does_not_disturb_newer_mapping() {
         before.copied_bytes,
         "kept surface still skips the unchanged present"
     );
-    // That legacy present re-keyed the mapping unknown;
-    // present in place again to check the own-block
-    // clear against block 42.
-    let (seq3, _) = canvas.present_in_place(&f2, w, h, w, h, 0, 0, &[], false, 42);
+    // Present in place again to check the own-block
+    // retention against block 42.
+    let (seq3, shown) = canvas.present_in_place(&f2, w, h, w, h, 0, 0, &[], false, 42);
     assert!(seq3 > seq2);
     assert_eq!(
         canvas.release_backing_block(42),
-        ReleaseOutcome::ClearedDisplayed
+        ReleaseOutcome::RetainedDisplayed
     );
+    assert_eq!(canvas.displayed_pixels(), Some(shown.as_slice()));
 }
 
 #[test]
@@ -385,7 +440,7 @@ fn kept_surface_still_repaints_on_show_event() {
 }
 
 #[test]
-fn letterboxed_in_place_present_keeps_and_clears() {
+fn letterboxed_in_place_present_keeps_and_retains() {
     // Frame 40x30 at offset (5, 7) in a 50x44 canvas.
     let (w, h) = (40, 30);
     let (cw, ch, ox, oy) = (50, 44, 5, 7);
@@ -406,13 +461,9 @@ fn letterboxed_in_place_present_keeps_and_clears() {
     canvas.present_in_place(&f, w, h, cw, ch, ox, oy, &[], false, 500);
     assert_eq!(
         canvas.release_backing_block(500),
-        ReleaseOutcome::ClearedDisplayed
+        ReleaseOutcome::RetainedDisplayed
     );
-    let before = canvas.stats();
+    assert!(canvas.is_displayed());
     let out = canvas.present(&f, w, h, cw, ch, ox, oy, &[], false);
     assert_eq!(out, present_full_copy(&f, w, h, cw, ch, ox, oy));
-    assert_eq!(
-        canvas.stats().copied_bytes - before.copied_bytes,
-        full_bytes(w, h)
-    );
 }
