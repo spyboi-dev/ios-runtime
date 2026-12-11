@@ -3186,12 +3186,13 @@ pub fn call_libsys_fn(
                     }
                 }
                 4 => {
-                    // F_SETFL: O_NONBLOCK for sockets.
-                    eprintln!("FCNTL SETFL fd={fd} arg={:#x}", x[2]);
+                    // F_SETFL: O_NONBLOCK for sockets. fcntl is
+                    // variadic; on Darwin arm64 the third
+                    // argument rides the stack, not x2.
+                    let arg = core.read_u64(gate.sp).unwrap_or(0);
                     if let Some(Fd::Socket(sock)) = state.libsys.fds.get(&fd) {
                         let sock = Rc::clone(sock);
-                        sock.borrow_mut().set_nonblock(x[2] & 0x4 != 0);
-                        eprintln!("FCNTL SETFL nonblock now {}", sock.borrow().nonblock());
+                        sock.borrow_mut().set_nonblock(arg & 0x4 != 0);
                     }
                     ret(gate, 0);
                 }
