@@ -130,6 +130,10 @@
 //! file (365 is the old stack_snapshot slot). Dispatch for
 //! the batch lives in `round6`.
 //!
+//! The setattrlist family is tabled with its dispatch in
+//! `setattrlist`: setattrlist 221, fsetattrlist 229,
+//! setattrlistat 524, all read from the same master file.
+//!
 //! Guest dispatch mirrors the objc_msgSend bridge (Milestone 18):
 //! guest code calls a small stub with the syscall number in x16
 //! and arguments in x0-x5, as a real `svc #0x80` would. The stub
@@ -276,6 +280,8 @@ pub static SYSCALL_TABLE: &[(u32, &str)] = &[
     (202, "sysctl"),
     (203, "mlock"),
     (204, "munlock"),
+    (221, "setattrlist"),
+    (229, "fsetattrlist"),
     (230, "poll"),
     (234, "getxattr"),
     (235, "fgetxattr"),
@@ -386,6 +392,7 @@ pub static SYSCALL_TABLE: &[(u32, &str)] = &[
     (500, "getentropy"),
     (515, "sys_ulock_wait"),
     (516, "sys_ulock_wake"),
+    (524, "setattrlistat"),
     (530, "kqueue_workloop_ctl"),
     (540, "preadv"),
     (541, "pwritev"),
