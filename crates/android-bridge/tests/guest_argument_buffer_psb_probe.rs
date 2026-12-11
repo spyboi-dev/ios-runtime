@@ -145,10 +145,11 @@ fn psb_argument_buffer_on_guest_metal() {
             .any(|name| name == "/System/Library/Frameworks/Metal.framework/Metal"),
         "guest Metal image loaded"
     );
-    for symbol in [
-        "_OBJC_CLASS_$_MTLArgumentDescriptor",
-        "_OBJC_CLASS_$_MTLArgumentEncoder",
-    ] {
+    // The fixture references MTLArgumentDescriptor by class
+    // (+argumentDescriptor), so that import binds; the
+    // encoder arrives through the device factory method and
+    // is covered by the class-registration assert below.
+    for symbol in ["_OBJC_CLASS_$_MTLArgumentDescriptor"] {
         assert!(
             report.system_bound_symbols.iter().any(|s| s == symbol),
             "fixture import {symbol} bound into guest image"
