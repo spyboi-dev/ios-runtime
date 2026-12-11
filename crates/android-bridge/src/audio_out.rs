@@ -17,9 +17,17 @@
 //! channel is the second sink fed from the same spans.
 //!
 //! Session volume (AVAudioSession outputVolume) is tracked
-//! here and applied by the launcher through AudioTrack volume;
-//! per-player volume/mute gain is already applied to spans by
-//! the media bridge before mixing.
+//! here. Its single application point is Android's
+//! STREAM_MUSIC system volume: the launcher maps this value
+//! to stream steps and sets AudioManager, and the AudioTrack
+//! gain stays 1.0, so the volume is never applied twice (a
+//! guest at 1.0 is no longer silenced by a phone left at
+//! zero). Android media-volume changes come back through
+//! `set_session_volume_from_host` into this same store, so
+//! guest reads (media op 70) and the launcher's guest-side
+//! poll observe one value whichever side moved. Per-player
+//! volume/mute gain is already applied to spans by the media
+//! bridge before mixing.
 //!
 //! Clock drift: the guest tick clock and the AudioTrack DAC
 //! clock differ by up to a few thousand ppm, and an uncorrected
@@ -106,6 +114,13 @@ pub struct AudioStats {
     /// (positive) or inserted (negative) relative to the
     /// untrimmed resample.
     pub slip_frames: f64,
+    /// Bumps on every actual session-volume change, guest or
+    /// host originated. Probes assert on it; a future KVO
+    /// surface can key off it.
+    pub volume_generation: u64,
+    /// True when the latest change came from the host
+    /// (Android media volume) rather than the guest.
+    pub volume_from_host: bool,
 }
 
 pub struct AudioChannel {
@@ -139,6 +154,8 @@ pub struct AudioChannel {
     window_slip: f64,
     window_dropped_start: u64,
     window_underrun_start: u64,
+    volume_generation: u64,
+    volume_from_host: bool,
 }
 
 impl AudioChannel {
@@ -166,6 +183,8 @@ impl AudioChannel {
             window_slip: 0.0,
             window_dropped_start: 0,
             window_underrun_start: 0,
+            volume_generation: 0,
+            volume_from_host: false,
         }
     }
 
@@ -191,6 +210,8 @@ impl AudioChannel {
         self.window_slip = 0.0;
         self.window_dropped_start = 0;
         self.window_underrun_start = 0;
+        self.volume_generation = 0;
+        self.volume_from_host = false;
     }
 
     /// Applied drift trim in ppm (guest side only; the DAC
@@ -238,14 +259,42 @@ impl AudioChannel {
         self.window_dropped_start = self.dropped_frames;
         self.window_underrun_start = self.underrun_frames;
         self.window_active = true;
+
+    /// Guest-originated set (AVAudioSession outputVolume,
+    /// media op 69). The generation bumps only on an actual
+    /// change, so a repeated set of the same value is not a
+    /// new volume event.
+    pub fn set_session_volume(&mut self, volume: f32) {
+        self.apply_session_volume(volume, false);
     }
 
-    pub fn set_session_volume(&mut self, volume: f32) {
-        self.session_volume = volume.clamp(0.0, 1.0);
+    /// Host-originated set: Android's media volume changed
+    /// (volume keys, another app, route default). Lands in
+    /// the same store guest reads observe, so op 70 and any
+    /// volume-change surface see the phone's value.
+    pub fn set_session_volume_from_host(&mut self, volume: f32) {
+        self.apply_session_volume(volume, true);
+    }
+
+    fn apply_session_volume(&mut self, volume: f32, from_host: bool) {
+        let clamped = volume.clamp(0.0, 1.0);
+        if clamped != self.session_volume {
+            self.session_volume = clamped;
+            self.volume_generation += 1;
+            self.volume_from_host = from_host;
+        }
     }
 
     pub fn session_volume(&self) -> f32 {
         self.session_volume
+    }
+
+    pub fn session_volume_generation(&self) -> u64 {
+        self.volume_generation
+    }
+
+    pub fn session_volume_from_host(&self) -> bool {
+        self.volume_from_host
     }
 
     /// Resample one span to output-format stereo f32 frames
@@ -399,6 +448,8 @@ impl AudioChannel {
             target_trim_ppm: self.target_trim_ppm,
             drift_estimate_ppm: self.drift_estimate_ppm,
             slip_frames: self.slip_frames,
+            volume_generation: self.volume_generation,
+            volume_from_host: self.volume_from_host,
         }
     }
 }
@@ -436,6 +487,23 @@ pub fn set_session_volume(volume: f32) {
 
 pub fn session_volume() -> f32 {
     with_channel(|c| c.session_volume())
+}
+
+/// Host-originated session volume (Android media volume),
+/// clamped to 0..=1. Returns the applied value.
+pub fn set_session_volume_from_host(volume: f32) -> f32 {
+    with_channel(|c| {
+        c.set_session_volume_from_host(volume);
+        c.session_volume()
+    })
+}
+
+pub fn session_volume_generation() -> u64 {
+    with_channel(|c| c.session_volume_generation())
+}
+
+pub fn session_volume_from_host() -> bool {
+    with_channel(|c| c.session_volume_from_host())
 }
 
 #[cfg(test)]
@@ -557,5 +625,50 @@ mod tests {
         ch.reset();
         assert_eq!(ch.session_volume(), 1.0);
         assert_eq!(ch.stats().frames_pushed, 0);
+    }
+
+    #[test]
+    fn host_volume_reaches_session_store_and_bumps_generation() {
+        let mut ch = AudioChannel::new();
+        assert_eq!(ch.session_volume_generation(), 0);
+        // Android volume key: the host value lands in the
+        // same store media op 70 reads.
+        ch.set_session_volume_from_host(0.25);
+        assert_eq!(ch.session_volume(), 0.25);
+        assert_eq!(ch.session_volume_generation(), 1);
+        assert!(ch.session_volume_from_host());
+        assert_eq!(ch.stats().session_volume, 0.25);
+        assert_eq!(ch.stats().volume_generation, 1);
+        assert!(ch.stats().volume_from_host);
+    }
+
+    #[test]
+    fn guest_set_overrides_host_and_same_value_does_not_bump() {
+        let mut ch = AudioChannel::new();
+        ch.set_session_volume_from_host(0.25);
+        // Guest raises the volume back: guest origin wins.
+        ch.set_session_volume(0.75);
+        assert_eq!(ch.session_volume(), 0.75);
+        assert_eq!(ch.session_volume_generation(), 2);
+        assert!(!ch.session_volume_from_host());
+        // Re-setting the current value from either side is
+        // not a new volume event.
+        ch.set_session_volume(0.75);
+        ch.set_session_volume_from_host(0.75);
+        assert_eq!(ch.session_volume_generation(), 2);
+        assert!(!ch.session_volume_from_host());
+    }
+
+    #[test]
+    fn host_volume_clamps_and_reset_clears_origin() {
+        let mut ch = AudioChannel::new();
+        ch.set_session_volume_from_host(1.5);
+        assert_eq!(ch.session_volume(), 1.0);
+        ch.set_session_volume_from_host(-0.5);
+        assert_eq!(ch.session_volume(), 0.0);
+        ch.reset();
+        assert_eq!(ch.session_volume(), 1.0);
+        assert_eq!(ch.session_volume_generation(), 0);
+        assert!(!ch.session_volume_from_host());
     }
 }

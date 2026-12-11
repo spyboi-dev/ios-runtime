@@ -101,7 +101,7 @@ public class MainActivity extends AppCompatActivity {
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final RuntimeBridge bridge = new RuntimeBridge();
-    private final AudioOutput audio = new AudioOutput(bridge);
+    private final AudioOutput audio = new AudioOutput(bridge, this);
 
     private AppLibrary library;
     private FrameLayout rootView;
