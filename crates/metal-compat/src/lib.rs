@@ -63,11 +63,12 @@ pub use encoders::{
 pub use mps::{gaussian_blur_rgba, histogram_rgba, sobel_rgba, MpsHistogram};
 pub use msl::{MslError, MslKernel, MslProgram, Uniforms};
 pub use driver_floor::{
-    apply_turnip_env_defaults, attempt_order, decide_driver, default_driver_record_path,
-    evaluate_floor, read_driver_selection, resolve_ca_async_env, resolve_tu_debug,
-    resolve_turnip_loader, timing_mode, turnip_loader_path, write_driver_selection,
-    DriverChoice, DriverDecision, DriverFeatures, EffectiveDriver, FloorEvaluation,
-    FloorFeature, TimingMode, ADRENOTOOLS_FILE_NAME, CA_DISABLE_ASYNCHRONOUS, FLOOR_FEATURES,
+    apply_turnip_env_defaults, attempt_order, check_draw_requirements, decide_driver,
+    default_driver_record_path, evaluate_floor, read_driver_selection, resolve_ca_async_env,
+    resolve_tu_debug, resolve_turnip_loader, timing_mode, turnip_loader_path,
+    write_driver_selection, DrawRefusal, DrawRequirements, DriverChoice, DriverDecision,
+    DriverFeatures, EffectiveDriver, FloorEvaluation, FloorFeature, FloorTier, TimingMode,
+    ADRENOTOOLS_FILE_NAME, CA_DISABLE_ASYNCHRONOUS, FLOOR_FEATURES, MIN_WORKGROUP_INVOCATIONS,
     TURNIP_DEBUG_DEFAULT, TURNIP_DRIVER_FILE_NAME, TURNIP_SHIM_FILE_NAME,
 };
 
