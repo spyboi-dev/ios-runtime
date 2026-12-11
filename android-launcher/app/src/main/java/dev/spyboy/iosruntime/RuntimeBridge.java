@@ -71,6 +71,9 @@ public class RuntimeBridge {
     /** Per-app sandbox directory for later launches. */
     public native int nativeSetSandboxDir(String path);
 
+    /** Device time zone id (e.g. Asia/Kolkata) for the guest clock. */
+    public native int nativeSetTimeZone(String zone);
+
     /** Saves a named snapshot of the app's sandbox state. */
     public native int nativeSnapshotCreate(String appId, String name, String snapshotsDir);
 

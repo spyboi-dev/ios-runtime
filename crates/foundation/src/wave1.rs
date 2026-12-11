@@ -90,7 +90,11 @@ impl Default for CalendarState {
     fn default() -> Self {
         Self {
             identifier: "gregorian".to_string(),
-            time_zone_name: "GMT".to_string(),
+            // A fresh calendar (currentCalendar) works in the
+            // system zone, not GMT.
+            time_zone_name: crate::locale::NSTimeZone::system_time_zone()
+                .name()
+                .to_string(),
             locale: None,
             first_weekday: 1,
             minimum_days_in_first_week: 1,
@@ -27679,14 +27683,34 @@ impl FoundationRuntime {
         }
     }
 
+    /// The host zone, independent of any set default.
+    fn system_zone_name(&self) -> String {
+        crate::locale::NSTimeZone::system_time_zone()
+            .name()
+            .to_string()
+    }
+
+    /// The default zone: the one set with setDefaultTimeZone:,
+    /// or the system zone while none is set.
+    fn default_zone_name(&self) -> String {
+        self.default_time_zone
+            .clone()
+            .unwrap_or_else(|| self.system_zone_name())
+    }
+
     fn time_zone_class(&mut self, selector: &str, args: &[FoundationValue]) -> FResult {
         match selector {
-            "localTimeZone" | "systemTimeZone" => {
-                let name = self.default_time_zone.clone().unwrap_or_else(|| "UTC".to_string());
+            // Apple split: systemTimeZone is always the host
+            // zone; localTimeZone follows the default zone when
+            // one was set (setDefaultTimeZone: moves it), else
+            // the system zone. defaultTimeZone is that same
+            // default-or-system value.
+            "systemTimeZone" => {
+                let name = self.system_zone_name();
                 Ok(FoundationValue::Object(self.alloc(FoundationObject::TimeZone { name })))
             }
-            "defaultTimeZone" => {
-                let name = self.default_time_zone.clone().unwrap_or_else(|| "UTC".to_string());
+            "localTimeZone" | "defaultTimeZone" => {
+                let name = self.default_zone_name();
                 Ok(FoundationValue::Object(self.alloc(FoundationObject::TimeZone { name })))
             }
             "setDefaultTimeZone:" => {
@@ -27741,7 +27765,10 @@ impl FoundationRuntime {
                     mutable: false,
                 })))
             }
-            "resetSystemTimeZone" => Ok(FoundationValue::Void),
+            "resetSystemTimeZone" => {
+                crate::locale::NSTimeZone::reset_system_time_zone();
+                Ok(FoundationValue::Void)
+            }
             _ => Err(no_method("NSTimeZone", selector)),
         }
     }
@@ -29330,7 +29357,9 @@ impl FoundationRuntime {
             Some(id) => self.time_zone_name_of(id),
             None => match state.calendar {
                 Some(calendar) => self.calendar_state(calendar).time_zone_name.clone(),
-                None => "UTC".to_string(),
+                // No explicit zone or calendar: the formatter
+                // works in the default zone.
+                None => self.default_zone_name(),
             },
         };
         let (first_weekday, minimum_days) = match state.calendar {
@@ -29448,9 +29477,9 @@ impl FoundationRuntime {
             }
             "timeZone" => Ok(match state.time_zone {
                 Some(id) => FoundationValue::Object(id),
-                None => FoundationValue::Object(
-                    self.alloc(FoundationObject::TimeZone { name: "UTC".to_string() }),
-                ),
+                None => FoundationValue::Object(self.alloc(FoundationObject::TimeZone {
+                    name: self.default_zone_name(),
+                })),
             }),
             "setTimeZone:" => {
                 let tz = a_opt_obj(args, 0);
@@ -32025,9 +32054,9 @@ impl FoundationRuntime {
             }
             "timeZone" => Ok(match state.time_zone {
                 Some(id) => FoundationValue::Object(id),
-                None => FoundationValue::Object(
-                    self.alloc(FoundationObject::TimeZone { name: "UTC".to_string() }),
-                ),
+                None => FoundationValue::Object(self.alloc(FoundationObject::TimeZone {
+                    name: self.default_zone_name(),
+                })),
             }),
             "setTimeZone:" => {
                 let tz = a_opt_obj(args, 0);
@@ -32094,9 +32123,16 @@ impl FoundationRuntime {
                 }
                 Ok(FoundationValue::Void)
             }
-            "timeZone" => Ok(FoundationValue::Object(
-                self.alloc(FoundationObject::TimeZone { name: "UTC".to_string() }),
-            )),
+            // NSISO8601DateFormatter defaults to GMT; a zone
+            // set with setTimeZone: is the one reported.
+            "timeZone" => Ok(FoundationValue::Object(self.alloc(
+                FoundationObject::TimeZone {
+                    name: match _tz {
+                        Some(id) => self.time_zone_name_of(id),
+                        None => "UTC".to_string(),
+                    },
+                },
+            ))),
             "setTimeZone:" => {
                 let tz = a_opt_obj(args, 0);
                 if let Some(FoundationObject::Iso8601Formatter { time_zone: slot, .. }) =
