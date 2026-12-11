@@ -331,3 +331,66 @@ not per aggregate.
   as its load. Folded into argument-buffers Tier 2
   expectations: returned-pack handles lower member-by-member
   to their loads.
+
+## Round 32 update (2026-12-11): aggregate refusals name their structure
+
+Commits 99fc823 + 97256bd (blessed in 9be7646). The arith
+family's aggregate walk refused many structures bare
+(Lowering(Arith), NotImplemented, no cause). Each site now
+names what it met:
+
+- Access PointerJoin: a member-wise phi's pointer member
+  that values of two representations reach, or only null
+  and undefined pointers; an extraction or incoming member
+  whose value is in another representation than the one it
+  is read in. The refusal kind moves from Lowering(Arith)
+  to Lowering(Access): these are pointer joins, not
+  arithmetic.
+- Access HandleClass: extraction of a handle of a class
+  other than a texture's or a sampler's.
+- Access PointerInAggregate: a member-wise phi with a
+  vector of pointers as a member.
+- LimitExceeded(WorkUnits): the member walks past
+  MAX_STEPS (4096). A census row meeting it counts as a
+  budget defect, which is intended.
+- Arith AggregateSize: nesting deeper than MAX_DEPTH (8)
+  or more than MAX_SCALARS (256) members or leaves. This
+  covers plain aggregate values (array, struct, vector)
+  through legal::scalars_within, not only member-wise
+  phis. A zero-length array, an empty struct and a type
+  the family does not hold keep their bare refusal: the
+  bound did not fire, so no bound is named.
+- Arith PointerAggregateOther: pointer constants other
+  than null/undefined, null pointers of no representation,
+  incoming members with no lowered value, members read in
+  another representation, plain-aggregate members reached
+  past their own value, whole reads of member-inserted
+  aggregates outside a phi, non-pointer members of
+  undefined/null aggregates read outside a phi, and
+  pointers provenance did not reach.
+- Invariants (out-of-range lookups, shape mismatches, a
+  member-wise phi neither planned nor refused) surface as
+  Error::Internal, never panics.
+
+The discipline: a refusal names the structure and the
+bound that fired; classification follows what the refusal
+is (a pointer join is Access even inside the arith walk);
+work budgets are counted defects, not silent truncation;
+internal inconsistencies are errors on the same channel,
+not crashes.
+
+Our state: metal-compat's MSL parser (msl.rs) recurses in
+parse_factor on unary minus, parentheses, constructor
+arguments and sample arguments with no depth bound, and
+eval recurses over the expression tree. Guest shader
+source is untrusted input: a deeply nested shader
+overflows the host stack instead of refusing. MslError
+(Parse / Type / UnknownName) names no bound and no
+structure. Adopted as verify/msl-parse-bounds: a parser
+depth budget and an eval/emit work budget, typed refusals
+naming the bound and the structure that fired it,
+invariants as errors, and a probe that deep nesting
+refuses typed with no crash while existing shader tests
+pass unchanged. The numeric bounds are ours to pick for
+our grammar; the naming and classification discipline is
+the adoption.

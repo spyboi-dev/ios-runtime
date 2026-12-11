@@ -273,3 +273,35 @@ Source: SwiftOpenUI PR #412 (87ebaf5, MIT).
   relative to that em), adopted as
   verify/swiftui-symbol-sizing: fill-component rule,
   ink-fit box, filled-vs-outlined ink probe.
+
+## Round 32 update (2026-12-11): .fill rollout to GTK4 and Web (#420, #421)
+
+Commits d954b84 (#420, GTK4) and 369cc75 (#421, Web)
+complete the round-26 #419 fill-component rule on every
+backend. The filled glyphs come from a filled Material
+Symbols font instance registered beside the outlined one
+at startup. The transferable details beyond the shared
+rule:
+
+- Filled-ness is fixed in the symbol markup at creation:
+  the markup names the filled family and the size, so a
+  .font() style on the label cannot change either.
+- A scale changed by state rebuilds through the same
+  markup function, so a filled symbol stays filled across
+  rebuilds.
+- Only mapped system names fill. Image(material:) and the
+  missing-symbol placeholder stay outlined: filled is a
+  property of the SF name, not of the rendering surface.
+
+Our state: verify/swiftui-symbol-sizing (786b723, pushed,
+not merged) implements the any-component fill rule
+(symbol_is_filled: any dot-separated part equal to
+"fill"), resolves the glyph with the fill component
+removed, and draws filled closed shapes with inner marks
+knocked out. SymbolSpec keeps the full name and the
+symbol cache key includes it, so a resized symbol keeps
+its filled form. Bundle and asset images never pass
+through render_symbol, so non-system images cannot fill.
+Folded into the symbol-sizing publish expectations:
+filled fixed at creation, preserved across resize and
+rebuild, system names only. No new slice.

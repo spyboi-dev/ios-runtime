@@ -138,3 +138,37 @@ without this. Folded into surface-repaint/teardown
 expectations: slow-release logs name the handing-over
 thread and the queue wait, separating release cost from
 queue cost.
+
+## Round 32 update (2026-12-11): error-buffer GPU times on hardware (Q54, 9f3efc8)
+
+Q54 measured buffers that protection options failed, on
+three GPUs. On an M3 Max under macOS 27.0.1, a buffer a
+blit from a Memoryless texture ends with InvalidResource
+reports status Error with positive, ordered GPU times and
+a span that is not zero, and the queue's next buffer
+completes. What lands of such a buffer's other work is
+undefined in Metal's documentation; the M3 Max kept it up
+to the buffer's last event signal before the failing
+encoder. The runtime runs every command but the refused
+one; the host does not emulate the M3's partial
+retention.
+
+This corrects the round-13 translator expectation
+(metal2vulkan drops an errored buffer's placed timestamps
+and reports GPU times of 0) with hardware evidence: on
+real hardware the errored buffer's times are measured and
+positive. The zero-times behavior is a translator choice,
+not a Metal semantic.
+
+Our state: MTLCommandBuffer gpuStartTime/gpuEndTime are
+registry entries with no timing surface in metal-compat
+yet (round10 has the InvalidResource error shape and
+completion). Folded into metal-depth expectations for when
+command-buffer times land: an errored buffer reports
+measured positive times with start before end, the next
+buffer on the queue is unaffected, and partial-work
+retention up to the last event signal is the hardware
+shape — whether the host retains or discards the other
+work is a documented host choice, not an accident. No
+slice: fabricating times before a real timestamp surface
+exists would prove nothing.
