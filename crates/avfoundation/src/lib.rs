@@ -11,6 +11,7 @@
 //! and a WAV file sink for verification.
 
 pub mod audio_output;
+pub mod audio_queue;
 pub mod decode;
 pub mod mp4;
 pub mod engine;
@@ -40,6 +41,10 @@ pub mod video;
 pub use audio_output::{
     AudioTimeStamp, DeviceClock, FnHostClock, HostClock, MonotonicHostClock,
     DEFAULT_PERIOD_FRAMES,
+};
+pub use audio_queue::{
+    AudioQueueError, AudioQueueTable, AudioStreamFormat, DecodedPcmSource, FrameSource,
+    OfflineRenderOutcome,
 };
 pub use engine::{AVAudioEngine, AVAudioMixerNode, AVAudioPlayerNode, AVAudioUnit};
 pub use export::{

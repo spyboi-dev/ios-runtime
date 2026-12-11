@@ -8,7 +8,7 @@
 use std::fmt;
 use std::path::Path;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum AudioOutputError {
     Io(String),
     WrongState {
@@ -264,6 +264,25 @@ pub struct AudioTimeStamp {
     /// IO period index: `floor(elapsed / period)` from
     /// the anchor.
     pub period_index: u64,
+}
+
+impl AudioTimeStamp {
+    /// A timestamp naming only a sample position (offline
+    /// rendering records the guest's position; host time
+    /// and period stay zero).
+    pub fn at_sample(sample_time: f64) -> Self {
+        Self {
+            sample_time,
+            host_time: 0,
+            period_index: 0,
+        }
+    }
+}
+
+impl Default for AudioTimeStamp {
+    fn default() -> Self {
+        Self::at_sample(0.0)
+    }
 }
 
 /// CoreAudio-style device clock for the output path.

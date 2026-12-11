@@ -305,3 +305,22 @@ through render_symbol, so non-system images cannot fill.
 Folded into the symbol-sizing publish expectations:
 filled fixed at creation, preserved across resize and
 rebuild, system names only. No new slice.
+
+## Round 34 update (2026-12-11): symbol size from .font() (#424)
+
+Symbol em size derives from the font: em = font size x
+20/14 x the `.imageScale` ratio to `.medium`. A symbol
+with no font is sized for `.body` (14 pt), drawing at a
+20 px em — the same as under `.font(.body)`. A `.font()`
+on a container reaches the symbols under it; the
+innermost font wins. The GTK box is at least the em (an
+approximation so large symbols are not clipped); Win32
+ink-fits the box as macOS does.
+
+Ours (`verify/swiftui-symbol-sizing`): `render_symbol`
+scales by an em factor with image-scale configuration and
+an ink-fit box. Publish expectations: em = font x 20/14
+x scale ratio, no-font default `.body`, ink-fit box per
+macOS (GTK's >= em box is their approximation, not the
+target). Container-font propagation is SwiftUI
+environment work in the swiftui-exec line.
