@@ -871,22 +871,29 @@ mod tests {
         assert_eq!(mali_eval.missing_names(), "shaderOutputLayer");
         assert_eq!(mali_eval.workgroup_shortfall(), None);
 
-        // 511 invocations is under the small floor too, with
-        // or without layer output, and the shortfall is named.
+        // Under the 64-wide kernel size is below floor too,
+        // with or without layer output, and the shortfall is
+        // named. 511 invocations clears the kernel-size bar:
+        // the 512 figure is a report reference, not the gate.
         for layer in [false, true] {
             let short = DriverFeatures {
                 shader_output_layer: layer,
-                max_compute_workgroup_invocations: 511,
+                max_compute_workgroup_invocations: 63,
                 ..full
             };
             let eval = evaluate_floor(&short);
             assert_eq!(eval.tier, FloorTier::BelowFloor);
             assert!(!eval.gpu_usable());
-            assert_eq!(eval.workgroup_shortfall(), Some((511, 512)));
+            assert_eq!(eval.workgroup_shortfall(), Some((63, 64)));
             assert!(eval
                 .missing_names()
-                .contains("maxComputeWorkGroupInvocations<512"));
+                .contains("maxComputeWorkGroupInvocations<64"));
         }
+        let five_eleven = DriverFeatures {
+            max_compute_workgroup_invocations: 511,
+            ..full
+        };
+        assert_eq!(evaluate_floor(&five_eleven).tier, FloorTier::Full);
 
         // Any other missing feature is below the small floor
         // even at 512 invocations with layer output present.

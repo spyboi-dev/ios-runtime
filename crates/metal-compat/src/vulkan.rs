@@ -3303,7 +3303,8 @@ mod tests {
         assert!(packed_compact.contains("vulkan=1.1;d32=0;verdict=ready;"));
         assert!(packed_compact.contains("depth=D24_UNORM_S8_UINT;"));
         assert!(packed_compact.contains("detail=limited:depth precision reduced"));
-        assert!(packed_compact.contains("floor=pass;driver=system;timing=untimed"));
+        assert!(packed_compact
+            .contains("floor=pass;tier=full;driver=system;timing=untimed"));
 
         let none = GpuCapabilityReport::from_device(
             "Test GPU".to_string(),
@@ -3375,7 +3376,7 @@ mod tests {
         assert_eq!(turnip.verdict, GpuVerdict::Full);
         assert!(turnip
             .compact()
-            .contains("verdict=ready;depth=D32_SFLOAT;detail=full;floor=pass;driver=turnip;timing=untimed"));
+            .contains("verdict=ready;depth=D32_SFLOAT;detail=full;floor=pass;tier=full;driver=turnip;timing=untimed"));
     }
 
     #[test]
