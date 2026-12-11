@@ -128,6 +128,20 @@ pub struct PlayerState {
     /// Guest buffer holding the CMTime struct passed to
     /// periodic-observer blocks (24 bytes, allocated once).
     pub cmtime_buf: u64,
+    /// MP4 video dimensions (reported even when frames
+    /// are validated but not pixel-decoded on this host).
+    pub video_width: u32,
+    pub video_height: u32,
+    /// Per-frame presentation times for MP4 assets.
+    pub frame_times: Vec<f64>,
+    /// Video sample index the last seek landed on
+    /// (keyframe seek), usize::MAX when never seeked.
+    pub last_seek_sample: usize,
+    /// MP4 track facts for probes/diagnostics.
+    pub mp4_video_samples: usize,
+    pub mp4_audio_samples: usize,
+    pub mp4_audio_codec: String,
+    mp4_video_track: Option<avfoundation::mp4::Track>,
 }
 
 pub struct TimeObserver {
@@ -159,6 +173,14 @@ impl PlayerState {
             ended: false,
             next_observer_id: 1,
             cmtime_buf: 0,
+            video_width: 0,
+            video_height: 0,
+            frame_times: Vec::new(),
+            last_seek_sample: usize::MAX,
+            mp4_video_samples: 0,
+            mp4_audio_samples: 0,
+            mp4_audio_codec: String::new(),
+            mp4_video_track: None,
         }
     }
 
@@ -166,8 +188,82 @@ impl PlayerState {
         if self.frames.is_empty() {
             return 0;
         }
+        if !self.frame_times.is_empty() {
+            let mut idx = 0usize;
+            for (i, t) in self.frame_times.iter().enumerate() {
+                if *t <= self.current_time {
+                    idx = i;
+                } else {
+                    break;
+                }
+            }
+            return idx.min(self.frames.len() - 1);
+        }
         let idx = (self.current_time * self.frame_rate) as usize;
         idx.min(self.frames.len() - 1)
+    }
+
+    /// Load media bytes (AVFX, WAV, or MP4) into this
+    /// player. Returns false when the container does not
+    /// parse. MP4 audio decodes through the decoder
+    /// interface (PCM in-process; AAC via MediaCodec on
+    /// Android, typed refusal on host stub); MP4 video
+    /// frames with pixels come from the decoder, while
+    /// validated-only frames still set dimensions, frame
+    /// times, and duration.
+    pub fn load_bytes(&mut self, bytes: &[u8]) -> bool {
+        let Some(parsed) = parse_media(bytes) else {
+            return false;
+        };
+        self.frames = parsed.frames;
+        self.frame_rate = parsed.frame_rate;
+        self.audio_samples = parsed.audio;
+        self.audio_channels = parsed.channels;
+        self.audio_rate = parsed.rate;
+        self.duration = parsed.duration;
+        self.video_width = parsed.video_width;
+        self.video_height = parsed.video_height;
+        self.frame_times = parsed.frame_times;
+        self.mp4_video_samples = parsed.mp4_video_samples;
+        self.mp4_audio_samples = parsed.mp4_audio_samples;
+        self.mp4_audio_codec = parsed.mp4_audio_codec;
+        self.mp4_video_track = parsed.mp4_video_track;
+        self.current_time = 0.0;
+        self.playing = false;
+        self.rate = 0.0;
+        self.ended = false;
+        self.last_seek_sample = usize::MAX;
+        self.sink = avfoundation::audio_output::WavFileSink::new(parsed.channels.max(1));
+        self.audio_played = 0;
+        for observer in self.observers.iter_mut() {
+            observer.last_fired = 0.0;
+        }
+        true
+    }
+
+    /// Seek to a time; for MP4 assets records the keyframe
+    /// sample the seek lands on.
+    pub fn seek_to(&mut self, target: f64) {
+        self.current_time = target;
+        if let Some(track) = &self.mp4_video_track {
+            self.last_seek_sample = track.seek_sample(target);
+        }
+    }
+
+    /// Advance the playback clock by dt seconds (the same
+    /// tick the render path drives). Returns true at end.
+    pub fn advance(&mut self, dt: f64) -> bool {
+        let (_firings, _span) = tick_player_state(self, dt);
+        self.ended
+    }
+
+    /// RMS of the audio fed to the sink so far.
+    pub fn played_audio_rms(&self) -> f64 {
+        let samples = self.sink.samples();
+        if samples.is_empty() {
+            return 0.0;
+        }
+        (samples.iter().map(|s| (*s as f64).powi(2)).sum::<f64>() / samples.len() as f64).sqrt()
     }
 }
 
@@ -1149,9 +1245,12 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
 // Containers decoded host-side: the AVFX test container
 // (magic, u32 width, u32 height, u32 fps_milli, u32
 // frame_count, u32 wav_len, WAV bytes, RGBA frames) and
-// bare WAV files (audio-only assets). WAV decoding is
-// real PCM16 at any rate/channel count. MP4/H.264/AAC
-// are not decoded; such assets fail to load.
+// bare WAV files (audio-only assets), and MP4 files
+// (ISO-BMFF demux in avfoundation::mp4; PCM audio
+// decodes in-process, AAC/H.264 decode through
+// MediaCodec on Android with validating stubs
+// elsewhere — see avfoundation::decode). WAV decoding
+// is real PCM16 at any rate/channel count.
 //
 // Ticking is deterministic: the session render path ticks
 // every playing player by a fixed 1/60 s per render (see
@@ -1196,6 +1295,132 @@ struct ParsedMedia {
     channels: u16,
     rate: u32,
     duration: f64,
+    video_width: u32,
+    video_height: u32,
+    frame_times: Vec<f64>,
+    mp4_video_samples: usize,
+    mp4_audio_samples: usize,
+    mp4_audio_codec: String,
+    mp4_video_track: Option<avfoundation::mp4::Track>,
+}
+
+impl ParsedMedia {
+    fn plain(frames: Vec<MediaFrame>, frame_rate: f64, audio: Vec<i16>, channels: u16, rate: u32, duration: f64) -> Self {
+        let (video_width, video_height) = frames
+            .first()
+            .map(|f| (f.width, f.height))
+            .unwrap_or((0, 0));
+        ParsedMedia {
+            frames,
+            frame_rate,
+            audio,
+            channels,
+            rate,
+            duration,
+            video_width,
+            video_height,
+            frame_times: Vec::new(),
+            mp4_video_samples: 0,
+            mp4_audio_samples: 0,
+            mp4_audio_codec: String::new(),
+            mp4_video_track: None,
+        }
+    }
+}
+
+/// Parse an MP4 file: demux, decode audio through the
+/// decoder interface, decode/validate video samples.
+/// AAC on a host without a decoder loads with duration
+/// and tracks but no audio samples (typed refusal inside
+/// the decoder; nothing fabricated).
+fn parse_mp4(bytes: &[u8]) -> Option<ParsedMedia> {
+    use avfoundation::decode::{make_audio_decoder, make_video_decoder};
+    let file = avfoundation::mp4::parse(bytes).ok()?;
+    let duration = file.duration_secs();
+    let mut audio: Vec<i16> = Vec::new();
+    let mut channels = 1u16;
+    let mut rate = 8000u32;
+    let mut mp4_audio_samples = 0usize;
+    let mut mp4_audio_codec = String::new();
+    if let Some(track) = file.audio_track() {
+        mp4_audio_samples = track.samples.len();
+        mp4_audio_codec = format!("{:?}", track.codec);
+        channels = track.channels.max(1);
+        rate = if track.sample_rate > 0 { track.sample_rate } else { 8000 };
+        if let Ok(mut decoder) = make_audio_decoder(track) {
+            for sample in &track.samples {
+                let Ok(data) = file.sample_bytes(bytes, sample) else { break };
+                match decoder.decode(data) {
+                    Ok(mut pcm) => audio.append(&mut pcm),
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    let mut frames: Vec<MediaFrame> = Vec::new();
+    let mut frame_times: Vec<f64> = Vec::new();
+    let mut frame_rate = 30.0f64;
+    let mut video_width = 0u32;
+    let mut video_height = 0u32;
+    let mut mp4_video_samples = 0usize;
+    let mut mp4_video_track = None;
+    if let Some(track) = file.video_track() {
+        mp4_video_samples = track.samples.len();
+        video_width = track.width;
+        video_height = track.height;
+        if track.timescale > 0 && track.samples.len() > 1 {
+            let span = track.samples.last().map(|s| s.pts + s.duration as u64).unwrap_or(0) as f64
+                / track.timescale as f64;
+            if span > 0.0 {
+                frame_rate = track.samples.len() as f64 / span;
+            }
+        }
+        if let Ok(mut decoder) = make_video_decoder(track) {
+            if let Some(sps) = decoder.sps_info() {
+                video_width = sps.width;
+                video_height = sps.height;
+            }
+            for sample in &track.samples {
+                let Ok(data) = file.sample_bytes(bytes, sample) else { break };
+                let pts = if track.timescale > 0 {
+                    sample.pts as f64 / track.timescale as f64
+                } else {
+                    0.0
+                };
+                match decoder.decode(data, pts, sample.sync) {
+                    Ok(decoded) => {
+                        for frame in decoded {
+                            if !frame.rgba.is_empty() {
+                                frame_times.push(frame.pts_secs);
+                                frames.push(MediaFrame {
+                                    width: frame.width,
+                                    height: frame.height,
+                                    rgba: frame.rgba,
+                                });
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        mp4_video_track = Some(track.clone());
+    }
+    Some(ParsedMedia {
+        frames,
+        frame_rate,
+        audio,
+        channels,
+        rate,
+        duration,
+        video_width,
+        video_height,
+        frame_times,
+        mp4_video_samples,
+        mp4_audio_samples,
+        mp4_audio_codec,
+        mp4_video_track,
+    })
 }
 
 /// Parse a PCM16 WAV file: (interleaved samples, channels,
@@ -1294,18 +1519,14 @@ fn parse_media(bytes: &[u8]) -> Option<ParsedMedia> {
             0.0
         };
         let duration = video_duration.max(wav_duration(&audio, channels, rate));
-        return Some(ParsedMedia { frames, frame_rate, audio, channels, rate, duration });
+        return Some(ParsedMedia::plain(frames, frame_rate, audio, channels, rate, duration));
+    }
+    if avfoundation::mp4::looks_like_mp4(bytes) {
+        return parse_mp4(bytes);
     }
     let (audio, channels, rate) = parse_wav(bytes)?;
     let duration = wav_duration(&audio, channels, rate);
-    Some(ParsedMedia {
-        frames: Vec::new(),
-        frame_rate: 30.0,
-        audio,
-        channels,
-        rate,
-        duration,
-    })
+    Some(ParsedMedia::plain(Vec::new(), 30.0, audio, channels, rate, duration))
 }
 
 /// Read and parse a media file at a guest path, resolved
@@ -1510,24 +1731,13 @@ pub(crate) fn tick_players(cell: &Rc<RefCell<HleState>>, core: &mut BridgeCore) 
 }
 
 fn load_asset(state: &mut HleState, addr: u64, path: &str) -> bool {
-    let Some(parsed) = read_media(state, path) else {
+    let (host, _) = state.libsys.resolve_path(path);
+    let Ok(bytes) = std::fs::read(&host) else {
         return false;
     };
     let player = player_state(state, addr);
-    player.frames = parsed.frames;
-    player.frame_rate = parsed.frame_rate;
-    player.audio_samples = parsed.audio;
-    player.audio_channels = parsed.channels;
-    player.audio_rate = parsed.rate;
-    player.duration = parsed.duration;
-    player.current_time = 0.0;
-    player.playing = false;
-    player.rate = 0.0;
-    player.ended = false;
-    player.sink = avfoundation::audio_output::WavFileSink::new(parsed.channels.max(1));
-    player.audio_played = 0;
-    for observer in player.observers.iter_mut() {
-        observer.last_fired = 0.0;
+    if !player.load_bytes(&bytes) {
+        return false;
     }
     update_layer_contents(state, addr);
     true
@@ -1574,7 +1784,7 @@ fn call_player_op(
                     } else {
                         v0.max(0.0)
                     };
-                    player.current_time = target;
+                    player.seek_to(target);
                     player.ended = player.duration > 0.0 && target >= player.duration;
                     let mut firings = Vec::new();
                     for observer in player.observers.iter_mut() {
@@ -1694,8 +1904,12 @@ fn call_player_op(
             gate.x[0] = state
                 .media_players
                 .get(&player_addr)
-                .and_then(|p| p.frames.first())
-                .map(|f| ((f.width as u64) << 32) | f.height as u64)
+                .map(|p| {
+                    p.frames
+                        .first()
+                        .map(|f| ((f.width as u64) << 32) | f.height as u64)
+                        .unwrap_or(((p.video_width as u64) << 32) | p.video_height as u64)
+                })
                 .unwrap_or(0);
         }
         67 => {
@@ -1708,8 +1922,12 @@ fn call_player_op(
             let path = read_path(core, x[2], x[3]);
             let mut state = cell.borrow_mut();
             gate.x[0] = read_media(&mut state, &path)
-                .and_then(|m| m.frames.into_iter().next())
-                .map(|f| ((f.width as u64) << 32) | f.height as u64)
+                .map(|m| {
+                    m.frames
+                        .first()
+                        .map(|f| ((f.width as u64) << 32) | f.height as u64)
+                        .unwrap_or(((m.video_width as u64) << 32) | m.video_height as u64)
+                })
                 .unwrap_or(0);
         }
         // 69 setSessionVolume: v0 = AVAudioSession outputVolume.
