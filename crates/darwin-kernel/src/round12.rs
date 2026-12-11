@@ -206,10 +206,15 @@ impl MachNotify12 {
         // A notification addressed to a port that is
         // itself already dead is dropped: the kernel
         // checks the notify port still holds a receive
-        // right before delivering (and before bumping
-        // any dead-name uref for the delivery).
-        if notify_port == MACH_PORT_DEAD12
-            || self.ports.get(&notify_port).is_some_and(|p| !p.alive)
+        // right before delivering. A dead-name
+        // notification is the exception: the name whose
+        // port died receives the notification's
+        // reference even when the notification's own
+        // port died first (round 19 oracle), so the
+        // delivery is recorded either way.
+        if kind != NOTIFY_DEAD_NAME12
+            && (notify_port == MACH_PORT_DEAD12
+                || self.ports.get(&notify_port).is_some_and(|p| !p.alive))
         {
             self.stats.dropped_dead_notify += 1;
             return;
@@ -379,10 +384,19 @@ impl MachNotify12 {
         ) {
             return Err(errno("mach_port_request_notification", EINVAL));
         }
-        // A dead-name request on `MACH_PORT_DEAD` itself
-        // fires at once; the name is already a dead name.
+        // The name is already a dead name (round 19
+        // oracle): taking a request back is not an
+        // error, a send-possible request is answered at
+        // once, and any other request — dead-name
+        // included — is refused.
         if port == MACH_PORT_DEAD12 {
-            if kind == NOTIFY_DEAD_NAME12 && notify_port != MACH_PORT_NULL12 {
+            if notify_port == MACH_PORT_NULL12 {
+                return Ok(RequestOutcome12 {
+                    previous: 0,
+                    fired_immediately: false,
+                });
+            }
+            if kind == NOTIFY_SEND_POSSIBLE12 {
                 self.stats.requests += 1;
                 self.fire12(port, notify_port, kind, sync);
                 self.stats.immediate += 1;
@@ -396,6 +410,31 @@ impl MachNotify12 {
         let state = self
             .state12(port)
             .ok_or_else(|| mach_err(format!("unknown Mach port {port}")))?;
+        if !state.alive {
+            // A dead name still in the table: same
+            // answers as `MACH_PORT_DEAD` above.
+            if notify_port == MACH_PORT_NULL12 {
+                let previous = self
+                    .requests
+                    .remove(&(port, kind))
+                    .map(|r| r.notify_port)
+                    .unwrap_or(0);
+                return Ok(RequestOutcome12 {
+                    previous,
+                    fired_immediately: false,
+                });
+            }
+            if kind == NOTIFY_SEND_POSSIBLE12 {
+                self.stats.requests += 1;
+                self.fire12(port, notify_port, kind, sync);
+                self.stats.immediate += 1;
+                return Ok(RequestOutcome12 {
+                    previous: 0,
+                    fired_immediately: true,
+                });
+            }
+            return Err(errno("mach_port_request_notification", EINVAL));
+        }
         self.stats.requests += 1;
         let previous = self
             .requests
@@ -1583,24 +1622,30 @@ mod tests {
 
     #[test]
     fn dead_name_request_on_dead_port_fires_immediately() {
+        // Round 19 oracle: a dead-name request on a
+        // name that is already dead is refused, not
+        // fired; only a send-possible request is
+        // answered at once, and taking a request back
+        // from a dead name is not an error.
         let mut center = MachNotify12::new12();
         center.allocate12(10, 4).unwrap();
         center.add_send12(10, 1).unwrap();
         center.destroy_receive12(10).unwrap();
-        let outcome = center
+        assert!(center
             .request12(10, NOTIFY_DEAD_NAME12, 77, 0)
+            .is_err());
+        let outcome = center
+            .request12(10, NOTIFY_SEND_POSSIBLE12, 77, 0)
             .unwrap();
         assert!(outcome.fired_immediately);
         assert_eq!(outcome.previous, 0);
-        // A second request replaces nothing armed but
-        // still fires at once; the first request was
-        // consumed by its own immediate delivery.
         let outcome = center
-            .request12(10, NOTIFY_DEAD_NAME12, 78, 0)
+            .request12(10, NOTIFY_DEAD_NAME12, MACH_PORT_NULL12, 0)
             .unwrap();
-        assert!(outcome.fired_immediately);
-        assert_eq!(center.deliveries12().len(), 2);
-        assert_eq!(center.stats12().immediate, 2);
+        assert!(!outcome.fired_immediately);
+        assert_eq!(center.deliveries12().len(), 1);
+        assert_eq!(center.deliveries12()[0].kind, NOTIFY_SEND_POSSIBLE12);
+        assert_eq!(center.stats12().immediate, 1);
     }
 
     #[test]
@@ -1830,17 +1875,29 @@ mod tests {
 
     #[test]
     fn probe_dead_notify_port_drops_delivery() {
+        // Round 19 oracle: a name whose port died with
+        // a dead-name request queued receives the
+        // notification's reference even when the
+        // notification's own port died first, so the
+        // dead-name delivery is recorded. Other kinds
+        // addressed to a dead notify port still drop.
         let mut center = MachNotify12::new12();
         center.allocate12(10, 4).unwrap();
         center.add_send12(10, 1).unwrap();
         center.allocate12(20, 4).unwrap();
         center.add_send12(20, 1).unwrap();
         center.request12(10, NOTIFY_DEAD_NAME12, 20, 0).unwrap();
-        // The notify port dies first; the dead-name
-        // delivery to it is dropped, not delivered.
+        center.request12(10, NOTIFY_PORT_DELETED12, 20, 0).unwrap();
+        // The notify port dies first.
         center.destroy_receive12(20).unwrap();
         center.destroy_receive12(10).unwrap();
-        assert!(center.deliveries12().is_empty());
+        assert_eq!(center.deliveries12().len(), 1);
+        assert_eq!(center.deliveries12()[0].kind, NOTIFY_DEAD_NAME12);
+        assert_eq!(center.deliveries12()[0].notify_port, 20);
+        // The port-deleted delivery drops when the
+        // name is finally deleted.
+        center.deallocate12(10).unwrap();
+        assert_eq!(center.deliveries12().len(), 1);
         assert_eq!(center.stats12().dropped_dead_notify, 1);
     }
 

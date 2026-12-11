@@ -85,6 +85,25 @@ pub const MACH_PORT_LIMITS_INFO: u32 = 0;
 pub const MACH_PORT_RECEIVE_STATUS: u32 = 1;
 pub const MACH_PORT_DNREQUESTS_INFO: u32 = 2;
 
+/// `kern_return_t` values (`mach/kern_return.h`) for the
+/// answers this registry produces. The XNU answers were
+/// pinned by the round 19 ABI oracle
+/// (`docs/reference/idroid.md`): inserting a set member
+/// twice is `KERN_ALREADY_IN_SET`, inserting into a name
+/// that is not a set is `KERN_INVALID_RIGHT`, a dead-name
+/// request on a dead name is `KERN_INVALID_ARGUMENT`.
+pub const KERN_SUCCESS: u32 = 0;
+pub const KERN_INVALID_ARGUMENT: u32 = 4;
+pub const KERN_ALREADY_IN_SET: u32 = 11;
+pub const KERN_NOT_IN_SET: u32 = 12;
+pub const KERN_NAME_EXISTS: u32 = 13;
+pub const KERN_INVALID_NAME: u32 = 15;
+pub const KERN_INVALID_RIGHT: u32 = 17;
+pub const KERN_INVALID_CAPABILITY: u32 = 20;
+pub const KERN_RIGHT_EXISTS: u32 = 21;
+pub const KERN_NOT_WAITING: u32 = 48;
+pub const KERN_OPERATION_TIMED_OUT: u32 = 49;
+
 /// Attributes of one port. `qlimit` is the message queue limit
 /// (receive status reports it too); `msgcount` is the queued
 /// message count; `sorights` counts send-once rights outstanding.
@@ -134,6 +153,36 @@ pub enum MachPortError {
     NotAPortSet(u32),
     InvalidRight(u32),
     PortAlreadyRegistered(u32),
+    /// `mach_port_insert_member` on a port already in a
+    /// set: membership is exclusive and insert never
+    /// moves, so XNU answers `KERN_ALREADY_IN_SET`.
+    AlreadyInSet { port: u32, set: u32 },
+    /// `mach_port_extract_member` on a port that is not
+    /// a member of the named set: `KERN_NOT_IN_SET`.
+    NotInSet { port: u32, set: u32 },
+    /// A request XNU refuses as `KERN_INVALID_ARGUMENT`,
+    /// e.g. a dead-name notification on a dead name.
+    InvalidArgument,
+}
+
+impl MachPortError {
+    /// The `kern_return_t` XNU answers for this error.
+    pub fn kern_return(&self) -> u32 {
+        match self {
+            Self::UnknownPort(_) => KERN_INVALID_NAME,
+            Self::RightNotHeld { .. } => KERN_INVALID_RIGHT,
+            Self::RightAlreadyHeld { .. } => KERN_RIGHT_EXISTS,
+            Self::RefcountUnderflow { .. } => KERN_INVALID_RIGHT,
+            // Inserting into a name that is not a set is
+            // `KERN_INVALID_RIGHT` (round 19 oracle).
+            Self::NotAPortSet(_) => KERN_INVALID_RIGHT,
+            Self::InvalidRight(_) => KERN_INVALID_RIGHT,
+            Self::PortAlreadyRegistered(_) => KERN_NAME_EXISTS,
+            Self::AlreadyInSet { .. } => KERN_ALREADY_IN_SET,
+            Self::NotInSet { .. } => KERN_NOT_IN_SET,
+            Self::InvalidArgument => KERN_INVALID_ARGUMENT,
+        }
+    }
 }
 
 impl fmt::Display for MachPortError {
@@ -154,11 +203,46 @@ impl fmt::Display for MachPortError {
             Self::PortAlreadyRegistered(p) => {
                 write!(f, "Mach port {p} is already registered")
             }
+            Self::AlreadyInSet { port, set } => {
+                write!(f, "port {port} is already in port set {set}")
+            }
+            Self::NotInSet { port, set } => {
+                write!(f, "port {port} is not in port set {set}")
+            }
+            Self::InvalidArgument => write!(f, "invalid argument")
         }
     }
 }
 
 impl std::error::Error for MachPortError {}
+
+/// What a port name holds, for the semaphore
+/// signal/wait classification (see
+/// `MachPortRegistry::classify_name`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameKind {
+    /// No such name, `MACH_PORT_NULL`, or a dead name:
+    /// `KERN_INVALID_NAME`.
+    DeadOrNone,
+    /// A receive right alone, or a port set:
+    /// `KERN_INVALID_RIGHT`.
+    ReceiveOrSet,
+    /// A send or send-once right to something that is
+    /// not a semaphore: `KERN_INVALID_CAPABILITY`.
+    SendToOther,
+}
+
+impl NameKind {
+    /// The `kern_return_t` for signalling or waiting a
+    /// name of this kind that holds no semaphore.
+    pub fn kern_return(&self) -> u32 {
+        match self {
+            Self::DeadOrNone => KERN_INVALID_NAME,
+            Self::ReceiveOrSet => KERN_INVALID_RIGHT,
+            Self::SendToOther => KERN_INVALID_CAPABILITY,
+        }
+    }
+}
 
 #[derive(Debug)]
 struct PortRecord {
@@ -225,8 +309,53 @@ impl MachPortRegistry {
     }
 
     /// The port set a port is a member of, if any.
+    /// Membership is a yes/no fact (`mps_pset` reports
+    /// membership, not a count): a port is in at most
+    /// one set.
     pub fn member_of(&self, port: u32) -> Option<u32> {
         self.ports.get(&port).and_then(|r| r.set)
+    }
+
+    /// Whether `port` is a member of `set`.
+    pub fn is_member(&self, port: u32, set: u32) -> bool {
+        self.member_of(port) == Some(set)
+    }
+
+    /// Whether a name is a dead name: `MACH_PORT_DEAD`,
+    /// or a registered name holding no rights.
+    pub fn is_dead_name(&self, port: u32) -> bool {
+        port == MACH_PORT_DEAD
+            || self
+                .ports
+                .get(&port)
+                .is_some_and(|r| r.rights.is_empty())
+    }
+
+    /// What a name holds, classified the way XNU
+    /// classifies a name that holds no semaphore when
+    /// it is signalled or waited (round 19 oracle):
+    /// nothing or a dead name, a receive right alone
+    /// or a port set, or a send right to something
+    /// else. A send or send-once right dominates: a
+    /// name holding one is a send right to something
+    /// else even when it also holds receive.
+    pub fn classify_name(&self, port: u32) -> NameKind {
+        if port == MACH_PORT_NULL || self.is_dead_name(port) {
+            return NameKind::DeadOrNone;
+        }
+        let Some(record) = self.ports.get(&port) else {
+            return NameKind::DeadOrNone;
+        };
+        if record.rights.contains_key(&MachRight::Send)
+            || record.rights.contains_key(&MachRight::SendOnce)
+        {
+            return NameKind::SendToOther;
+        }
+        if record.rights.contains_key(&MachRight::DeadName) {
+            return NameKind::DeadOrNone;
+        }
+        // Receive alone, or a port set.
+        NameKind::ReceiveOrSet
     }
 
     /// Members of a port set, in current service order.
@@ -394,12 +523,20 @@ impl MachPortRegistry {
             };
             // Guard: a notification addressed to an
             // already-dead notify port (a dead name, or
-            // `MACH_PORT_DEAD`) is dropped.
-            let notify_dead = req.sync_port == MACH_PORT_DEAD
-                || self
-                    .ports
-                    .get(&req.sync_port)
-                    .is_some_and(|r| r.rights.is_empty());
+            // `MACH_PORT_DEAD`) is dropped — except a
+            // dead-name notification: the name whose port
+            // died receives the notification's reference
+            // even when the notification's own port died
+            // first (round 19 oracle), so the delivery
+            // is recorded either way.
+            let dead_name_delivery =
+                req.dn_notify || req.notify_type == MACH_NOTIFY_DEAD_NAME;
+            let notify_dead = !dead_name_delivery
+                && (req.sync_port == MACH_PORT_DEAD
+                    || self
+                        .ports
+                        .get(&req.sync_port)
+                        .is_some_and(|r| r.rights.is_empty()));
             if fire && !notify_dead {
                 self.delivered.push(req);
                 self.log.push(format!(
@@ -526,15 +663,17 @@ impl MachPortRegistry {
 
     /// Move a port into a set, removing it from any set it was
     /// in. `set` 0 removes it from its set without joining one.
+    /// The target is validated before anything moves: a
+    /// failed move leaves membership unchanged.
     pub fn move_member(&mut self, port: u32, set: u32) -> Result<(), MachPortError> {
         if !self.ports.contains_key(&port) {
             return Err(MachPortError::UnknownPort(port));
         }
+        if set != 0 && !self.sets.contains_key(&set) {
+            return Err(MachPortError::NotAPortSet(set));
+        }
         self.remove_from_set(port);
         if set != 0 {
-            if !self.sets.contains_key(&set) {
-                return Err(MachPortError::NotAPortSet(set));
-            }
             self.sets.get_mut(&set).unwrap().push(port);
             if let Some(record) = self.ports.get_mut(&port) {
                 record.set = Some(set);
@@ -544,8 +683,11 @@ impl MachPortRegistry {
         Ok(())
     }
 
-    /// Add a port to a set without removing it from any set it
-    /// is already in.
+    /// Add a port to a set. Insert never moves: a port
+    /// already in a set (this one or another) is
+    /// `KERN_ALREADY_IN_SET`, and a target name that is
+    /// not a set is `KERN_INVALID_RIGHT` (round 19
+    /// oracle). `move_member` is the moving operation.
     pub fn insert_member(&mut self, port: u32, set: u32) -> Result<(), MachPortError> {
         if !self.ports.contains_key(&port) {
             return Err(MachPortError::UnknownPort(port));
@@ -553,7 +695,12 @@ impl MachPortRegistry {
         if !self.sets.contains_key(&set) {
             return Err(MachPortError::NotAPortSet(set));
         }
-        self.remove_from_set(port);
+        if let Some(current) = self.member_of(port) {
+            return Err(MachPortError::AlreadyInSet {
+                port,
+                set: current,
+            });
+        }
         self.sets.get_mut(&set).unwrap().push(port);
         if let Some(record) = self.ports.get_mut(&port) {
             record.set = Some(set);
@@ -571,7 +718,7 @@ impl MachPortRegistry {
             return Err(MachPortError::NotAPortSet(set));
         }
         if self.member_of(port) != Some(set) {
-            return Err(MachPortError::InvalidRight(set));
+            return Err(MachPortError::NotInSet { port, set });
         }
         self.remove_from_set(port);
         self.log
@@ -636,6 +783,13 @@ impl MachPortRegistry {
         sync_port: u32,
         notify_type: u32,
     ) -> Result<(), MachPortError> {
+        // A dead-name request on a name that is already
+        // dead is `KERN_INVALID_ARGUMENT` (round 19
+        // oracle), on this legacy path as on the sync
+        // one.
+        if notify_type == MACH_NOTIFY_DEAD_NAME && self.is_dead_name(port) {
+            return Err(MachPortError::InvalidArgument);
+        }
         if !self.ports.contains_key(&port) {
             return Err(MachPortError::UnknownPort(port));
         }
@@ -683,9 +837,19 @@ impl MachPortRegistry {
         ) {
             return Err(MachPortError::InvalidRight(kind));
         }
-        if port == MACH_PORT_DEAD {
-            // Already a dead name: dead-name fires now.
-            if kind == MACH_NOTIFY_DEAD_NAME && notify_port != MACH_PORT_NULL {
+        if self.is_dead_name(port) {
+            // The name is already dead (round 19
+            // oracle): taking a request back is not an
+            // error, a send-possible request is answered
+            // at once, and any other request — dead-name
+            // included — is `KERN_INVALID_ARGUMENT`.
+            if notify_port == MACH_PORT_NULL {
+                self.log.push(format!(
+                    "request_notification {port} kind {kind} taken back from dead name"
+                ));
+                return Ok(MACH_PORT_NULL);
+            }
+            if kind == MACH_NOTIFY_SEND_POSSIBLE {
                 self.delivered.push(NotificationRequest {
                     port,
                     msgid: kind as i32,
@@ -694,9 +858,12 @@ impl MachPortRegistry {
                     sync,
                     dn_notify: false,
                 });
+                self.log.push(format!(
+                    "request_notification {port} kind {kind} answered at once -> {notify_port}"
+                ));
                 return Ok(MACH_PORT_NULL);
             }
-            return Err(MachPortError::InvalidRight(kind));
+            return Err(MachPortError::InvalidArgument);
         }
         if !self.ports.contains_key(&port) {
             return Err(MachPortError::UnknownPort(port));

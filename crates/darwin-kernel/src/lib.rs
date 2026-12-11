@@ -46,6 +46,9 @@ pub mod sync;
 pub mod syscalls;
 pub mod xpc;
 
+#[cfg(test)]
+mod abi_xnu_probe;
+
 use guest_memory::{RealMapping, PROT_EXEC, PROT_READ, PROT_WRITE};
 use native_executor::{enter_guest, GuestState};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -227,9 +230,12 @@ pub enum DarwinError {
     GuestExit(i32),
     /// A Mach port operation failed.
     MachPort(String),
-    /// A Mach eventlink or task identity token operation
-    /// failed; carries the `kern_return_t`.
+    /// A Mach operation failed; carries the
+    /// `kern_return_t` and the operation name.
     KernReturn { call: &'static str, kern_return: u32 },
+    /// `mach_msg` failed with this `mach_msg_return_t`
+    /// (`MACH_SEND_*` / `MACH_RCV_*`).
+    MachMsg(u32),
 }
 
 impl fmt::Display for DarwinError {
@@ -263,6 +269,7 @@ impl fmt::Display for DarwinError {
             Self::KernReturn { call, kern_return } => {
                 write!(f, "{call} failed with kern_return_t {kern_return}")
             }
+            Self::MachMsg(code) => write!(f, "mach_msg_return 0x{code:x}"),
         }
     }
 }
@@ -305,6 +312,30 @@ impl From<eventlink::EventlinkError> for DarwinError {
         }
     }
 }
+
+impl From<sync::SemaphoreError> for DarwinError {
+    fn from(e: sync::SemaphoreError) -> Self {
+        DarwinError::KernReturn {
+            call: "semaphore",
+            kern_return: e.kern_return,
+        }
+    }
+}
+
+/// `mach_msg_return_t` send answers (`mach/message.h`).
+/// `MACH_SEND_INVALID_RIGHT` is `0x1000000a` and
+/// `0x10000007` is `MACH_SEND_INTERRUPTED` (round 19
+/// oracle).
+pub const MACH_SEND_TIMED_OUT: u32 = 0x1000_0001;
+pub const MACH_SEND_INTERRUPTED: u32 = 0x1000_0007;
+pub const MACH_SEND_INVALID_DATA: u32 = 0x1000_0008;
+pub const MACH_SEND_INVALID_DEST: u32 = 0x1000_0009;
+pub const MACH_SEND_INVALID_RIGHT: u32 = 0x1000_000a;
+
+/// Guest errnos the BSD surface answers with
+/// (`sys/errno.h`).
+pub const EINVAL: i32 = 22;
+pub const EFAULT: i32 = 14;
 
 fn unimplemented(what: &'static str) -> DarwinError {
     DarwinError::NotImplemented(what)
@@ -598,6 +629,9 @@ pub struct DarwinLayer {
     /// The rights side of the Mach port namespace: rights with
     /// refcounts, port sets, attributes, and notifications.
     port_rights: mach_ports::MachPortRegistry,
+    /// Mach semaphores by name (`semaphore_create` and
+    /// the semaphore traps).
+    semaphores: sync::SemaphoreTable,
     /// The emulated heap break for `sbrk`. 0 until the first
     /// `sbrk`, which starts it at `guest_memory::HEAP_BASE`.
     heap_break: u64,
@@ -657,6 +691,7 @@ impl DarwinLayer {
             fds: files::GuestFdTable::new(),
             cred: setattrlist::GuestCred::mobile(),
             port_rights: mach_ports::MachPortRegistry::new(),
+            semaphores: sync::SemaphoreTable::new(),
             heap_break: 0,
             madvise_log: Vec::new(),
             kqueues: HashMap::new(),
@@ -1345,9 +1380,15 @@ impl DarwinLayer {
         Ok(())
     }
 
-    /// `mincore(addr, len, vec)`: one byte per page, 1 when the
-    /// page sits in a live mapping. Any unmapped page in the
-    /// range fails the whole call, as the real call does.
+    /// `mincore(addr, len, vec)`: one byte per page, 1
+    /// when the page sits in a live mapping. XNU
+    /// refuses no address (round 19 oracle): an
+    /// unmapped page reads `0x80`, each page is judged
+    /// by itself, and zero length is not an error. A
+    /// range whose end wraps, by length or by page
+    /// rounding, is `EINVAL`. The result vector is a
+    /// copyout: an absent or unwritable vector is
+    /// `EFAULT` for the caller, never a fault here.
     pub fn mincore(
         &mut self,
         addr: u64,
@@ -1355,28 +1396,30 @@ impl DarwinLayer {
         vec_addr: u64,
     ) -> Result<(), DarwinError> {
         if len == 0 {
-            return Err(DarwinError::InvalidArgument {
-                call: "mincore",
-                value: 0,
-            });
+            return Ok(());
         }
-        let pages = len.div_ceil(0x1000);
-        let mut out = Vec::with_capacity(pages);
+        let einval = || DarwinError::SystemCall {
+            call: "mincore",
+            errno: EINVAL,
+        };
+        let end = addr.checked_add(len as u64).ok_or_else(einval)?;
+        end.checked_add(0xfff).ok_or_else(einval)?;
+        let start_page = addr & !0xfff;
+        let pages = (end - start_page).div_ceil(0x1000);
+        let mut out = Vec::with_capacity(pages as usize);
         for i in 0..pages {
-            let page = addr + (i as u64) * 0x1000;
+            let page = start_page + i * 0x1000;
             let inside = self.mappings.values().any(|m| {
                 let base = m.as_ptr() as u64;
                 page >= base && page < base + m.len() as u64
             });
-            if !inside {
-                return Err(DarwinError::InvalidArgument {
-                    call: "mincore unmapped page",
-                    value: page,
-                });
-            }
-            out.push(1u8);
+            out.push(if inside { 1u8 } else { 0x80 });
         }
         self.write_guest_bytes(vec_addr, &out)
+            .map_err(|_| DarwinError::SystemCall {
+                call: "mincore copyout",
+                errno: EFAULT,
+            })
     }
 
     // ------------------------------------------------------------ signals
@@ -2358,6 +2401,65 @@ impl DarwinLayer {
         Ok(self.port_rights.get_refs(port.0, right)?)
     }
 
+    /// `semaphore_create`: a negative value or an
+    /// unknown policy is `KERN_INVALID_ARGUMENT`.
+    /// Returns the new semaphore's name.
+    pub fn semaphore_create(
+        &mut self,
+        value: i32,
+        policy: i32,
+    ) -> Result<MachPort, DarwinError> {
+        Ok(MachPort(self.semaphores.create(value, policy)?))
+    }
+
+    /// `semaphore_signal`. A name holding no semaphore
+    /// is classified by what it holds (see
+    /// `sync::SemaphoreTable`).
+    pub fn semaphore_signal(&self, sem: MachPort) -> Result<(), DarwinError> {
+        Ok(self.semaphores.signal(sem.0, &self.port_rights)?)
+    }
+
+    /// `semaphore_signal_all`.
+    pub fn semaphore_signal_all(&self, sem: MachPort) -> Result<(), DarwinError> {
+        Ok(self.semaphores.signal_all(sem.0, &self.port_rights)?)
+    }
+
+    /// `semaphore_wait`: blocks until the count is
+    /// positive. Classification matches signal.
+    pub fn semaphore_wait(&self, sem: MachPort) -> Result<(), DarwinError> {
+        Ok(self.semaphores.wait(sem.0, &self.port_rights)?)
+    }
+
+    /// `semaphore_timedwait`.
+    pub fn semaphore_timedwait(
+        &self,
+        sem: MachPort,
+        timeout: std::time::Duration,
+    ) -> Result<(), DarwinError> {
+        Ok(self
+            .semaphores
+            .timedwait(sem.0, timeout, &self.port_rights)?)
+    }
+
+    /// `semaphore_wait_signal`: signal `signal_sem`,
+    /// then wait on `wait_sem`.
+    pub fn semaphore_wait_signal(
+        &self,
+        wait_sem: MachPort,
+        signal_sem: MachPort,
+    ) -> Result<(), DarwinError> {
+        Ok(self.semaphores.wait_signal(
+            wait_sem.0,
+            signal_sem.0,
+            &self.port_rights,
+        )?)
+    }
+
+    /// `semaphore_destroy`.
+    pub fn semaphore_destroy(&mut self, sem: MachPort) -> Result<(), DarwinError> {
+        Ok(self.semaphores.destroy(sem.0, &self.port_rights)?)
+    }
+
     /// Number of messages queued on a port, or None if unknown.
     pub fn mach_port_queued(&self, port: MachPort) -> Option<usize> {
         self.ports.get(&port).map(|q| q.len())
@@ -2386,22 +2488,46 @@ impl DarwinLayer {
     /// Send a Mach message with inline body bytes to
     /// `header.remote_port`. In-process only: the message is queued
     /// on the destination port, there is no kernel IPC.
+    /// The destination name must hold a send right:
+    /// `MACH_PORT_NULL` and dead names answer
+    /// `MACH_SEND_INVALID_DEST`, a name without a send
+    /// right answers `MACH_SEND_INVALID_RIGHT`
+    /// (`0x1000000a`, round 19 oracle). A send-once
+    /// right is consumed by the send.
     pub fn mach_msg_send_data(
         &mut self,
         header: &MachMsgHeader,
         body: &[u8],
     ) -> Result<(), DarwinError> {
+        let dest = header.remote_port.0;
+        if dest == mach_ports::MACH_PORT_NULL || self.port_rights.is_dead_name(dest) {
+            return Err(DarwinError::MachMsg(MACH_SEND_INVALID_DEST));
+        }
+        let rights = self.port_rights.rights(dest);
+        let (has_send, has_send_once) = match &rights {
+            Some(r) => (
+                r.contains_key(&mach_ports::MachRight::Send),
+                r.contains_key(&mach_ports::MachRight::SendOnce),
+            ),
+            None => (false, false),
+        };
+        if !has_send && !has_send_once {
+            return Err(DarwinError::MachMsg(MACH_SEND_INVALID_RIGHT));
+        }
         let queue = self
             .ports
             .get_mut(&header.remote_port)
-            .ok_or(DarwinError::InvalidArgument {
-                call: "mach_msg_send unknown port",
-                value: header.remote_port.0 as u64,
-            })?;
+            .ok_or(DarwinError::MachMsg(MACH_SEND_INVALID_DEST))?;
         queue.push_back(MachMessage {
             header: *header,
             body: body.to_vec(),
         });
+        if !has_send && has_send_once {
+            // The send consumes the send-once right.
+            let _ = self
+                .port_rights
+                .mod_refs(dest, mach_ports::MachRight::SendOnce, -1);
+        }
         Ok(())
     }
 
@@ -3698,6 +3824,48 @@ impl DarwinLayer {
                 }
                 Ok(0)
             }
+            MACH_TRAP_SEMAPHORE_SIGNAL => {
+                // (semaphore)
+                need(1)?;
+                self.semaphore_signal(MachPort(args[0] as u32))?;
+                Ok(0)
+            }
+            MACH_TRAP_SEMAPHORE_SIGNAL_ALL => {
+                // (semaphore)
+                need(1)?;
+                self.semaphore_signal_all(MachPort(args[0] as u32))?;
+                Ok(0)
+            }
+            MACH_TRAP_SEMAPHORE_SIGNAL_THREAD => {
+                // (semaphore, thread): the thread argument
+                // names the waiter to wake; this model
+                // wakes one waiter, as signal does.
+                need(2)?;
+                self.semaphore_signal(MachPort(args[0] as u32))?;
+                Ok(0)
+            }
+            MACH_TRAP_SEMAPHORE_WAIT => {
+                // (semaphore)
+                need(1)?;
+                self.semaphore_wait(MachPort(args[0] as u32))?;
+                Ok(0)
+            }
+            MACH_TRAP_SEMAPHORE_WAIT_SIGNAL => {
+                // (wait_semaphore, signal_semaphore)
+                need(2)?;
+                self.semaphore_wait_signal(
+                    MachPort(args[0] as u32),
+                    MachPort(args[1] as u32),
+                )?;
+                Ok(0)
+            }
+            MACH_TRAP_SEMAPHORE_TIMEDWAIT => {
+                // (semaphore, sec, nsec)
+                need(3)?;
+                let timeout = std::time::Duration::new(args[1], args[2] as u32);
+                self.semaphore_timedwait(MachPort(args[0] as u32), timeout)?;
+                Ok(0)
+            }
             _ => Err(DarwinError::InvalidArgument {
                 call: "unknown mach trap",
                 value: number as u64,
@@ -4355,6 +4523,11 @@ mod tests {
         let other = layer.mach_port_allocate().unwrap();
         assert_ne!(port, other);
         assert_eq!(layer.mach_port_queued(port), Some(0));
+        // Sending needs a send right on the destination
+        // name; allocation alone holds only receive.
+        layer
+            .mach_port_insert_right(port, mach_ports::MachRight::Send)
+            .unwrap();
         let header = MachMsgHeader {
             bits: 0,
             size: 8,
@@ -4396,7 +4569,7 @@ mod tests {
         };
         assert!(matches!(
             layer.mach_msg_send_data(&bad, b"x"),
-            Err(DarwinError::InvalidArgument { .. })
+            Err(DarwinError::MachMsg(MACH_SEND_INVALID_RIGHT))
         ));
     }
 
@@ -4859,8 +5032,9 @@ mod tests {
             guest_memory::HEAP_BASE + 0x1000
         );
         assert_eq!(layer.heap_break(), guest_memory::HEAP_BASE);
-        // madvise records the advice; mincore reports the page
-        // resident. Both reject unmapped addresses.
+        // madvise records the advice and rejects
+        // unmapped addresses; mincore reports the page
+        // resident and refuses no address.
         assert!(layer
             .syscall(SYS_MADVISE, &[buf, 0x1000, MADV_WILLNEED as u64])
             .is_ok());
@@ -4881,9 +5055,15 @@ mod tests {
             unsafe { std::slice::from_raw_parts(data as *const u8, 1) },
             &[1]
         );
+        // XNU refuses no address: an unmapped page
+        // reads 0x80 and the call succeeds.
         assert!(layer
             .syscall(SYS_MINCORE, &[0x1000, 0x1000, data])
-            .is_err());
+            .is_ok());
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(data as *const u8, 1) },
+            &[0x80]
+        );
         // An executable mapping works; W+X is still rejected.
         assert!(layer
             .syscall(
