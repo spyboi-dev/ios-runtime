@@ -43,7 +43,7 @@ mod gate {
             // for it so its synthetic pages behave the same
             // under both qemu generations.
             const PROT_BTI: i32 = 0x10;
-            let ptr = unsafe {
+            let mut ptr = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
                     len,
@@ -53,6 +53,21 @@ mod gate {
                     0,
                 )
             };
+            if ptr == libc::MAP_FAILED {
+                // CPUs without FEAT_BTI (cortex-a53) reject
+                // PROT_BTI with EINVAL; plain RWX is the
+                // right mapping there.
+                ptr = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        len,
+                        libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    )
+                };
+            }
             assert!(ptr != libc::MAP_FAILED, "mmap exec page");
             unsafe {
                 std::ptr::copy_nonoverlapping(code.as_ptr(), ptr.cast::<u8>(), code.len());
