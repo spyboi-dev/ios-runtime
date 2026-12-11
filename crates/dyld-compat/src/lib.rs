@@ -40,6 +40,7 @@ pub mod arm64e;
 pub mod classic;
 pub mod closure;
 pub mod interpose;
+pub mod nopauth;
 pub mod round2;
 pub mod round3;
 pub mod round4;
@@ -101,6 +102,10 @@ pub enum DyldError {
     NotImplemented(&'static str),
     /// An authenticated fixup's key is outside the policy.
     UnsupportedAuthKey(u8),
+    /// A no-PAuth rewrite found PAC instructions with no
+    /// plain equivalent. `offset` and `word` name the first
+    /// site; `count` is the total number of sites.
+    UnrewrittenPac { offset: usize, word: u32, count: usize },
 }
 
 impl fmt::Display for DyldError {
@@ -142,6 +147,12 @@ impl fmt::Display for DyldError {
             Self::NotImplemented(m) => write!(f, "not implemented: {m}"),
             Self::UnsupportedAuthKey(k) => {
                 write!(f, "authenticated pointer uses key {k}, outside the policy")
+            }
+            Self::UnrewrittenPac { offset, word, count } => {
+                write!(
+                    f,
+                    "{count} PAC instruction(s) with no plain equivalent on a no-PAuth host, first at 0x{offset:x}: 0x{word:08x}"
+                )
             }
         }
     }
@@ -813,21 +824,16 @@ pub fn apply_chained_fixups_with_policy(
                                 // arm64e code authenticates this
                                 // pointer, and a plain value fails
                                 // authentication under the process
-                                // PAC keys.
+                                // PAC keys. Under the no-PAuth
+                                // policy the plain pointer is
+                                // stored instead; the rewritten
+                                // authentication sites expect it.
                                 let slot_addr = preferred_base
                                     .checked_add(slide)
                                     .and_then(|b| b.checked_add(image_off))
                                     .ok_or(invalid(raw))?;
-                                let signed = guest_memory::pac::sign_unauthenticated(
-                                    resolved,
-                                    auth.key.bits() as u8,
-                                    guest_memory::pac::diversifier_for(
-                                        auth.diversity,
-                                        auth.addr_div,
-                                        slot_addr,
-                                    ),
-                                );
-                                (FixupKind::Rebase, signed, next, Some(auth))
+                                let stored = policy.stored_value(resolved, auth, slot_addr);
+                                (FixupKind::Rebase, stored, next, Some(auth))
                             }
                             Arm64eFixup::Bind {
                                 ordinal,
@@ -858,16 +864,8 @@ pub fn apply_chained_fixups_with_policy(
                                     .checked_add(slide)
                                     .and_then(|b| b.checked_add(image_off))
                                     .ok_or(invalid(raw))?;
-                                let signed = guest_memory::pac::sign_unauthenticated(
-                                    resolved,
-                                    auth.key.bits() as u8,
-                                    guest_memory::pac::diversifier_for(
-                                        auth.diversity,
-                                        auth.addr_div,
-                                        slot_addr,
-                                    ),
-                                );
-                                (FixupKind::Bind, signed, next, Some(auth))
+                                let stored = policy.stored_value(resolved, auth, slot_addr);
+                                (FixupKind::Bind, stored, next, Some(auth))
                             }
                         }
                     } else {
@@ -974,6 +972,101 @@ pub fn apply_fixups_to_file(
     let mut patched = file.to_vec();
     let applied = apply_chained_fixups(fixups_data, &mut patched, preferred_base, slide, resolver)?;
     Ok((patched, applied))
+}
+
+/// An image prepared for this host: file bytes with fixups
+/// applied and, on a no-PAuth host, PAC instructions
+/// rewritten to plain forms. `rewrite` is `None` on a PAuth
+/// host, where the bytes are exactly what
+/// `apply_fixups_to_file` produces.
+#[derive(Debug)]
+pub struct PreparedImage {
+    pub bytes: Vec<u8>,
+    pub fixups: Vec<AppliedFixup>,
+    pub rewrite: Option<nopauth::RewriteReport>,
+    pub pauth_present: bool,
+}
+
+/// Prepare an image for a host with the given PAuth support.
+/// With PAuth present this is `apply_fixups_to_file`:
+/// authenticated fixups are signed and no instruction byte
+/// changes. Without PAuth, authenticated fixups store plain
+/// pointers (`PtrauthPolicy::nopauth`) and the `nopauth`
+/// rewrites run over the patched bytes, refusing the image
+/// with `DyldError::UnrewrittenPac` when a PAC instruction
+/// has no plain equivalent. All rewriting happens on the
+/// staging copy, before the loader maps it, so W^X holds.
+pub fn prepare_image_with_pauth(
+    image: &MachOImage,
+    file: &[u8],
+    slide: u64,
+    resolver: &dyn Fn(&str, i64, bool) -> Option<u64>,
+    pauth_present: bool,
+) -> Result<PreparedImage, DyldError> {
+    let policy = if pauth_present {
+        PtrauthPolicy::permissive()
+    } else {
+        PtrauthPolicy::nopauth()
+    };
+    let (mut bytes, fixups) = match &image.chained_fixups {
+        None => (file.to_vec(), Vec::new()),
+        Some(region) => {
+            let start = region.offset as usize;
+            let end = start.checked_add(region.size as usize).ok_or(DyldError::Truncated {
+                field: "chained fixups",
+                offset: start,
+            })?;
+            let fixups_data = file.get(start..end).ok_or(DyldError::Truncated {
+                field: "chained fixups",
+                offset: start,
+            })?;
+            let preferred_base = image
+                .segments
+                .iter()
+                .find(|s| s.name == "__TEXT")
+                .or_else(|| image.segments.first())
+                .map(|s| s.vmaddr)
+                .unwrap_or(0);
+            let mut patched = file.to_vec();
+            let applied = apply_chained_fixups_with_policy(
+                fixups_data,
+                &mut patched,
+                preferred_base,
+                slide,
+                resolver,
+                &policy,
+            )?;
+            (patched, applied)
+        }
+    };
+    let rewrite = if pauth_present {
+        None
+    } else {
+        Some(nopauth::rewrite_image_nopauth(image, &mut bytes)?)
+    };
+    Ok(PreparedImage {
+        bytes,
+        fixups,
+        rewrite,
+        pauth_present,
+    })
+}
+
+/// `prepare_image_with_pauth` with this host's detected
+/// PAuth support (`guest_memory::pac::host_has_pauth`).
+pub fn prepare_image_for_host(
+    image: &MachOImage,
+    file: &[u8],
+    slide: u64,
+    resolver: &dyn Fn(&str, i64, bool) -> Option<u64>,
+) -> Result<PreparedImage, DyldError> {
+    prepare_image_with_pauth(
+        image,
+        file,
+        slide,
+        resolver,
+        guest_memory::pac::host_has_pauth(),
+    )
 }
 
 
@@ -2146,6 +2239,232 @@ mod tests {
             0x5000
         );
         assert_eq!(guest_memory::pac::strip_pac(applied[0].value), 0x5000);
+    }
+
+    /// No-PAuth probe: a synthetic arm64e image prepared for
+    /// a host without FEAT_PAuth gets unsigned fixups and
+    /// plain instruction rewrites, and the same image
+    /// prepared for a PAuth host keeps its instruction bytes
+    /// and signed fixups. The image carries an authenticated
+    /// bind, XPACI/PACIA/AUTIA/BRAA/LDRAA sites in `__text`,
+    /// an exact stub pair and a near-miss pair in headerless
+    /// `__TEXT` bytes, and an XPACI encoding as data in
+    /// `__data`.
+    #[test]
+    fn nopauth_probe_prepares_image_for_both_hosts() {
+        use macho_parser::{Architecture, FileType, Region, Section, Segment};
+        const TARGET: u64 = 0x1_0000_4000;
+        let first = arm64e::encode_auth_bind(0, arm64e::PtrauthKey::Ia, 0x1234, true, 0);
+        let (fixups, mut file) = build_fixups_fixture(
+            arm64e::DYLD_CHAINED_PTR_ARM64E,
+            first,
+            0,
+            &[("_target_fn", 0)],
+        );
+        // __text at 0x200: xpaci x5; pacia x0,x1; autia x0,x1;
+        // braa x16,x17; ldraa x8,[x0,#16]; add x0,x0,#1.
+        let text: [u32; 6] = [
+            0xdac1_43e5, 0xdac1_0020, 0xdac1_1020, 0xd71f_0a11, 0xf820_2408, 0x9100_0400,
+        ];
+        for (i, w) in text.iter().enumerate() {
+            file[0x200 + i * 4..0x204 + i * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        // Headerless __TEXT bytes at 0x300: the exact stub
+        // pair, then a near miss (braa x16,x18).
+        let headerless: [u32; 4] = [0xf940_0230, 0xd71f_0a11, 0xf940_0230, 0xd71f_0a12];
+        for (i, w) in headerless.iter().enumerate() {
+            file[0x300 + i * 4..0x304 + i * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        // __data at 0x400: an XPACI encoding stored as data.
+        file[0x400..0x404].copy_from_slice(&0xdac1_43e5u32.to_le_bytes());
+        // Fixups data appended after the image bytes.
+        let fixups_offset = file.len() as u32;
+        file.extend_from_slice(&fixups);
+        let section = |name: &str, seg: &str, offset: u32, size: u64, flags: u32| Section {
+            name: name.to_string(),
+            segment_name: seg.to_string(),
+            addr: 0x1000_0000 + offset as u64,
+            size,
+            offset,
+            flags,
+        };
+        let image = MachOImage {
+            architecture: Architecture::Arm64,
+            file_type: FileType::Execute,
+            flags: 0,
+            segments: vec![
+                Segment {
+                    name: "__TEXT".to_string(),
+                    vmaddr: 0x1000_0000,
+                    vmsize: 0x1000,
+                    fileoff: 0,
+                    filesize: 0x1000,
+                    maxprot: 5,
+                    initprot: 5,
+                    flags: 0,
+                    sections: vec![section("__text", "__TEXT", 0x200, 0x18, 0x8000_0000)],
+                },
+                Segment {
+                    name: "__DATA".to_string(),
+                    vmaddr: 0x1000_1000,
+                    vmsize: 0x1000,
+                    fileoff: 0x1000,
+                    filesize: 0,
+                    maxprot: 3,
+                    initprot: 3,
+                    flags: 0,
+                    sections: vec![section("__data", "__DATA", 0x400, 8, 0)],
+                },
+            ],
+            dependencies: Vec::new(),
+            install_name: None,
+            rpaths: Vec::new(),
+            exports_trie: None,
+            chained_fixups: Some(Region {
+                offset: fixups_offset,
+                size: fixups.len() as u32,
+            }),
+            dyld_info: None,
+            symtab: None,
+            entry_offset: None,
+            uuid: None,
+            build_platform: None,
+            encryption_info: None,
+            load_command_kinds: Vec::new(),
+        };
+        let resolver = |name: &str, _: i64, _: bool| {
+            if name == "_target_fn" {
+                Some(TARGET)
+            } else {
+                None
+            }
+        };
+        let word = |bytes: &[u8], off: usize| {
+            u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+        };
+
+        // No-PAuth host: unsigned bind, plain rewrites.
+        let prepared = prepare_image_with_pauth(&image, &file, 0, &resolver, false).unwrap();
+        assert!(!prepared.pauth_present);
+        let report = prepared.rewrite.as_ref().unwrap();
+        assert_eq!(report.xpaci, 1);
+        assert_eq!(report.pac_sign, 1);
+        assert_eq!(report.pac_auth, 1);
+        assert_eq!(report.branch_auth, 1);
+        assert_eq!(report.ldraa, 1);
+        assert_eq!(report.stub_pairs, 1);
+        assert_eq!(report.rewritten(), 6);
+        assert!(report.unrewritten.is_empty());
+        assert_eq!(word(&prepared.bytes, 0x200), nopauth::NOP, "xpaci -> nop");
+        assert_eq!(word(&prepared.bytes, 0x204), nopauth::NOP, "pacia -> nop");
+        assert_eq!(word(&prepared.bytes, 0x208), nopauth::NOP, "autia -> nop");
+        assert_eq!(word(&prepared.bytes, 0x20c), 0xd61f_0200, "braa -> br x16");
+        assert_eq!(word(&prepared.bytes, 0x210), 0xf940_0808, "ldraa -> ldr");
+        assert_eq!(word(&prepared.bytes, 0x214), 0x9100_0400, "plain code untouched");
+        assert_eq!(word(&prepared.bytes, 0x300), 0xf940_0230, "stub load untouched");
+        assert_eq!(word(&prepared.bytes, 0x304), 0xd61f_0200, "stub pair -> br x16");
+        assert_eq!(word(&prepared.bytes, 0x30c), 0xd71f_0a12, "near miss untouched");
+        assert_eq!(word(&prepared.bytes, 0x400), 0xdac1_43e5, "data word untouched");
+        // The authenticated bind stored the plain target,
+        // with the auth metadata still recorded.
+        assert_eq!(prepared.fixups.len(), 1);
+        assert_eq!(prepared.fixups[0].value, TARGET);
+        assert!(guest_memory::pac::is_canonical(prepared.fixups[0].value));
+        assert_eq!(
+            prepared.fixups[0].auth,
+            Some(arm64e::PtrauthInfo {
+                key: arm64e::PtrauthKey::Ia,
+                diversity: 0x1234,
+                addr_div: true,
+            })
+        );
+        // Callable through the rewritten stub: the stub loads
+        // x16 from the slot (x17 = slot address) and the
+        // rewritten `br x16` branches to the loaded value,
+        // which is the plain target.
+        let slot = u64::from_le_bytes(prepared.bytes[0x100..0x108].try_into().unwrap());
+        assert_eq!(slot, TARGET);
+        assert_eq!(word(&prepared.bytes, 0x304), 0xd61f_0200);
+        let branch_target = slot; // br x16 with x16 = slot
+        assert_eq!(branch_target, TARGET);
+        assert!(guest_memory::pac::is_canonical(branch_target));
+
+        // PAuth host: no rewrites, signed bind, instruction
+        // bytes identical to the input.
+        let prepared = prepare_image_with_pauth(&image, &file, 0, &resolver, true).unwrap();
+        assert!(prepared.pauth_present);
+        assert!(prepared.rewrite.is_none());
+        for off in [0x200, 0x204, 0x208, 0x20c, 0x210, 0x214, 0x300, 0x304, 0x30c, 0x400] {
+            assert_eq!(word(&prepared.bytes, off), word(&file, off), "byte at 0x{off:x}");
+        }
+        assert_eq!(prepared.fixups.len(), 1);
+        assert_ne!(prepared.fixups[0].value, TARGET, "auth bind is signed");
+        let diversifier =
+            guest_memory::pac::diversifier_for(0x1234, true, 0x1000_0000 + 0x100);
+        assert_eq!(
+            guest_memory::pac::authenticate(
+                prepared.fixups[0].value,
+                arm64e::PtrauthKey::Ia.bits() as u8,
+                diversifier
+            ),
+            TARGET
+        );
+    }
+
+    /// No-PAuth probe: an image with a PAC instruction that
+    /// has no plain equivalent is refused with a typed error
+    /// on a no-PAuth host, and loads normally on a PAuth host.
+    #[test]
+    fn nopauth_probe_refuses_unrewritable_image() {
+        use macho_parser::{Architecture, FileType, Section, Segment};
+        let mut file = vec![0u8; 0x1000];
+        // ldraa x8, [x0, #-2048]: no single plain load fits.
+        file[0x200..0x204].copy_from_slice(&0xf870_0408u32.to_le_bytes());
+        let image = MachOImage {
+            architecture: Architecture::Arm64,
+            file_type: FileType::Execute,
+            flags: 0,
+            segments: vec![Segment {
+                name: "__TEXT".to_string(),
+                vmaddr: 0x1000_0000,
+                vmsize: 0x1000,
+                fileoff: 0,
+                filesize: 0x1000,
+                maxprot: 5,
+                initprot: 5,
+                flags: 0,
+                sections: vec![Section {
+                    name: "__text".to_string(),
+                    segment_name: "__TEXT".to_string(),
+                    addr: 0x1000_0200,
+                    size: 4,
+                    offset: 0x200,
+                    flags: 0x8000_0000,
+                }],
+            }],
+            dependencies: Vec::new(),
+            install_name: None,
+            rpaths: Vec::new(),
+            exports_trie: None,
+            chained_fixups: None,
+            dyld_info: None,
+            symtab: None,
+            entry_offset: None,
+            uuid: None,
+            build_platform: None,
+            encryption_info: None,
+            load_command_kinds: Vec::new(),
+        };
+        assert!(matches!(
+            prepare_image_with_pauth(&image, &file, 0, &|_, _, _| None, false),
+            Err(DyldError::UnrewrittenPac {
+                offset: 0x200,
+                word: 0xf870_0408,
+                count: 1
+            })
+        ));
+        let prepared = prepare_image_with_pauth(&image, &file, 0, &|_, _, _| None, true).unwrap();
+        assert_eq!(prepared.bytes, file);
     }
 
     /// PAC probe: an authenticated arm64e fixup must write a

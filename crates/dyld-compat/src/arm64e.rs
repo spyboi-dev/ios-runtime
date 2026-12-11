@@ -83,16 +83,30 @@ pub struct PtrauthInfo {
 /// Signing uses the process PAC keys through
 /// `guest_memory::pac`; the policy is the gate on which keys
 /// a load accepts.
+///
+/// The policy also carries the host's PAuth mode. On a host
+/// with FEAT_PAuth (`store_unsigned` false, the default)
+/// authenticated fixups are signed, as dyld signs them. On a
+/// host without FEAT_PAuth (`store_unsigned` true) the PAC
+/// instructions in guest code are rewritten to plain forms
+/// (see the `nopauth` module), so authenticated fixups store
+/// the plain canonical pointer instead: a signed value could
+/// never be authenticated there, and the rewritten
+/// `autia`/`braa` sites expect the plain address. The auth
+/// metadata is still recorded on each applied fixup either
+/// way, and the key gate still applies.
 #[derive(Debug, Clone, Copy)]
 pub struct PtrauthPolicy {
     allowed: [bool; 4],
+    store_unsigned: bool,
 }
 
 impl PtrauthPolicy {
-    /// Allow every defined key.
+    /// Allow every defined key, signing authenticated fixups.
     pub fn permissive() -> Self {
         Self {
             allowed: [true; 4],
+            store_unsigned: false,
         }
     }
 
@@ -101,6 +115,7 @@ impl PtrauthPolicy {
     pub fn code_only() -> Self {
         Self {
             allowed: [true, true, false, false],
+            store_unsigned: false,
         }
     }
 
@@ -108,11 +123,55 @@ impl PtrauthPolicy {
     pub fn data_only() -> Self {
         Self {
             allowed: [false, false, true, true],
+            store_unsigned: false,
         }
+    }
+
+    /// The policy for a host without FEAT_PAuth: every key
+    /// is accepted and authenticated fixups store the plain
+    /// canonical pointer. Pair with the `nopauth` rewrites;
+    /// unsigned pointers alone do not make arm64e code run
+    /// on such a host.
+    pub fn nopauth() -> Self {
+        Self {
+            allowed: [true; 4],
+            store_unsigned: true,
+        }
+    }
+
+    /// The same key gate, storing authenticated fixups
+    /// unsigned. For loads that combine a restricted key
+    /// gate with the no-PAuth rewrites.
+    pub fn with_store_unsigned(mut self) -> Self {
+        self.store_unsigned = true;
+        self
     }
 
     pub fn allows(&self, key: PtrauthKey) -> bool {
         self.allowed[key.bits() as usize]
+    }
+
+    /// Whether authenticated fixups store the plain pointer
+    /// instead of a signed one.
+    pub fn store_unsigned(&self) -> bool {
+        self.store_unsigned
+    }
+
+    /// The value an authenticated fixup stores for the
+    /// resolved target `resolved` at slot `slot_addr`:
+    /// signed with the entry's key and diversifier on a
+    /// PAuth host, the plain canonical pointer on a no-PAuth
+    /// host.
+    pub fn stored_value(&self, resolved: u64, auth: PtrauthInfo, slot_addr: u64) -> u64 {
+        if self.store_unsigned {
+            guest_memory::pac::strip_pac(resolved)
+        } else {
+            guest_memory::pac::sign_unauthenticated(
+                resolved,
+                auth.key.bits() as u8,
+                guest_memory::pac::diversifier_for(auth.diversity, auth.addr_div, slot_addr),
+            )
+        }
     }
 
     /// Strip the authentication from `raw`, returning the
