@@ -36,6 +36,9 @@ fn pipe2_dup3_guest_surface_round_trip() {
 
     eprintln!("executed: {}", report.executed);
     eprintln!("main_return: {:?}", report.main_return);
+    eprintln!("bound symbols: {}", report.bound_symbols);
+    eprintln!("bulk-bound: {:?}", report.bulk_bound_symbols);
+    eprintln!("bulk trap hits: {:?}", report.bulk_trap_hits);
     eprintln!("unresolved: {:?}", report.unresolved_symbols);
     eprintln!("host dispatches: {:?}", report.host_dispatches);
     eprintln!("unknown dispatches: {:?}", report.unknown_dispatches);

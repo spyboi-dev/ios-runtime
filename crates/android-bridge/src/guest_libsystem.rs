@@ -296,8 +296,10 @@ pub mod libsys_fn {
     pub const CMTIME_RANGE_GET_UNION: u32 = 667;
     // Darwin 27 additions (round 22), in the free slots
     // before the math kinds so no existing index moves.
-    pub const PIPE2: u32 = 668;
-    pub const DUP3: u32 = 669;
+    // 668 is the XPC bridge gate (guest_xpc::XPC_BRIDGE),
+    // which call_c_fn checks before this table.
+    pub const PIPE2: u32 = 669;
+    pub const DUP3: u32 = 670;
     pub const MATH_BASE: u32 = 718;
     pub const SINCOS_STRET: u32 = 672;
     pub const SINCOSF_STRET: u32 = 673;
@@ -8247,6 +8249,35 @@ fn sscanf_into(core: &mut BridgeCore, input: &str, format: &str, va: &mut VaCurs
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipe2_dup3_indices_clear_of_bridges_and_math() {
+        // call_c_fn checks the bridge gates before the
+        // libSystem range, and call_libsys_fn checks the
+        // math range before its match: a libsys index on
+        // either would dispatch to the wrong handler.
+        for index in [libsys_fn::PIPE2, libsys_fn::DUP3] {
+            assert!(
+                (libsys_fn::FIRST..=libsys_fn::LAST).contains(&index),
+                "index {index} inside the libSystem range"
+            );
+            assert!(
+                !(libsys_fn::MATH_BASE..libsys_fn::MATH_BASE + 160).contains(&index),
+                "index {index} outside the math kinds"
+            );
+            for bridge in [
+                crate::guest_xpc::XPC_BRIDGE,
+                crate::guest_nib::NIB_BRIDGE,
+                crate::guest_media::MEDIA_BRIDGE,
+                crate::guest_metal::METAL_BRIDGE,
+                crate::guest_uikit::guest_fn::GESTURE_BRIDGE,
+            ] {
+                assert_ne!(index, bridge, "index {index} is a bridge gate");
+            }
+        }
+        assert_eq!(libsys_fn_for_symbol("_pipe2"), Some(libsys_fn::PIPE2));
+        assert_eq!(libsys_fn_for_symbol("_dup3"), Some(libsys_fn::DUP3));
+    }
 
     fn write_cstr(core: &mut BridgeCore, text: &str) -> u64 {
         let addr = core.data_alloc(text.len() + 1, 1);
