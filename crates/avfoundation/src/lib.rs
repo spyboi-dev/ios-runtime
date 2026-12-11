@@ -11,6 +11,7 @@
 //! and a WAV file sink for verification.
 
 pub mod audio_output;
+pub mod audio_played;
 pub mod audio_queue;
 pub mod engine;
 pub mod export;
@@ -36,6 +37,9 @@ pub mod speech;
 pub mod system_sounds;
 pub mod video;
 
+pub use audio_played::{
+    buffer_audible, combined_summary, AudioPath, AudioPlayedLog, AudioPlayedSummary, PathCounts,
+};
 pub use audio_queue::{
     AudioQueueError, AudioQueueTable, AudioStreamFormat, AudioTimeStamp, DecodedPcmSource,
     FrameSource, OfflineRenderOutcome,

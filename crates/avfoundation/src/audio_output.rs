@@ -5,6 +5,7 @@
 //! verify sample count, duration, and peak amplitude. The AAudio
 //! FFI itself lives in android-bridge and is used on Android.
 
+use crate::audio_played::{AudioPath, AudioPlayedLog, AudioPlayedSummary};
 use std::fmt;
 use std::path::Path;
 
@@ -176,6 +177,7 @@ pub enum OutputState {
 /// machine. Samples only flow while started; any other order is a
 /// typed error.
 pub struct AudioOutputBridge<S: AudioSink> {
+    played: AudioPlayedLog,
     sample_rate: u32,
     channels: u16,
     state: OutputState,
@@ -195,6 +197,7 @@ impl<S: AudioSink> AudioOutputBridge<S> {
             return Err(AudioOutputError::InvalidChannels(channels));
         }
         Ok(Self {
+            played: AudioPlayedLog::new(),
             sample_rate,
             channels,
             state: OutputState::Idle,
@@ -243,7 +246,16 @@ impl<S: AudioSink> AudioOutputBridge<S> {
                 actual: self.state,
             });
         }
-        self.sink.write(samples)
+        self.sink.write(samples)?;
+        self.played.record(AudioPath::GuestPcm, samples);
+        Ok(())
+    }
+
+    /// Audio-played summary for PCM slices written through
+    /// this bridge. The first call starts recording; later
+    /// calls drain new slices into running totals.
+    pub fn played_summary(&mut self, route: &str, volume: f32) -> AudioPlayedSummary {
+        self.played.summary(route, volume)
     }
 
     pub fn stop(&mut self) -> Result<(), AudioOutputError> {

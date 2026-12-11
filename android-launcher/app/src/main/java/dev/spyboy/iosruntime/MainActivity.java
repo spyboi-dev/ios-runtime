@@ -502,6 +502,14 @@ public class MainActivity extends AppCompatActivity {
             text.append(previousLaunch.describe()).append("\n");
         }
         text.append("Safe mode is on: the GPU check and the guest proof are skipped.");
+        try {
+            String audioPlayed = bridge.nativeAudioPlayedSummary();
+            if (audioPlayed != null && !audioPlayed.isEmpty()) {
+                text.append("\n").append(audioPlayed);
+            }
+        } catch (UnsatisfiedLinkError ignored) {
+            // Native summary unavailable; the card still shows.
+        }
         diagnosticsText.setText(text.toString());
         safeModeButton.setText("Retry normal launch");
         safeModeButton.setOnClickListener(v -> {

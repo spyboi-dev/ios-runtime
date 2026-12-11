@@ -42,6 +42,9 @@ public class RuntimeBridge {
     /** Guest AVAudioSession output volume in thousandths (0..1000). */
     public native int nativeAudioVolumeMilli();
 
+    /** Audio-played summary line for the diagnostics card. */
+    public native String nativeAudioPlayedSummary();
+
     public native int nativeTouchDown(float x, float y);
 
     public native int nativeTouchMove(float x, float y);
