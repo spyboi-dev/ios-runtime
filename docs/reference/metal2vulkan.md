@@ -412,3 +412,35 @@ than duplicating a live copy because compiled pipelines
 are separate objects. Folded into metal-depth/cache
 expectations for any future shader/pipeline content
 forgetting.
+
+### Round 35 update (2026-12-11, b9bdf3e)
+
+Coherent in-place color reads via VK_EXT_shader_tile_image
+(GPL/LGPL, oracle only). On feedback-loop devices (PowerVR
+D-Series) a [[color(n)]] framebuffer fetch previously ended
+rendering, recorded a global memory barrier and restarted per
+fetching draw, flushing on-chip tiles to memory and reloading
+them; overlapping fragments within one draw stayed unordered.
+With VK_EXT_shader_tile_image exposing both
+shaderTileImageColorReadAccess and
+shaderTileImageCoherentReadAccelerated, fragment reads lower
+to TileImageEXT variables read with OpColorAttachmentReadEXT:
+a single-plane colour attachment is read in place with no
+barrier, coherent reads are ordered on-chip in rasterization
+order, and PrecisionNote::UnorderedFetchWithinDraw is no
+longer recorded for such reads. Ordinary own-pixel texture
+reads stay off the tile-image path, so non-fetching
+post-processing shaders do not incur forced raster-order
+serialization; a two-plane RGB10A8_2P_XR10 fetch keeps
+reading its alpha plane through its second-plane element.
+Devices with shaderTileImageReadFromHelperInvocation = false
+leave tile-image reads undefined in helper invocations.
+Exercised on a Pixel 10 Pro XL (PowerVR DXT-48-1536).
+
+Our framebuffer fetch (verify/framebuffer-fetch) serves
+[[color(0)]] through a shadow attachment: copy + refresh
+barrier per fetching draw after any write. The tile-image
+path removes that copy and barrier on capable devices and
+makes within-draw fetches ordered; the shadow path stays
+the fallback and keeps the unordered note. Adoption:
+verify/tile-image-fetch.
