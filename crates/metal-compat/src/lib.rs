@@ -81,14 +81,17 @@ pub use mps::{gaussian_blur_rgba, histogram_rgba, sobel_rgba, MpsHistogram};
 pub use msl::{MslError, MslKernel, MslProgram, Uniforms};
 pub use driver_floor::{
     active_workarounds, apply_turnip_env_defaults, attempt_order, check_draw_requirements,
-    decide_driver, default_driver_record_path, evaluate_floor, read_driver_selection,
+    check_floor_table, decide_driver, default_driver_record_path, evaluate_floor,
+    extension_placement, floor_table_check, placed_extensions, read_driver_selection,
     resolve_ca_async_env, resolve_tu_debug, resolve_turnip_loader, timing_mode,
-    turnip_loader_path, write_driver_selection, DrawRefusal, DrawRequirements, DriverChoice,
-    DriverDecision, DriverFeatures, DriverId, DriverIdentity, EffectiveDriver,
-    FloorEvaluation, FloorFeature, FloorTier, OptionalFeature, PipelineRefusal,
-    PipelineRequirements, TimingMode, VendorWorkaround, ADRENOTOOLS_FILE_NAME,
-    CA_DISABLE_ASYNCHRONOUS, FLOOR_FEATURES, MIN_WORKGROUP_INVOCATIONS, OPTIONAL_FEATURES,
-    TURNIP_DEBUG_DEFAULT, TURNIP_DRIVER_FILE_NAME, TURNIP_SHIM_FILE_NAME, VENDOR_WORKAROUNDS,
+    turnip_loader_path, write_driver_selection, CreationExtension, DrawRefusal,
+    DrawRequirements, DriverChoice, DriverDecision, DriverFeatures, DriverId, DriverIdentity,
+    EffectiveDriver, ExtensionPlacement, FloorEvaluation, FloorFeature, FloorTableCheck,
+    FloorTableEntry, FloorTier, OptionalFeature, PipelineRefusal, PipelineRequirements,
+    TimingMode, VendorWorkaround, ADRENOTOOLS_FILE_NAME, CA_DISABLE_ASYNCHRONOUS,
+    CREATION_EXTENSIONS, FLOOR_FEATURES, FLOOR_TABLE, MIN_WORKGROUP_INVOCATIONS,
+    OPTIONAL_FEATURES, TURNIP_DEBUG_DEFAULT, TURNIP_DRIVER_FILE_NAME, TURNIP_SHIM_FILE_NAME,
+    VENDOR_WORKAROUNDS,
 };
 pub use render_pass::InPlaceAttachmentReadGate;
 

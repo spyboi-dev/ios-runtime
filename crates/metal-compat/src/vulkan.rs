@@ -33,10 +33,12 @@ use std::time::Duration;
 
 use crate::driver_floor::{
     active_workarounds, apply_turnip_env_defaults, attempt_order, check_draw_requirements,
-    default_driver_record_path, evaluate_floor, read_driver_selection, timing_mode,
-    turnip_loader_path, write_driver_selection, DrawRefusal, DrawRequirements, DriverChoice,
-    DriverFeatures, DriverId, DriverIdentity, EffectiveDriver, FloorEvaluation, FloorTier,
-    PipelineRefusal, PipelineRequirements, TimingMode,
+    default_driver_record_path, evaluate_floor, extension_placement, floor_table_check,
+    read_driver_selection, timing_mode, turnip_loader_path, write_driver_selection,
+    CreationExtension, DrawRefusal, DrawRequirements, DriverChoice, DriverFeatures, DriverId,
+    DriverIdentity, EffectiveDriver, ExtensionPlacement, FloorEvaluation, FloorTableEntry,
+    FloorTier, PipelineRefusal, PipelineRequirements, TimingMode, CREATION_EXTENSIONS,
+    FLOOR_TABLE,
 };
 use crate::render_pass::InPlaceAttachmentReadGate;
 use crate::pipeline_cache::{
@@ -388,6 +390,11 @@ pub struct GpuCapabilityReport {
     /// Framebuffer-fetch support (tile-image and shadow
     /// paths; see `framebuffer_fetch`).
     pub fetch: FetchSupport,
+    /// Creation extensions device creation enabled, in
+    /// [`CREATION_EXTENSIONS`] order. Every entry is placed
+    /// in [`FLOOR_TABLE`]; the completeness test keeps the
+    /// placed set equal to the creation set.
+    pub enabled_extensions: Vec<CreationExtension>,
     pub verdict: GpuVerdict,
 }
 
@@ -405,6 +412,7 @@ impl GpuCapabilityReport {
             driver: EffectiveDriver::CpuFallback,
             timing: TimingMode::Untimed,
             fetch: FetchSupport::default(),
+            enabled_extensions: Vec::new(),
             verdict: GpuVerdict::Unavailable,
         }
     }
@@ -417,7 +425,18 @@ impl GpuCapabilityReport {
         driver_identity: DriverIdentity,
         driver: EffectiveDriver,
         fetch: FetchSupport,
+        enabled_extensions: Vec<CreationExtension>,
     ) -> Self {
+        debug_assert!(
+            enabled_extensions
+                .iter()
+                .all(|extension| CREATION_EXTENSIONS.contains(extension)),
+            "enabled extension outside CREATION_EXTENSIONS"
+        );
+        debug_assert!(
+            floor_table_check().is_complete(),
+            "floor table drifted from the creation set"
+        );
         let depth_format = select_depth_format(depth_support);
         let floor = evaluate_floor(&features);
         // Missing optional features never gate the device,
@@ -493,8 +512,16 @@ impl GpuCapabilityReport {
             features,
             driver,
             fetch,
+            enabled_extensions,
             verdict,
         }
+    }
+
+    /// The floor table this report's extensions are placed
+    /// in: the placed set the completeness test holds equal
+    /// to the creation set.
+    pub fn floor_table(&self) -> &'static [FloorTableEntry] {
+        &FLOOR_TABLE
     }
 
     /// The launcher's capability line, parsed by
@@ -507,8 +534,12 @@ impl GpuCapabilityReport {
     /// says `small:shaderOutputLayer`); limited when the
     /// driver is below both tiers with no Turnip fallback,
     /// or depth passes fall back to the CPU. Extra `depth=`,
-    /// `detail=`, `floor=`, `driver=`, and `timing=` fields
-    /// ride along for logs; the parser ignores unknown keys.
+    /// `detail=`, `floor=`, `optional=`, `driver=`,
+    /// `driverid=`, `workarounds=`, `timing=`, `fetch=`,
+    /// `roa=`, `tile=`, and `ext=` fields ride along for
+    /// logs; the parser ignores unknown keys. `ext=` lists
+    /// the enabled creation extensions by name,
+    /// comma-joined, or `none`.
     pub fn compact(&self) -> String {
         let name = self.device_name.replace([';', '='], "/");
         let vulkan = match self.verdict {
@@ -549,8 +580,17 @@ impl GpuCapabilityReport {
                 .collect::<Vec<_>>()
                 .join(",")
         };
+        let ext = if self.enabled_extensions.is_empty() {
+            "none".to_string()
+        } else {
+            self.enabled_extensions
+                .iter()
+                .map(|extension| extension.name())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         format!(
-            "device={name};vulkan={vulkan};d32={};verdict={verdict};depth={format};detail={};floor={floor};optional={optional};driver={};driverid={};workarounds={workarounds};timing={};fetch={};roa={};tile={}",
+            "device={name};vulkan={vulkan};d32={};verdict={verdict};depth={format};detail={};floor={floor};optional={optional};driver={};driverid={};workarounds={workarounds};timing={};fetch={};roa={};tile={};ext={ext}",
             u8::from(d32),
             self.verdict.detail(),
             self.driver.name(),
@@ -649,6 +689,40 @@ fn fetch_format_sampled(
     )
 }
 
+/// The ash name constant for one creation extension. The
+/// match is exhaustive over [`CreationExtension`], so a
+/// new creation extension cannot be enabled until it is
+/// named here and placed in the floor table.
+fn creation_extension_name(extension: CreationExtension) -> &'static std::ffi::CStr {
+    match extension {
+        CreationExtension::CalibratedTimestampsExt => vk::EXT_CALIBRATED_TIMESTAMPS_NAME,
+        CreationExtension::CalibratedTimestampsKhr => vk::KHR_CALIBRATED_TIMESTAMPS_NAME,
+        CreationExtension::RasterizationOrderAttachmentAccess => {
+            vk::EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_NAME
+        }
+        CreationExtension::ShaderTileImage => vk::EXT_SHADER_TILE_IMAGE_NAME,
+        CreationExtension::Robustness2 => vk::EXT_ROBUSTNESS2_NAME,
+    }
+}
+
+/// Whether the device's extension list offers one creation
+/// extension, matched by its floor-table name.
+fn device_offers_extension(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    extension: CreationExtension,
+) -> bool {
+    unsafe { instance.enumerate_device_extension_properties(physical) }
+        .map(|extensions| {
+            extensions.iter().any(|ext| {
+                ext.extension_name_as_c_str()
+                    .map(|n| n.to_bytes() == creation_extension_name(extension).to_bytes())
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+}
+
 /// Whether the device offers rasterization-order color
 /// attachment access (`VK_EXT_rasterization_order_
 /// attachment_access`): extension present and the color
@@ -662,18 +736,11 @@ fn query_rasterization_order_color(
     if instance_api_version < vk::make_api_version(0, 1, 1, 0) {
         return false;
     }
-    let offered = unsafe { instance.enumerate_device_extension_properties(physical) }
-        .map(|extensions| {
-            extensions.iter().any(|ext| {
-                ext.extension_name_as_c_str()
-                    .map(|n| {
-                        n.to_bytes()
-                            == vk::EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_NAME.to_bytes()
-                    })
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false);
+    let offered = device_offers_extension(
+        instance,
+        physical,
+        CreationExtension::RasterizationOrderAttachmentAccess,
+    );
     if !offered {
         return false;
     }
@@ -698,15 +765,8 @@ fn query_shader_tile_image(
     if instance_api_version < vk::make_api_version(0, 1, 1, 0) {
         return caps;
     }
-    caps.extension_present = unsafe { instance.enumerate_device_extension_properties(physical) }
-        .map(|extensions| {
-            extensions.iter().any(|ext| {
-                ext.extension_name_as_c_str()
-                    .map(|n| n.to_bytes() == vk::EXT_SHADER_TILE_IMAGE_NAME.to_bytes())
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false);
+    caps.extension_present =
+        device_offers_extension(instance, physical, CreationExtension::ShaderTileImage);
     if !caps.extension_present {
         return caps;
     }
@@ -725,20 +785,23 @@ fn query_shader_tile_image(
 }
 
 /// Which calibrated-timestamps extension the device offers:
-/// the EXT original or its KHR promotion. `None` means
-/// command buffers run untimed (see `TimingMode::Untimed`).
+/// the first creation extension placed as optional timing
+/// that the device offers (the EXT original before its KHR
+/// promotion, in [`CREATION_EXTENSIONS`] order). `None`
+/// means command buffers run untimed (see
+/// `TimingMode::Untimed`).
 fn calibrated_timestamps_extension(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
 ) -> Option<&'static std::ffi::CStr> {
-    let extensions = device_extensions(instance, physical);
-    if extension_offered(&extensions, vk::EXT_CALIBRATED_TIMESTAMPS_NAME) {
-        Some(vk::EXT_CALIBRATED_TIMESTAMPS_NAME)
-    } else if extension_offered(&extensions, vk::KHR_CALIBRATED_TIMESTAMPS_NAME) {
-        Some(vk::KHR_CALIBRATED_TIMESTAMPS_NAME)
-    } else {
-        None
-    }
+    CREATION_EXTENSIONS
+        .iter()
+        .copied()
+        .filter(|extension| {
+            extension_placement(*extension) == Some(ExtensionPlacement::OptionalTiming)
+        })
+        .find(|extension| device_offers_extension(instance, physical, *extension))
+        .map(creation_extension_name)
 }
 
 /// Read the floor features from a physical device. The
@@ -1101,22 +1164,35 @@ impl VulkanSoftwareDevice {
             rasterization_order_color,
             tile,
         };
-        let mut extension_names: Vec<*const std::ffi::c_char> =
-            calibrated.iter().map(|name| name.as_ptr()).collect();
-        if robustness2_offered {
-            extension_names.push(vk::EXT_ROBUSTNESS2_NAME.as_ptr());
-        }
-        if raster_order_offered {
-            extension_names.push(vk::EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_NAME.as_ptr());
-        }
         // The tile extension is enabled only with its
         // color-read feature; coherent acceleration is a
         // property, read by the fetch plan, not a
         // feature to enable.
         let tile_enabled = tile.extension_present && tile.color_read_access;
-        if tile_enabled {
-            extension_names.push(vk::EXT_SHADER_TILE_IMAGE_NAME.as_ptr());
-        }
+        // Enablement derives from the creation list: each
+        // listed extension is enabled exactly when its
+        // queried condition holds, in list order. Nothing
+        // outside CREATION_EXTENSIONS can be enabled.
+        let enabled_extensions: Vec<CreationExtension> = CREATION_EXTENSIONS
+            .iter()
+            .copied()
+            .filter(|extension| match extension {
+                CreationExtension::CalibratedTimestampsExt
+                | CreationExtension::CalibratedTimestampsKhr => {
+                    calibrated.map(|name| name.to_bytes())
+                        == Some(creation_extension_name(*extension).to_bytes())
+                }
+                CreationExtension::RasterizationOrderAttachmentAccess => {
+                    rasterization_order_color
+                }
+                CreationExtension::ShaderTileImage => tile_enabled,
+                CreationExtension::Robustness2 => robustness2_offered,
+            })
+            .collect();
+        let extension_names: Vec<*const std::ffi::c_char> = enabled_extensions
+            .iter()
+            .map(|extension| creation_extension_name(*extension).as_ptr())
+            .collect();
         let mut tile_features = vk::PhysicalDeviceShaderTileImageFeaturesEXT::default()
             .shader_tile_image_color_read_access(tile_enabled);
         let priorities = [1.0f32];
@@ -1160,6 +1236,7 @@ impl VulkanSoftwareDevice {
             driver_identity,
             driver,
             fetch_support,
+            enabled_extensions,
         );
         // Seed a real pipeline cache from the persisted blob
         // so pipelines compiled by earlier runs (including
@@ -4646,11 +4723,12 @@ mod tests {
             },
             EffectiveDriver::System,
             FetchSupport::default(),
+            vec![CreationExtension::CalibratedTimestampsExt],
         );
         assert_eq!(full.verdict, GpuVerdict::Full);
         assert_eq!(
             full.compact(),
-            "device=Test GPU;vulkan=1.3;d32=1;verdict=ready;depth=D32_SFLOAT;detail=full;floor=pass;optional=none;driver=system;driverid=qualcomm-proprietary;workarounds=adreno840-flexrender-two-subpass;timing=calibrated;fetch=none;roa=0;tile=0"
+            "device=Test GPU;vulkan=1.3;d32=1;verdict=ready;depth=D32_SFLOAT;detail=full;floor=pass;optional=none;driver=system;driverid=qualcomm-proprietary;workarounds=adreno840-flexrender-two-subpass;timing=calibrated;fetch=none;roa=0;tile=0;ext=VK_EXT_calibrated_timestamps"
         );
 
         let packed = GpuCapabilityReport::from_device(
@@ -4664,6 +4742,7 @@ mod tests {
             DriverIdentity::default(),
             EffectiveDriver::System,
             FetchSupport::default(),
+            Vec::new(),
         );
         assert!(matches!(packed.verdict, GpuVerdict::Limited(_)));
         let packed_compact = packed.compact();
@@ -4684,6 +4763,7 @@ mod tests {
             DriverIdentity::default(),
             EffectiveDriver::System,
             FetchSupport::default(),
+            Vec::new(),
         );
         assert_eq!(none.depth_format, None);
         assert!(none
@@ -4717,6 +4797,7 @@ mod tests {
             DriverIdentity::default(),
             EffectiveDriver::CpuFallback,
             FetchSupport::default(),
+            vec![CreationExtension::CalibratedTimestampsExt],
         );
         assert!(!report.floor.meets_floor());
         assert_eq!(report.floor.tier, FloorTier::BelowFloor);
@@ -4751,6 +4832,7 @@ mod tests {
             },
             EffectiveDriver::Turnip,
             FetchSupport::default(),
+            Vec::new(),
         );
         assert_eq!(turnip.verdict, GpuVerdict::Full);
         assert!(turnip.compact().contains(
@@ -4857,6 +4939,58 @@ mod tests {
     }
 
     #[test]
+    fn capability_report_extensions_derive_from_the_creation_list() {
+        // Every creation extension has an ash name spelling
+        // its floor-table name, so the name creation enables
+        // and the name the table places cannot drift apart.
+        for extension in CREATION_EXTENSIONS {
+            assert_eq!(
+                creation_extension_name(extension).to_str().unwrap(),
+                extension.name(),
+                "{}: ash name differs from the floor-table name",
+                extension.name()
+            );
+            assert!(
+                extension_placement(extension).is_some(),
+                "{} has no floor-table placement",
+                extension.name()
+            );
+        }
+        assert!(floor_table_check().is_complete());
+
+        let report = GpuCapabilityReport::from_device(
+            "Test GPU".to_string(),
+            (1, 3),
+            DepthFormatSupport {
+                d32_sfloat: true,
+                ..DepthFormatSupport::default()
+            },
+            DriverFeatures::full_floor(),
+            EffectiveDriver::System,
+            FetchSupport::default(),
+            CREATION_EXTENSIONS.to_vec(),
+        );
+        assert_eq!(report.enabled_extensions, CREATION_EXTENSIONS.to_vec());
+        assert_eq!(report.floor_table().len(), CREATION_EXTENSIONS.len());
+        let compact = report.compact();
+        for extension in CREATION_EXTENSIONS {
+            assert!(
+                compact.contains(extension.name()),
+                "capability line misses {}: {compact}",
+                extension.name()
+            );
+        }
+        assert!(compact.contains(
+            "ext=VK_EXT_calibrated_timestamps,VK_KHR_calibrated_timestamps,\
+             VK_EXT_rasterization_order_attachment_access,VK_EXT_shader_tile_image"
+        ));
+
+        let unavailable = GpuCapabilityReport::unavailable();
+        assert!(unavailable.enabled_extensions.is_empty());
+        assert!(unavailable.compact().contains("ext=none"));
+    }
+
+    #[test]
     fn lavapipe_capability_report_is_full_d32() {
         let dev = VulkanSoftwareDevice::new().expect("lavapipe device enumerates");
         let report = dev.capability_report();
@@ -4881,5 +5015,34 @@ mod tests {
         assert_eq!(report.driver, EffectiveDriver::System);
         assert_eq!(dev.effective_driver(), EffectiveDriver::System);
         assert_eq!(dev.timing_mode(), timing_mode(&report.features));
+        // The enabled set comes from the creation list and
+        // every enabled extension is placed; enablement
+        // follows the queried conditions exactly.
+        assert!(floor_table_check().is_complete());
+        for extension in &report.enabled_extensions {
+            assert!(CREATION_EXTENSIONS.contains(extension));
+            assert!(extension_placement(*extension).is_some());
+        }
+        let enabled = |extension: CreationExtension| {
+            report.enabled_extensions.contains(&extension)
+        };
+        assert_eq!(
+            enabled(CreationExtension::CalibratedTimestampsExt)
+                || enabled(CreationExtension::CalibratedTimestampsKhr),
+            report.timing == TimingMode::Calibrated
+        );
+        assert!(
+            !(enabled(CreationExtension::CalibratedTimestampsExt)
+                && enabled(CreationExtension::CalibratedTimestampsKhr)),
+            "creation enables at most one calibrated-timestamps extension"
+        );
+        assert_eq!(
+            enabled(CreationExtension::RasterizationOrderAttachmentAccess),
+            report.fetch.rasterization_order_color
+        );
+        assert_eq!(
+            enabled(CreationExtension::ShaderTileImage),
+            report.fetch.tile.extension_present && report.fetch.tile.color_read_access
+        );
     }
 }
