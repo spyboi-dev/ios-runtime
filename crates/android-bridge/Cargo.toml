@@ -9,6 +9,7 @@ description = "C ABI and JNI bridge between the Android launcher and the iOS run
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+darwin-kernel = { path = "../darwin-kernel" }
 runtime-core = { path = "../runtime-core" }
 uikit = { path = "../uikit" }
 coregraphics = { path = "../coregraphics" }
