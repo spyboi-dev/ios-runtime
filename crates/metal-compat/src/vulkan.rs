@@ -44,7 +44,8 @@ use crate::pipeline_cache::{
     PersistentPipelineCache, QuiesceOutcome, DEFAULT_QUIESCE_BUDGET,
 };
 use crate::framebuffer_fetch::{
-    plan_fetch, FetchError, FetchPlan, FetchRequest, FetchTargetFormat, FETCH_BINDING,
+    plan_fetch, precision_notes, FetchError, FetchPlan, FetchRequest, FetchTargetFormat,
+    PrecisionNote, TileImageCaps, FETCH_BINDING,
 };
 use crate::rasterizer::{BlendState, DepthState};
 
@@ -310,15 +311,18 @@ impl GpuVerdict {
 /// Framebuffer-fetch support on the selected device:
 /// which target formats can be sampled (the shadow path
 /// needs a sampled shadow alongside color-attachment
-/// use) and whether rasterization-order color attachment
+/// use), whether rasterization-order color attachment
 /// access is active (the read gate's barrier-skip
-/// condition). Only the implemented path is claimed:
-/// shadow fetch of color attachment 0.
+/// condition), and the tile-image caps (the coherent
+/// in-place path). Only the implemented paths are
+/// claimed: tile-image fetch where the caps hold,
+/// shadow fetch of color attachment 0 otherwise.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FetchSupport {
     pub bgra8_sampled: bool,
     pub rgba16f_sampled: bool,
     pub rasterization_order_color: bool,
+    pub tile: TileImageCaps,
 }
 
 impl FetchSupport {
@@ -329,12 +333,26 @@ impl FetchSupport {
         }
     }
 
+    pub fn tile_caps(&self) -> TileImageCaps {
+        self.tile
+    }
+
     fn compact_token(&self) -> &'static str {
-        match (self.bgra8_sampled, self.rgba16f_sampled) {
+        let shadow = match (self.bgra8_sampled, self.rgba16f_sampled) {
             (true, true) => "shadow",
             (true, false) => "shadow-bgra8",
             (false, true) => "shadow-rgba16f",
             (false, false) => "none",
+        };
+        if self.tile.coherent_color_read() {
+            match shadow {
+                "shadow" => "tile+shadow",
+                "shadow-bgra8" => "tile+shadow-bgra8",
+                "shadow-rgba16f" => "tile+shadow-rgba16f",
+                _ => "tile",
+            }
+        } else {
+            shadow
         }
     }
 }
@@ -367,8 +385,8 @@ pub struct GpuCapabilityReport {
     /// Calibrated timestamps when the extension is present,
     /// untimed otherwise. Never gates rendering.
     pub timing: TimingMode,
-    /// Framebuffer-fetch support (shadow path only; see
-    /// `framebuffer_fetch`).
+    /// Framebuffer-fetch support (tile-image and shadow
+    /// paths; see `framebuffer_fetch`).
     pub fetch: FetchSupport,
     pub verdict: GpuVerdict,
 }
@@ -532,14 +550,15 @@ impl GpuCapabilityReport {
                 .join(",")
         };
         format!(
-            "device={name};vulkan={vulkan};d32={};verdict={verdict};depth={format};detail={};floor={floor};optional={optional};driver={};driverid={};workarounds={workarounds};timing={};fetch={};roa={}",
+            "device={name};vulkan={vulkan};d32={};verdict={verdict};depth={format};detail={};floor={floor};optional={optional};driver={};driverid={};workarounds={workarounds};timing={};fetch={};roa={};tile={}",
             u8::from(d32),
             self.verdict.detail(),
             self.driver.name(),
             self.driver_identity.driver_id.name(),
             self.timing.name(),
             self.fetch.compact_token(),
-            u8::from(self.fetch.rasterization_order_color)
+            u8::from(self.fetch.rasterization_order_color),
+            u8::from(self.fetch.tile.coherent_color_read())
         )
     }
 }
@@ -662,6 +681,47 @@ fn query_rasterization_order_color(
     let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut ro);
     unsafe { instance.get_physical_device_features2(physical, &mut features2) };
     ro.rasterization_order_color_attachment_access != vk::FALSE
+}
+
+/// Tile-image support (`VK_EXT_shader_tile_image`):
+/// extension present, the color-read feature, and the
+/// coherent-acceleration and helper-invocation
+/// properties. Read through Features2/Properties2, so
+/// it needs a 1.1+ instance; an absent extension
+/// reports all-false caps and the shadow path serves.
+fn query_shader_tile_image(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    instance_api_version: u32,
+) -> TileImageCaps {
+    let mut caps = TileImageCaps::default();
+    if instance_api_version < vk::make_api_version(0, 1, 1, 0) {
+        return caps;
+    }
+    caps.extension_present = unsafe { instance.enumerate_device_extension_properties(physical) }
+        .map(|extensions| {
+            extensions.iter().any(|ext| {
+                ext.extension_name_as_c_str()
+                    .map(|n| n.to_bytes() == vk::EXT_SHADER_TILE_IMAGE_NAME.to_bytes())
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+    if !caps.extension_present {
+        return caps;
+    }
+    let mut features = vk::PhysicalDeviceShaderTileImageFeaturesEXT::default();
+    let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut features);
+    unsafe { instance.get_physical_device_features2(physical, &mut features2) };
+    caps.color_read_access = features.shader_tile_image_color_read_access != vk::FALSE;
+    let mut properties = vk::PhysicalDeviceShaderTileImagePropertiesEXT::default();
+    let mut properties2 = vk::PhysicalDeviceProperties2::default().push_next(&mut properties);
+    unsafe { instance.get_physical_device_properties2(physical, &mut properties2) };
+    caps.coherent_read_accelerated =
+        properties.shader_tile_image_coherent_read_accelerated != vk::FALSE;
+    caps.read_from_helper_invocation =
+        properties.shader_tile_image_read_from_helper_invocation != vk::FALSE;
+    caps
 }
 
 /// Which calibrated-timestamps extension the device offers:
@@ -1026,6 +1086,7 @@ impl VulkanSoftwareDevice {
         let calibrated = calibrated_timestamps_extension(&instance, physical);
         let rasterization_order_color =
             query_rasterization_order_color(&instance, physical, instance_api_version);
+        let tile = query_shader_tile_image(&instance, physical, instance_api_version);
         let fetch_support = FetchSupport {
             bgra8_sampled: fetch_format_sampled(
                 &instance,
@@ -1038,6 +1099,7 @@ impl VulkanSoftwareDevice {
                 FetchTargetFormat::Rgba16Float,
             ),
             rasterization_order_color,
+            tile,
         };
         let mut extension_names: Vec<*const std::ffi::c_char> =
             calibrated.iter().map(|name| name.as_ptr()).collect();
@@ -1047,6 +1109,16 @@ impl VulkanSoftwareDevice {
         if raster_order_offered {
             extension_names.push(vk::EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_NAME.as_ptr());
         }
+        // The tile extension is enabled only with its
+        // color-read feature; coherent acceleration is a
+        // property, read by the fetch plan, not a
+        // feature to enable.
+        let tile_enabled = tile.extension_present && tile.color_read_access;
+        if tile_enabled {
+            extension_names.push(vk::EXT_SHADER_TILE_IMAGE_NAME.as_ptr());
+        }
+        let mut tile_features = vk::PhysicalDeviceShaderTileImageFeaturesEXT::default()
+            .shader_tile_image_color_read_access(tile_enabled);
         let priorities = [1.0f32];
         let queue_info = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
@@ -1063,6 +1135,9 @@ impl VulkanSoftwareDevice {
         }
         if raster_order_offered {
             device_info = device_info.push_next(&mut enabled_raster_order);
+        }
+        if tile_enabled {
+            device_info = device_info.push_next(&mut tile_features);
         }
         let device = unsafe { instance.create_device(physical, &device_info, None) }?;
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
@@ -2979,11 +3054,14 @@ pub struct FetchDraw<'a> {
     pub pos_components: u32,
     pub has_attr: bool,
     pub push_constants: &'a [u8],
-    /// The fragment shader fetches color attachment 0
-    /// (reads the shadow at set 0, binding
-    /// `FETCH_BINDING`). The shadow refreshes before
+    /// The fragment shader fetches color attachment 0.
+    /// Under the shadow plan it reads the shadow at
+    /// set 0, binding `FETCH_BINDING`, refreshed before
     /// this draw whenever an earlier draw wrote the
-    /// attachment.
+    /// attachment; under the tile-image plan it reads
+    /// the attachment in place and no shadow work
+    /// happens. The supplied fragment SPIR-V must
+    /// match the plan the device caps select.
     pub fetches_attachment: bool,
     /// Scissor in Metal orientation (x, y from top, w,
     /// h); `None` draws the full target.
@@ -2991,7 +3069,9 @@ pub struct FetchDraw<'a> {
 }
 
 /// A multi-draw scene over one color attachment, with
-/// framebuffer fetch served from the attachment shadow.
+/// framebuffer fetch served by the tile-image path
+/// where the device caps allow it and from the
+/// attachment shadow otherwise.
 /// The attachment starts from `initial_rgba_f32` (RGBA
 /// f32, row 0 at the top) or `clear`, draws run in
 /// order, and the result reads back in `format`.
@@ -3006,6 +3086,10 @@ pub struct FetchScene<'a> {
     /// when any draw fetches (split fetches stay in
     /// place; see `framebuffer_fetch::plan_fetch`).
     pub split_fetch: bool,
+    /// Planes in the color attachment. Tile-image
+    /// reads are single-plane; a multi-plane scene is
+    /// refused typed when any draw fetches.
+    pub attachment_planes: u32,
 }
 
 /// Readback of a fetch scene.
@@ -3024,17 +3108,34 @@ pub struct FetchSceneOutput {
     /// access, after the first read).
     pub barriers_emitted: u32,
     pub barriers_skipped: u32,
+    /// The plan that served the scene's fetches.
+    pub plan: FetchPlan,
+    /// Fetching draws served by tile-image reads (the
+    /// plan is `TileImage`); zero under the shadow
+    /// plan, where `shadow_refreshes` counts instead.
+    pub tile_image_reads: u32,
+    /// Precision notes recorded for the served plan:
+    /// the shadow path records
+    /// `UnorderedFetchWithinDraw`; tile-image reads
+    /// record none.
+    pub precision_notes: Vec<PrecisionNote>,
 }
 
 impl VulkanSoftwareDevice {
-    /// Render a fetch scene: draws run in order over one
-    /// color attachment; before a fetching draw whose
-    /// shadow is stale, the attachment copies into the
-    /// sampled shadow and the draw fetches the shadow,
-    /// so it sees every earlier draw's writes. Refusals
-    /// are typed (`FetchError`): a target that cannot be
-    /// sampled, or a split fetch, never renders with
-    /// substituted data.
+    /// Render a fetch scene: draws run in order over
+    /// one color attachment. Under the tile-image plan
+    /// a fetching draw reads the attachment in place
+    /// in the same pass segment: no copy, no barrier,
+    /// coherent in rasterization order, so it sees
+    /// earlier fragments of its own draw as well as
+    /// earlier draws. Under the shadow plan, before a
+    /// fetching draw whose shadow is stale, the
+    /// attachment copies into the sampled shadow and
+    /// the draw fetches the shadow, so it sees every
+    /// earlier draw's writes. Refusals are typed
+    /// (`FetchError`): a target that cannot be sampled
+    /// (shadow plan), a split fetch, or a multi-plane
+    /// attachment never renders with substituted data.
     pub fn render_fetch_scene(&self, scene: &FetchScene) -> Result<FetchSceneOutput, FetchError> {
         let (width, height) = (scene.width.max(1), scene.height.max(1));
         let pixel_count = (width as usize) * (height as usize);
@@ -3057,16 +3158,22 @@ impl VulkanSoftwareDevice {
             }
         }
         let any_fetch = scene.draws.iter().any(|d| d.fetches_attachment);
-        if any_fetch {
-            let plan = plan_fetch(&FetchRequest {
+        let plan = if any_fetch {
+            plan_fetch(&FetchRequest {
                 attachment: 0,
                 depth_stencil: false,
                 split: scene.split_fetch,
                 target_can_be_sampled: self.capability.fetch.format_sampled(scene.format),
                 format: scene.format,
-            })?;
-            debug_assert_eq!(plan, FetchPlan::Shadow);
-        }
+                planes: scene.attachment_planes,
+                tile: self.capability.fetch.tile_caps(),
+                ordinary_texture_read: false,
+            })?
+        } else {
+            FetchPlan::NoFetch
+        };
+        let tile_plan = plan == FetchPlan::TileImage;
+        let shadow_plan = plan == FetchPlan::Shadow;
         let vk_err = |e: VulkanError| FetchError::Vulkan(e.to_string());
         let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let device = &self.device;
@@ -3111,17 +3218,26 @@ impl VulkanSoftwareDevice {
         let color_view = self
             .image_view(color_image, format, vk::ImageAspectFlags::COLOR)
             .map_err(vk_err)?;
-        let (shadow_image, shadow_mem) = self
-            .device_image(
+        // Shadow resources exist only under the shadow
+        // plan. The tile-image plan reads the attachment
+        // in place: no shadow image, no descriptor.
+        let (shadow_image, shadow_mem) = if shadow_plan {
+            self.device_image(
                 width,
                 height,
                 format,
                 vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
             )
-            .map_err(vk_err)?;
-        let shadow_view = self
-            .image_view(shadow_image, format, vk::ImageAspectFlags::COLOR)
-            .map_err(vk_err)?;
+            .map_err(vk_err)?
+        } else {
+            (vk::Image::null(), vk::DeviceMemory::null())
+        };
+        let shadow_view = if shadow_plan {
+            self.image_view(shadow_image, format, vk::ImageAspectFlags::COLOR)
+                .map_err(vk_err)?
+        } else {
+            vk::ImageView::null()
+        };
 
         // Shadow descriptor: sampled image at FETCH_BINDING.
         let fetch_binding = vk::DescriptorSetLayoutBinding::default()
@@ -3157,15 +3273,17 @@ impl VulkanSoftwareDevice {
             )
         }
         .map_err(|e| FetchError::Vulkan(format!("{e:?}")))?[0];
-        let shadow_info = vk::DescriptorImageInfo::default()
-            .image_view(shadow_view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        let write = vk::WriteDescriptorSet::default()
-            .dst_set(desc_set)
-            .dst_binding(FETCH_BINDING)
-            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-            .image_info(std::slice::from_ref(&shadow_info));
-        unsafe { device.update_descriptor_sets(std::slice::from_ref(&write), &[]) };
+        if shadow_plan {
+            let shadow_info = vk::DescriptorImageInfo::default()
+                .image_view(shadow_view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            let write = vk::WriteDescriptorSet::default()
+                .dst_set(desc_set)
+                .dst_binding(FETCH_BINDING)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(std::slice::from_ref(&shadow_info));
+            unsafe { device.update_descriptor_sets(std::slice::from_ref(&write), &[]) };
+        }
 
         // --- Render passes (CLEAR first, LOAD after) ----------------
         let make_pass = |load: vk::AttachmentLoadOp| -> Result<vk::RenderPass, FetchError> {
@@ -3182,7 +3300,7 @@ impl VulkanSoftwareDevice {
             let subpass = vk::SubpassDescription::default()
                 .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
                 .color_attachments(std::slice::from_ref(&color_ref));
-            let dependencies = [
+            let mut dependencies = vec![
                 vk::SubpassDependency::default()
                     .src_subpass(vk::SUBPASS_EXTERNAL)
                     .dst_subpass(0)
@@ -3203,6 +3321,30 @@ impl VulkanSoftwareDevice {
                     .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
                     .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
             ];
+            if tile_plan {
+                // In-pass feedback ordering for tile-image
+                // reads: a by-region self-dependency from
+                // color-attachment writes to fragment
+                // tile reads, the same shape in-pass
+                // attachment feedback uses. Coherent
+                // tile reads themselves need no barrier
+                // between draws; this dependency is the
+                // pass-level ordering the feedback loop
+                // requires, declared once.
+                dependencies.push(
+                    vk::SubpassDependency::default()
+                        .src_subpass(0)
+                        .dst_subpass(0)
+                        .src_stage_mask(
+                            vk::PipelineStageFlags::FRAGMENT_SHADER
+                                | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        )
+                        .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+                        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_READ)
+                        .dependency_flags(vk::DependencyFlags::BY_REGION),
+                );
+            }
             unsafe {
                 device.create_render_pass(
                     &vk::RenderPassCreateInfo::default()
@@ -3330,7 +3472,7 @@ impl VulkanSoftwareDevice {
             if !draw.push_constants.is_empty() {
                 layout_info = layout_info.push_constant_ranges(std::slice::from_ref(&push_range));
             }
-            if draw.fetches_attachment {
+            if draw.fetches_attachment && shadow_plan {
                 layout_info = layout_info.set_layouts(std::slice::from_ref(&set_layout));
             }
             let layout = unsafe { device.create_pipeline_layout(&layout_info, None) }
@@ -3433,6 +3575,7 @@ impl VulkanSoftwareDevice {
         let mut shadow_refreshes = 0u32;
         let mut barriers_emitted = 0u32;
         let mut barriers_skipped = 0u32;
+        let mut tile_image_reads = 0u32;
         let mut shadow_stale = true;
         let mut shadow_layout = vk::ImageLayout::UNDEFINED;
         let mut in_pass = false;
@@ -3535,7 +3678,15 @@ impl VulkanSoftwareDevice {
                 device.cmd_end_render_pass(cmd);
             }
             for (draw, res) in scene.draws.iter().zip(draw_resources.iter()) {
-                if draw.fetches_attachment {
+                if draw.fetches_attachment && tile_plan {
+                    // Tile-image read: the draw stays in
+                    // the current pass segment and reads
+                    // the attachment in place. No pass
+                    // end, no copy, no barrier, no
+                    // descriptor bind.
+                    tile_image_reads += 1;
+                }
+                if draw.fetches_attachment && shadow_plan {
                     if in_pass {
                         device.cmd_end_render_pass(cmd);
                         in_pass = false;
@@ -3692,7 +3843,7 @@ impl VulkanSoftwareDevice {
                         draw.push_constants,
                     );
                 }
-                if draw.fetches_attachment {
+                if draw.fetches_attachment && shadow_plan {
                     device.cmd_bind_descriptor_sets(
                         cmd,
                         vk::PipelineBindPoint::GRAPHICS,
@@ -3789,9 +3940,11 @@ impl VulkanSoftwareDevice {
             device.destroy_render_pass(load_pass, None);
             device.destroy_descriptor_pool(desc_pool, None);
             device.destroy_descriptor_set_layout(set_layout, None);
-            device.destroy_image_view(shadow_view, None);
-            device.destroy_image(shadow_image, None);
-            device.free_memory(shadow_mem, None);
+            if shadow_plan {
+                device.destroy_image_view(shadow_view, None);
+                device.destroy_image(shadow_image, None);
+                device.free_memory(shadow_mem, None);
+            }
             device.destroy_image_view(color_view, None);
             device.destroy_image(color_image, None);
             device.free_memory(color_mem, None);
@@ -3816,6 +3969,9 @@ impl VulkanSoftwareDevice {
             shadow_refreshes,
             barriers_emitted,
             barriers_skipped,
+            plan,
+            tile_image_reads,
+            precision_notes: precision_notes(plan).to_vec(),
         })
     }
 }
@@ -4494,7 +4650,7 @@ mod tests {
         assert_eq!(full.verdict, GpuVerdict::Full);
         assert_eq!(
             full.compact(),
-            "device=Test GPU;vulkan=1.3;d32=1;verdict=ready;depth=D32_SFLOAT;detail=full;floor=pass;optional=none;driver=system;driverid=qualcomm-proprietary;workarounds=adreno840-flexrender-two-subpass;timing=calibrated;fetch=none;roa=0"
+            "device=Test GPU;vulkan=1.3;d32=1;verdict=ready;depth=D32_SFLOAT;detail=full;floor=pass;optional=none;driver=system;driverid=qualcomm-proprietary;workarounds=adreno840-flexrender-two-subpass;timing=calibrated;fetch=none;roa=0;tile=0"
         );
 
         let packed = GpuCapabilityReport::from_device(

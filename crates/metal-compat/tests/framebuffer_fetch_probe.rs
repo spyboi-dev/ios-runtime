@@ -144,6 +144,9 @@ fn plan_prefers_shadow_and_refuses_typed() {
         split: false,
         target_can_be_sampled: true,
         format: FetchTargetFormat::Rgba16Float,
+        planes: 1,
+        tile: metal_compat::framebuffer_fetch::TileImageCaps::default(),
+        ordinary_texture_read: false,
     };
     assert_eq!(plan_fetch(&base), Ok(FetchPlan::Shadow));
     assert_eq!(
@@ -199,7 +202,11 @@ fn capabilities_claim_only_the_implemented_path() {
     assert_eq!(caps.formats, vec!["BGRA8Unorm", "RGBA16Float"]);
     assert!(!caps.depth_stencil_fetch);
     assert!(!caps.split_fetch);
-    assert!(!caps.in_place_fetch);
+    // The tile-image path is the in-place fetch; its
+    // gate is tests/tile_image_fetch_probe.rs.
+    assert!(caps.tile_image_coherent_color_read);
+    assert!(caps.in_place_fetch);
+    assert!(!caps.multi_plane_fetch);
 }
 
 // ---------------------------------------------------------------
@@ -382,6 +389,7 @@ mod gpu {
                 clear: None,
                 draws: &[card_draw(&vert, &frag, &verts, &pc)],
                 split_fetch: false,
+                attachment_planes: 1,
             };
             let out = dev.render_fetch_scene(&scene).unwrap();
             assert_eq!(out.shadow_refreshes, 1);
@@ -435,6 +443,7 @@ mod gpu {
                 card_draw(&vert, &frag, &verts, &pc_b),
             ],
             split_fetch: false,
+            attachment_planes: 1,
         };
         let out = dev.render_fetch_scene(&scene).unwrap();
         // Two fetching draws, each after a write: two
@@ -514,6 +523,7 @@ mod gpu {
             clear: None,
             draws: &[card_draw(&vert, &frag, &verts, &pc)],
             split_fetch: true,
+            attachment_planes: 1,
         };
         assert_eq!(
             dev.render_fetch_scene(&scene).unwrap_err(),
@@ -528,8 +538,13 @@ mod gpu {
         let line = report.compact();
         assert!(line.contains("fetch="), "{line}");
         assert!(line.contains("roa="), "{line}");
-        if report.fetch.bgra8_sampled && report.fetch.rgba16f_sampled {
+        assert!(line.contains("tile="), "{line}");
+        if report.fetch.tile.coherent_color_read() {
+            assert!(line.contains("tile=1"), "{line}");
+            assert!(line.contains("fetch=tile"), "{line}");
+        } else if report.fetch.bgra8_sampled && report.fetch.rgba16f_sampled {
             assert!(line.contains("fetch=shadow"), "{line}");
+            assert!(line.contains("tile=0"), "{line}");
         }
     }
 }
