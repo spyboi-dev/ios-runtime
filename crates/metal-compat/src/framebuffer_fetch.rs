@@ -1,4 +1,5 @@
-//! Framebuffer fetch through an attachment shadow.
+//! Framebuffer fetch: tile-image coherent reads, with an
+//! attachment shadow as the fallback.
 //!
 //! Metal framebuffer fetch lets a fragment shader read the
 //! current color attachment value at its own pixel (a
@@ -31,11 +32,33 @@
 //!   (round-19 rule). The shadow copy itself is data
 //!   movement and always runs when the shadow is stale;
 //!   the gate governs the redundant barrier around it.
-//! - A fetch the shadow cannot serve is refused with a
+//! - On a device exposing `VK_EXT_shader_tile_image`
+//!   with `shaderTileImageColorReadAccess` and
+//!   `shaderTileImageCoherentReadAccelerated` (round 35,
+//!   metal2vulkan oracle only; see
+//!   `docs/reference/metal2vulkan.md`), a fetch of a
+//!   single-plane color attachment lowers to a
+//!   `TileImageEXT` variable read with
+//!   `OpColorAttachmentReadEXT`: the attachment is read
+//!   in place with no copy and no barrier, coherent in
+//!   rasterization order, so overlapping fragments
+//!   within one draw see earlier fragments' writes. The
+//!   unordered-within-draw precision note the shadow
+//!   path records is not recorded for tile-image reads.
+//!   Ordinary own-pixel texture reads stay off the
+//!   tile-image path: only a `[[color(n)]]` fetch
+//!   parameter takes it, so non-fetching
+//!   post-processing shaders incur no forced
+//!   raster-order serialization. A multi-plane
+//!   attachment is refused typed rather than tile-read
+//!   one plane at a time.
+//! - A fetch neither path can serve is refused with a
 //!   typed [`FetchError`], never served stale or zero
 //!   data: split fetches and depth/stencil fetches are
-//!   recorded follow-ups, and a target format that cannot
-//!   be sampled has no in-place path in this slice.
+//!   recorded follow-ups, and a target format that
+//!   cannot be sampled has no shadow path (the tile
+//!   path needs no sampled shadow, so it still serves
+//!   such a target).
 //!
 //! The probe shape is the round-23 rounded-card case: a
 //! translucent rounded card fetches the seeded background,
@@ -272,11 +295,117 @@ impl InPlaceAttachmentReadGate {
 /// How a fetch request is served.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FetchPlan {
+    /// Read the single-plane color attachment in place
+    /// through a `TileImageEXT` variable
+    /// (`OpColorAttachmentReadEXT`): no copy, no
+    /// barrier, coherent in rasterization order.
+    TileImage,
     /// Copy the attachment to the sampled shadow before
     /// the fetching draw; the shader fetches the shadow.
     Shadow,
-    /// No draw in the scene fetches; no shadow work.
+    /// No framebuffer fetch is served: no draw fetches,
+    /// or the read is an ordinary texture read, which
+    /// stays on the sampled-texture path.
     NoFetch,
+}
+
+/// Which SPIR-V lowering a `[[color(0)]]` fetch takes.
+/// Selected from the device caps by [`plan_fetch`];
+/// ordinary texture reads never take either lowering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchLowering {
+    /// `OpImageFetch` on the shadow image at descriptor
+    /// set 0, binding [`FETCH_BINDING`].
+    Shadow,
+    /// `OpColorAttachmentReadEXT` on a `TileImageEXT`
+    /// variable decorated with the attachment index as
+    /// its `Location`; no descriptor, no `gl_FragCoord`
+    /// fetch coordinate, and no
+    /// `NonCoherentColorAttachmentReadEXT` execution
+    /// mode, so the read is rasterization-ordered.
+    TileImage,
+}
+
+impl FetchPlan {
+    /// The shader lowering this plan needs, when it
+    /// serves a fetch at all.
+    pub fn lowering(self) -> Option<FetchLowering> {
+        match self {
+            FetchPlan::TileImage => Some(FetchLowering::TileImage),
+            FetchPlan::Shadow => Some(FetchLowering::Shadow),
+            FetchPlan::NoFetch => None,
+        }
+    }
+}
+
+/// `VK_EXT_shader_tile_image` support on the selected
+/// device, as queried from the extension list, the
+/// feature struct, and the property struct. The tile
+/// path is taken only when the extension is present
+/// and both `shaderTileImageColorReadAccess` and
+/// `shaderTileImageCoherentReadAccelerated` hold.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TileImageCaps {
+    /// `VK_EXT_shader_tile_image` is in the device
+    /// extension list.
+    pub extension_present: bool,
+    /// `shaderTileImageColorReadAccess` feature.
+    pub color_read_access: bool,
+    /// `shaderTileImageCoherentReadAccelerated`
+    /// property: coherent reads are accelerated
+    /// on-chip, not emulated through memory.
+    pub coherent_read_accelerated: bool,
+    /// `shaderTileImageReadFromHelperInvocation`
+    /// property. Recorded for the capability report;
+    /// tile reads in helper invocations are undefined
+    /// where it is false, and our fetch reads are
+    /// issued from the fragment's own invocation flow.
+    pub read_from_helper_invocation: bool,
+}
+
+impl TileImageCaps {
+    /// Whether coherent tile-image color reads can
+    /// serve a fetch on this device.
+    pub fn coherent_color_read(self) -> bool {
+        self.extension_present && self.color_read_access && self.coherent_read_accelerated
+    }
+}
+
+/// A recorded difference between the served fetch and
+/// exact Metal framebuffer-fetch semantics. A plan
+/// records a note only where its path actually
+/// differs; tile-image reads record none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrecisionNote {
+    /// Overlapping fragments within one draw are not
+    /// ordered against each other: every fragment of
+    /// the draw fetches the attachment as of the draw's
+    /// start (the shadow refresh point), so a later
+    /// fragment does not see an earlier fragment's
+    /// write from the same draw. Metal orders such
+    /// fetches; the shadow path does not, and records
+    /// this note. Tile-image reads are coherent in
+    /// rasterization order and record no note.
+    UnorderedFetchWithinDraw,
+}
+
+impl PrecisionNote {
+    pub fn name(self) -> &'static str {
+        match self {
+            PrecisionNote::UnorderedFetchWithinDraw => "unordered-fetch-within-draw",
+        }
+    }
+}
+
+/// The precision notes a plan records. Tile-image
+/// reads are coherent in rasterization order, so the
+/// unordered-within-draw note is not recorded for
+/// them; the shadow path records it.
+pub fn precision_notes(plan: FetchPlan) -> &'static [PrecisionNote] {
+    match plan {
+        FetchPlan::TileImage | FetchPlan::NoFetch => &[],
+        FetchPlan::Shadow => &[PrecisionNote::UnorderedFetchWithinDraw],
+    }
 }
 
 /// Why a fetch request was refused. A refusal is typed
@@ -299,6 +428,14 @@ pub enum FetchError {
     /// Only color attachment 0 can be fetched in this
     /// slice.
     AttachmentIndexUnsupported { index: u32 },
+    /// The attachment has more than one plane. The
+    /// tile-image path reads a single-plane color
+    /// attachment in place and never tile-reads one
+    /// plane of a multi-plane attachment; the shadow
+    /// serves only the single-plane formats in
+    /// [`FetchTargetFormat`]. Refused typed, never
+    /// served from one plane.
+    MultiPlaneAttachmentUnsupported { planes: u32 },
     /// The scene shape itself is invalid (sizes, draw
     /// data).
     InvalidScene(String),
@@ -326,6 +463,10 @@ impl fmt::Display for FetchError {
                 f,
                 "framebuffer fetch refused: only color attachment 0 can be fetched, got {index}"
             ),
+            Self::MultiPlaneAttachmentUnsupported { planes } => write!(
+                f,
+                "framebuffer fetch refused: multi-plane attachment ({planes} planes) is not served; tile-image reads are single-plane"
+            ),
             Self::InvalidScene(what) => {
                 write!(f, "framebuffer fetch scene invalid: {what}")
             }
@@ -348,14 +489,35 @@ pub struct FetchRequest {
     /// The target format can be sampled on this device.
     pub target_can_be_sampled: bool,
     pub format: FetchTargetFormat,
+    /// Planes in the color attachment. The tile-image
+    /// path serves single-plane attachments only.
+    pub planes: u32,
+    /// Tile-image support on the selected device.
+    pub tile: TileImageCaps,
+    /// The read is an ordinary own-pixel texture read,
+    /// not a `[[color(n)]]` framebuffer fetch. Such
+    /// reads stay off the tile-image path (and need no
+    /// shadow): they keep the sampled-texture path.
+    pub ordinary_texture_read: bool,
 }
 
-/// Judge one fetch request by the round-18 rule: the
-/// shadow serves every fetch whose target can be
-/// sampled; anything the shadow cannot serve is refused
-/// typed, because the in-place path does not exist in
-/// this slice.
+/// Judge one fetch request. An ordinary texture read
+/// is not a framebuffer fetch and takes no fetch path
+/// at all. A `[[color(0)]]` fetch of a single-plane
+/// attachment takes the tile-image path when the
+/// device exposes coherent tile-image color reads
+/// (round 35), and the shadow otherwise (round 18:
+/// the shadow serves every fetch whose target can be
+/// sampled). Anything neither path can serve is
+/// refused typed, never served stale or zero data.
 pub fn plan_fetch(request: &FetchRequest) -> Result<FetchPlan, FetchError> {
+    if request.ordinary_texture_read {
+        // Own-pixel texture reads stay off the
+        // tile-image path: no raster-order
+        // serialization is forced on a shader that
+        // never fetches the framebuffer.
+        return Ok(FetchPlan::NoFetch);
+    }
     if request.depth_stencil {
         return Err(FetchError::DepthStencilFetchUnsupported);
     }
@@ -367,6 +529,17 @@ pub fn plan_fetch(request: &FetchRequest) -> Result<FetchPlan, FetchError> {
     if request.split {
         return Err(FetchError::SplitFetchUnsupported);
     }
+    if request.planes != 1 {
+        return Err(FetchError::MultiPlaneAttachmentUnsupported {
+            planes: request.planes,
+        });
+    }
+    if request.tile.coherent_color_read() {
+        // In place, no copy, no barrier; the tile path
+        // needs no sampled shadow, so an unsampleable
+        // target is still served here.
+        return Ok(FetchPlan::TileImage);
+    }
     if !request.target_can_be_sampled {
         return Err(FetchError::TargetNotSampleable {
             format: request.format,
@@ -375,28 +548,41 @@ pub fn plan_fetch(request: &FetchRequest) -> Result<FetchPlan, FetchError> {
     Ok(FetchPlan::Shadow)
 }
 
-/// What the framebuffer-fetch surface reports. Only the
-/// implemented path is claimed: shadow fetch, single
-/// color attachment, sampled targets.
+/// What the framebuffer-fetch surface reports. Only
+/// the implemented paths are claimed: tile-image
+/// coherent fetch where the device exposes it, shadow
+/// fetch otherwise, single color attachment,
+/// single-plane targets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FramebufferFetchCapabilities {
     /// Shadow-attachment fetch of color attachment 0.
     pub shadow_fetch_single_attachment: bool,
+    /// Tile-image coherent fetch of a single-plane
+    /// color attachment 0 on devices exposing
+    /// `VK_EXT_shader_tile_image` with color read
+    /// access and coherent-read acceleration.
+    pub tile_image_coherent_color_read: bool,
     pub formats: Vec<&'static str>,
     pub depth_stencil_fetch: bool,
     pub split_fetch: bool,
+    /// In-place fetch (the tile-image path reads the
+    /// attachment in place).
     pub in_place_fetch: bool,
+    /// Multi-plane attachment fetch (refused typed).
+    pub multi_plane_fetch: bool,
     pub note: &'static str,
 }
 
 pub fn framebuffer_fetch_capabilities() -> FramebufferFetchCapabilities {
     FramebufferFetchCapabilities {
         shadow_fetch_single_attachment: true,
+        tile_image_coherent_color_read: true,
         formats: vec!["BGRA8Unorm", "RGBA16Float"],
         depth_stencil_fetch: false,
         split_fetch: false,
-        in_place_fetch: false,
-        note: "shadow fetch of color attachment 0 on sampled targets; depth/stencil and split fetches refused typed",
+        in_place_fetch: true,
+        multi_plane_fetch: false,
+        note: "tile-image coherent fetch of single-plane color attachment 0 where VK_EXT_shader_tile_image color reads are accelerated, shadow fetch otherwise; depth/stencil, split, and multi-plane fetches refused typed",
     }
 }
 
@@ -519,7 +705,20 @@ pub fn rounded_card_push_constants(card: &RoundedCard, width: u32, height: u32) 
 /// same SDF coverage as [`rounded_card_coverage`], and
 /// composites exactly like [`composite_card_pixel`].
 pub fn rounded_card_shaders() -> (Vec<u32>, Vec<u32>) {
-    (passthrough_vertex_spv(), rounded_card_fragment_spv())
+    rounded_card_shaders_with_lowering(FetchLowering::Shadow)
+}
+
+/// The rounded-card shaders with the fetch lowered the
+/// given way: shadow (`OpImageFetch` on the shadow
+/// image) or tile-image (`OpColorAttachmentReadEXT`
+/// on a `TileImageEXT` variable). The coverage and
+/// composite math is identical; only the fetch
+/// instruction and its source differ.
+pub fn rounded_card_shaders_with_lowering(lowering: FetchLowering) -> (Vec<u32>, Vec<u32>) {
+    (
+        passthrough_vertex_spv(),
+        rounded_card_fragment_spv(lowering),
+    )
 }
 
 /// SPIR-V for a solid-color fragment shader (push
@@ -532,8 +731,9 @@ pub fn solid_color_shaders() -> (Vec<u32>, Vec<u32>) {
 
 fn passthrough_vertex_spv() -> Vec<u32> {
     let mut b = Builder::new();
-    b.set_version(1, 3);
+    b.set_version(1, 4);
     b.capability(spirv::Capability::Shader);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
     let void = b.type_void();
     let float = b.type_float(32, None);
     let vec2 = b.type_vector(float, 2);
@@ -579,8 +779,9 @@ fn passthrough_vertex_spv() -> Vec<u32> {
 
 fn solid_color_fragment_spv() -> Vec<u32> {
     let mut b = Builder::new();
-    b.set_version(1, 3);
+    b.set_version(1, 4);
     b.capability(spirv::Capability::Shader);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
     let void = b.type_void();
     let float = b.type_float(32, None);
     let vec4 = b.type_vector(float, 4);
@@ -619,10 +820,15 @@ fn solid_color_fragment_spv() -> Vec<u32> {
     b.module().assemble()
 }
 
-fn rounded_card_fragment_spv() -> Vec<u32> {
+fn rounded_card_fragment_spv(lowering: FetchLowering) -> Vec<u32> {
     let mut b = Builder::new();
-    b.set_version(1, 3);
+    b.set_version(1, 4);
     b.capability(spirv::Capability::Shader);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    if lowering == FetchLowering::TileImage {
+        b.capability(spirv::Capability::TileImageColorReadAccessEXT);
+        b.extension("SPV_EXT_shader_tile_image");
+    }
     let glsl = b.ext_inst_import("GLSL.std.450");
     let void = b.type_void();
     let float = b.type_float(32, None);
@@ -646,30 +852,62 @@ fn rounded_card_fragment_spv() -> Vec<u32> {
     let ptr_pc_vec4 = b.type_pointer(None, spirv::StorageClass::PushConstant, vec4);
     let pc = b.variable(ptr_pc_struct, None, spirv::StorageClass::PushConstant, None);
 
-    // Shadow fetch image: sampled image (2D, float),
-    // set 0 binding FETCH_BINDING.
-    let image_ty = b.type_image(
-        float,
-        spirv::Dim::Dim2D,
-        0,
-        0,
-        0,
-        1,
-        spirv::ImageFormat::Unknown,
-        None,
-    );
-    let ptr_image = b.type_pointer(None, spirv::StorageClass::UniformConstant, image_ty);
-    let shadow = b.variable(ptr_image, None, spirv::StorageClass::UniformConstant, None);
-    b.decorate(
-        shadow,
-        spirv::Decoration::DescriptorSet,
-        vec![Operand::LiteralBit32(0)],
-    );
-    b.decorate(
-        shadow,
-        spirv::Decoration::Binding,
-        vec![Operand::LiteralBit32(FETCH_BINDING)],
-    );
+    // Fetch source. Shadow: a sampled image (2D,
+    // float) at set 0 binding FETCH_BINDING. Tile:
+    // an image of Dim TileImageDataEXT (Sampled 2,
+    // format Unknown) in the TileImageEXT storage
+    // class, decorated with Location 0 (the color
+    // attachment index it aliases); no descriptor.
+    let (image_ty, fetch_var) = match lowering {
+        FetchLowering::Shadow => {
+            let image_ty = b.type_image(
+                float,
+                spirv::Dim::Dim2D,
+                0,
+                0,
+                0,
+                1,
+                spirv::ImageFormat::Unknown,
+                None,
+            );
+            let ptr_image =
+                b.type_pointer(None, spirv::StorageClass::UniformConstant, image_ty);
+            let shadow =
+                b.variable(ptr_image, None, spirv::StorageClass::UniformConstant, None);
+            b.decorate(
+                shadow,
+                spirv::Decoration::DescriptorSet,
+                vec![Operand::LiteralBit32(0)],
+            );
+            b.decorate(
+                shadow,
+                spirv::Decoration::Binding,
+                vec![Operand::LiteralBit32(FETCH_BINDING)],
+            );
+            (image_ty, shadow)
+        }
+        FetchLowering::TileImage => {
+            let image_ty = b.type_image(
+                float,
+                spirv::Dim::DimTileImageDataEXT,
+                0,
+                0,
+                0,
+                2,
+                spirv::ImageFormat::Unknown,
+                None,
+            );
+            let ptr_image =
+                b.type_pointer(None, spirv::StorageClass::TileImageEXT, image_ty);
+            let tile = b.variable(ptr_image, None, spirv::StorageClass::TileImageEXT, None);
+            b.decorate(
+                tile,
+                spirv::Decoration::Location,
+                vec![Operand::LiteralBit32(0)],
+            );
+            (image_ty, tile)
+        }
+    };
 
     // gl_FragCoord input and color output.
     let ptr_in = b.type_pointer(None, spirv::StorageClass::Input, vec4);
@@ -695,7 +933,7 @@ fn rounded_card_fragment_spv() -> Vec<u32> {
         spirv::ExecutionModel::Fragment,
         main,
         "main",
-        &[frag_coord, out, pc, shadow],
+        &[frag_coord, out, pc, fetch_var],
     );
     b.execution_mode(main, spirv::ExecutionMode::OriginUpperLeft, vec![]);
     b.begin_block(None).unwrap();
@@ -704,14 +942,24 @@ fn rounded_card_fragment_spv() -> Vec<u32> {
     let fx = b.composite_extract(float, None, fc, vec![0]).unwrap();
     let fy = b.composite_extract(float, None, fc, vec![1]).unwrap();
 
-    // Fetch the shadow texel at this pixel.
-    let ix = b.convert_f_to_s(int, None, fx).unwrap();
-    let iy = b.convert_f_to_s(int, None, fy).unwrap();
-    let coord = b.composite_construct(ivec2, None, vec![ix, iy]).unwrap();
-    let img = b.load(image_ty, None, shadow, None, vec![]).unwrap();
-    let bg = b
-        .image_fetch(vec4, None, img, coord, None, std::iter::empty())
-        .unwrap();
+    // Fetch this pixel's attachment value. Shadow:
+    // OpImageFetch at gl_FragCoord. Tile:
+    // OpColorAttachmentReadEXT on the tile image,
+    // which reads the current fragment location in
+    // place (no coordinate, no descriptor); the
+    // module declares no NonCoherent execution mode,
+    // so the read is rasterization-ordered.
+    let img = b.load(image_ty, None, fetch_var, None, vec![]).unwrap();
+    let bg = match lowering {
+        FetchLowering::Shadow => {
+            let ix = b.convert_f_to_s(int, None, fx).unwrap();
+            let iy = b.convert_f_to_s(int, None, fy).unwrap();
+            let coord = b.composite_construct(ivec2, None, vec![ix, iy]).unwrap();
+            b.image_fetch(vec4, None, img, coord, None, std::iter::empty())
+                .unwrap()
+        }
+        FetchLowering::TileImage => b.color_attachment_read_ext(vec4, None, img, None).unwrap(),
+    };
 
     // Push constants.
     let load_pc = |b: &mut Builder, member: u32| -> spirv::Word {
@@ -775,6 +1023,337 @@ fn rounded_card_fragment_spv() -> Vec<u32> {
     let bg_a = b.composite_extract(float, None, bg, vec![3]).unwrap();
     let gt = b.f_mul(float, None, bg_a, one_minus_a).unwrap();
     channels.push(b.f_add(float, None, a, gt).unwrap());
+    let result = b.composite_construct(vec4, None, channels).unwrap();
+    b.store(out, result, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.module().assemble()
+}
+
+// ---------------------------------------------------------------
+// Overlapping-fragments probe: one fetching draw whose
+// two quads overlap. A coherent (tile-image) fetch sees
+// the first quad's writes at overlapping pixels; a
+// shadow fetch sees the attachment as of the draw's
+// start everywhere. The two CPU references differ
+// exactly in the overlap region, which is what makes
+// the probe discriminate the paths.
+// ---------------------------------------------------------------
+
+/// First overlapping quad's tint (vertex attribute).
+/// Tint channels sit at half-texel values
+/// (`(n + 0.5) / 255`) so the mix result never lands
+/// on a unorm8 rounding tie: `(q + n + 0.5) / 2`
+/// always has a quarter-step fraction, which is what
+/// makes the BGRA8 comparison bit-exact rather than
+/// rounding-mode dependent.
+pub const OVERLAP_A_COLOR: [f32; 4] = [204.5 / 255.0, 51.5 / 255.0, 25.5 / 255.0, 1.0];
+/// Second overlapping quad's tint.
+pub const OVERLAP_B_COLOR: [f32; 4] = [25.5 / 255.0, 76.5 / 255.0, 229.5 / 255.0, 1.0];
+
+/// Quad A covers pixels with `x < overlap_a_end(w)`.
+pub fn overlap_a_end(width: u32) -> u32 {
+    width * 3 / 4
+}
+
+/// Quad B covers pixels with `x >= overlap_b_start(w)`.
+pub fn overlap_b_start(width: u32) -> u32 {
+    width / 4
+}
+
+/// The overlap composite: halfway between the fetched
+/// value and the quad tint, per channel. The 0.5
+/// factor is exact in binary floating point, so the
+/// CPU reference and the shader agree bit-exactly in
+/// BGRA8Unorm.
+pub fn overlap_mix(fetched: [f32; 4], tint: [f32; 4]) -> [f32; 4] {
+    [
+        fetched[0] * 0.5 + tint[0] * 0.5,
+        fetched[1] * 0.5 + tint[1] * 0.5,
+        fetched[2] * 0.5 + tint[2] * 0.5,
+        fetched[3] * 0.5 + tint[3] * 0.5,
+    ]
+}
+
+/// CPU reference for the overlapping-fragments probe.
+/// `coherent` selects the tile-image semantics (quad
+/// B's fetch at an overlapping pixel sees quad A's
+/// stored result, through the format roundtrip a real
+/// tile read applies); otherwise the shadow semantics
+/// (both quads fetch the seeded background). Fragments
+/// run in submission order: A's quad first, then B's,
+/// B's output overwriting A's where both cover.
+pub fn render_overlap_cpu(
+    width: u32,
+    height: u32,
+    background: &[f32],
+    format: FetchTargetFormat,
+    coherent: bool,
+) -> Vec<u8> {
+    let bpp = format.bytes_per_texel();
+    let mut out = vec![0u8; width as usize * height as usize * bpp];
+    for y in 0..height {
+        for x in 0..width {
+            let idx = (y * width + x) as usize;
+            let bg = [
+                background[idx * 4],
+                background[idx * 4 + 1],
+                background[idx * 4 + 2],
+                background[idx * 4 + 3],
+            ];
+            let fetched_bg = format.fetched_value(bg);
+            let mut pixel = fetched_bg;
+            if x < overlap_a_end(width) {
+                pixel = overlap_mix(fetched_bg, OVERLAP_A_COLOR);
+            }
+            if x >= overlap_b_start(width) {
+                let fetched = if coherent {
+                    format.fetched_value(pixel)
+                } else {
+                    fetched_bg
+                };
+                pixel = overlap_mix(fetched, OVERLAP_B_COLOR);
+            }
+            out[idx * bpp..idx * bpp + bpp].copy_from_slice(&format.encode_pixel(pixel)[..bpp]);
+        }
+    }
+    out
+}
+
+/// Vertex bytes for the overlap draw: two full-height
+/// quads (A then B) as triangle lists, position vec2
+/// + tint vec4 per vertex (24 bytes), 12 vertices.
+/// Boundaries sit on pixel edges at `width / 4` and
+/// `width * 3 / 4` for widths divisible by 4.
+pub fn overlap_vertex_bytes(width: u32, _height: u32) -> Vec<u8> {
+    let x_ndc = |px: u32| (px as f32 / width as f32) * 2.0 - 1.0;
+    let quad = |x0: u32, x1: u32, tint: [f32; 4]| -> Vec<[f32; 6]> {
+        let (lx, rx) = (x_ndc(x0), x_ndc(x1));
+        let v = |x: f32, y: f32| [x, y, tint[0], tint[1], tint[2], tint[3]];
+        vec![
+            v(lx, -1.0),
+            v(rx, -1.0),
+            v(rx, 1.0),
+            v(lx, -1.0),
+            v(rx, 1.0),
+            v(lx, 1.0),
+        ]
+    };
+    let mut verts = quad(0, overlap_a_end(width), OVERLAP_A_COLOR);
+    verts.extend(quad(overlap_b_start(width), width, OVERLAP_B_COLOR));
+    verts
+        .iter()
+        .flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>())
+        .collect()
+}
+
+/// SPIR-V for the overlap draw: a vertex shader
+/// carrying the tint attribute to a varying, and a
+/// fragment shader that fetches the attachment (the
+/// given lowering) and outputs `overlap_mix` of the
+/// fetched value and the tint.
+pub fn overlap_fetch_shaders(lowering: FetchLowering) -> (Vec<u32>, Vec<u32>) {
+    (
+        overlap_vertex_spv(),
+        overlap_fragment_spv(lowering),
+    )
+}
+
+fn overlap_vertex_spv() -> Vec<u32> {
+    let mut b = Builder::new();
+    b.set_version(1, 4);
+    b.capability(spirv::Capability::Shader);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let float = b.type_float(32, None);
+    let vec2 = b.type_vector(float, 2);
+    let vec4 = b.type_vector(float, 4);
+    let ptr_in2 = b.type_pointer(None, spirv::StorageClass::Input, vec2);
+    let ptr_in4 = b.type_pointer(None, spirv::StorageClass::Input, vec4);
+    let ptr_out4 = b.type_pointer(None, spirv::StorageClass::Output, vec4);
+    let in_pos = b.variable(ptr_in2, None, spirv::StorageClass::Input, None);
+    b.decorate(
+        in_pos,
+        spirv::Decoration::Location,
+        vec![Operand::LiteralBit32(0)],
+    );
+    let in_tint = b.variable(ptr_in4, None, spirv::StorageClass::Input, None);
+    b.decorate(
+        in_tint,
+        spirv::Decoration::Location,
+        vec![Operand::LiteralBit32(1)],
+    );
+    let gl_pos = b.variable(ptr_out4, None, spirv::StorageClass::Output, None);
+    b.decorate(
+        gl_pos,
+        spirv::Decoration::BuiltIn,
+        vec![Operand::BuiltIn(spirv::BuiltIn::Position)],
+    );
+    let out_tint = b.variable(ptr_out4, None, spirv::StorageClass::Output, None);
+    b.decorate(
+        out_tint,
+        spirv::Decoration::Location,
+        vec![Operand::LiteralBit32(0)],
+    );
+    let fn_ty = b.type_function(void, vec![]);
+    let main = b
+        .begin_function(void, None, spirv::FunctionControl::empty(), fn_ty)
+        .unwrap();
+    b.entry_point(
+        spirv::ExecutionModel::Vertex,
+        main,
+        "main",
+        &[in_pos, in_tint, gl_pos, out_tint],
+    );
+    b.begin_block(None).unwrap();
+    let pos = b.load(vec2, None, in_pos, None, vec![]).unwrap();
+    let tint = b.load(vec4, None, in_tint, None, vec![]).unwrap();
+    let zero = b.constant_bit32(float, 0.0f32.to_bits());
+    let one = b.constant_bit32(float, 1.0f32.to_bits());
+    let x = b.composite_extract(float, None, pos, vec![0]).unwrap();
+    let y = b.composite_extract(float, None, pos, vec![1]).unwrap();
+    let clip = b
+        .composite_construct(vec4, None, vec![x, y, zero, one])
+        .unwrap();
+    b.store(gl_pos, clip, None, vec![]).unwrap();
+    b.store(out_tint, tint, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.module().assemble()
+}
+
+fn overlap_fragment_spv(lowering: FetchLowering) -> Vec<u32> {
+    let mut b = Builder::new();
+    b.set_version(1, 4);
+    b.capability(spirv::Capability::Shader);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    if lowering == FetchLowering::TileImage {
+        b.capability(spirv::Capability::TileImageColorReadAccessEXT);
+        b.extension("SPV_EXT_shader_tile_image");
+    }
+    let void = b.type_void();
+    let float = b.type_float(32, None);
+    let int = b.type_int(32, 1);
+    let vec4 = b.type_vector(float, 4);
+    let ivec2 = b.type_vector(int, 2);
+
+    // Fetch source, as in the rounded-card shader.
+    let (image_ty, fetch_var) = match lowering {
+        FetchLowering::Shadow => {
+            let image_ty = b.type_image(
+                float,
+                spirv::Dim::Dim2D,
+                0,
+                0,
+                0,
+                1,
+                spirv::ImageFormat::Unknown,
+                None,
+            );
+            let ptr_image =
+                b.type_pointer(None, spirv::StorageClass::UniformConstant, image_ty);
+            let shadow =
+                b.variable(ptr_image, None, spirv::StorageClass::UniformConstant, None);
+            b.decorate(
+                shadow,
+                spirv::Decoration::DescriptorSet,
+                vec![Operand::LiteralBit32(0)],
+            );
+            b.decorate(
+                shadow,
+                spirv::Decoration::Binding,
+                vec![Operand::LiteralBit32(FETCH_BINDING)],
+            );
+            (image_ty, shadow)
+        }
+        FetchLowering::TileImage => {
+            let image_ty = b.type_image(
+                float,
+                spirv::Dim::DimTileImageDataEXT,
+                0,
+                0,
+                0,
+                2,
+                spirv::ImageFormat::Unknown,
+                None,
+            );
+            let ptr_image =
+                b.type_pointer(None, spirv::StorageClass::TileImageEXT, image_ty);
+            let tile = b.variable(ptr_image, None, spirv::StorageClass::TileImageEXT, None);
+            b.decorate(
+                tile,
+                spirv::Decoration::Location,
+                vec![Operand::LiteralBit32(0)],
+            );
+            (image_ty, tile)
+        }
+    };
+
+    let ptr_in = b.type_pointer(None, spirv::StorageClass::Input, vec4);
+    let in_tint = b.variable(ptr_in, None, spirv::StorageClass::Input, None);
+    b.decorate(
+        in_tint,
+        spirv::Decoration::Location,
+        vec![Operand::LiteralBit32(0)],
+    );
+    // gl_FragCoord is needed only by the shadow fetch
+    // coordinate; the tile read addresses the current
+    // fragment implicitly.
+    let frag_coord = if lowering == FetchLowering::Shadow {
+        let fc = b.variable(ptr_in, None, spirv::StorageClass::Input, None);
+        b.decorate(
+            fc,
+            spirv::Decoration::BuiltIn,
+            vec![Operand::BuiltIn(spirv::BuiltIn::FragCoord)],
+        );
+        Some(fc)
+    } else {
+        None
+    };
+    let ptr_out = b.type_pointer(None, spirv::StorageClass::Output, vec4);
+    let out = b.variable(ptr_out, None, spirv::StorageClass::Output, None);
+    b.decorate(
+        out,
+        spirv::Decoration::Location,
+        vec![Operand::LiteralBit32(0)],
+    );
+
+    let fn_ty = b.type_function(void, vec![]);
+    let main = b
+        .begin_function(void, None, spirv::FunctionControl::empty(), fn_ty)
+        .unwrap();
+    let mut interface = vec![in_tint, out, fetch_var];
+    if let Some(fc) = frag_coord {
+        interface.push(fc);
+    }
+    b.entry_point(spirv::ExecutionModel::Fragment, main, "main", &interface);
+    b.execution_mode(main, spirv::ExecutionMode::OriginUpperLeft, vec![]);
+    b.begin_block(None).unwrap();
+
+    let img = b.load(image_ty, None, fetch_var, None, vec![]).unwrap();
+    let fetched = match lowering {
+        FetchLowering::Shadow => {
+            let fc = b.load(vec4, None, frag_coord.unwrap(), None, vec![]).unwrap();
+            let fx = b.composite_extract(float, None, fc, vec![0]).unwrap();
+            let fy = b.composite_extract(float, None, fc, vec![1]).unwrap();
+            let ix = b.convert_f_to_s(int, None, fx).unwrap();
+            let iy = b.convert_f_to_s(int, None, fy).unwrap();
+            let coord = b.composite_construct(ivec2, None, vec![ix, iy]).unwrap();
+            b.image_fetch(vec4, None, img, coord, None, std::iter::empty())
+                .unwrap()
+        }
+        FetchLowering::TileImage => b.color_attachment_read_ext(vec4, None, img, None).unwrap(),
+    };
+    let tint = b.load(vec4, None, in_tint, None, vec![]).unwrap();
+    let half = b.constant_bit32(float, 0.5f32.to_bits());
+    let mut channels = Vec::new();
+    for i in 0..4u32 {
+        let f = b.composite_extract(float, None, fetched, vec![i]).unwrap();
+        let t = b.composite_extract(float, None, tint, vec![i]).unwrap();
+        let ft = b.f_mul(float, None, f, half).unwrap();
+        let tt = b.f_mul(float, None, t, half).unwrap();
+        channels.push(b.f_add(float, None, ft, tt).unwrap());
+    }
     let result = b.composite_construct(vec4, None, channels).unwrap();
     b.store(out, result, None, vec![]).unwrap();
     b.ret().unwrap();
@@ -880,6 +1459,9 @@ mod tests {
             split: false,
             target_can_be_sampled: true,
             format: FetchTargetFormat::Bgra8Unorm,
+            planes: 1,
+            tile: TileImageCaps::default(),
+            ordinary_texture_read: false,
         };
         assert_eq!(plan_fetch(&base), Ok(FetchPlan::Shadow));
         assert_eq!(
@@ -966,6 +1548,125 @@ mod tests {
     }
 
     #[test]
+    fn plan_tile_image_only_when_coherent_caps_hold() {
+        let tile = TileImageCaps {
+            extension_present: true,
+            color_read_access: true,
+            coherent_read_accelerated: true,
+            read_from_helper_invocation: false,
+        };
+        let base = FetchRequest {
+            attachment: 0,
+            depth_stencil: false,
+            split: false,
+            target_can_be_sampled: true,
+            format: FetchTargetFormat::Bgra8Unorm,
+            planes: 1,
+            tile,
+            ordinary_texture_read: false,
+        };
+        assert_eq!(plan_fetch(&base), Ok(FetchPlan::TileImage));
+        // The tile path needs no sampled shadow.
+        assert_eq!(
+            plan_fetch(&FetchRequest {
+                target_can_be_sampled: false,
+                ..base
+            }),
+            Ok(FetchPlan::TileImage)
+        );
+        // Each missing cap falls back to the shadow.
+        for tile in [
+            TileImageCaps {
+                extension_present: false,
+                ..tile
+            },
+            TileImageCaps {
+                color_read_access: false,
+                ..tile
+            },
+            TileImageCaps {
+                coherent_read_accelerated: false,
+                ..tile
+            },
+            TileImageCaps::default(),
+        ] {
+            assert_eq!(
+                plan_fetch(&FetchRequest { tile, ..base }),
+                Ok(FetchPlan::Shadow),
+                "{tile:?}"
+            );
+        }
+        // Multi-plane refuses typed on either path.
+        assert_eq!(
+            plan_fetch(&FetchRequest { planes: 2, ..base }),
+            Err(FetchError::MultiPlaneAttachmentUnsupported { planes: 2 })
+        );
+        assert_eq!(
+            plan_fetch(&FetchRequest {
+                planes: 2,
+                tile: TileImageCaps::default(),
+                ..base
+            }),
+            Err(FetchError::MultiPlaneAttachmentUnsupported { planes: 2 })
+        );
+        // Ordinary texture reads never take the tile path.
+        assert_eq!(
+            plan_fetch(&FetchRequest {
+                ordinary_texture_read: true,
+                ..base
+            }),
+            Ok(FetchPlan::NoFetch)
+        );
+        // Precision notes: tile records none, shadow
+        // records the unordered-within-draw note.
+        assert!(precision_notes(FetchPlan::TileImage).is_empty());
+        assert_eq!(
+            precision_notes(FetchPlan::Shadow),
+            &[PrecisionNote::UnorderedFetchWithinDraw]
+        );
+        assert!(precision_notes(FetchPlan::NoFetch).is_empty());
+        assert_eq!(FetchPlan::TileImage.lowering(), Some(FetchLowering::TileImage));
+        assert_eq!(FetchPlan::Shadow.lowering(), Some(FetchLowering::Shadow));
+        assert_eq!(FetchPlan::NoFetch.lowering(), None);
+    }
+
+    #[test]
+    fn overlap_references_differ_only_in_the_overlap() {
+        let (w, h) = (64u32, 8u32);
+        let mut bg = vec![0.0f32; (w * h * 4) as usize];
+        for i in 0..(w * h) as usize {
+            bg[i * 4] = (i % w as usize) as f32 / (w - 1) as f32;
+            bg[i * 4 + 1] = 0.4;
+            bg[i * 4 + 2] = 0.3;
+            bg[i * 4 + 3] = 1.0;
+        }
+        for format in [
+            FetchTargetFormat::Bgra8Unorm,
+            FetchTargetFormat::Rgba16Float,
+        ] {
+            let coherent = render_overlap_cpu(w, h, &bg, format, true);
+            let shadow = render_overlap_cpu(w, h, &bg, format, false);
+            let bpp = format.bytes_per_texel();
+            let (mut differ, mut agree) = (0usize, 0usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = (y * w + x) as usize;
+                    let same = coherent[idx * bpp..idx * bpp + bpp]
+                        == shadow[idx * bpp..idx * bpp + bpp];
+                    if x >= overlap_b_start(w) && x < overlap_a_end(w) {
+                        assert!(!same, "{format:?} overlap pixel ({x},{y}) must differ");
+                        differ += 1;
+                    } else {
+                        assert!(same, "{format:?} pixel ({x},{y}) must agree");
+                        agree += 1;
+                    }
+                }
+            }
+            assert!(differ > 0 && agree > 0);
+        }
+    }
+
+    #[test]
     fn probe_shaders_validate() {
         let (vert, frag) = rounded_card_shaders();
         crate::spirv::validate_spirv(&vert).unwrap();
@@ -973,5 +1674,13 @@ mod tests {
         let (vert, frag) = solid_color_shaders();
         crate::spirv::validate_spirv(&vert).unwrap();
         crate::spirv::validate_spirv(&frag).unwrap();
+        for lowering in [FetchLowering::Shadow, FetchLowering::TileImage] {
+            let (vert, frag) = rounded_card_shaders_with_lowering(lowering);
+            crate::spirv::validate_spirv(&vert).unwrap();
+            crate::spirv::validate_spirv(&frag).unwrap();
+            let (vert, frag) = overlap_fetch_shaders(lowering);
+            crate::spirv::validate_spirv(&vert).unwrap();
+            crate::spirv::validate_spirv(&frag).unwrap();
+        }
     }
 }

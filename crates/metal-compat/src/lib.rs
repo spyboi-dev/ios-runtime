@@ -63,10 +63,14 @@ pub use encoders::{
 };
 pub use framebuffer_fetch::{
     composite_card_pixel, f16_to_f32, f32_to_f16, framebuffer_fetch_capabilities,
-    plan_fetch, quantize_unorm8, render_card_cpu, rounded_card_coverage,
-    rounded_card_push_constants, rounded_card_sdf, rounded_card_shaders,
-    solid_color_shaders, FetchError, FetchPlan, FetchRequest, FetchTargetFormat,
-    FramebufferFetchCapabilities, InPlaceAttachmentReadGate, RoundedCard, FETCH_BINDING,
+    overlap_a_end, overlap_b_start, overlap_fetch_shaders, overlap_mix,
+    overlap_vertex_bytes, plan_fetch, precision_notes, quantize_unorm8, render_card_cpu,
+    render_overlap_cpu, rounded_card_coverage, rounded_card_push_constants,
+    rounded_card_sdf, rounded_card_shaders, rounded_card_shaders_with_lowering,
+    solid_color_shaders, FetchError, FetchLowering, FetchPlan, FetchRequest,
+    FetchTargetFormat, FramebufferFetchCapabilities, InPlaceAttachmentReadGate,
+    PrecisionNote, RoundedCard, TileImageCaps, FETCH_BINDING, OVERLAP_A_COLOR,
+    OVERLAP_B_COLOR,
 };
 pub use mps::{gaussian_blur_rgba, histogram_rgba, sobel_rgba, MpsHistogram};
 pub use msl::{MslError, MslKernel, MslProgram, Uniforms};
@@ -82,8 +86,11 @@ pub use pipeline_cache::{
     default_cache_path, PersistentPipelineCache, QuiesceOutcome, DEFAULT_QUIESCE_BUDGET,
 };
 pub use spirv::{
-    compile_msl_to_spirv, push_constant_bytes, validate_spirv, CompiledShaders,
-    SpirvError, PUSH_CONSTANT_SIZE,
+    compile_msl_to_spirv, compile_msl_to_spirv_with_lowering, push_constant_bytes,
+    summarize_spirv, validate_spirv, CompiledShaders, SpirvError, SpirvSummary,
+    CAP_TILE_IMAGE_COLOR_READ_ACCESS_EXT, DIM_TILE_IMAGE_DATA_EXT,
+    EXEC_MODE_NON_COHERENT_COLOR_ATTACHMENT_READ_EXT, OP_COLOR_ATTACHMENT_READ_EXT,
+    OP_IMAGE_FETCH, PUSH_CONSTANT_SIZE, STORAGE_CLASS_TILE_IMAGE_EXT,
 };
 pub use states::{
     make_render_pipeline_state, MTLCompareFunction, MTLDepthStencilDescriptor,

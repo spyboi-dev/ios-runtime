@@ -27,7 +27,7 @@ jobs:
         with:
           shared-key: host
       - name: Install lavapipe
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq mesa-vulkan-drivers
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq mesa-vulkan-drivers spirv-tools
       - name: Host tests (workspace)
         run: cargo test --release --workspace --exclude ipa-audit 2>&1 | tee host-tests.log; test ${PIPESTATUS[0]} -eq 0
       - uses: actions/upload-artifact@v4

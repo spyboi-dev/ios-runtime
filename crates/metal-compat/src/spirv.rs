@@ -17,6 +17,7 @@
 //! shader module on lavapipe (`vulkan::render_with_spirv`), and
 //! `validate_spirv` re-parses them with rspirv's own loader.
 
+use super::framebuffer_fetch::FetchLowering;
 use super::msl::{Expr, MslProgram, MslType, Uniforms};
 use rspirv::binary::Assemble;
 use rspirv::dr::{Builder, Operand};
@@ -59,12 +60,17 @@ pub struct CompiledShaders {
     pub vertex: Vec<u32>,
     pub fragment: Vec<u32>,
     /// Color attachment the fragment shader fetches
-    /// (`[[color(0)]]`), when it declares one. The
-    /// fragment module reads it from the shadow image at
-    /// descriptor set 0, binding
-    /// `framebuffer_fetch::FETCH_BINDING`; the renderer
-    /// must bind the refreshed shadow there.
+    /// (`[[color(0)]]`), when it declares one. How the
+    /// fragment module reads it is `fetch_lowering`:
+    /// from the shadow image at descriptor set 0,
+    /// binding `framebuffer_fetch::FETCH_BINDING` (the
+    /// renderer must bind the refreshed shadow there),
+    /// or in place through a `TileImageEXT` variable
+    /// (no descriptor to bind).
     pub fetch_attachment: Option<u32>,
+    /// Lowering of the fetch, when the program fetches
+    /// (`Shadow` when it does not).
+    pub fetch_lowering: FetchLowering,
 }
 
 /// Push constant layout: three vec4s, 48 bytes.
@@ -89,6 +95,18 @@ pub fn push_constant_bytes(uniforms: &Uniforms) -> Vec<u8> {
 /// one combined image sampler at descriptor set 0, binding 0.
 /// Programs outside that shape run on the CPU interpreter.
 pub fn compile_msl_to_spirv(program: &MslProgram) -> SpirvResult<CompiledShaders> {
+    compile_msl_to_spirv_with_lowering(program, FetchLowering::Shadow)
+}
+
+/// Compile with the framebuffer fetch lowered the
+/// given way. Only a `[[color(n)]]` parameter takes
+/// the lowering; ordinary texture sampling is
+/// unchanged either way, so a non-fetching program
+/// compiles identically under both.
+pub fn compile_msl_to_spirv_with_lowering(
+    program: &MslProgram,
+    lowering: FetchLowering,
+) -> SpirvResult<CompiledShaders> {
     let (pos_comp, _) = program.vertex_layout();
     if !(2..=4).contains(&pos_comp) {
         return Err(SpirvError::Type(
@@ -104,8 +122,13 @@ pub fn compile_msl_to_spirv(program: &MslProgram) -> SpirvResult<CompiledShaders
     }
     Ok(CompiledShaders {
         vertex: compile_vertex(program)?,
-        fragment: compile_fragment(program)?,
+        fragment: compile_fragment(program, lowering)?,
         fetch_attachment: program.fragment_fetch_attachment(),
+        fetch_lowering: if program.fragment_fetch_attachment().is_some() {
+            lowering
+        } else {
+            FetchLowering::Shadow
+        },
     })
 }
 
@@ -121,6 +144,61 @@ pub fn validate_spirv(words: &[u32]) -> SpirvResult<()> {
     rspirv::dr::load_words(words)
         .map_err(|e| SpirvError::Invalid(format!("SPIR-V parse failed: {e:?}")))?;
     Ok(())
+}
+
+/// SPIR-V opcodes and enum operands the tile-image
+/// gate asserts on (SPV_EXT_shader_tile_image).
+pub const OP_IMAGE_FETCH: u32 = 95;
+pub const OP_COLOR_ATTACHMENT_READ_EXT: u32 = 4160;
+pub const CAP_TILE_IMAGE_COLOR_READ_ACCESS_EXT: u32 = 4166;
+pub const EXEC_MODE_NON_COHERENT_COLOR_ATTACHMENT_READ_EXT: u32 = 4169;
+pub const STORAGE_CLASS_TILE_IMAGE_EXT: u32 = 4172;
+pub const DIM_TILE_IMAGE_DATA_EXT: u32 = 4173;
+
+/// Instruction-selection summary of a SPIR-V module:
+/// every opcode, the declared capabilities and
+/// execution modes, the storage classes of its
+/// variables, and the dims of its image types. Walked
+/// from the binary encoding (each instruction's first
+/// word carries its length and opcode), so the
+/// summary reflects exactly the words a driver would
+/// receive.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SpirvSummary {
+    pub opcodes: Vec<u32>,
+    pub capabilities: Vec<u32>,
+    pub execution_modes: Vec<u32>,
+    pub variable_storage_classes: Vec<u32>,
+    pub image_dims: Vec<u32>,
+}
+
+impl SpirvSummary {
+    pub fn has_opcode(&self, opcode: u32) -> bool {
+        self.opcodes.contains(&opcode)
+    }
+}
+
+pub fn summarize_spirv(words: &[u32]) -> SpirvSummary {
+    let mut summary = SpirvSummary::default();
+    let mut i = 5; // magic, version, generator, bound, schema
+    while i < words.len() {
+        let first = words[i];
+        let opcode = first & 0xffff;
+        let len = (first >> 16) as usize;
+        if len == 0 || i + len > words.len() {
+            break;
+        }
+        summary.opcodes.push(opcode);
+        match opcode {
+            17 => summary.capabilities.push(words[i + 1]), // OpCapability
+            16 => summary.execution_modes.push(words[i + 2]), // OpExecutionMode
+            59 => summary.variable_storage_classes.push(words[i + 3]), // OpVariable
+            25 => summary.image_dims.push(words[i + 3]),    // OpTypeImage: result, sampled type, dim
+            _ => {}
+        }
+        i += len;
+    }
+    summary
 }
 
 fn components(ty: MslType) -> usize {
@@ -175,12 +253,22 @@ struct ModuleBuilder {
     /// `compile_fragment`.
     fetch_var: Option<spirv::Word>,
     fetch_name: Option<String>,
+    /// Tile-image types, present only when the module
+    /// lowers a fetch to the tile-image path (the
+    /// TileImageDataEXT dim needs its capability, so
+    /// the types are created only then).
+    tile_image_ty: Option<spirv::Word>,
+    ptr_tile_image: Option<spirv::Word>,
 }
 
 impl ModuleBuilder {
-    fn new() -> Self {
+    fn new(tile_fetch: bool) -> Self {
         let mut b = Builder::new();
         b.capability(spirv::Capability::Shader);
+        if tile_fetch {
+            b.capability(spirv::Capability::TileImageColorReadAccessEXT);
+            b.extension("SPV_EXT_shader_tile_image");
+        }
         b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
         let void = b.type_void();
         let float = b.type_float(32, None);
@@ -234,6 +322,23 @@ impl ModuleBuilder {
             sampled_image_ty,
         );
         let ptr_image = b.type_pointer(None, spirv::StorageClass::UniformConstant, image_ty);
+        let (tile_image_ty, ptr_tile_image) = if tile_fetch {
+            let tile_image_ty = b.type_image(
+                float,
+                spirv::Dim::DimTileImageDataEXT,
+                0,
+                0,
+                0,
+                2,
+                spirv::ImageFormat::Unknown,
+                None,
+            );
+            let ptr_tile_image =
+                b.type_pointer(None, spirv::StorageClass::TileImageEXT, tile_image_ty);
+            (Some(tile_image_ty), Some(ptr_tile_image))
+        } else {
+            (None, None)
+        };
         let int = b.type_int(32, 1);
         let ivec2 = b.type_vector(int, 2);
         let fn_ty = b.type_function(void, vec![]);
@@ -263,6 +368,8 @@ impl ModuleBuilder {
             tex_name: None,
             fetch_var: None,
             fetch_name: None,
+            tile_image_ty,
+            ptr_tile_image,
         }
     }
 
@@ -537,7 +644,7 @@ fn truncate_vec4(m: &mut ModuleBuilder, id: spirv::Word, n: usize) -> SpirvResul
 }
 
 fn compile_vertex(program: &MslProgram) -> SpirvResult<Vec<u32>> {
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(false);
     let (pos_comp, has_attr) = program.vertex_layout();
     let in_ptr = match pos_comp {
         2 => m.ptr_input_vec2,
@@ -685,8 +792,10 @@ fn compile_vertex(program: &MslProgram) -> SpirvResult<Vec<u32>> {
     Ok(m.b.module().assemble())
 }
 
-fn compile_fragment(program: &MslProgram) -> SpirvResult<Vec<u32>> {
-    let mut m = ModuleBuilder::new();
+fn compile_fragment(program: &MslProgram, lowering: FetchLowering) -> SpirvResult<Vec<u32>> {
+    let tile_fetch = lowering == FetchLowering::TileImage
+        && program.fragment_fetch_attachment().is_some();
+    let mut m = ModuleBuilder::new(tile_fetch);
     let in_ptr = m.ptr_input_vec4;
     let in_color = m
         .b
@@ -733,9 +842,15 @@ fn compile_fragment(program: &MslProgram) -> SpirvResult<Vec<u32>> {
         m.tex_name = Some(tex_param.name.clone());
     }
     // Framebuffer-fetch parameter (`[[color(0)]]`), when
-    // present: the shadow image at set 0, binding
-    // FETCH_BINDING, plus a gl_FragCoord input to address
-    // the fragment's own texel.
+    // present. Shadow lowering: the shadow image at
+    // set 0, binding FETCH_BINDING, plus a gl_FragCoord
+    // input to address the fragment's own texel. Tile
+    // lowering: a TileImageEXT variable decorated with
+    // Location 0 (the attachment it aliases), read in
+    // place with OpColorAttachmentReadEXT; no
+    // descriptor and no fetch coordinate. Ordinary
+    // texture parameters above are untouched by the
+    // lowering either way.
     let mut frag_coord_var = None;
     if let Some(fetch_param) = program
         .fragment
@@ -743,36 +858,47 @@ fn compile_fragment(program: &MslProgram) -> SpirvResult<Vec<u32>> {
         .iter()
         .find(|p| p.color_attachment.is_some())
     {
-        let fetch_var = m.b.variable(
-            m.ptr_image,
-            None,
-            spirv::StorageClass::UniformConstant,
-            None,
-        );
-        m.b.decorate(
-            fetch_var,
-            spirv::Decoration::DescriptorSet,
-            vec![Operand::LiteralBit32(0)],
-        );
-        m.b.decorate(
-            fetch_var,
-            spirv::Decoration::Binding,
-            vec![Operand::LiteralBit32(crate::framebuffer_fetch::FETCH_BINDING)],
-        );
-        m.fetch_var = Some(fetch_var);
+        if tile_fetch {
+            let ptr = m.ptr_tile_image.expect("tile types built for tile fetch");
+            let fetch_var = m.b.variable(ptr, None, spirv::StorageClass::TileImageEXT, None);
+            m.b.decorate(
+                fetch_var,
+                spirv::Decoration::Location,
+                vec![Operand::LiteralBit32(0)],
+            );
+            m.fetch_var = Some(fetch_var);
+        } else {
+            let fetch_var = m.b.variable(
+                m.ptr_image,
+                None,
+                spirv::StorageClass::UniformConstant,
+                None,
+            );
+            m.b.decorate(
+                fetch_var,
+                spirv::Decoration::DescriptorSet,
+                vec![Operand::LiteralBit32(0)],
+            );
+            m.b.decorate(
+                fetch_var,
+                spirv::Decoration::Binding,
+                vec![Operand::LiteralBit32(crate::framebuffer_fetch::FETCH_BINDING)],
+            );
+            m.fetch_var = Some(fetch_var);
+            let fc = m.b.variable(
+                m.ptr_input_vec4,
+                None,
+                spirv::StorageClass::Input,
+                None,
+            );
+            m.b.decorate(
+                fc,
+                spirv::Decoration::BuiltIn,
+                vec![Operand::BuiltIn(spirv::BuiltIn::FragCoord)],
+            );
+            frag_coord_var = Some(fc);
+        }
         m.fetch_name = Some(fetch_param.name.clone());
-        let fc = m.b.variable(
-            m.ptr_input_vec4,
-            None,
-            spirv::StorageClass::Input,
-            None,
-        );
-        m.b.decorate(
-            fc,
-            spirv::Decoration::BuiltIn,
-            vec![Operand::BuiltIn(spirv::BuiltIn::FragCoord)],
-        );
-        frag_coord_var = Some(fc);
     }
     let fn_ty = m.fn_ty;
     let main = build_err(m.b.begin_function(
@@ -810,27 +936,37 @@ fn compile_fragment(program: &MslProgram) -> SpirvResult<Vec<u32>> {
     let color = m.uniform_vec4(1)?;
     let color2 = m.uniform_vec4(2)?;
     let mut env = HashMap::new();
-    // Framebuffer fetch: read the shadow texel at this
-    // fragment's own pixel and bind it to the
-    // `[[color(0)]]` parameter.
-    if let (Some(fetch_var), Some(fc_var), Some(fetch_name)) =
-        (m.fetch_var, frag_coord_var, m.fetch_name.clone())
-    {
-        let fc = build_err(m.b.load(m.vec4, None, fc_var, None, vec![]))?;
-        let fx = build_err(m.b.composite_extract(m.float, None, fc, vec![0]))?;
-        let fy = build_err(m.b.composite_extract(m.float, None, fc, vec![1]))?;
-        let ix = build_err(m.b.convert_f_to_s(m.int, None, fx))?;
-        let iy = build_err(m.b.convert_f_to_s(m.int, None, fy))?;
-        let coord = build_err(m.b.composite_construct(m.ivec2, None, vec![ix, iy]))?;
-        let img = build_err(m.b.load(m.image_ty, None, fetch_var, None, vec![]))?;
-        let fetched = build_err(m.b.image_fetch(
-            m.vec4,
-            None,
-            img,
-            coord,
-            None,
-            std::iter::empty(),
-        ))?;
+    // Framebuffer fetch: read this fragment's own
+    // attachment value and bind it to the
+    // `[[color(0)]]` parameter. Shadow: OpImageFetch
+    // of the shadow at gl_FragCoord. Tile:
+    // OpColorAttachmentReadEXT on the tile image,
+    // coherent in rasterization order (the module
+    // declares no NonCoherentColorAttachmentReadEXT
+    // execution mode).
+    if let (Some(fetch_var), Some(fetch_name)) = (m.fetch_var, m.fetch_name.clone()) {
+        let fetched = if tile_fetch {
+            let tile_ty = m.tile_image_ty.expect("tile types built for tile fetch");
+            let img = build_err(m.b.load(tile_ty, None, fetch_var, None, vec![]))?;
+            build_err(m.b.color_attachment_read_ext(m.vec4, None, img, None))?
+        } else {
+            let fc_var = frag_coord_var.expect("shadow fetch declares FragCoord");
+            let fc = build_err(m.b.load(m.vec4, None, fc_var, None, vec![]))?;
+            let fx = build_err(m.b.composite_extract(m.float, None, fc, vec![0]))?;
+            let fy = build_err(m.b.composite_extract(m.float, None, fc, vec![1]))?;
+            let ix = build_err(m.b.convert_f_to_s(m.int, None, fx))?;
+            let iy = build_err(m.b.convert_f_to_s(m.int, None, fy))?;
+            let coord = build_err(m.b.composite_construct(m.ivec2, None, vec![ix, iy]))?;
+            let img = build_err(m.b.load(m.image_ty, None, fetch_var, None, vec![]))?;
+            build_err(m.b.image_fetch(
+                m.vec4,
+                None,
+                img,
+                coord,
+                None,
+                std::iter::empty(),
+            ))?
+        };
         env.insert(fetch_name, (fetched, MslType::Float4));
     }
     // Bind the varying to the first non-constant, non-texture,
@@ -964,6 +1100,69 @@ mod tests {
         assert!(text.contains("OpImageSampleImplicitLod"), "{text}");
         assert!(text.contains("DescriptorSet 0"), "{text}");
         assert!(text.contains("Binding 0"), "{text}");
+    }
+
+    const FETCH_PROGRAM: &str = r#"
+        vertex float4 vmain(float2 position [[position]]) {
+            return float4(position.x, position.y, 0.0, 1.0);
+        }
+        fragment float4 fmain(float4 in [[stage_in]], float4 bg [[color(0)]], constant float4 *color [[buffer(0)]]) {
+            return bg * 0.5 + color * 0.5;
+        }
+    "#;
+
+    #[test]
+    fn tile_lowering_selects_color_attachment_read() {
+        let program = MslProgram::parse(FETCH_PROGRAM).unwrap();
+        let tile = compile_msl_to_spirv_with_lowering(&program, FetchLowering::TileImage).unwrap();
+        assert_eq!(tile.fetch_attachment, Some(0));
+        assert_eq!(tile.fetch_lowering, FetchLowering::TileImage);
+        validate_spirv(&tile.fragment).unwrap();
+        let summary = summarize_spirv(&tile.fragment);
+        assert!(summary.has_opcode(OP_COLOR_ATTACHMENT_READ_EXT), "{summary:?}");
+        assert!(!summary.has_opcode(OP_IMAGE_FETCH), "{summary:?}");
+        assert!(summary.capabilities.contains(&CAP_TILE_IMAGE_COLOR_READ_ACCESS_EXT));
+        assert!(summary.variable_storage_classes.contains(&STORAGE_CLASS_TILE_IMAGE_EXT));
+        assert!(summary.image_dims.contains(&DIM_TILE_IMAGE_DATA_EXT));
+        // Coherent: no NonCoherent execution mode.
+        assert!(!summary.execution_modes.contains(&EXEC_MODE_NON_COHERENT_COLOR_ATTACHMENT_READ_EXT));
+        let text = rspirv::dr::load_words(&tile.fragment).unwrap().disassemble();
+        assert!(text.contains("OpColorAttachmentReadEXT"), "{text}");
+        assert!(text.contains("TileImageEXT"), "{text}");
+        assert!(!text.contains("OpImageFetch"), "{text}");
+        assert!(!text.contains("FragCoord"), "{text}");
+
+        let shadow = compile_msl_to_spirv(&program).unwrap();
+        assert_eq!(shadow.fetch_lowering, FetchLowering::Shadow);
+        let summary = summarize_spirv(&shadow.fragment);
+        assert!(summary.has_opcode(OP_IMAGE_FETCH));
+        assert!(!summary.has_opcode(OP_COLOR_ATTACHMENT_READ_EXT));
+        assert!(!summary.capabilities.contains(&CAP_TILE_IMAGE_COLOR_READ_ACCESS_EXT));
+        assert!(!summary.variable_storage_classes.contains(&STORAGE_CLASS_TILE_IMAGE_EXT));
+    }
+
+    #[test]
+    fn ordinary_texture_read_stays_off_tile_path() {
+        let source = "vertex float4 vmain(float2 position [[position]], float4 uv [[attribute(0)]]) { \
+            return float4(position.x, position.y, 0.0, 1.0); } \
+            fragment float4 fmain(float4 in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]]) { \
+            return tex.sample(s, in.xy); }";
+        let program = MslProgram::parse(source).unwrap();
+        // Even compiled under the tile lowering, a
+        // program with no [[color(n)]] parameter emits
+        // no tile-image instruction: its own-pixel
+        // texture read stays a sampled read.
+        let compiled =
+            compile_msl_to_spirv_with_lowering(&program, FetchLowering::TileImage).unwrap();
+        assert_eq!(compiled.fetch_attachment, None);
+        assert_eq!(compiled.fetch_lowering, FetchLowering::Shadow);
+        let summary = summarize_spirv(&compiled.fragment);
+        assert!(!summary.has_opcode(OP_COLOR_ATTACHMENT_READ_EXT));
+        assert!(!summary.capabilities.contains(&CAP_TILE_IMAGE_COLOR_READ_ACCESS_EXT));
+        let text = rspirv::dr::load_words(&compiled.fragment)
+            .unwrap()
+            .disassemble();
+        assert!(text.contains("OpImageSampleImplicitLod"), "{text}");
     }
 
     #[test]
