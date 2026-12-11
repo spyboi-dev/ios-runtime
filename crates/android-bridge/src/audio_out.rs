@@ -259,6 +259,7 @@ impl AudioChannel {
         self.window_dropped_start = self.dropped_frames;
         self.window_underrun_start = self.underrun_frames;
         self.window_active = true;
+    }
 
     /// Guest-originated set (AVAudioSession outputVolume,
     /// media op 69). The generation bumps only on an actual
