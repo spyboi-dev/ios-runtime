@@ -15,6 +15,7 @@ pub mod mps;
 pub mod msl;
 pub mod pipeline_cache;
 pub mod rasterizer;
+pub mod rgb8444;
 pub mod round2;
 pub mod round3;
 pub mod round4;
@@ -104,6 +105,11 @@ pub use states::{
     MTLStencilDescriptor, MTLStencilOperation,
 };
 pub use rasterizer::{Framebuffer, SoftwareRenderer, Triangle, Vertex};
+pub use rgb8444::{
+    f32_to_unorm, planes_to_rgba32f, rgba32f_to_planes, unorm_to_f32, ConversionExecutor,
+    ConversionResources, ConversionStats, LoadAction, Rgb8444Error, Rgb8444Pass,
+    Rgb8444Texture, StoreAction, TextureUsage,
+};
 pub use textures::{
     biplanar_plane_descriptors, check_cpu_access, texture_capabilities, BiplanarFormat,
     CpuTextureOp, MTLBiplanarSurface, MTLPlaneDescriptor, MTLRegion, MTLStorageMode,

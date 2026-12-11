@@ -29,9 +29,11 @@
 //! pass first observes the event, so a late observation cannot
 //! push the give-back past the quiet contract.
 //!
-//! Biplanar descriptors cover the decoded-video frame shapes:
-//! `420v` (luma R8Unorm, chroma RG8Unorm at half resolution)
-//! and `x420` (luma R16Unorm, chroma RG16Unorm). Each plane
+//! Biplanar descriptors cover the decoded-video frame shapes
+//! (`420v`: luma R8Unorm, chroma RG8Unorm at half resolution;
+//! `x420`: luma R16Unorm, chroma RG16Unorm) and `RGB8_444_2P`
+//! (R8Unorm luma, RG8Unorm chroma, both full resolution),
+//! whose render-target backing lives in `rgb8444`. Each plane
 //! carries a format, a byte offset, and a row pitch. Plane
 //! offsets and row pitches use the 256-byte alignment already
 //! used for heap placement in this crate (`HEAP_ALIGNMENT`).
@@ -209,7 +211,7 @@ impl MTLRegion {
         Self::new(0, 0, width, height)
     }
 
-    fn check_inside(&self, texture_width: u32, texture_height: u32) -> Result<(), TextureError> {
+    pub(crate) fn check_inside_pub(&self, texture_width: u32, texture_height: u32) -> Result<(), TextureError> {
         let inside = self.width > 0
             && self.height > 0
             && self
@@ -304,7 +306,7 @@ pub(crate) fn copy_into_region(
     bytes: &[u8],
     bytes_per_row: usize,
 ) -> Result<(), TextureError> {
-    region.check_inside(texture_width, texture_height)?;
+    region.check_inside_pub(texture_width, texture_height)?;
     let row_bytes = region.width as usize * bytes_per_texel;
     if bytes_per_row < row_bytes {
         return Err(TextureError::RowPitchTooSmall {
@@ -340,7 +342,7 @@ pub(crate) fn copy_out_of_region(
     out: &mut [u8],
     bytes_per_row: usize,
 ) -> Result<(), TextureError> {
-    region.check_inside(texture_width, texture_height)?;
+    region.check_inside_pub(texture_width, texture_height)?;
     let row_bytes = region.width as usize * bytes_per_texel;
     if bytes_per_row < row_bytes {
         return Err(TextureError::RowPitchTooSmall {
@@ -526,14 +528,19 @@ impl StagingPool {
 // Biplanar plane descriptors (video-frame shapes)
 // ---------------------------------------------------------------
 
-/// A two-plane YCbCr surface format, as decoded video frames
-/// arrive: full-resolution luma, half-resolution chroma.
+/// A two-plane YCbCr surface format. The video shapes carry
+/// full-resolution luma and half-resolution chroma;
+/// `RGB8_444_2P` carries both planes at full resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BiplanarFormat {
     /// `420v`: luma R8Unorm, chroma RG8Unorm.
     Video420v,
     /// `x420`: luma R16Unorm, chroma RG16Unorm.
     VideoX420,
+    /// `RGB8_444_2P`: luma R8Unorm, chroma RG8Unorm, both
+    /// planes full resolution. Renderable through the
+    /// RGBA32Float backing in `rgb8444`.
+    Rgb8444,
 }
 
 impl BiplanarFormat {
@@ -541,6 +548,7 @@ impl BiplanarFormat {
         match self {
             Self::Video420v => "420v",
             Self::VideoX420 => "x420",
+            Self::Rgb8444 => "RGB8_444_2P",
         }
     }
 
@@ -550,6 +558,7 @@ impl BiplanarFormat {
         match self {
             Self::Video420v => ("R8Unorm", 1, "RG8Unorm", 2),
             Self::VideoX420 => ("R16Unorm", 2, "RG16Unorm", 4),
+            Self::Rgb8444 => ("R8Unorm", 1, "RG8Unorm", 2),
         }
     }
 }
@@ -585,8 +594,12 @@ pub fn biplanar_plane_descriptors(
         return Err(TextureError::InvalidSize { width, height });
     }
     let (luma_format, luma_bpt, chroma_format, chroma_bpt) = format.plane_formats();
-    let chroma_width = width.div_ceil(2);
-    let chroma_height = height.div_ceil(2);
+    // 4:4:4 chroma is full resolution; the 4:2:0 video
+    // shapes subsample chroma by two in both axes.
+    let (chroma_width, chroma_height) = match format {
+        BiplanarFormat::Rgb8444 => (width, height),
+        _ => (width.div_ceil(2), height.div_ceil(2)),
+    };
     let luma_pitch = align_up(width as usize * luma_bpt, HEAP_ALIGNMENT);
     let luma_size = luma_pitch * height as usize;
     let chroma_pitch = align_up(chroma_width as usize * chroma_bpt, HEAP_ALIGNMENT);
@@ -777,7 +790,7 @@ pub fn texture_capabilities() -> TextureCapabilities {
         storage_modes: vec!["Shared", "Managed", "Private", "Memoryless"],
         cpu_access_refusals: true,
         staging_pool: true,
-        biplanar_formats: vec!["420v", "x420"],
+        biplanar_formats: vec!["420v", "x420", "RGB8_444_2P"],
         biplanar_gpu_sampling: false,
         biplanar_note: "descriptor and CPU-access semantics only; no GPU biplanar sampling",
     }
@@ -883,6 +896,20 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn plane_layout_rgb8444_full_resolution() {
+        let planes =
+            biplanar_plane_descriptors(BiplanarFormat::Rgb8444, 641, 481, MTLStorageMode::Shared)
+                .unwrap();
+        assert_eq!(planes[0].pixel_format, "R8Unorm");
+        assert_eq!((planes[0].width, planes[0].height), (641, 481));
+        assert_eq!(planes[1].pixel_format, "RG8Unorm");
+        // 4:4:4: chroma is full resolution, not subsampled.
+        assert_eq!((planes[1].width, planes[1].height), (641, 481));
+        assert_eq!(planes[1].bytes_per_texel, 2);
+        assert_eq!(BiplanarFormat::Rgb8444.name(), "RGB8_444_2P");
+    }
+
     fn plane_layout_x420_odd_dimensions() {
         // 641x481: luma R16 rows 1282B -> pitch 1536;
         // size 1536*481 = 738816. Chroma 321x241 RG16 rows
@@ -1140,7 +1167,7 @@ mod tests {
     #[test]
     fn capabilities_report_biplanar_honestly() {
         let caps = texture_capabilities();
-        assert_eq!(caps.biplanar_formats, vec!["420v", "x420"]);
+        assert_eq!(caps.biplanar_formats, vec!["420v", "x420", "RGB8_444_2P"]);
         assert!(!caps.biplanar_gpu_sampling);
         assert!(caps.cpu_access_refusals);
         assert!(caps.staging_pool);
