@@ -2362,6 +2362,57 @@ impl DarwinLayer {
         self.launchd.service_names()
     }
 
+    /// Register an extension job and its endpoints with
+    /// launchd.
+    pub fn launchd_register_extension(
+        &mut self,
+        job: launchd::ExtensionJob,
+    ) -> Result<(), DarwinError> {
+        self.launchd.register_extension(job)
+    }
+
+    /// Remove an extension job, deallocating its minted
+    /// endpoint ports.
+    pub fn launchd_remove_extension(
+        &mut self,
+        label: &str,
+    ) -> Result<launchd::ExtensionJob, DarwinError> {
+        self.launchd.remove_extension(label, &mut self.port_rights)
+    }
+
+    /// Mark one of an extension's services active or
+    /// inactive.
+    pub fn launchd_set_service_active(
+        &mut self,
+        label: &str,
+        service: &str,
+        active: bool,
+    ) -> Result<(), DarwinError> {
+        self.launchd.set_service_active(label, service, active)
+    }
+
+    /// A job's attributes by pid (launchd routine 712
+    /// shape): endpoint send rights are included only when
+    /// the asker is the job's manager, minted in the
+    /// layer's Mach port registry.
+    pub fn launchd_job_attributes_by_pid(
+        &mut self,
+        pid: i32,
+        asker: &launchd::JobAsker,
+    ) -> Result<launchd::JobAttributes, DarwinError> {
+        self.launchd
+            .job_attributes_by_pid(pid, asker, &mut self.port_rights)
+    }
+
+    /// A job's attributes by handle (launchd routine 1009
+    /// shape): never carries endpoint ports.
+    pub fn launchd_job_attributes_by_handle(
+        &self,
+        handle: u64,
+    ) -> Result<launchd::JobAttributes, DarwinError> {
+        self.launchd.job_attributes_by_handle(handle)
+    }
+
     // ------------------------------------------------------------ dispatch sources
 
     /// Create a timer source firing every `interval_ms` on the
@@ -4456,6 +4507,51 @@ mod tests {
             layer.launchd_lookup("com.spyboy.missing"),
             Err(DarwinError::UnknownService(_))
         ));
+    }
+
+    #[test]
+    fn launchd_extension_endpoints_through_the_layer() {
+        // The layer wires endpoint minting into its Mach
+        // port registry: a manager ask (routine 712) mints
+        // a port holding receive + send rights there, a
+        // plain ask and a by-handle ask (1009) stay
+        // portless.
+        let mut layer = DarwinLayer::new();
+        layer
+            .launchd_register_extension(
+                launchd::ExtensionJob::new("com.spyboy.wallpaper", 4242, 77)
+                    .service(launchd::ExtensionService::new(
+                        "com.spyboy.wallpaper.service",
+                    ))
+                    .event_stream("com.spyboy.wallpaper.events"),
+            )
+            .unwrap();
+        let plain = launchd::JobAsker::plain(200);
+        let answer = layer.launchd_job_attributes_by_pid(4242, &plain).unwrap();
+        assert_eq!(answer.endpoints.len(), 2);
+        assert!(answer.endpoints.iter().all(|e| e.port.is_none()));
+        assert_eq!(layer.port_rights().port_count(), 0);
+
+        let manager = launchd::JobAsker::manager(100, launchd::DEFAULT_MANAGED_BY);
+        let answer = layer.launchd_job_attributes_by_pid(4242, &manager).unwrap();
+        let port = answer.endpoints[0].port.expect("manager gets a port");
+        let rights = layer.port_rights().rights(port).unwrap();
+        assert_eq!(rights.get(&mach_ports::MachRight::Receive), Some(&1));
+        assert_eq!(rights.get(&mach_ports::MachRight::Send), Some(&1));
+        assert!(answer.endpoints[1].event);
+        assert!(answer.endpoints[1].port.is_some());
+
+        let answer = layer.launchd_job_attributes_by_handle(77).unwrap();
+        assert!(answer.endpoints.iter().all(|e| e.port.is_none()));
+
+        layer
+            .launchd_set_service_active("com.spyboy.wallpaper", "com.spyboy.wallpaper.service", false)
+            .unwrap();
+        let answer = layer.launchd_job_attributes_by_handle(77).unwrap();
+        assert!(!answer.endpoints[0].active);
+
+        layer.launchd_remove_extension("com.spyboy.wallpaper").unwrap();
+        assert!(!layer.port_rights().is_allocated(port));
     }
 
     #[test]
