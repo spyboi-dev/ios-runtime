@@ -13,6 +13,7 @@
 
 pub mod configd;
 pub mod encryption;
+pub mod eventlink;
 pub mod events;
 pub mod exceptions;
 pub mod files;
@@ -159,6 +160,9 @@ pub const SYS_FSTATAT: u32 = 469;
 pub const SYS_SETATTRLIST: u32 = 221;
 pub const SYS_FSETATTRLIST: u32 = 229;
 pub const SYS_SETATTRLISTAT: u32 = 524;
+pub const SYS_MACH_EVENTLINK_SIGNAL: u32 = 496;
+pub const SYS_MACH_EVENTLINK_WAIT_UNTIL: u32 = 497;
+pub const SYS_MACH_EVENTLINK_SIGNAL_WAIT_UNTIL: u32 = 498;
 
 /// Darwin signal numbers.
 pub const SIGINT: i32 = 2;
@@ -223,6 +227,9 @@ pub enum DarwinError {
     GuestExit(i32),
     /// A Mach port operation failed.
     MachPort(String),
+    /// A Mach eventlink or task identity token operation
+    /// failed; carries the `kern_return_t`.
+    KernReturn { call: &'static str, kern_return: u32 },
 }
 
 impl fmt::Display for DarwinError {
@@ -253,6 +260,9 @@ impl fmt::Display for DarwinError {
             Self::Persistence(m) => write!(f, "persistence error: {m}"),
             Self::GuestExit(code) => write!(f, "guest exited with code {code}"),
             Self::MachPort(m) => write!(f, "Mach port error: {m}"),
+            Self::KernReturn { call, kern_return } => {
+                write!(f, "{call} failed with kern_return_t {kern_return}")
+            }
         }
     }
 }
@@ -287,9 +297,23 @@ impl From<mach_ports::MachPortError> for DarwinError {
     }
 }
 
+impl From<eventlink::EventlinkError> for DarwinError {
+    fn from(e: eventlink::EventlinkError) -> Self {
+        DarwinError::KernReturn {
+            call: "mach_eventlink",
+            kern_return: e.kern_return(),
+        }
+    }
+}
+
 fn unimplemented(what: &'static str) -> DarwinError {
     DarwinError::NotImplemented(what)
 }
+
+/// The one task port in this model (`mach_task_self`).
+/// Mach trap dispatch ignores its task argument for the same
+/// reason: there is one task.
+pub const TASK_PORT: u32 = 1;
 
 /// A guest file descriptor number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -582,6 +606,10 @@ pub struct DarwinLayer {
     /// kqueues created by `kqueue()`, by id.
     kqueues: HashMap<u32, events::Kqueue>,
     next_kq: u32,
+    /// Mach eventlink pairs and their names.
+    eventlinks: eventlink::EventlinkRegistry,
+    /// Task identity tokens.
+    identity_tokens: eventlink::TaskIdentityRegistry,
 }
 
 impl DarwinLayer {
@@ -633,6 +661,8 @@ impl DarwinLayer {
             madvise_log: Vec::new(),
             kqueues: HashMap::new(),
             next_kq: 1,
+            eventlinks: eventlink::EventlinkRegistry::new(),
+            identity_tokens: eventlink::TaskIdentityRegistry::new(),
         }
     }
 
@@ -2057,6 +2087,12 @@ impl DarwinLayer {
             value: port.0 as u64,
         })?;
         let _ = self.port_rights.deallocate(port.0);
+        // Deallocating an eventlink end drops its rights: the
+        // pair terminates and both names answer
+        // KERN_TERMINATED from here on. A deallocated identity
+        // token stops resolving.
+        self.eventlinks.note_send_rights(port.0, i32::MIN);
+        self.identity_tokens.deallocate_token(port.0);
         Ok(())
     }
 
@@ -2074,6 +2110,11 @@ impl DarwinLayer {
         delta: i32,
     ) -> Result<u32, DarwinError> {
         let new = self.port_rights.mod_refs(port.0, right, delta)?;
+        if right == mach_ports::MachRight::Send {
+            // Losing the last send right terminates an
+            // eventlink pair behind this name.
+            self.eventlinks.note_send_rights(port.0, delta);
+        }
         if !self.port_rights.is_allocated(port.0) {
             self.ports.remove(&port);
         }
@@ -2107,7 +2148,95 @@ impl DarwinLayer {
     pub fn mach_port_destroy(&mut self, port: MachPort) -> Result<(), DarwinError> {
         self.port_rights.destroy(port.0)?;
         self.ports.remove(&port);
+        self.eventlinks.note_send_rights(port.0, i32::MIN);
+        self.identity_tokens.deallocate_token(port.0);
         Ok(())
+    }
+
+    /// `mach_eventlink_create`: allocate the pair's two port
+    /// names and register the shared counter at
+    /// `initial_count`. The MIG routine is over `mach_msg`;
+    /// this is the registry operation behind it, like
+    /// `mach_port_destroy`.
+    pub fn mach_eventlink_create(
+        &mut self,
+        options: u32,
+        initial_count: u64,
+    ) -> Result<[MachPort; 2], DarwinError> {
+        let first = self.mach_port_allocate()?;
+        let second = self.mach_port_allocate()?;
+        self.eventlinks
+            .create([first.0, second.0], options, initial_count)?;
+        Ok([first, second])
+    }
+
+    /// `mach_eventlink_destroy`: destroy one end. The pair
+    /// terminates; both names stay valid and answer
+    /// `KERN_TERMINATED`.
+    pub fn mach_eventlink_destroy(&mut self, name: MachPort) -> Result<(), DarwinError> {
+        Ok(self.eventlinks.destroy(name.0)?)
+    }
+
+    /// `mach_eventlink_associate`: bind `port` to this end.
+    pub fn mach_eventlink_associate(
+        &mut self,
+        name: MachPort,
+        port: MachPort,
+    ) -> Result<(), DarwinError> {
+        Ok(self.eventlinks.associate(name.0, port.0)?)
+    }
+
+    /// `mach_eventlink_disassociate`: unbind this end's port.
+    pub fn mach_eventlink_disassociate(&mut self, name: MachPort) -> Result<(), DarwinError> {
+        Ok(self.eventlinks.disassociate(name.0)?)
+    }
+
+    /// `mach_eventlink_signal` (syscall 496): encoded trap
+    /// return, previous count in the low 56 bits.
+    pub fn mach_eventlink_signal(&self, name: MachPort, count: u64) -> u64 {
+        self.eventlinks.trap_signal(name.0, count)
+    }
+
+    /// `mach_eventlink_wait_until` (syscall 497): blocks
+    /// until the counter reaches `target`; encoded return.
+    pub fn mach_eventlink_wait_until(&self, name: MachPort, target: u64) -> u64 {
+        self.eventlinks.trap_wait_until(name.0, target)
+    }
+
+    /// `mach_eventlink_signal_wait_until` (syscall 498):
+    /// adds, blocks until the counter reaches `wait_count`,
+    /// and returns the previous count encoded.
+    pub fn mach_eventlink_signal_wait_until(
+        &self,
+        name: MachPort,
+        signal_count: u64,
+        wait_count: u64,
+    ) -> u64 {
+        self.eventlinks
+            .trap_signal_wait_until(name.0, signal_count, wait_count)
+    }
+
+    /// The eventlink registry, for hosts and tests.
+    pub fn eventlinks(&self) -> &eventlink::EventlinkRegistry {
+        &self.eventlinks
+    }
+
+    /// `task_create_identity_token`: a fresh port name
+    /// identifying this task, without task rights.
+    pub fn task_create_identity_token(&mut self) -> Result<MachPort, DarwinError> {
+        let token = self.mach_port_allocate()?;
+        self.identity_tokens.create_token(token.0, TASK_PORT)?;
+        Ok(token)
+    }
+
+    /// `task_identity_token_get_task_port`: the task port a
+    /// token identifies. A name that is not a live token is
+    /// refused with `KERN_INVALID_TASK`.
+    pub fn task_identity_token_get_task_port(
+        &self,
+        token: MachPort,
+    ) -> Result<MachPort, DarwinError> {
+        Ok(MachPort(self.identity_tokens.get_task_port(token.0)?))
     }
 
     /// Create a port set. The number comes from the layer's own
@@ -3320,6 +3449,39 @@ impl DarwinCompat for DarwinLayer {
                 self.poll_guest(args[0], args[1] as usize)
             }
             SYS_KQUEUE => Ok(self.kqueue_create() as u64),
+            SYS_MACH_EVENTLINK_SIGNAL => {
+                // (eventlink, count): encoded return, counter
+                // in the low 56 bits, kern_return_t above.
+                if args.len() < 2 {
+                    return Err(DarwinError::InvalidArgument {
+                        call: "mach_eventlink_signal",
+                        value: args.len() as u64,
+                    });
+                }
+                Ok(self.mach_eventlink_signal(MachPort(args[0] as u32), args[1]))
+            }
+            SYS_MACH_EVENTLINK_WAIT_UNTIL => {
+                if args.len() < 2 {
+                    return Err(DarwinError::InvalidArgument {
+                        call: "mach_eventlink_wait_until",
+                        value: args.len() as u64,
+                    });
+                }
+                Ok(self.mach_eventlink_wait_until(MachPort(args[0] as u32), args[1]))
+            }
+            SYS_MACH_EVENTLINK_SIGNAL_WAIT_UNTIL => {
+                if args.len() < 3 {
+                    return Err(DarwinError::InvalidArgument {
+                        call: "mach_eventlink_signal_wait_until",
+                        value: args.len() as u64,
+                    });
+                }
+                Ok(self.mach_eventlink_signal_wait_until(
+                    MachPort(args[0] as u32),
+                    args[1],
+                    args[2],
+                ))
+            }
             SYS_KEVENT => {
                 if args.len() < 6 {
                     return Err(DarwinError::InvalidArgument {
@@ -3969,6 +4131,93 @@ mod tests {
         assert_eq!(layer.gettimeofday(), (11, 500_000));
         layer.usleep(2_000_000);
         assert_eq!(layer.gettimeofday(), (13, 500_000));
+    }
+
+    #[test]
+    fn mach_eventlink_and_identity_token_round_trip() {
+        use eventlink::*;
+        let mut layer = DarwinLayer::new();
+        let [a, b] = layer
+            .mach_eventlink_create(MELC_OPTION_NO_COPYIN, 0)
+            .unwrap();
+        let workloop = layer.mach_port_allocate().unwrap();
+        layer.mach_eventlink_associate(a, workloop).unwrap();
+        assert_eq!(layer.eventlinks().associated_port(a.0), Some(workloop.0));
+        layer.mach_eventlink_disassociate(a).unwrap();
+        assert_eq!(layer.eventlinks().associated_port(a.0), None);
+
+        // The guest syscall route: 496 signals, 497 waits,
+        // 498 signal-waits, all returning the encoded value.
+        let v = layer
+            .syscall(SYS_MACH_EVENTLINK_SIGNAL, &[a.0 as u64, 4])
+            .unwrap();
+        assert_eq!(v, encode_trap_return(0, KERN_SUCCESS));
+        let v = layer
+            .syscall(SYS_MACH_EVENTLINK_WAIT_UNTIL, &[b.0 as u64, 4])
+            .unwrap();
+        assert_eq!(v, encode_trap_return(4, KERN_SUCCESS));
+        let v = layer
+            .syscall(SYS_MACH_EVENTLINK_SIGNAL_WAIT_UNTIL, &[b.0 as u64, 3, 7])
+            .unwrap();
+        assert_eq!(v, encode_trap_return(4, KERN_SUCCESS));
+
+        // Identity token: round trip to the task port, bad
+        // tokens refused with KERN_INVALID_TASK.
+        let token = layer.task_create_identity_token().unwrap();
+        assert_eq!(
+            layer.task_identity_token_get_task_port(token).unwrap().0,
+            TASK_PORT
+        );
+        assert!(matches!(
+            layer.task_identity_token_get_task_port(a),
+            Err(DarwinError::KernReturn {
+                kern_return: KERN_INVALID_TASK,
+                ..
+            })
+        ));
+        assert!(matches!(
+            layer.task_identity_token_get_task_port(MachPort(9999)),
+            Err(DarwinError::KernReturn {
+                kern_return: KERN_INVALID_TASK,
+                ..
+            })
+        ));
+
+        // Destroying one end terminates both names through
+        // every route; deallocating the token ends it.
+        layer.mach_eventlink_destroy(a).unwrap();
+        let v = layer
+            .syscall(SYS_MACH_EVENTLINK_SIGNAL, &[b.0 as u64, 1])
+            .unwrap();
+        assert_eq!(trap_return_kern_return(v), KERN_TERMINATED);
+        assert!(matches!(
+            layer.mach_eventlink_associate(b, workloop),
+            Err(DarwinError::KernReturn {
+                kern_return: KERN_TERMINATED,
+                ..
+            })
+        ));
+        layer.mach_port_deallocate(token).unwrap();
+        assert!(layer.task_identity_token_get_task_port(token).is_err());
+    }
+
+    #[test]
+    fn mach_eventlink_deallocate_terminates_pair() {
+        use eventlink::*;
+        let mut layer = DarwinLayer::new();
+        let [a, b] = layer.mach_eventlink_create(0, 0).unwrap();
+        // Dropping the end's port (its last rights) terminates
+        // the pair; the surviving name answers TERMINATED.
+        layer.mach_port_deallocate(a).unwrap();
+        let v = layer
+            .syscall(SYS_MACH_EVENTLINK_WAIT_UNTIL, &[b.0 as u64, 1])
+            .unwrap();
+        assert_eq!(trap_return_kern_return(v), KERN_TERMINATED);
+        // Unknown names stay INVALID_NAME through the syscall.
+        let v = layer
+            .syscall(SYS_MACH_EVENTLINK_SIGNAL, &[4242, 1])
+            .unwrap();
+        assert_eq!(trap_return_kern_return(v), KERN_INVALID_NAME);
     }
 
     #[test]
