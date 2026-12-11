@@ -622,3 +622,107 @@ expectations alongside the round 5 XR10 notes.
 `pwritev` forwarding (#220, d3cdbfc) needs no adoption:
 darwin-kernel round4 already implements pwritev
 (syscall 541) with a round-trip probe.
+
+## Round 19 update (2026-12-11): Mali optional floor, XNU ABI tests
+
+Sources: iDroid commits 905be2f (#163) and dfff333 (#262),
+checked 2026-12-11. GPL-3.0, oracle only: semantics and
+architecture, no code copied.
+
+### Five Vulkan features are optional, not floor (#163, 905be2f)
+
+ARM Mali-G715 and Mali-G2 Ultra NX lack five features the
+metal2vulkan runtime floor required, so devices were
+rejected at creation. The features are now optional:
+`robustImageAccess2`, `shaderClipDistance`,
+`shaderTessellationAndGeometryPointSize`, `multiViewport`,
+`vertexPipelineStoresAndAtomics`. A pipeline or draw that
+actually relies on an absent feature is refused per
+pipeline/draw. `VK_EXT_robustness2::nullDescriptor` stays
+required. Two companion rules in the same change:
+
+- With `VK_EXT_rasterization_order_attachment_access`
+  active, per-draw in-pass barriers beyond the
+  load-to-first-read barrier are redundant and skipped.
+  State is one flag (`in_place_first_pending`), reset on
+  pass begin and on `interrupt()`.
+- The Adreno 840 FlexRender two-subpass own-inputs
+  workaround applies only under the
+  `QUALCOMM_PROPRIETARY` driver id. A vendor workaround
+  keyed to anything looser (device name, vendor id alone)
+  runs on drivers that never had the defect.
+
+Our floor (`crates/metal-compat/src/driver_floor.rs`)
+requires four features and sends a device missing any of
+them to CPU fallback. There is no optional tier and no
+per-pipeline refusal. Adopted as
+`verify/mali-optional-floor`: required/optional tiers in
+`DriverFeatures` and `FloorEvaluation`, typed refusal at
+pipeline creation when the pipeline needs an absent
+optional feature, `nullDescriptor` required, first-read
+barrier skip under rasterization-order attachment access,
+and driver-id scoping for vendor workarounds.
+
+### ABI tests: same programs on XNU and under the kernel (#262, dfff333)
+
+`tests/abi` holds programs that assert nothing. Each
+records what the kernel answered, one line per
+observation. The same source runs on a Mac's XNU (records
+kept in `tests/abi/expected`) and under ikernel; the
+records must match. Intended differences live in
+`deviations.txt` with reasons, and the list is checked
+both ways: a deviation naming a test that is not there
+fails the run, and a test that exits non-zero fails both
+comparisons whatever it recorded. A re-record replaces a
+kept record only with a whole one.
+
+XNU answers the first tests pinned (macOS 27.2.1, arm64):
+
+- Port sets: `mps_pset` reports membership, not a count.
+  Inserting a member twice returns `KERN_ALREADY_IN_SET`;
+  inserting into a name that is not a set returns
+  `KERN_INVALID_RIGHT`.
+- Dead names: a name whose port died with a dead-name
+  request queued receives the notification's reference
+  even when the notification's own port died first.
+  Requesting a dead-name notification on a name that is
+  already dead returns `KERN_INVALID_ARGUMENT`; only a
+  send-possible request is answered at once. Taking a
+  dead-name request back from a dead name is not an
+  error.
+- Semaphores: `semaphore_create` refuses a negative
+  value and an unknown policy with
+  `KERN_INVALID_ARGUMENT`. Signalling or waiting a name
+  that holds no semaphore is classified by what the name
+  holds: nothing or a dead name is `KERN_INVALID_NAME`,
+  a receive right alone or a port set is
+  `KERN_INVALID_RIGHT`, a send right to something else
+  is `KERN_INVALID_CAPABILITY`.
+- `mincore` refuses no address. A page with nothing
+  mapped reads `0x80`; each page of a range is judged
+  against the address space by itself, so a range that
+  starts inside and ends past it still reports the
+  mapped pages. The result vector is written as a
+  copyout: an absent or unwritable vector is `EFAULT`
+  for the caller, never a fault of the kernel. A range
+  whose end wraps, by length or by page rounding, is
+  `EINVAL`; zero length is not an error.
+- `getattrlist` packs a volume's attributes in XNU's
+  order, which is not the order of their bits. A name is
+  placed against a fixed attribute by the position of
+  the reference to its own string.
+- `MACH_SEND_INVALID_RIGHT` is `0x1000000a`;
+  `0x10000007` is `MACH_SEND_INTERRUPTED`.
+
+Our state against this list: guest-memory and
+darwin-kernel `mincore` fail the whole call on an
+unmapped page and reject zero length;
+`mach_ports::insert_member` removes the port from its
+current set and re-adds it instead of returning
+`ALREADY_IN_SET`; `DarwinSemaphore::new` takes `u32`, so
+a negative create value and an unknown policy have no
+representation and no refusal; no
+`MACH_SEND_INVALID_RIGHT` constant exists in the crates.
+Adopted as `verify/abi-xnu-semantics`, including the
+probe discipline: observations recorded per case, a
+deviations list checked both ways.

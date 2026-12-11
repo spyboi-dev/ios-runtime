@@ -73,3 +73,21 @@ Source: SwiftOpenUI PR #380, merge 72b4eb2 (MIT; semantics only).
 
 Folded into the running `verify/swiftui-animation-identity`
 slice's expectations and the damage-present probe expectations.
+
+## Round 19 update (2026-12-11): shadow default offset
+
+Source: SwiftOpenUI PR #391, merge 99204e4 (MIT; semantics
+only).
+
+SwiftUI's `.shadow()` offsets default to (0, 0): an
+offset-less shadow is centered on the view. A default y
+of 2 placed every offset-less shadow 2 pt below its view
+on all backends; the parity comparison against macOS
+showed the shadow dark only below on Win32 and Web, even
+on macOS. Folded into swiftui-layout-parity expectations:
+shadow fixtures use offset (0, 0) unless the modifier
+sets one. The same PR records that scaled and rotated
+views overflow see-through on the Direct2D backend: the
+transformed view's bounds grow and the overflow region
+shows what is behind it, matching the round 12 blur-halo
+note that effects need room beyond the view's bounds.
