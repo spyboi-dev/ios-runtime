@@ -100,10 +100,12 @@ pub fn effective_driver() -> EffectiveDriver {
     }
 }
 pub use pipeline_cache::{
-    default_cache_path, default_keyed_cache_path, generation_path, inspect_generations,
-    keyed_cache_path, prune_stale_generations, CacheFileInfo, DriverFingerprint,
-    EntryValidity, GenerationInfo, PersistentPipelineCache, PruneReport, QuiesceOutcome,
-    DEFAULT_QUIESCE_BUDGET, LEGACY_GENERATION_KEY,
+    default_cache_path, default_keyed_cache_path, generation_path, idle_checkpoint_delay_ms,
+    inspect_generations, keyed_cache_path, prune_stale_generations, CacheFileInfo,
+    CheckpointOutcome, DriverFingerprint, EntryValidity, GenerationInfo,
+    PersistentPipelineCache, PruneReport, QuiesceOutcome, DEFAULT_QUIESCE_BUDGET,
+    IDLE_CHECKPOINT_BASE_MS, IDLE_CHECKPOINT_BYTES_PER_MS, IDLE_CHECKPOINT_MAX_MS,
+    LEGACY_GENERATION_KEY,
 };
 pub use spirv::{
     compile_msl_to_spirv, push_constant_bytes, validate_spirv, CompiledShaders,

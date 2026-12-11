@@ -26,6 +26,24 @@
 //!   gives a stopping process). The deadline is checked before
 //!   the rename, so an over-budget quiesce keeps the previous
 //!   good blob instead of publishing a late one.
+//! - Idle checkpoint (OneiOS be6949f semantics, MIT oracle
+//!   only; see `docs/reference/oneios.md` round-24 notes):
+//!   growth under the +25% trigger is tracked as unwritten
+//!   growth stamped at the addition event's own time, and a
+//!   poll (`checkpoint_if_idle_at`) writes it once the cache
+//!   has been quiet for a delay that scales with blob size
+//!   ([`idle_checkpoint_delay_ms`]: 2 s base, +1 ms per KiB,
+//!   capped at 30 s). The shared device never drops, so
+//!   without this the sub-threshold tail would wait for
+//!   another pipeline or a clean stop and die with a kill.
+//!   The checkpoint reuses the atomic write path, writes the
+//!   current generation's file for keyed caches, and on
+//!   failure keeps the growth pending with the next attempt
+//!   one delay out. The +25% writes and `quiesce` are
+//!   unchanged. Quiet time runs from the event's timestamp,
+//!   never from when a later pass observes it (the round-8
+//!   discipline in `docs/reference/metal2vulkan.md`, as the
+//!   staging pool's `give_back_idle_at` already follows).
 //!
 //! Generation keying (hakios Arcturus `arcturus-helper`
 //! cache discipline, oracle only; see
@@ -71,6 +89,29 @@ pub const DEFAULT_QUIESCE_BUDGET: Duration = Duration::from_millis(2500);
 /// persist when `current >= ceil(last * 5 / 4)`.
 const GROWTH_NUM: u64 = 5;
 const GROWTH_DEN: u64 = 4;
+
+/// Idle-checkpoint delay floor: even a tiny blob waits this
+/// long after its last addition, so a burst of pipeline
+/// creations coalesces into one write.
+pub const IDLE_CHECKPOINT_BASE_MS: u64 = 2_000;
+/// Idle-checkpoint delay ceiling: the longest sub-threshold
+/// growth can sit unwritten while the process lives.
+pub const IDLE_CHECKPOINT_MAX_MS: u64 = 30_000;
+/// Blob bytes per extra millisecond of idle delay. A larger
+/// blob costs more to write (encode, fsync, rename), so it
+/// waits longer for more growth to coalesce.
+pub const IDLE_CHECKPOINT_BYTES_PER_MS: u64 = 1024;
+
+/// How long the cache must stay quiet after the last
+/// pipeline addition before sub-threshold growth is
+/// checkpointed, as a function of the full blob size:
+/// `clamp(2000 + blob_len / 1024, 2000, 30000)` milliseconds
+/// (2 s base, +1 ms per KiB, 30 s cap). Monotonic
+/// non-decreasing in `blob_len` and bounded at both ends.
+pub fn idle_checkpoint_delay_ms(blob_len: usize) -> u64 {
+    (IDLE_CHECKPOINT_BASE_MS + blob_len as u64 / IDLE_CHECKPOINT_BYTES_PER_MS)
+        .min(IDLE_CHECKPOINT_MAX_MS)
+}
 
 const MAGIC: &[u8; 8] = b"IOSPCACH";
 /// magic (8) + payload length u64 LE (8) + checksum u64 LE (8).
@@ -594,6 +635,23 @@ pub fn default_cache_path() -> PathBuf {
     std::env::temp_dir().join("ios-runtime-pipeline-cache.bin")
 }
 
+/// Outcome of an idle-checkpoint poll. A failed write is
+/// reported as the `io::Error` itself (the growth stays
+/// pending; see `checkpoint_if_idle_at`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointOutcome {
+    /// The pending growth was written (atomic replace of
+    /// the current generation's file).
+    Written,
+    /// Growth is pending but the quiet delay has not
+    /// elapsed since the last addition event (or since the
+    /// last failed attempt).
+    NotDue,
+    /// Nothing is pending: the blob on disk already holds
+    /// everything observed.
+    NoPendingGrowth,
+}
+
 /// Outcome of a bounded final write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuiesceOutcome {
@@ -616,6 +674,19 @@ pub struct PersistentPipelineCache {
     last_written_len: usize,
     total_bytes_written: u64,
     writes: u64,
+    /// Clock origin for the `*_at` timestamps, as in the
+    /// staging pool: milliseconds since this tracker opened.
+    epoch: Instant,
+    /// Latest observed blob length above `last_written_len`;
+    /// 0 when nothing is unwritten.
+    pending_len: usize,
+    /// Event time (ms since `epoch`) of the last pipeline
+    /// addition that grew `pending_len`. The quiet clock
+    /// runs from this stamp, never from observation time.
+    last_addition_ms: u64,
+    /// Earliest retry time after a failed checkpoint write;
+    /// 0 when no failure is outstanding.
+    retry_not_before_ms: u64,
 }
 
 impl PersistentPipelineCache {
@@ -642,6 +713,10 @@ impl PersistentPipelineCache {
                 last_written_len,
                 total_bytes_written: 0,
                 writes: 0,
+                epoch: Instant::now(),
+                pending_len: 0,
+                last_addition_ms: 0,
+                retry_not_before_ms: 0,
             },
             initial,
         )
@@ -669,6 +744,10 @@ impl PersistentPipelineCache {
             last_written_len,
             total_bytes_written: 0,
             writes: 0,
+            epoch: Instant::now(),
+            pending_len: 0,
+            last_addition_ms: 0,
+            retry_not_before_ms: 0,
         };
         cache.prune_stale();
         (cache, initial)
@@ -765,14 +844,118 @@ impl PersistentPipelineCache {
         current_len as u64 >= threshold
     }
 
-    /// Persist `data` if the growth trigger fires. Returns
-    /// whether a write happened.
-    pub fn maybe_persist(&mut self, data: &[u8]) -> io::Result<bool> {
+    /// Milliseconds on this tracker's clock (since open).
+    /// The `*_at` methods take timestamps on this clock.
+    pub fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    /// Bytes observed in the blob but not yet written: the
+    /// sub-threshold tail an idle checkpoint or `quiesce`
+    /// still owes the disk.
+    pub fn unwritten_growth_bytes(&self) -> usize {
+        self.pending_len.saturating_sub(self.last_written_len)
+    }
+
+    /// Record a pipeline-addition event: the blob now holds
+    /// `current_len` bytes, and the addition happened at
+    /// `event_ms` on this tracker's clock. Only actual
+    /// growth past the last observed length moves the quiet
+    /// clock; re-observing the same length (a pipeline that
+    /// hit the cache, a later pass reading the same blob)
+    /// leaves the event stamp where the addition put it.
+    pub fn note_growth_at(&mut self, current_len: usize, event_ms: u64) {
+        if current_len <= self.last_written_len {
+            self.pending_len = 0;
+            return;
+        }
+        if current_len > self.pending_len {
+            self.pending_len = current_len;
+            self.last_addition_ms = self.last_addition_ms.max(event_ms);
+        }
+    }
+
+    /// [`PersistentPipelineCache::note_growth_at`] stamped
+    /// at the current clock.
+    pub fn note_growth(&mut self, current_len: usize) {
+        self.note_growth_at(current_len, self.now_ms());
+    }
+
+    /// When pending growth becomes checkpointable: one
+    /// size-scaled delay after the last addition event, or
+    /// after the last failed attempt, whichever is later.
+    /// `None` when nothing is pending.
+    pub fn checkpoint_deadline_ms(&self) -> Option<u64> {
+        if self.pending_len == 0 {
+            return None;
+        }
+        let quiet_deadline = self.last_addition_ms + idle_checkpoint_delay_ms(self.pending_len);
+        Some(quiet_deadline.max(self.retry_not_before_ms))
+    }
+
+    /// Whether an idle checkpoint is due at `now_ms`.
+    pub fn checkpoint_due_at(&self, now_ms: u64) -> bool {
+        self.checkpoint_deadline_ms()
+            .is_some_and(|deadline| now_ms >= deadline)
+    }
+
+    /// Poll the idle checkpoint at `now_ms` with the
+    /// current blob `data`. Growth in `data` beyond what
+    /// was noted is stamped at `now_ms` (its addition time
+    /// is unknown, so the checkpoint waits a full delay
+    /// rather than firing early); growth already noted
+    /// keeps its event stamp. When due, the blob is
+    /// written through the atomic path to this cache's
+    /// file — the current generation's file for a keyed
+    /// cache — and the pending growth clears. On a write
+    /// failure the `io::Error` is returned, the growth
+    /// stays pending, and the next attempt waits another
+    /// size-scaled delay: no spinning on a broken disk.
+    pub fn checkpoint_if_idle_at(
+        &mut self,
+        now_ms: u64,
+        data: &[u8],
+    ) -> io::Result<CheckpointOutcome> {
+        self.note_growth_at(data.len(), now_ms);
+        if self.pending_len == 0 {
+            return Ok(CheckpointOutcome::NoPendingGrowth);
+        }
+        if !self.checkpoint_due_at(now_ms) {
+            return Ok(CheckpointOutcome::NotDue);
+        }
+        match self.write_atomic(data, None) {
+            Ok(_) => Ok(CheckpointOutcome::Written),
+            Err(err) => {
+                self.retry_not_before_ms = now_ms + idle_checkpoint_delay_ms(self.pending_len);
+                Err(err)
+            }
+        }
+    }
+
+    /// [`PersistentPipelineCache::checkpoint_if_idle_at`]
+    /// at the current clock.
+    pub fn checkpoint_if_idle(&mut self, data: &[u8]) -> io::Result<CheckpointOutcome> {
+        self.checkpoint_if_idle_at(self.now_ms(), data)
+    }
+
+    /// Persist `data` if the growth trigger fires, stamping
+    /// the addition at `event_ms`. Sub-threshold growth is
+    /// recorded as unwritten growth for the idle checkpoint
+    /// instead of being forgotten. Returns whether a write
+    /// happened.
+    pub fn maybe_persist_at(&mut self, data: &[u8], event_ms: u64) -> io::Result<bool> {
         if !self.should_persist(data.len()) {
+            self.note_growth_at(data.len(), event_ms);
             return Ok(false);
         }
         self.persist(data)?;
         Ok(true)
+    }
+
+    /// Persist `data` if the growth trigger fires. Returns
+    /// whether a write happened.
+    pub fn maybe_persist(&mut self, data: &[u8]) -> io::Result<bool> {
+        self.maybe_persist_at(data, self.now_ms())
     }
 
     /// Write `data` unconditionally (atomic replace).
@@ -837,6 +1020,11 @@ impl PersistentPipelineCache {
         self.last_written_len = data.len();
         self.total_bytes_written += encoded.len() as u64;
         self.writes += 1;
+        // Everything observed is on disk now: no pending
+        // growth, no outstanding retry. (The over-budget
+        // quiesce path returns earlier and keeps both.)
+        self.pending_len = 0;
+        self.retry_not_before_ms = 0;
         // A fresh blob for this generation is the moment
         // older generations become stale. Best-effort: the
         // write already succeeded and pruning must not fail
@@ -942,6 +1130,211 @@ mod tests {
         cache.persist(&blob(125, 2)).unwrap();
         assert!(!cache.should_persist(156));
         assert!(cache.should_persist(157));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn idle_test_cache(name: &str) -> (PathBuf, PersistentPipelineCache) {
+        let dir = std::env::temp_dir().join(format!("pipeccache-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("cache.bin");
+        let (cache, initial) = PersistentPipelineCache::open(&path);
+        assert!(initial.is_empty());
+        (dir, cache)
+    }
+
+    #[test]
+    fn idle_delay_scales_with_blob_size_and_is_bounded() {
+        assert_eq!(idle_checkpoint_delay_ms(0), IDLE_CHECKPOINT_BASE_MS);
+        assert_eq!(idle_checkpoint_delay_ms(1024), IDLE_CHECKPOINT_BASE_MS + 1);
+        assert_eq!(
+            idle_checkpoint_delay_ms(1024 * 1024),
+            IDLE_CHECKPOINT_BASE_MS + 1024
+        );
+        let mut previous = 0;
+        for len in [
+            0,
+            1,
+            999,
+            65_536,
+            1 << 20,
+            8 << 20,
+            64 << 20,
+            usize::MAX / 2,
+        ] {
+            let delay = idle_checkpoint_delay_ms(len);
+            assert!(delay >= previous, "delay must not shrink as the blob grows");
+            assert!(delay <= IDLE_CHECKPOINT_MAX_MS);
+            previous = delay;
+        }
+        assert_eq!(idle_checkpoint_delay_ms(64 << 20), IDLE_CHECKPOINT_MAX_MS);
+    }
+
+    #[test]
+    fn sub_threshold_growth_waits_then_checkpoints_once() {
+        let (dir, mut cache) = idle_test_cache("idle-once");
+        cache.persist(&blob(1000, 1)).unwrap();
+        assert_eq!(cache.writes(), 1);
+        // +10% growth: under the +25% trigger, so no write.
+        let t0 = 10_000;
+        assert!(!cache.maybe_persist_at(&blob(1100, 2), t0).unwrap());
+        assert_eq!(cache.writes(), 1);
+        assert_eq!(cache.unwritten_growth_bytes(), 100);
+        assert_eq!(cache.load(), blob(1000, 1));
+        let deadline = t0 + idle_checkpoint_delay_ms(1100);
+        assert_eq!(cache.checkpoint_deadline_ms(), Some(deadline));
+        // Not due before the scaled delay, due at it.
+        assert_eq!(
+            cache
+                .checkpoint_if_idle_at(deadline - 1, &blob(1100, 2))
+                .unwrap(),
+            CheckpointOutcome::NotDue
+        );
+        assert_eq!(cache.writes(), 1);
+        assert_eq!(
+            cache
+                .checkpoint_if_idle_at(deadline, &blob(1100, 2))
+                .unwrap(),
+            CheckpointOutcome::Written
+        );
+        assert_eq!(cache.writes(), 2);
+        assert_eq!(cache.load(), blob(1100, 2));
+        assert_eq!(cache.unwritten_growth_bytes(), 0);
+        // Exactly once: later polls find nothing pending.
+        assert_eq!(
+            cache
+                .checkpoint_if_idle_at(deadline + 60_000, &blob(1100, 2))
+                .unwrap(),
+            CheckpointOutcome::NoPendingGrowth
+        );
+        assert_eq!(cache.writes(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quiet_clock_runs_from_event_time_not_observation() {
+        let (dir, mut cache) = idle_test_cache("idle-event-time");
+        cache.persist(&blob(1000, 1)).unwrap();
+        // The addition happened at 5_000; a later pass
+        // re-observes the same blob length at 9_000. The
+        // deadline stays anchored to the event.
+        cache.note_growth_at(1100, 5_000);
+        cache.note_growth_at(1100, 9_000);
+        let deadline = 5_000 + idle_checkpoint_delay_ms(1100);
+        assert_eq!(cache.checkpoint_deadline_ms(), Some(deadline));
+        assert_eq!(
+            cache
+                .checkpoint_if_idle_at(deadline, &blob(1100, 2))
+                .unwrap(),
+            CheckpointOutcome::Written
+        );
+        // A further addition is a new event and moves the
+        // clock to its own stamp.
+        cache.note_growth_at(1150, 20_000);
+        assert_eq!(
+            cache.checkpoint_deadline_ms(),
+            Some(20_000 + idle_checkpoint_delay_ms(1150))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_checkpoint_keeps_growth_and_waits_a_delay() {
+        let (dir, mut cache) = idle_test_cache("idle-failure");
+        cache.persist(&blob(1000, 1)).unwrap();
+        let t0 = 10_000;
+        cache.note_growth_at(1100, t0);
+        let deadline = t0 + idle_checkpoint_delay_ms(1100);
+        // A directory where the temp file goes makes the
+        // atomic write fail at open.
+        let tmp = sibling_with_suffix(cache.path(), ".tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        assert!(cache
+            .checkpoint_if_idle_at(deadline, &blob(1100, 2))
+            .is_err());
+        assert_eq!(cache.writes(), 1);
+        assert_eq!(cache.unwritten_growth_bytes(), 100);
+        assert_eq!(cache.load(), blob(1000, 1));
+        // No retry before another delay, even with the
+        // blockage gone.
+        fs::remove_dir_all(&tmp).unwrap();
+        let retry_at = deadline + idle_checkpoint_delay_ms(1100);
+        assert_eq!(cache.checkpoint_deadline_ms(), Some(retry_at));
+        assert_eq!(
+            cache
+                .checkpoint_if_idle_at(retry_at - 1, &blob(1100, 2))
+                .unwrap(),
+            CheckpointOutcome::NotDue
+        );
+        assert_eq!(
+            cache
+                .checkpoint_if_idle_at(retry_at, &blob(1100, 2))
+                .unwrap(),
+            CheckpointOutcome::Written
+        );
+        assert_eq!(cache.load(), blob(1100, 2));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn growth_write_and_quiesce_clear_pending_growth() {
+        let (dir, mut cache) = idle_test_cache("idle-clear");
+        cache.persist(&blob(1000, 1)).unwrap();
+        cache.note_growth_at(1100, 1_000);
+        // The immediate +25% write still fires and takes the
+        // pending tail with it.
+        assert!(cache.maybe_persist_at(&blob(1250, 2), 2_000).unwrap());
+        assert_eq!(cache.unwritten_growth_bytes(), 0);
+        assert_eq!(cache.checkpoint_deadline_ms(), None);
+        // quiesce writes the sub-threshold tail in full.
+        cache.note_growth_at(1300, 3_000);
+        assert_eq!(cache.unwritten_growth_bytes(), 50);
+        assert_eq!(
+            cache
+                .quiesce(&blob(1300, 3), Duration::from_secs(5))
+                .unwrap(),
+            QuiesceOutcome::Written
+        );
+        assert_eq!(cache.load(), blob(1300, 3));
+        assert_eq!(
+            cache
+                .checkpoint_if_idle_at(1_000_000, &blob(1300, 3))
+                .unwrap(),
+            CheckpointOutcome::NoPendingGrowth
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_checkpoint_writes_current_generation_only() {
+        let dir =
+            std::env::temp_dir().join(format!("pipeccache-idle-keyed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let base = dir.join("pipeline-cache.bin");
+        let fp_a = fingerprint(1);
+        let fp_b = fingerprint(2);
+        let (mut cache_b, _) = PersistentPipelineCache::open_keyed(&base, &fp_b);
+        cache_b.persist(&blob(500, 9)).unwrap();
+        drop(cache_b);
+        let (mut cache, _) = PersistentPipelineCache::open_keyed(&base, &fp_a);
+        cache.persist(&blob(1000, 1)).unwrap();
+        cache.note_growth_at(1100, 7_000);
+        let deadline = 7_000 + idle_checkpoint_delay_ms(1100);
+        assert_eq!(
+            cache
+                .checkpoint_if_idle_at(deadline, &blob(1100, 2))
+                .unwrap(),
+            CheckpointOutcome::Written
+        );
+        // The checkpoint landed in generation A's file; B's
+        // blob is untouched, and reopening A loads the
+        // checkpointed tail.
+        assert_eq!(cache.load(), blob(1100, 2));
+        assert_eq!(
+            PersistentPipelineCache::load_from(&keyed_cache_path(&base, &fp_b)),
+            blob(500, 9)
+        );
+        let (_, reopened) = PersistentPipelineCache::open_keyed(&base, &fp_a);
+        assert_eq!(reopened, blob(1100, 2));
         let _ = fs::remove_dir_all(&dir);
     }
 }

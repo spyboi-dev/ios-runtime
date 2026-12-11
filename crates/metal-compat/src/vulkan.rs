@@ -35,8 +35,8 @@ use crate::driver_floor::{
 };
 use crate::render_pass::InPlaceAttachmentReadGate;
 use crate::pipeline_cache::{
-    default_cache_path, DriverFingerprint, GenerationInfo, PersistentPipelineCache,
-    QuiesceOutcome, DEFAULT_QUIESCE_BUDGET,
+    default_cache_path, CheckpointOutcome, DriverFingerprint, GenerationInfo,
+    PersistentPipelineCache, QuiesceOutcome, DEFAULT_QUIESCE_BUDGET,
 };
 use crate::framebuffer_fetch::{
     plan_fetch, FetchError, FetchPlan, FetchRequest, FetchTargetFormat,
@@ -1108,10 +1108,14 @@ impl VulkanSoftwareDevice {
     }
 
     /// After a successful pipeline creation, offer the cache
-    /// blob to the persistence layer; it writes only when
-    /// the blob grew by at least 25% since the last write.
-    /// Best-effort: a failed write costs a recompile next
-    /// launch, never a failed frame.
+    /// blob to the persistence layer; it writes immediately
+    /// only when the blob grew by at least 25% since the
+    /// last write, and records smaller growth for the idle
+    /// checkpoint. The same pass polls the checkpoint with
+    /// the blob already in hand: an elapsed quiet delay
+    /// writes the pending tail here instead of waiting for
+    /// a render-loop poll. Best-effort: a failed write
+    /// costs a recompile next launch, never a failed frame.
     fn note_pipelines_created(&self) {
         if self.pipeline_cache == vk::PipelineCache::null() {
             return;
@@ -1119,8 +1123,38 @@ impl VulkanSoftwareDevice {
         if let Ok(data) = unsafe { self.device.get_pipeline_cache_data(self.pipeline_cache) } {
             if let Ok(mut persistent) = self.persistent_cache.lock() {
                 let _ = persistent.maybe_persist(&data);
+                let _ = persistent.checkpoint_if_idle(&data);
             }
         }
+    }
+
+    /// Poll the pipeline-cache idle checkpoint: when
+    /// sub-threshold growth has been quiet for its
+    /// size-scaled delay, write it to the current
+    /// generation's file. The due check runs before any
+    /// `vkGetPipelineCacheData` call, so polling from the
+    /// render loop costs a lock and a comparison until a
+    /// checkpoint is actually due. Returns the outcome, or
+    /// `None` when no real pipeline cache exists or the
+    /// write failed (the growth stays pending for a later
+    /// poll).
+    pub fn checkpoint_pipeline_cache_if_idle(&self) -> Option<CheckpointOutcome> {
+        if self.pipeline_cache == vk::PipelineCache::null() {
+            return None;
+        }
+        {
+            let persistent = self.persistent_cache.lock().ok()?;
+            if persistent.unwritten_growth_bytes() == 0 {
+                return Some(CheckpointOutcome::NoPendingGrowth);
+            }
+            if !persistent.checkpoint_due_at(persistent.now_ms()) {
+                return Some(CheckpointOutcome::NotDue);
+            }
+        }
+        let data =
+            unsafe { self.device.get_pipeline_cache_data(self.pipeline_cache) }.ok()?;
+        let mut persistent = self.persistent_cache.lock().ok()?;
+        persistent.checkpoint_if_idle(&data).ok()
     }
 
     /// Final pipeline-cache write on app stop, bounded by
