@@ -6587,12 +6587,12 @@ impl FoundationRuntime {
             return false;
         };
         let text = plist::write_xml(&value);
-        std::fs::write(self.resolve_path(&path), text.as_bytes()).is_ok()
+        self.resolve_path(&path).map(|p| std::fs::write(p, text.as_bytes()).is_ok()).unwrap_or(false)
     }
 
     fn read_plist_from_url(&mut self, url_id: ObjectId) -> Option<ObjectId> {
         let path = self.file_path_of_url(url_id)?;
-        let bytes = std::fs::read(self.resolve_path(&path)).ok()?;
+        let bytes = std::fs::read(self.resolve_path(&path).ok()?).ok()?;
         let (value, _) = plist::parse(&bytes).ok()?;
         Some(self.plist_to_object(&value))
     }
@@ -6668,7 +6668,7 @@ impl FoundationRuntime {
             "writeToFile:atomically:" => {
                 let text = self.receiver_string(receiver)?;
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let full = self.resolve_path(&path);
+                let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Bool(false)) };
                 match std::fs::write(&full, text.as_bytes()) {
                     Ok(()) => Ok(FoundationValue::Bool(true)),
                     Err(_) => Ok(FoundationValue::Bool(false)),
@@ -6679,7 +6679,7 @@ impl FoundationRuntime {
                 let url_id = a_obj(args, 0, selector)?;
                 match self.file_path_of_url(url_id) {
                     Some(path) => {
-                        let full = self.resolve_path(&path);
+                        let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Bool(false)) };
                         match std::fs::write(&full, text.as_bytes()) {
                             Ok(()) => Ok(FoundationValue::Bool(true)),
                             Err(_) => Ok(FoundationValue::Bool(false)),
@@ -6691,12 +6691,12 @@ impl FoundationRuntime {
             "initWithContentsOfFile:" | "initWithContentsOfURL:" => {
                 let bytes = if selector == "initWithContentsOfFile:" {
                     let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                    let full = self.resolve_path(&path);
+                    let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                     std::fs::read(&full).ok()
                 } else {
                     let url_id = a_obj(args, 0, selector)?;
                     self.file_path_of_url(url_id)
-                        .and_then(|path| std::fs::read(self.resolve_path(&path)).ok())
+                        .and_then(|path| self.resolve_path(&path).ok().and_then(|p| std::fs::read(p).ok()))
                 };
                 match bytes {
                     Some(bytes) => {
@@ -7109,7 +7109,7 @@ impl FoundationRuntime {
                     code: 261,
                     description: format!("The string cannot be encoded in encoding {encoding}."),
                 })?;
-                let full = self.resolve_path(&path);
+                let full = self.resolve_path(&path)?;
                 std::fs::write(&full, &bytes).map_err(|e| FoundationError::Cocoa {
                     domain: "NSCocoaErrorDomain".to_string(),
                     code: 512,
@@ -7126,7 +7126,7 @@ impl FoundationRuntime {
                     code: 261,
                     description: format!("The string cannot be encoded in encoding {encoding}."),
                 })?;
-                let full = self.resolve_path(&path);
+                let full = self.resolve_path(&path)?;
                 std::fs::write(&full, &bytes).map_err(|e| FoundationError::Cocoa {
                     domain: "NSCocoaErrorDomain".to_string(),
                     code: 512,
@@ -7203,8 +7203,9 @@ impl FoundationRuntime {
                 ))
             }
             "stringByResolvingSymlinksInPath" => {
-                let full = self.resolve_path(&text);
-                let resolved = std::fs::canonicalize(&full)
+                let resolved = self
+                    .resolve_path(&text)
+                    .and_then(|full| std::fs::canonicalize(&full).map_err(|e| io_error(&e)))
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_else(|_| standardizing_path(&text));
                 Ok(FoundationValue::Object(self.alloc(FoundationObject::String(resolved))))
@@ -7299,7 +7300,7 @@ impl FoundationRuntime {
             "initWithContentsOfFile:encoding:error:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
                 let encoding = a_int(args, 1, selector)?;
-                let full = self.resolve_path(&path);
+                let full = self.resolve_path(&path)?;
                 let bytes = std::fs::read(&full).map_err(|e| FoundationError::Cocoa {
                     domain: "NSCocoaErrorDomain".to_string(),
                     code: 260,
@@ -7321,7 +7322,7 @@ impl FoundationRuntime {
                 let url_id = a_obj(args, 0, selector)?;
                 let path = self.url_file_path(url_id)?;
                 let encoding = a_int(args, 1, selector)?;
-                let full = self.resolve_path(&path);
+                let full = self.resolve_path(&path)?;
                 let bytes = std::fs::read(&full).map_err(|e| FoundationError::Cocoa {
                     domain: "NSCocoaErrorDomain".to_string(),
                     code: 260,
@@ -7341,7 +7342,7 @@ impl FoundationRuntime {
             }
             "initWithContentsOfFile:usedEncoding:error:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let full = self.resolve_path(&path);
+                let full = self.resolve_path(&path)?;
                 let bytes = std::fs::read(&full).map_err(|e| FoundationError::Cocoa {
                     domain: "NSCocoaErrorDomain".to_string(),
                     code: 260,
@@ -7354,7 +7355,7 @@ impl FoundationRuntime {
             "initWithContentsOfURL:usedEncoding:error:" => {
                 let url_id = a_obj(args, 0, selector)?;
                 let path = self.url_file_path(url_id)?;
-                let full = self.resolve_path(&path);
+                let full = self.resolve_path(&path)?;
                 let bytes = std::fs::read(&full).map_err(|e| FoundationError::Cocoa {
                     domain: "NSCocoaErrorDomain".to_string(),
                     code: 260,
@@ -7373,12 +7374,12 @@ impl FoundationRuntime {
             "stringWithContentsOfFile:" | "stringWithContentsOfURL:" => {
                 let bytes = if selector == "stringWithContentsOfFile:" {
                     let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                    let full = self.resolve_path(&path);
+                    let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                     std::fs::read(&full).ok()
                 } else {
                     let url_id = a_obj(args, 0, selector)?;
                     self.file_path_of_url(url_id)
-                        .and_then(|path| std::fs::read(self.resolve_path(&path)).ok())
+                        .and_then(|path| self.resolve_path(&path).ok().and_then(|p| std::fs::read(p).ok()))
                 };
                 match bytes {
                     Some(bytes) => {
@@ -7405,7 +7406,7 @@ impl FoundationRuntime {
             "stringWithContentsOfFile:encoding:error:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
                 let encoding = a_int(args, 1, selector)?;
-                let full = self.resolve_path(&path);
+                let full = self.resolve_path(&path)?;
                 let bytes = std::fs::read(&full).map_err(|e| FoundationError::Cocoa {
                     domain: "NSCocoaErrorDomain".to_string(),
                     code: 260,
@@ -7424,7 +7425,7 @@ impl FoundationRuntime {
                 let url_id = a_obj(args, 0, selector)?;
                 let path = self.url_file_path(url_id)?;
                 let encoding = a_int(args, 1, selector)?;
-                let full = self.resolve_path(&path);
+                let full = self.resolve_path(&path)?;
                 let bytes = std::fs::read(&full).map_err(|e| FoundationError::Cocoa {
                     domain: "NSCocoaErrorDomain".to_string(),
                     code: 260,
@@ -7441,7 +7442,7 @@ impl FoundationRuntime {
             }
             "stringWithContentsOfFile:usedEncoding:error:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let full = self.resolve_path(&path);
+                let full = self.resolve_path(&path)?;
                 let bytes = std::fs::read(&full).map_err(|e| FoundationError::Cocoa {
                     domain: "NSCocoaErrorDomain".to_string(),
                     code: 260,
@@ -7453,7 +7454,7 @@ impl FoundationRuntime {
             "stringWithContentsOfURL:usedEncoding:error:" => {
                 let url_id = a_obj(args, 0, selector)?;
                 let path = self.url_file_path(url_id)?;
-                let full = self.resolve_path(&path);
+                let full = self.resolve_path(&path)?;
                 let bytes = std::fs::read(&full).map_err(|e| FoundationError::Cocoa {
                     domain: "NSCocoaErrorDomain".to_string(),
                     code: 260,
@@ -7544,23 +7545,118 @@ impl FoundationRuntime {
         }
     }
 
-    /// Resolve a guest path under the sandbox root.
-    pub(crate) fn resolve_path(&self, path: &str) -> std::path::PathBuf {
-        let expanded = expanding_tilde(path, &self.sandbox_root.to_string_lossy());
-        let mut full = self.sandbox_root.clone();
-        for part in expanded.split('/') {
-            match part {
-                "" | "." => {}
-                ".." => {
-                    full.pop();
-                }
-                other => full.push(other),
+    /// Guest-absolute form of a Foundation path: `~`
+    /// expands to the guest root, a host path already
+    /// under the sandbox root (the form NSHomeDirectory
+    /// and tilde expansion hand back) strips to its guest
+    /// path, and a relative path roots at `/`.
+    fn guest_absolute_path(&self, path: &str) -> String {
+        let root = self.sandbox_root.to_string_lossy().to_string();
+        let expanded = expanding_tilde(path, &root);
+        if expanded == root {
+            return "/".to_string();
+        }
+        if let Some(rest) = expanded.strip_prefix(&format!("{root}/")) {
+            return format!("/{rest}");
+        }
+        if expanded.starts_with('/') {
+            expanded
+        } else {
+            format!("/{expanded}")
+        }
+    }
+
+    /// Physically resolve a guest path under the sandbox
+    /// root with the darwin-kernel namei walk: `.` and
+    /// `..` check their prefix (missing -> ENOENT, file
+    /// -> ENOTDIR) and `..` after a symlink resolves
+    /// against the target's directory. `..` at the root
+    /// stays at the root, so resolution never escapes the
+    /// sandbox. Classification failures surface as
+    /// NSPOSIXErrorDomain errors carrying the errno.
+    fn resolve_path_opts(
+        &self,
+        path: &str,
+        options: darwin_kernel::round5::ResolveOptions5,
+    ) -> Result<std::path::PathBuf, FoundationError> {
+        use darwin_kernel::round5::{resolve_path5, PathNode5};
+        if path.is_empty() {
+            return Err(FoundationError::Cocoa {
+                domain: "NSPOSIXErrorDomain".to_string(),
+                code: 2,
+                description: "No such file or directory".to_string(),
+            });
+        }
+        let root = self.sandbox_root.clone();
+        let lookup = |guest_path: &str| -> Option<PathNode5> {
+            let mut host = root.clone();
+            for part in guest_path.split('/').filter(|c| !c.is_empty()) {
+                host.push(part);
             }
+            let meta = std::fs::symlink_metadata(&host).ok()?;
+            if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(&host).ok()?;
+                let text = match target.strip_prefix(&root) {
+                    Ok(rel) => format!("/{}", rel.to_string_lossy()),
+                    Err(_) => target.to_string_lossy().to_string(),
+                };
+                Some(PathNode5::Symlink(text))
+            } else if meta.is_dir() {
+                Some(PathNode5::Directory)
+            } else {
+                Some(PathNode5::File)
+            }
+        };
+        let absolute = self.guest_absolute_path(path);
+        let resolved = resolve_path5(&absolute, options, &lookup).map_err(|err| match err {
+            darwin_kernel::DarwinError::SystemCall { errno, .. } => FoundationError::Cocoa {
+                domain: "NSPOSIXErrorDomain".to_string(),
+                code: errno as i64,
+                description: format!("{path}: {}", posix_error_text(errno)),
+            },
+            other => FoundationError::Cocoa {
+                domain: "NSPOSIXErrorDomain".to_string(),
+                code: 5,
+                description: format!("{path}: {other}"),
+            },
+        })?;
+        let mut full = self.sandbox_root.clone();
+        for part in resolved.split('/').filter(|c| !c.is_empty()) {
+            full.push(part);
         }
-        if !full.starts_with(&self.sandbox_root) {
-            return self.sandbox_root.clone();
-        }
-        full
+        Ok(full)
+    }
+
+    /// Resolve a guest path, following a final symlink
+    /// (the stat/open shape).
+    pub(crate) fn resolve_path(&self, path: &str) -> Result<std::path::PathBuf, FoundationError> {
+        self.resolve_path_opts(path, darwin_kernel::round5::ResolveOptions5::lookup())
+    }
+
+    /// Resolve a guest path without following a final
+    /// symlink (the lstat/unlink/readlink shape).
+    pub(crate) fn resolve_path_no_follow(
+        &self,
+        path: &str,
+    ) -> Result<std::path::PathBuf, FoundationError> {
+        self.resolve_path_opts(
+            path,
+            darwin_kernel::round5::ResolveOptions5::no_follow_final(),
+        )
+    }
+
+    /// Resolve a guest path for creation with intermediate
+    /// directories: missing intermediates may stand (the
+    /// caller creates them), but a file intermediate is
+    /// ENOTDIR and `..` after a missing prefix is ENOENT.
+    pub(crate) fn resolve_path_intermediates(
+        &self,
+        path: &str,
+    ) -> Result<std::path::PathBuf, FoundationError> {
+        self.resolve_path_opts(
+            path,
+            darwin_kernel::round5::ResolveOptions5::create_intermediates(),
+        )
     }
 
     /// The file-system path of a file URL object.
@@ -9047,7 +9143,7 @@ impl FoundationRuntime {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
                 let plist = self.object_to_plist(receiver)?;
                 let bytes = plist::write_xml(&plist);
-                let full = self.resolve_path(&path);
+                let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Bool(false)) };
                 match std::fs::write(&full, &bytes) {
                     Ok(()) => Ok(FoundationValue::Bool(true)),
                     Err(_) => Ok(FoundationValue::Bool(false)),
@@ -9058,7 +9154,7 @@ impl FoundationRuntime {
                 let path = self.url_file_path(url_id)?;
                 let plist = self.object_to_plist(receiver)?;
                 let bytes = plist::write_xml(&plist);
-                let full = self.resolve_path(&path);
+                let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Bool(false)) };
                 match std::fs::write(&full, &bytes) {
                     Ok(()) => Ok(FoundationValue::Bool(true)),
                     Err(_) => Ok(FoundationValue::Bool(false)),
@@ -9127,7 +9223,7 @@ impl FoundationRuntime {
             }
             "initWithContentsOfFile:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let full = self.resolve_path(&path);
+                let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 let bytes = std::fs::read(&full).map_err(|e| FoundationError::Cocoa {
                     domain: "NSCocoaErrorDomain".to_string(),
                     code: 260,
@@ -9151,7 +9247,7 @@ impl FoundationRuntime {
             "initWithContentsOfURL:" => {
                 let url_id = a_obj(args, 0, selector)?;
                 let path = self.url_file_path(url_id)?;
-                let full = self.resolve_path(&path);
+                let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 let bytes = std::fs::read(&full).map_err(|e| FoundationError::Cocoa {
                     domain: "NSCocoaErrorDomain".to_string(),
                     code: 260,
@@ -9216,7 +9312,7 @@ impl FoundationRuntime {
             }
             "arrayWithContentsOfFile:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let full = self.resolve_path(&path);
+                let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 let bytes = match std::fs::read(&full) {
                     Ok(b) => b,
                     Err(_) => return Ok(FoundationValue::Null),
@@ -9232,7 +9328,7 @@ impl FoundationRuntime {
             "arrayWithContentsOfURL:" => {
                 let url_id = a_obj(args, 0, selector)?;
                 let path = self.url_file_path(url_id)?;
-                let full = self.resolve_path(&path);
+                let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 let bytes = match std::fs::read(&full) {
                     Ok(b) => b,
                     Err(_) => return Ok(FoundationValue::Null),
@@ -9960,7 +10056,7 @@ impl FoundationRuntime {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
                 let plist = self.object_to_plist(receiver)?;
                 let bytes = plist::write_xml(&plist);
-                let full = self.resolve_path(&path);
+                let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Bool(false)) };
                 match std::fs::write(&full, &bytes) {
                     Ok(()) => Ok(FoundationValue::Bool(true)),
                     Err(_) => Ok(FoundationValue::Bool(false)),
@@ -9971,7 +10067,7 @@ impl FoundationRuntime {
                 let path = self.url_file_path(url_id)?;
                 let plist = self.object_to_plist(receiver)?;
                 let bytes = plist::write_xml(&plist);
-                let full = self.resolve_path(&path);
+                let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Bool(false)) };
                 match std::fs::write(&full, &bytes) {
                     Ok(()) => Ok(FoundationValue::Bool(true)),
                     Err(_) => Ok(FoundationValue::Bool(false)),
@@ -10030,7 +10126,7 @@ impl FoundationRuntime {
             }
             "initWithContentsOfFile:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let full = self.resolve_path(&path);
+                let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 let bytes = std::fs::read(&full).map_err(|e| FoundationError::Cocoa {
                     domain: "NSCocoaErrorDomain".to_string(),
                     code: 260,
@@ -10054,7 +10150,7 @@ impl FoundationRuntime {
             "initWithContentsOfURL:" => {
                 let url_id = a_obj(args, 0, selector)?;
                 let path = self.url_file_path(url_id)?;
-                let full = self.resolve_path(&path);
+                let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 let bytes = std::fs::read(&full).map_err(|e| FoundationError::Cocoa {
                     domain: "NSCocoaErrorDomain".to_string(),
                     code: 260,
@@ -10163,7 +10259,7 @@ impl FoundationRuntime {
             }
             "dictionaryWithContentsOfFile:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let full = self.resolve_path(&path);
+                let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 let bytes = match std::fs::read(&full) {
                     Ok(b) => b,
                     Err(_) => return Ok(FoundationValue::Null),
@@ -10178,7 +10274,7 @@ impl FoundationRuntime {
             "dictionaryWithContentsOfURL:" => {
                 let url_id = a_obj(args, 0, selector)?;
                 let path = self.url_file_path(url_id)?;
-                let full = self.resolve_path(&path);
+                let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 let bytes = match std::fs::read(&full) {
                     Ok(b) => b,
                     Err(_) => return Ok(FoundationValue::Null),
@@ -11501,7 +11597,7 @@ impl FoundationRuntime {
         match selector {
             "initWithContentsOfMappedFile:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let full = self.resolve_path(&path);
+                let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 match std::fs::read(&full) {
                     Ok(bytes) => {
                         self.set_data_bytes(receiver, bytes);
@@ -11529,7 +11625,7 @@ impl FoundationRuntime {
             }
             "writeToFile:atomically:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let full = self.resolve_path(&path);
+                let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Bool(false)) };
                 match std::fs::write(&full, &bytes) {
                     Ok(()) => Ok(FoundationValue::Bool(true)),
                     Err(_) => Ok(FoundationValue::Bool(false)),
@@ -11538,7 +11634,7 @@ impl FoundationRuntime {
             "writeToURL:atomically:" => {
                 let url_id = a_obj(args, 0, selector)?;
                 let path = self.url_file_path(url_id)?;
-                let full = self.resolve_path(&path);
+                let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Bool(false)) };
                 match std::fs::write(&full, &bytes) {
                     Ok(()) => Ok(FoundationValue::Bool(true)),
                     Err(_) => Ok(FoundationValue::Bool(false)),
@@ -11546,7 +11642,7 @@ impl FoundationRuntime {
             }
             "writeToFile:options:error:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let full = self.resolve_path(&path);
+                let full = self.resolve_path(&path)?;
                 std::fs::write(&full, &bytes).map_err(|e| FoundationError::Cocoa {
                     domain: "NSCocoaErrorDomain".to_string(),
                     code: 512,
@@ -11557,7 +11653,7 @@ impl FoundationRuntime {
             "writeToURL:options:error:" => {
                 let url_id = a_obj(args, 0, selector)?;
                 let path = self.url_file_path(url_id)?;
-                let full = self.resolve_path(&path);
+                let full = self.resolve_path(&path)?;
                 std::fs::write(&full, &bytes).map_err(|e| FoundationError::Cocoa {
                     domain: "NSCocoaErrorDomain".to_string(),
                     code: 512,
@@ -11607,7 +11703,7 @@ impl FoundationRuntime {
             }
             "initWithContentsOfFile:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let full = self.resolve_path(&path);
+                let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 match std::fs::read(&full) {
                     Ok(data) => {
                         self.set_data_bytes(receiver, data);
@@ -11619,7 +11715,7 @@ impl FoundationRuntime {
             "initWithContentsOfURL:" => {
                 let url_id = a_obj(args, 0, selector)?;
                 let path = self.url_file_path(url_id)?;
-                let full = self.resolve_path(&path);
+                let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 match std::fs::read(&full) {
                     Ok(data) => {
                         self.set_data_bytes(receiver, data);
@@ -11630,7 +11726,7 @@ impl FoundationRuntime {
             }
             "initWithContentsOfFile:options:error:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let full = self.resolve_path(&path);
+                let full = self.resolve_path(&path)?;
                 let data = std::fs::read(&full).map_err(|e| FoundationError::Cocoa {
                     domain: "NSCocoaErrorDomain".to_string(),
                     code: 260,
@@ -11642,7 +11738,7 @@ impl FoundationRuntime {
             "initWithContentsOfURL:options:error:" => {
                 let url_id = a_obj(args, 0, selector)?;
                 let path = self.url_file_path(url_id)?;
-                let full = self.resolve_path(&path);
+                let full = self.resolve_path(&path)?;
                 let data = std::fs::read(&full).map_err(|e| FoundationError::Cocoa {
                     domain: "NSCocoaErrorDomain".to_string(),
                     code: 260,
@@ -11766,7 +11862,7 @@ impl FoundationRuntime {
         match selector {
             "dataWithContentsOfMappedFile:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let full = self.resolve_path(&path);
+                let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 match std::fs::read(&full) {
                     Ok(bytes) => Ok(FoundationValue::Object(self.make_data(bytes))),
                     Err(_) => Ok(FoundationValue::Null),
@@ -11779,7 +11875,7 @@ impl FoundationRuntime {
             }
             "dataWithContentsOfFile:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let full = self.resolve_path(&path);
+                let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 match std::fs::read(&full) {
                     Ok(data) => Ok(FoundationValue::Object(self.alloc(FoundationObject::Data(data)))),
                     Err(_) => Ok(FoundationValue::Null),
@@ -11788,7 +11884,7 @@ impl FoundationRuntime {
             "dataWithContentsOfURL:" => {
                 let url_id = a_obj(args, 0, selector)?;
                 let path = self.url_file_path(url_id)?;
-                let full = self.resolve_path(&path);
+                let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 match std::fs::read(&full) {
                     Ok(data) => Ok(FoundationValue::Object(self.alloc(FoundationObject::Data(data)))),
                     Err(_) => Ok(FoundationValue::Null),
@@ -11796,7 +11892,7 @@ impl FoundationRuntime {
             }
             "dataWithContentsOfFile:options:error:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let full = self.resolve_path(&path);
+                let full = self.resolve_path(&path)?;
                 let data = std::fs::read(&full).map_err(|e| FoundationError::Cocoa {
                     domain: "NSCocoaErrorDomain".to_string(),
                     code: 260,
@@ -11807,7 +11903,7 @@ impl FoundationRuntime {
             "dataWithContentsOfURL:options:error:" => {
                 let url_id = a_obj(args, 0, selector)?;
                 let path = self.url_file_path(url_id)?;
-                let full = self.resolve_path(&path);
+                let full = self.resolve_path(&path)?;
                 let data = std::fs::read(&full).map_err(|e| FoundationError::Cocoa {
                     domain: "NSCocoaErrorDomain".to_string(),
                     code: 260,
@@ -12639,9 +12735,10 @@ impl FoundationRuntime {
             "URLByResolvingSymlinksInPath" => {
                 let mut next = url.clone();
                 if url.scheme.as_deref() == Some("file") {
-                    let full = self.resolve_path(&percent_decode(&url.path));
+                    if let Ok(full) = self.resolve_path(&percent_decode(&url.path)) {
                     if let Ok(resolved) = std::fs::canonicalize(&full) {
                         next.path = percent_encode_path(&resolved.to_string_lossy());
+                    }
                     }
                 }
                 Ok(FoundationValue::Object(self.make_url(&next)))
@@ -12727,7 +12824,7 @@ impl FoundationRuntime {
             }
             "checkResourceIsReachableAndReturnError:" => {
                 if url.scheme.as_deref() == Some("file") {
-                    let full = self.resolve_path(&percent_decode(&url.path));
+                    let full = self.resolve_path(&percent_decode(&url.path))?;
                     if full.exists() {
                         return Ok(FoundationValue::Bool(true));
                     }
@@ -12957,7 +13054,7 @@ impl FoundationRuntime {
         if url.scheme.as_deref() != Some("file") {
             return None;
         }
-        let full = self.resolve_path(&percent_decode(&url.path));
+        let full = self.resolve_path(&percent_decode(&url.path)).ok()?;
         let metadata = std::fs::metadata(&full).ok()?;
         match key {
             "NSURLIsDirectoryKey" => Some(self.alloc(FoundationObject::Number(NumberValue::Bool(
@@ -14832,7 +14929,7 @@ impl FoundationRuntime {
             }
             "characterSetWithContentsOfFile:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let full = self.resolve_path(&path);
+                let full = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 let bytes = std::fs::read(&full).map_err(|e| FoundationError::Cocoa {
                     domain: "NSCocoaErrorDomain".to_string(),
                     code: 260,
@@ -18999,6 +19096,15 @@ pub(crate) fn uuid_string_of(bytes: &[u8]) -> String {
     )
 }
 
+fn posix_error_text(errno: i32) -> &'static str {
+    match errno {
+        2 => "No such file or directory",
+        20 => "Not a directory",
+        62 => "Too many levels of symbolic links",
+        _ => "Input/output error",
+    }
+}
+
 pub(crate) fn io_error(e: &std::io::Error) -> FoundationError {
     FoundationError::Cocoa {
         domain: "NSCocoaErrorDomain".to_string(),
@@ -22268,7 +22374,7 @@ impl FoundationRuntime {
                 let object = a_obj(args, 0, selector)?;
                 let path = self.string_of(a_obj(args, 1, selector)?, selector)?;
                 let bytes = self.keyed_archive_data(object, &self.default_archiver_class_names.clone())?;
-                let resolved = self.resolve_path(&path);
+                let resolved = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Bool(false)) };
                 match std::fs::write(&resolved, &bytes) {
                     Ok(()) => Ok(FoundationValue::Bool(true)),
                     Err(_) => Ok(FoundationValue::Bool(false)),
@@ -22582,7 +22688,7 @@ impl FoundationRuntime {
             }
             "unarchiveObjectWithFile:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let resolved = self.resolve_path(&path);
+                let resolved = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 match std::fs::read(&resolved) {
                     Ok(bytes) => {
                         let object = self.keyed_unarchive_data(&bytes, &self.default_unarchiver_class_map.clone())?;
@@ -23545,23 +23651,23 @@ impl FoundationRuntime {
         match selector {
             "fileExistsAtPath:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let resolved = self.resolve_path(&path);
-                Ok(FoundationValue::Bool(resolved.exists() || self.bundle_file_exists(&path)))
+                let exists = self.resolve_path(&path).map(|p| p.exists()).unwrap_or(false);
+                Ok(FoundationValue::Bool(exists || self.bundle_file_exists(&path)))
             }
             "fileExistsAtPath:isDirectory:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let resolved = self.resolve_path(&path);
+                let exists = self.resolve_path(&path).map(|p| p.exists()).unwrap_or(false);
                 // The isDirectory out-param is written by the
                 // bridge from the FileExists result encoding:
                 // foundation returns the existence; the bridge
                 // re-checks the directory bit via metadata.
-                Ok(FoundationValue::Bool(resolved.exists() || self.bundle_file_exists(&path)))
+                Ok(FoundationValue::Bool(exists || self.bundle_file_exists(&path)))
             }
             "isReadableFileAtPath:" | "isWritableFileAtPath:" | "isExecutableFileAtPath:"
             | "isDeletableFileAtPath:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let resolved = self.resolve_path(&path);
-                Ok(FoundationValue::Bool(resolved.exists() || self.bundle_file_exists(&path)))
+                let exists = self.resolve_path(&path).map(|p| p.exists()).unwrap_or(false);
+                Ok(FoundationValue::Bool(exists || self.bundle_file_exists(&path)))
             }
             "contentsAtPath:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
@@ -23578,7 +23684,7 @@ impl FoundationRuntime {
                     .map(|id| self.data_value(id).ok_or_else(|| missing(selector)))
                     .transpose()?
                     .unwrap_or_default();
-                let resolved = self.resolve_path(&path);
+                let resolved = self.resolve_path_intermediates(&path)?;
                 if let Some(parent) = resolved.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
@@ -23590,7 +23696,11 @@ impl FoundationRuntime {
             "createDirectoryAtPath:withIntermediateDirectories:attributes:error:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
                 let intermediates = a_bool(args, 1, selector)?;
-                let resolved = self.resolve_path(&path);
+                let resolved = if intermediates {
+                    self.resolve_path_intermediates(&path)?
+                } else {
+                    self.resolve_path_no_follow(&path)?
+                };
                 let result = if intermediates {
                     std::fs::create_dir_all(&resolved)
                 } else {
@@ -23605,7 +23715,11 @@ impl FoundationRuntime {
                 let url = self.url_parsed(a_obj(args, 0, selector)?)?;
                 let intermediates = a_bool(args, 1, selector)?;
                 let path = percent_decode(&url.path);
-                let resolved = self.resolve_path(&path);
+                let resolved = if intermediates {
+                    self.resolve_path_intermediates(&path)?
+                } else {
+                    self.resolve_path_no_follow(&path)?
+                };
                 let result = if intermediates {
                     std::fs::create_dir_all(&resolved)
                 } else {
@@ -23618,8 +23732,11 @@ impl FoundationRuntime {
             }
             "removeItemAtPath:error:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let resolved = self.resolve_path(&path);
-                let result = if resolved.is_dir() {
+                let resolved = self.resolve_path_no_follow(&path)?;
+                let is_real_dir = std::fs::symlink_metadata(&resolved)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false);
+                let result = if is_real_dir {
                     std::fs::remove_dir_all(&resolved)
                 } else {
                     std::fs::remove_file(&resolved)
@@ -23632,8 +23749,11 @@ impl FoundationRuntime {
             "removeItemAtURL:error:" => {
                 let url = self.url_parsed(a_obj(args, 0, selector)?)?;
                 let path = percent_decode(&url.path);
-                let resolved = self.resolve_path(&path);
-                let result = if resolved.is_dir() {
+                let resolved = self.resolve_path_no_follow(&path)?;
+                let is_real_dir = std::fs::symlink_metadata(&resolved)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false);
+                let result = if is_real_dir {
                     std::fs::remove_dir_all(&resolved)
                 } else {
                     std::fs::remove_file(&resolved)
@@ -23658,8 +23778,8 @@ impl FoundationRuntime {
             "moveItemAtPath:toPath:error:" => {
                 let src = self.string_of(a_obj(args, 0, selector)?, selector)?;
                 let dst = self.string_of(a_obj(args, 1, selector)?, selector)?;
-                let src_resolved = self.resolve_path(&src);
-                let dst_resolved = self.resolve_path(&dst);
+                let src_resolved = self.resolve_path_no_follow(&src)?;
+                let dst_resolved = self.resolve_path_intermediates(&dst)?;
                 if let Some(parent) = dst_resolved.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
@@ -23671,8 +23791,8 @@ impl FoundationRuntime {
             "moveItemAtURL:toURL:error:" => {
                 let src = self.url_file_path(a_obj(args, 0, selector)?)?;
                 let dst = self.url_file_path(a_obj(args, 1, selector)?)?;
-                let src_resolved = self.resolve_path(&src);
-                let dst_resolved = self.resolve_path(&dst);
+                let src_resolved = self.resolve_path_no_follow(&src)?;
+                let dst_resolved = self.resolve_path_intermediates(&dst)?;
                 if let Some(parent) = dst_resolved.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
@@ -23698,7 +23818,7 @@ impl FoundationRuntime {
                 let mut objects = Vec::new();
                 for name in names {
                     let full = format!("{base}/{name}");
-                    let is_dir = self.resolve_path(&full).is_dir();
+                    let is_dir = self.resolve_path(&full).map(|p| p.is_dir()).unwrap_or(false);
                     objects.push(self.make_url(&file_url_for_path(&full, Some(is_dir))));
                 }
                 Ok(FoundationValue::Object(self.alloc(FoundationObject::Array(objects))))
@@ -23735,7 +23855,7 @@ impl FoundationRuntime {
                 let mut objects = Vec::new();
                 for name in out {
                     let full = format!("{base}/{name}");
-                    let is_dir = self.resolve_path(&full).is_dir();
+                    let is_dir = self.resolve_path(&full).map(|p| p.is_dir()).unwrap_or(false);
                     objects.push(self.make_url(&file_url_for_path(&full, Some(is_dir))));
                 }
                 Ok(FoundationValue::Object(self.alloc(FoundationObject::Enumerator {
@@ -23745,7 +23865,7 @@ impl FoundationRuntime {
             }
             "attributesOfItemAtPath:error:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let resolved = self.resolve_path(&path);
+                let resolved = self.resolve_path(&path)?;
                 if !resolved.exists() {
                     return Err(FoundationError::Cocoa {
                         domain: "NSCocoaErrorDomain".to_string(),
@@ -23758,7 +23878,7 @@ impl FoundationRuntime {
             "setAttributes:ofItemAtPath:error:" => {
                 let attributes = a_obj(args, 0, selector)?;
                 let path_text = self.string_of(a_obj(args, 1, selector)?, selector)?;
-                let path = self.resolve_path(&path_text);
+                let path = self.resolve_path(&path_text)?;
                 if !path.exists() {
                     return Err(FoundationError::Cocoa {
                         domain: "NSCocoaErrorDomain".to_string(),
@@ -23812,7 +23932,7 @@ impl FoundationRuntime {
             )),
             "changeCurrentDirectoryPath:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                Ok(FoundationValue::Bool(self.resolve_path(&path).is_dir()))
+                Ok(FoundationValue::Bool(self.resolve_path(&path).map(|p| p.is_dir()).unwrap_or(false)))
             }
             "homeDirectoryForCurrentUser" => {
                 Ok(FoundationValue::Object(self.make_url(&file_url_for_path("/", Some(true)))))
@@ -23826,7 +23946,9 @@ impl FoundationRuntime {
             "URLsForDirectory:inDomains:" => {
                 let directory = a_int(args, 0, selector)?;
                 let path = search_path_for(directory);
-                let _ = std::fs::create_dir_all(self.resolve_path(path));
+                if let Ok(dir) = self.resolve_path_intermediates(path) {
+                    let _ = std::fs::create_dir_all(dir);
+                }
                 let url = self.make_url(&file_url_for_path(path, Some(true)));
                 Ok(FoundationValue::Object(self.alloc(FoundationObject::Array(vec![url]))))
             }
@@ -23835,7 +23957,9 @@ impl FoundationRuntime {
                 let create = a_bool(args, 3, selector)?;
                 let path = search_path_for(directory);
                 if create {
-                    let _ = std::fs::create_dir_all(self.resolve_path(path));
+                    if let Ok(dir) = self.resolve_path_intermediates(path) {
+                    let _ = std::fs::create_dir_all(dir);
+                }
                 }
                 Ok(FoundationValue::Object(
                     self.make_url(&file_url_for_path(path, Some(true))),
@@ -23846,7 +23970,7 @@ impl FoundationRuntime {
             }
             "destinationOfSymbolicLinkAtPath:error:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let resolved = self.resolve_path(&path);
+                let resolved = self.resolve_path_no_follow(&path)?;
                 match std::fs::read_link(&resolved) {
                     Ok(target) => Ok(FoundationValue::Object(self.alloc(
                         FoundationObject::String(target.to_string_lossy().to_string()),
@@ -23857,8 +23981,10 @@ impl FoundationRuntime {
             "createSymbolicLinkAtPath:withDestinationPath:error:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
                 let destination = self.string_of(a_obj(args, 1, selector)?, selector)?;
-                let resolved = self.resolve_path(&path);
-                let target = self.resolve_path(&destination);
+                let resolved = self.resolve_path_no_follow(&path)?;
+                // The link stores the guest destination text;
+                // resolution expands it in the guest view.
+                let target = self.guest_absolute_path(&destination);
                 #[cfg(unix)]
                 {
                     match std::os::unix::fs::symlink(&target, &resolved) {
@@ -23875,8 +24001,8 @@ impl FoundationRuntime {
             "linkItemAtPath:toPath:error:" => {
                 let src = self.string_of(a_obj(args, 0, selector)?, selector)?;
                 let dst = self.string_of(a_obj(args, 1, selector)?, selector)?;
-                let src_resolved = self.resolve_path(&src);
-                let dst_resolved = self.resolve_path(&dst);
+                let src_resolved = self.resolve_path_no_follow(&src)?;
+                let dst_resolved = self.resolve_path_no_follow(&dst)?;
                 match std::fs::hard_link(&src_resolved, &dst_resolved) {
                     Ok(()) => Ok(FoundationValue::Bool(true)),
                     Err(e) => Err(io_error(&e)),
@@ -23885,7 +24011,7 @@ impl FoundationRuntime {
             "replaceItemAtURL:withItemAtURL:backupItemName:options:resultingItemURL:error:" => {
                 let dst = self.url_file_path(a_obj(args, 0, selector)?)?;
                 let src = self.url_file_path(a_obj(args, 1, selector)?)?;
-                let dst_resolved = self.resolve_path(&dst);
+                let dst_resolved = self.resolve_path_no_follow(&dst)?;
                 let _ = std::fs::remove_file(&dst_resolved);
                 self.copy_item(&src, &dst)?;
                 Ok(FoundationValue::Bool(true))
@@ -23893,8 +24019,11 @@ impl FoundationRuntime {
             "trashItemAtURL:resultingItemURL:error:" => {
                 let url = self.url_parsed(a_obj(args, 0, selector)?)?;
                 let path = percent_decode(&url.path);
-                let resolved = self.resolve_path(&path);
-                let result = if resolved.is_dir() {
+                let resolved = self.resolve_path_no_follow(&path)?;
+                let is_real_dir = std::fs::symlink_metadata(&resolved)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false);
+                let result = if is_real_dir {
                     std::fs::remove_dir_all(&resolved)
                 } else {
                     std::fs::remove_file(&resolved)
@@ -23916,17 +24045,18 @@ impl FoundationRuntime {
     }
 
     fn read_file_at(&mut self, path: &str) -> Option<Vec<u8>> {
-        let resolved = self.resolve_path(path);
-        if let Ok(bytes) = std::fs::read(&resolved) {
-            return Some(bytes);
+        if let Ok(resolved) = self.resolve_path(path) {
+            if let Ok(bytes) = std::fs::read(&resolved) {
+                return Some(bytes);
+            }
         }
         let key = path.trim_start_matches('/');
         self.bundle_files.get(key).cloned()
     }
 
     fn copy_item(&mut self, src: &str, dst: &str) -> Result<(), FoundationError> {
-        let src_resolved = self.resolve_path(src);
-        let dst_resolved = self.resolve_path(dst);
+        let src_resolved = self.resolve_path(src)?;
+        let dst_resolved = self.resolve_path_intermediates(dst)?;
         if src_resolved.is_dir() {
             std::fs::create_dir_all(&dst_resolved).map_err(|e| io_error(&e))?;
             let entries = std::fs::read_dir(&src_resolved).map_err(|e| io_error(&e))?;
@@ -23951,7 +24081,7 @@ impl FoundationRuntime {
     }
 
     fn directory_contents(&mut self, path: &str) -> Result<Vec<String>, FoundationError> {
-        let resolved = self.resolve_path(path);
+        let resolved = self.resolve_path(path)?;
         let mut names = Vec::new();
         if resolved.is_dir() {
             let entries = std::fs::read_dir(&resolved).map_err(|e| io_error(&e))?;
@@ -23974,7 +24104,7 @@ impl FoundationRuntime {
     }
 
     fn collect_subpaths(&mut self, path: &str, out: &mut Vec<String>) {
-        let resolved = self.resolve_path(path);
+        let resolved = self.resolve_path(path).ok();
         fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
             if let Ok(entries) = std::fs::read_dir(dir) {
                 let mut entries: Vec<_> = entries.flatten().collect();
@@ -23993,7 +24123,9 @@ impl FoundationRuntime {
                 }
             }
         }
-        walk(&resolved, "", out);
+        if let Some(resolved) = &resolved {
+            walk(resolved, "", out);
+        }
         let prefix = format!("{}/", path.trim_matches('/'));
         let mut bundle_paths: Vec<String> = self
             .bundle_files
@@ -24520,7 +24652,7 @@ impl FoundationRuntime {
         match selector {
             "fileHandleForReadingAtPath:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let resolved = self.resolve_path(&path);
+                let resolved = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 if !resolved.exists() && !self.bundle_file_exists(&path) {
                     return Ok(FoundationValue::Null);
                 }
@@ -24536,7 +24668,7 @@ impl FoundationRuntime {
             }
             "fileHandleForWritingAtPath:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let resolved = self.resolve_path(&path);
+                let resolved = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 if !resolved.exists() {
                     return Ok(FoundationValue::Null);
                 }
@@ -24552,7 +24684,7 @@ impl FoundationRuntime {
             }
             "fileHandleForUpdatingAtPath:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let resolved = self.resolve_path(&path);
+                let resolved = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 if !resolved.exists() {
                     return Ok(FoundationValue::Null);
                 }
@@ -24569,7 +24701,7 @@ impl FoundationRuntime {
             "fileHandleForReadingFromURL:error:" => {
                 let url = self.url_parsed(a_obj(args, 0, selector)?)?;
                 let path = percent_decode(&url.path);
-                let resolved = self.resolve_path(&path);
+                let resolved = self.resolve_path(&path)?;
                 if !resolved.exists() && !self.bundle_file_exists(&path) {
                     return Err(FoundationError::Cocoa {
                         domain: "NSCocoaErrorDomain".to_string(),
@@ -24590,7 +24722,7 @@ impl FoundationRuntime {
             "fileHandleForWritingToURL:error:" => {
                 let url = self.url_parsed(a_obj(args, 0, selector)?)?;
                 let path = percent_decode(&url.path);
-                let resolved = self.resolve_path(&path);
+                let resolved = self.resolve_path(&path)?;
                 if let Some(parent) = resolved.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
@@ -24608,7 +24740,7 @@ impl FoundationRuntime {
             "fileHandleForUpdatingURL:error:" => {
                 let url = self.url_parsed(a_obj(args, 0, selector)?)?;
                 let path = percent_decode(&url.path);
-                let resolved = self.resolve_path(&path);
+                let resolved = self.resolve_path(&path)?;
                 Ok(FoundationValue::Object(self.alloc(FoundationObject::FileHandle(
                     FileHandleState {
                         kind: FileHandleKind::File { path: resolved },
@@ -25961,7 +26093,7 @@ impl FoundationRuntime {
             }
             "inputStreamWithFileAtPath:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let resolved = self.resolve_path(&path);
+                let resolved = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 Ok(FoundationValue::Object(self.alloc(FoundationObject::Stream(StreamState {
                     kind: StreamKind::InputFile { path: resolved, offset: 0 },
                     status: 0,
@@ -25975,7 +26107,7 @@ impl FoundationRuntime {
             "inputStreamWithURL:" => {
                 let url = self.url_parsed(a_obj(args, 0, selector)?)?;
                 let path = percent_decode(&url.path);
-                let resolved = self.resolve_path(&path);
+                let resolved = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 Ok(FoundationValue::Object(self.alloc(FoundationObject::Stream(StreamState {
                     kind: StreamKind::InputFile { path: resolved, offset: 0 },
                     status: 0,
@@ -26000,7 +26132,7 @@ impl FoundationRuntime {
             "outputStreamToFileAtPath:append:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
                 let append = a_bool(args, 1, selector)?;
-                let resolved = self.resolve_path(&path);
+                let resolved = match self.resolve_path_intermediates(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 Ok(FoundationValue::Object(self.alloc(FoundationObject::Stream(StreamState {
                     kind: StreamKind::OutputFile { path: resolved, append },
                     status: 0,
@@ -26015,7 +26147,7 @@ impl FoundationRuntime {
                 let url = self.url_parsed(a_obj(args, 0, selector)?)?;
                 let append = a_bool(args, 1, selector)?;
                 let path = percent_decode(&url.path);
-                let resolved = self.resolve_path(&path);
+                let resolved = match self.resolve_path_intermediates(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 Ok(FoundationValue::Object(self.alloc(FoundationObject::Stream(StreamState {
                     kind: StreamKind::OutputFile { path: resolved, append },
                     status: 0,
@@ -26171,7 +26303,7 @@ impl FoundationRuntime {
             }
             "initWithFileAtPath:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let resolved = self.resolve_path(&path);
+                let resolved = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 if let Some(slot) = self.objects.get_mut(&receiver) {
                     *slot = FoundationObject::Stream(StreamState {
                         kind: StreamKind::InputFile { path: resolved, offset: 0 },
@@ -26188,7 +26320,7 @@ impl FoundationRuntime {
             "initWithURL:" => {
                 let url = self.url_parsed(a_obj(args, 0, selector)?)?;
                 let path = percent_decode(&url.path);
-                let resolved = self.resolve_path(&path);
+                let resolved = match self.resolve_path(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 if let Some(slot) = self.objects.get_mut(&receiver) {
                     *slot = FoundationObject::Stream(StreamState {
                         kind: StreamKind::InputFile { path: resolved, offset: 0 },
@@ -26219,7 +26351,7 @@ impl FoundationRuntime {
             "initToFileAtPath:append:" => {
                 let path = self.string_of(a_obj(args, 0, selector)?, selector)?;
                 let append = a_bool(args, 1, selector)?;
-                let resolved = self.resolve_path(&path);
+                let resolved = match self.resolve_path_intermediates(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 if let Some(slot) = self.objects.get_mut(&receiver) {
                     *slot = FoundationObject::Stream(StreamState {
                         kind: StreamKind::OutputFile { path: resolved, append },
@@ -26237,7 +26369,7 @@ impl FoundationRuntime {
                 let url = self.url_parsed(a_obj(args, 0, selector)?)?;
                 let append = a_bool(args, 1, selector)?;
                 let path = percent_decode(&url.path);
-                let resolved = self.resolve_path(&path);
+                let resolved = match self.resolve_path_intermediates(&path) { Ok(p) => p, Err(_) => return Ok(FoundationValue::Null) };
                 if let Some(slot) = self.objects.get_mut(&receiver) {
                     *slot = FoundationObject::Stream(StreamState {
                         kind: StreamKind::OutputFile { path: resolved, append },
@@ -36976,8 +37108,8 @@ impl FoundationRuntime {
                 let target = a_obj(args, 0, selector)?;
                 let source_path = self.url_file_path(url)?;
                 let target_path = self.url_file_path(target)?;
-                let source = self.resolve_path(&source_path);
-                let destination = self.resolve_path(&target_path);
+                let source = self.resolve_path(&source_path)?;
+                let destination = self.resolve_path(&target_path)?;
                 if let Some(parent) = destination.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
@@ -40225,12 +40357,13 @@ impl FoundationRuntime {
         if state.kind == TaskKind::Download {
             if let Some(bytes) = &data {
                 let guest_path = format!("/tmp/download-{}", state.task_id);
-                let resolved = self.resolve_path(&guest_path);
-                if let Some(parent) = resolved.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if std::fs::write(&resolved, bytes).is_ok() {
-                    download_path = Some(guest_path);
+                if let Ok(resolved) = self.resolve_path_intermediates(&guest_path) {
+                    if let Some(parent) = resolved.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if std::fs::write(&resolved, bytes).is_ok() {
+                        download_path = Some(guest_path);
+                    }
                 }
             }
         }
@@ -40374,7 +40507,7 @@ impl FoundationRuntime {
     }
 
     pub fn file_is_directory(&mut self, path: &str) -> bool {
-        self.resolve_path(path).is_dir()
+        self.resolve_path(path).map(|p| p.is_dir()).unwrap_or(false)
     }
 
     pub fn stream_read_bytes(

@@ -1544,10 +1544,218 @@ impl SandboxPaths5 {
             Err(err) => Err(err),
         }
     }
+    /// Evaluate a guest syscall path: physically resolve it
+    /// against the filesystem view first (ENOENT/ENOTDIR
+    /// from [`resolve_path5`] surface unchanged, as namei
+    /// would report them), then match path rules against
+    /// the resolved path, then the profile.
+    pub fn evaluate_checked(
+        &self,
+        sandbox: &mut Sandbox,
+        bundle_id: &str,
+        operation: SandboxOperation,
+        path: &str,
+        lookup: &dyn Fn(&str) -> Option<PathNode5>,
+    ) -> Result<String, DarwinError> {
+        let resolved = resolve_path5(path, ResolveOptions5::lookup(), lookup)?;
+        let best = self
+            .rules
+            .iter()
+            .filter(|r| r.operation == operation && path_under5(&resolved, &r.prefix))
+            .max_by_key(|r| r.prefix.len());
+        if let Some(rule) = best {
+            if !rule.allow {
+                return Err(DarwinError::SandboxDenied {
+                    operation: operation.name().to_string(),
+                    profile: bundle_id.to_string(),
+                });
+            }
+        }
+        match sandbox.check(bundle_id, operation) {
+            Ok(()) => Ok(resolved),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+pub const ENOTDIR: i32 = 20;
+pub const ELOOP: i32 = 62;
+
+/// What the guest filesystem view reports at one absolute
+/// guest path, for physical namei-style resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathNode5 {
+    Directory,
+    File,
+    /// A symlink whose target is this guest path text:
+    /// absolute, or relative to the directory containing
+    /// the symlink.
+    Symlink(String),
+}
+
+/// Resolution switches for [`resolve_path5`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolveOptions5 {
+    /// Follow a symlink in the final component (stat,
+    /// open) or return it as-is (lstat, unlink, readlink).
+    pub follow_final: bool,
+    /// Let a missing intermediate directory stand as a
+    /// not-yet-created directory (mkdir -p style creation).
+    /// A `.` or `..` after such a component still fails
+    /// ENOENT: the prefix does not exist at lookup time.
+    pub allow_missing_intermediates: bool,
+}
+
+impl ResolveOptions5 {
+    pub fn lookup() -> Self {
+        Self {
+            follow_final: true,
+            allow_missing_intermediates: false,
+        }
+    }
+    pub fn no_follow_final() -> Self {
+        Self {
+            follow_final: false,
+            allow_missing_intermediates: false,
+        }
+    }
+    pub fn create_intermediates() -> Self {
+        Self {
+            follow_final: false,
+            allow_missing_intermediates: true,
+        }
+    }
+}
+
+/// Physical, namei-style resolution of an absolute guest
+/// path against a filesystem view, returning the resolved
+/// absolute guest path. Components are walked one by one;
+/// a component followed by more path (including `.` or
+/// `..`) must exist (ENOENT) and be a directory (ENOTDIR)
+/// before the walk proceeds, so `/dir/file/..` is ENOTDIR
+/// and `/missing/../dir` is ENOENT instead of both
+/// collapsing lexically to `/dir`. Intermediate symlinks
+/// expand in place, so `..` after a symlink resolves
+/// against the target's directory, not the lexical parent.
+/// A trailing slash behaves as a trailing `.`. `..` at
+/// the root stays at the root: resolution never escapes
+/// above `/`. A missing final component is not an error
+/// here (creation paths need it); the caller's own lookup
+/// reports ENOENT. Symlink expansion is capped at 40
+/// (ELOOP). Oracle: iDroid 64774fb (#399).
+pub fn resolve_path5(
+    path: &str,
+    options: ResolveOptions5,
+    lookup: &dyn Fn(&str) -> Option<PathNode5>,
+) -> Result<String, DarwinError> {
+    if path.is_empty() {
+        return Err(errno("namei", ENOENT));
+    }
+    if !path.starts_with('/') {
+        return Err(errno("namei", EINVAL));
+    }
+    let mut queue: std::collections::VecDeque<String> = path
+        .split('/')
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
+        .collect();
+    if path.len() > 1 && path.ends_with('/') {
+        queue.push_back(".".to_string());
+    }
+    // Physical directory components walked so far, with a
+    // parallel "exists on disk" flag for creation walks.
+    let mut current: Vec<String> = Vec::new();
+    let mut exists: Vec<bool> = Vec::new();
+    let mut expansions = 0u32;
+    let join = |parts: &[String]| format!("/{}", parts.join("/"));
+    while let Some(component) = queue.pop_front() {
+        match component.as_str() {
+            "." | ".." => {
+                // The prefix must exist and be a directory
+                // before `.` or `..` is taken.
+                if let Some(&present) = exists.last() {
+                    if !present {
+                        return Err(errno("namei", ENOENT));
+                    }
+                    match lookup(&join(&current)) {
+                        Some(PathNode5::Directory) => {}
+                        Some(PathNode5::File) => return Err(errno("namei", ENOTDIR)),
+                        Some(PathNode5::Symlink(_)) => return Err(errno("namei", ENOTDIR)),
+                        None => return Err(errno("namei", ENOENT)),
+                    }
+                }
+                if component == ".." {
+                    current.pop();
+                    exists.pop();
+                }
+            }
+            name => {
+                let mut candidate = current.clone();
+                candidate.push(name.to_string());
+                let candidate_path = join(&candidate);
+                let is_final = queue.is_empty();
+                match lookup(&candidate_path) {
+                    Some(PathNode5::Symlink(target)) if !is_final || options.follow_final => {
+                        expansions += 1;
+                        if expansions > 40 {
+                            return Err(errno("namei", ELOOP));
+                        }
+                        if target.is_empty() {
+                            return Err(errno("namei", ENOENT));
+                        }
+                        if target.starts_with('/') {
+                            current.clear();
+                            exists.clear();
+                        }
+                        let mut target_parts: Vec<String> = target
+                            .split('/')
+                            .filter(|c| !c.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        if target.len() > 1 && target.ends_with('/') {
+                            target_parts.push(".".to_string());
+                        }
+                        for part in target_parts.into_iter().rev() {
+                            queue.push_front(part);
+                        }
+                    }
+                    Some(PathNode5::Symlink(_)) => return Ok(candidate_path),
+                    Some(PathNode5::Directory) => {
+                        current.push(name.to_string());
+                        exists.push(true);
+                        if is_final {
+                            return Ok(join(&current));
+                        }
+                    }
+                    Some(PathNode5::File) => {
+                        if is_final {
+                            return Ok(candidate_path);
+                        }
+                        return Err(errno("namei", ENOTDIR));
+                    }
+                    None => {
+                        if is_final {
+                            return Ok(candidate_path);
+                        }
+                        if options.allow_missing_intermediates {
+                            current.push(name.to_string());
+                            exists.push(false);
+                        } else {
+                            return Err(errno("namei", ENOENT));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(join(&current))
 }
 
 /// Lexically normalize an absolute path: collapse `.`, resolve
 /// `..` against earlier components, reject escapes above `/`.
+/// This stays the rule-prefix and template normalization;
+/// guest syscall paths resolve through [`resolve_path5`],
+/// which checks each prefix against the filesystem view.
 pub fn normalize_path5(path: &str) -> Option<String> {
     if !path.starts_with('/') {
         return None;
@@ -2003,5 +2211,166 @@ mod tests {
         assert!(paths
             .evaluate(&mut sandbox, "com.app", SandboxOperation::CameraAccess, "/anywhere/tool")
             .is_err());
+    }
+
+    /// In-memory guest filesystem for the dot-dot table:
+    /// /dir/sub, /dir/file, /file, /other/dir, /other/file,
+    /// /link -> /other/dir, /rellink -> other/dir.
+    fn dotdot_view(path: &str) -> Option<PathNode5> {
+        match path {
+            "/" | "/dir" | "/dir/sub" | "/other" | "/other/dir" => Some(PathNode5::Directory),
+            "/dir/file" | "/file" | "/other/file" => Some(PathNode5::File),
+            "/link" => Some(PathNode5::Symlink("/other/dir".to_string())),
+            "/rellink" => Some(PathNode5::Symlink("other/dir".to_string())),
+            "/loop" => Some(PathNode5::Symlink("/loop".to_string())),
+            _ => None,
+        }
+    }
+
+    fn resolve_err(path: &str) -> i32 {
+        match resolve_path5(path, ResolveOptions5::lookup(), &dotdot_view) {
+            Err(DarwinError::SystemCall { errno, .. }) => errno,
+            other => panic!("{path} should fail, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dotdot_lookup_table() {
+        let lookup = ResolveOptions5::lookup();
+        // Prefix is a file: ENOTDIR, not a lexical pop to /dir.
+        assert_eq!(resolve_err("/dir/file/.."), ENOTDIR);
+        assert_eq!(resolve_err("/dir/file/../file"), ENOTDIR);
+        assert_eq!(resolve_err("/file/."), ENOTDIR);
+        assert_eq!(resolve_err("/file/"), ENOTDIR);
+        assert_eq!(resolve_err("/file/sub"), ENOTDIR);
+        // Prefix is missing: ENOENT, not a lexical pop to /dir.
+        assert_eq!(resolve_err("/missing/../dir"), ENOENT);
+        assert_eq!(resolve_err("/missing/./dir"), ENOENT);
+        assert_eq!(resolve_err("/dir/missing/../file"), ENOENT);
+        // Ordinary dot-dot through real directories resolves.
+        assert_eq!(
+            resolve_path5("/dir/sub/../file", lookup, &dotdot_view).unwrap(),
+            "/dir/file"
+        );
+        assert_eq!(
+            resolve_path5("/dir/.", lookup, &dotdot_view).unwrap(),
+            "/dir"
+        );
+        assert_eq!(
+            resolve_path5("/dir/sub/..", lookup, &dotdot_view).unwrap(),
+            "/dir"
+        );
+        assert_eq!(resolve_path5("/", lookup, &dotdot_view).unwrap(), "/");
+        // `..` after a symlink resolves against the target's
+        // directory (/other), not the lexical parent (/).
+        assert_eq!(
+            resolve_path5("/link/../file", lookup, &dotdot_view).unwrap(),
+            "/other/file"
+        );
+        assert_eq!(
+            resolve_path5("/rellink/../file", lookup, &dotdot_view).unwrap(),
+            "/other/file"
+        );
+        assert_eq!(
+            resolve_path5("/link", lookup, &dotdot_view).unwrap(),
+            "/other/dir"
+        );
+        // `..` at the root stays at the root.
+        assert_eq!(
+            resolve_path5("/../file", lookup, &dotdot_view).unwrap(),
+            "/file"
+        );
+        assert_eq!(
+            resolve_path5("/../../other/file", lookup, &dotdot_view).unwrap(),
+            "/other/file"
+        );
+        assert_eq!(resolve_path5("/..", lookup, &dotdot_view).unwrap(), "/");
+        // Missing final component: resolution returns the
+        // candidate; the caller's lookup reports ENOENT.
+        assert_eq!(
+            resolve_path5("/dir/new", lookup, &dotdot_view).unwrap(),
+            "/dir/new"
+        );
+        // Symlink loop: ELOOP.
+        assert_eq!(resolve_err("/loop/file"), ELOOP);
+        // Empty path: ENOENT. Relative path: EINVAL (the
+        // caller roots relative paths before resolving).
+        assert_eq!(resolve_err(""), ENOENT);
+        assert_eq!(resolve_err("dir/file"), EINVAL);
+    }
+
+    #[test]
+    fn dotdot_no_follow_final_and_intermediates() {
+        // lstat shape: the final symlink stands, but an
+        // intermediate symlink still expands.
+        assert_eq!(
+            resolve_path5("/link", ResolveOptions5::no_follow_final(), &dotdot_view).unwrap(),
+            "/link"
+        );
+        assert_eq!(
+            resolve_path5(
+                "/link/../file",
+                ResolveOptions5::no_follow_final(),
+                &dotdot_view
+            )
+            .unwrap(),
+            "/other/file"
+        );
+        // Creation walks may stand missing intermediates up,
+        // but a file intermediate is ENOTDIR and `..` after
+        // a missing prefix is ENOENT.
+        let create = ResolveOptions5::create_intermediates();
+        assert_eq!(
+            resolve_path5("/new/sub/file", create, &dotdot_view).unwrap(),
+            "/new/sub/file"
+        );
+        assert_eq!(
+            resolve_path5("/file/sub", create, &dotdot_view),
+            Err(errno("namei", ENOTDIR))
+        );
+        assert_eq!(
+            resolve_path5("/new/../file", create, &dotdot_view),
+            Err(errno("namei", ENOENT))
+        );
+    }
+
+    #[test]
+    fn sandbox_evaluate_checked_surfaces_namei_errors() {
+        let mut sandbox = Sandbox::new();
+        sandbox.apply("com.app", crate::sandbox::SandboxProfile::default_app());
+        let mut paths = SandboxPaths5::new();
+        paths.add_rule("/private", SandboxOperation::FileRead, false);
+        // Physical resolution classifies before rules match.
+        assert_eq!(
+            paths.evaluate_checked(
+                &mut sandbox,
+                "com.app",
+                SandboxOperation::FileRead,
+                "/dir/file/..",
+                &dotdot_view
+            ),
+            Err(errno("namei", ENOTDIR))
+        );
+        assert_eq!(
+            paths.evaluate_checked(
+                &mut sandbox,
+                "com.app",
+                SandboxOperation::FileRead,
+                "/missing/../dir",
+                &dotdot_view
+            ),
+            Err(errno("namei", ENOENT))
+        );
+        // A resolved path still goes through the rules.
+        let ok = paths
+            .evaluate_checked(
+                &mut sandbox,
+                "com.app",
+                SandboxOperation::FileRead,
+                "/dir/sub/../file",
+                &dotdot_view,
+            )
+            .unwrap();
+        assert_eq!(ok, "/dir/file");
     }
 }

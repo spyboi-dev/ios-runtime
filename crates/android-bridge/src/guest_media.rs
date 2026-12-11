@@ -1311,7 +1311,7 @@ fn parse_media(bytes: &[u8]) -> Option<ParsedMedia> {
 /// Read and parse a media file at a guest path, resolved
 /// through the libSystem sandbox/system-image mapping.
 fn read_media(state: &mut HleState, path: &str) -> Option<ParsedMedia> {
-    let (host, _) = state.libsys.resolve_path(path);
+    let (host, _) = state.libsys.resolve_path_checked(path, true).ok()?;
     let bytes = std::fs::read(&host).ok()?;
     parse_media(&bytes)
 }

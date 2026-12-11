@@ -3969,6 +3969,163 @@ mod tests {
     }
 
     #[test]
+    fn dotdot_lookup_classifies_prefixes() {
+        let mut rt = FoundationRuntime::new();
+        let root = std::env::temp_dir().join(format!("dotdot-fm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        rt.set_sandbox_root(root.clone());
+        let manager = obj(send_class(&mut rt, "NSFileManager", "defaultManager", &[]));
+        let make_dir = |rt: &mut FoundationRuntime, path: &str| {
+            let p = rt.nsstring(path);
+            send(
+                rt,
+                "NSFileManager",
+                "createDirectoryAtPath:withIntermediateDirectories:attributes:error:",
+                manager,
+                &[
+                    FoundationValue::Object(p),
+                    FoundationValue::Bool(true),
+                    FoundationValue::Null,
+                    FoundationValue::GuestAddr(0),
+                ],
+            )
+        };
+        let make_file = |rt: &mut FoundationRuntime, path: &str, bytes: &[u8]| {
+            let p = rt.nsstring(path);
+            let data = rt.make_data(bytes.to_vec());
+            send(
+                rt,
+                "NSFileManager",
+                "createFileAtPath:contents:attributes:",
+                manager,
+                &[
+                    FoundationValue::Object(p),
+                    FoundationValue::Object(data),
+                    FoundationValue::Null,
+                ],
+            )
+        };
+        let exists = |rt: &mut FoundationRuntime, path: &str| {
+            let p = rt.nsstring(path);
+            matches!(
+                send(
+                    rt,
+                    "NSFileManager",
+                    "fileExistsAtPath:",
+                    manager,
+                    &[FoundationValue::Object(p)]
+                ),
+                FoundationValue::Bool(true)
+            )
+        };
+        let contents = |rt: &mut FoundationRuntime, path: &str| {
+            let p = rt.nsstring(path);
+            send(
+                rt,
+                "NSFileManager",
+                "contentsAtPath:",
+                manager,
+                &[FoundationValue::Object(p)],
+            )
+        };
+        assert!(matches!(
+            make_dir(&mut rt, "/dir/sub"),
+            FoundationValue::Bool(true)
+        ));
+        assert!(matches!(
+            make_dir(&mut rt, "/other/dir"),
+            FoundationValue::Bool(true)
+        ));
+        assert!(matches!(
+            make_file(&mut rt, "/dir/file", b"DIRFILE"),
+            FoundationValue::Bool(true)
+        ));
+        assert!(matches!(
+            make_file(&mut rt, "/file", b"ROOTFILE"),
+            FoundationValue::Bool(true)
+        ));
+        assert!(matches!(
+            make_file(&mut rt, "/other/file", b"OTHER"),
+            FoundationValue::Bool(true)
+        ));
+        let link = rt.nsstring("/link");
+        let dest = rt.nsstring("/other/dir");
+        let linked = send(
+            &mut rt,
+            "NSFileManager",
+            "createSymbolicLinkAtPath:withDestinationPath:error:",
+            manager,
+            &[
+                FoundationValue::Object(link),
+                FoundationValue::Object(dest),
+                FoundationValue::GuestAddr(0),
+            ],
+        );
+        assert!(matches!(linked, FoundationValue::Bool(true)));
+        // File and missing prefixes classify instead of
+        // collapsing to the lexical parent.
+        assert!(!exists(&mut rt, "/dir/file/.."));
+        assert!(!exists(&mut rt, "/missing/../dir"));
+        assert!(matches!(
+            contents(&mut rt, "/missing/../dir/file"),
+            FoundationValue::Null
+        ));
+        assert!(matches!(
+            contents(&mut rt, "/file/../other/file"),
+            FoundationValue::Null
+        ));
+        // Ordinary dot-dot and the symlink parent resolve.
+        assert!(exists(&mut rt, "/dir/sub/../file"));
+        assert!(exists(&mut rt, "/dir/."));
+        assert!(exists(&mut rt, "/../file"));
+        let other = obj(contents(&mut rt, "/link/../file"));
+        assert_eq!(rt.data_value(other).unwrap(), b"OTHER".to_vec());
+        // Creating under a file is an ENOTDIR error, and
+        // attributes through a missing prefix are ENOENT.
+        let bad_dir = rt.nsstring("/file/sub");
+        let created = rt.send_message(
+            "NSFileManager",
+            "createDirectoryAtPath:withIntermediateDirectories:attributes:error:",
+            manager,
+            &[
+                FoundationValue::Object(bad_dir),
+                FoundationValue::Bool(true),
+                FoundationValue::Null,
+                FoundationValue::GuestAddr(0),
+            ],
+        );
+        assert!(matches!(
+            created,
+            Err(FoundationError::Cocoa { code: 20, .. })
+        ));
+        let missing_attrs = rt.nsstring("/missing/../file");
+        let attrs = rt.send_message(
+            "NSFileManager",
+            "attributesOfItemAtPath:error:",
+            manager,
+            &[
+                FoundationValue::Object(missing_attrs),
+                FoundationValue::GuestAddr(0),
+            ],
+        );
+        assert!(matches!(attrs, Err(FoundationError::Cocoa { code: 2, .. })));
+        // Escape attempts stay inside the sandbox root: a
+        // symlink naming a host file outside the root reads
+        // as missing, and `..` past the root clamps.
+        let outside = std::env::temp_dir().join(format!("dotdot-fm-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), b"SECRET").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), root.join("escape")).unwrap();
+        assert!(!exists(&mut rt, "/escape"));
+        assert!(matches!(contents(&mut rt, "/escape"), FoundationValue::Null));
+        let clamped = obj(contents(&mut rt, "/../../../file"));
+        assert_eq!(rt.data_value(clamped).unwrap(), b"ROOTFILE".to_vec());
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn wave1_calendar_timezone_locale() {
         let mut rt = FoundationRuntime::new();
         let calendar = obj(send_class(&mut rt, "NSCalendar", "currentCalendar", &[]));

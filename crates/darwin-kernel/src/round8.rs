@@ -1284,7 +1284,9 @@ pub fn app_group_root8(group_id: &str) -> String {
 /// Lexically normalize an absolute path: collapse `.` and
 /// duplicate slashes, resolve `..` without escaping the
 /// root (a `..` at the root is dropped, as the kernel
-/// resolves it).
+/// resolves it). Template and profile-rule paths use this:
+/// they name locations that may not exist yet. Guest
+/// syscall paths use [`normalize_path8_checked`].
 pub fn normalize_path8(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {
@@ -1297,6 +1299,18 @@ pub fn normalize_path8(path: &str) -> String {
         }
     }
     format!("/{}", parts.join("/"))
+}
+
+/// Physically resolve a guest syscall path against the
+/// filesystem view (round 5 namei walk): `.` and `..`
+/// check their prefix, so `/dir/file/..` is ENOTDIR and
+/// `/missing/../dir` is ENOENT, and `..` after a symlink
+/// resolves against the target's directory.
+pub fn normalize_path8_checked(
+    path: &str,
+    lookup: &dyn Fn(&str) -> Option<crate::round5::PathNode5>,
+) -> Result<String, DarwinError> {
+    crate::round5::resolve_path5(path, crate::round5::ResolveOptions5::lookup(), lookup)
 }
 
 /// Expand a profile path template for `bundle_id`:
@@ -1897,6 +1911,36 @@ mod tests {
         );
         assert_eq!(normalize_path8("/a//b/./c/../../d"), "/a/d");
         assert_eq!(normalize_path8("/../../etc"), "/etc");
+        // The checked walk classifies instead of collapsing:
+        // a file prefix is ENOTDIR, a missing prefix ENOENT,
+        // and `..` after a symlink takes the target's parent.
+        let view = |path: &str| match path {
+            "/" | "/a" | "/a/b" | "/a/d" | "/other" | "/other/dir" => {
+                Some(crate::round5::PathNode5::Directory)
+            }
+            "/a/file" | "/other/file" => Some(crate::round5::PathNode5::File),
+            "/link" => Some(crate::round5::PathNode5::Symlink("/other/dir".to_string())),
+            _ => None,
+        };
+        assert_eq!(normalize_path8_checked("/a/b/../d", &view).unwrap(), "/a/d");
+        assert_eq!(
+            normalize_path8_checked("/link/../file", &view).unwrap(),
+            "/other/file"
+        );
+        assert!(matches!(
+            normalize_path8_checked("/a/file/..", &view),
+            Err(DarwinError::SystemCall {
+                errno: crate::round5::ENOTDIR,
+                ..
+            })
+        ));
+        assert!(matches!(
+            normalize_path8_checked("/missing/../a", &view),
+            Err(DarwinError::SystemCall {
+                errno: crate::round5::ENOENT,
+                ..
+            })
+        ));
         assert!(expand_path8("relative/path", "com.example.app").is_err());
         assert!(expand_path8("group:/x", "com.example.app").is_err());
     }

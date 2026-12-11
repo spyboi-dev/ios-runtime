@@ -1625,33 +1625,116 @@ impl LibSysState {
         base
     }
 
-    /// Map a guest path to a host path. System paths read
-    /// from the guest system image; everything else lands in
-    /// the sandbox. Returns (host path, under_system).
-    pub(crate) fn resolve_path(&mut self, guest: &str) -> (PathBuf, bool) {
-        if let Some(rest) = guest
-            .strip_prefix("/usr/")
-            .map(|r| format!("usr/{r}"))
-            .or_else(|| guest.strip_prefix("/System/").map(|r| format!("System/{r}")))
-        {
-            if let Some(root) = &self.system_root {
-                return (root.join(rest), true);
-            }
-        }
-        let rel = guest.trim_start_matches('/');
-        let mut parts: Vec<&str> = Vec::new();
-        for part in rel.split('/') {
-            match part {
-                "" | "." => {}
-                ".." => {
-                    parts.pop();
+    /// Map resolved guest components to a host path:
+    /// `/usr/...` and `/System/...` read from the guest
+    /// system image when one is mounted (the image root
+    /// holds `usr/` and `System/`), everything else lands
+    /// in the sandbox. Returns (host path, under_system).
+    fn host_for_components(
+        sandbox: &PathBuf,
+        system_root: &Option<PathBuf>,
+        components: &[String],
+    ) -> (PathBuf, bool) {
+        if let Some(root) = system_root {
+            if matches!(
+                components.first().map(String::as_str),
+                Some("usr" | "System")
+            ) {
+                let mut host = root.clone();
+                for part in components {
+                    host.push(part);
                 }
-                other => parts.push(other),
+                return (host, true);
             }
         }
-        (self.sandbox().join(parts.join("/")), false)
+        let mut host = sandbox.clone();
+        for part in components {
+            host.push(part);
+        }
+        (host, false)
     }
 
+    /// Physically resolve a guest path against the guest
+    /// filesystem view (sandbox + system image) with the
+    /// darwin-kernel namei walk: `.` and `..` check their
+    /// prefix (missing -> ENOENT, file -> ENOTDIR) and
+    /// `..` after a symlink resolves against the target's
+    /// directory. `..` at the guest root stays at the
+    /// root, so resolution never escapes the sandbox or
+    /// the system image. Relative paths root at the guest
+    /// root (the process cwd this bridge reports).
+    /// Returns (host path, under_system) or a Darwin errno.
+    pub(crate) fn resolve_path_checked(
+        &mut self,
+        guest: &str,
+        follow_final: bool,
+    ) -> Result<(PathBuf, bool), i32> {
+        use darwin_kernel::round5::{resolve_path5, PathNode5, ResolveOptions5};
+        if guest.is_empty() {
+            return Err(ENOENT);
+        }
+        let sandbox = self.sandbox();
+        let system_root = self.system_root.clone();
+        let absolute = if guest.starts_with('/') {
+            guest.to_string()
+        } else {
+            format!("/{guest}")
+        };
+        let lookup = |guest_path: &str| -> Option<PathNode5> {
+            let components: Vec<String> = guest_path
+                .split('/')
+                .filter(|c| !c.is_empty())
+                .map(str::to_string)
+                .collect();
+            let (host, _) = Self::host_for_components(&sandbox, &system_root, &components);
+            let meta = std::fs::symlink_metadata(&host).ok()?;
+            if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(&host).ok()?;
+                // A host-absolute target inside a guest root
+                // names that guest path; any other target is
+                // guest path text as stored.
+                let text = if let Ok(rel) = target.strip_prefix(&sandbox) {
+                    format!("/{}", rel.to_string_lossy())
+                } else if let Some(root) = &system_root {
+                    match target.strip_prefix(root) {
+                        Ok(rel) => format!("/{}", rel.to_string_lossy()),
+                        Err(_) => target.to_string_lossy().to_string(),
+                    }
+                } else {
+                    target.to_string_lossy().to_string()
+                };
+                Some(PathNode5::Symlink(text))
+            } else if meta.is_dir() {
+                Some(PathNode5::Directory)
+            } else {
+                Some(PathNode5::File)
+            }
+        };
+        let options = if follow_final {
+            ResolveOptions5::lookup()
+        } else {
+            ResolveOptions5::no_follow_final()
+        };
+        let resolved = resolve_path5(&absolute, options, &lookup).map_err(|err| match err {
+            darwin_kernel::DarwinError::SystemCall { errno, .. } => errno,
+            _ => EIO,
+        })?;
+        let components: Vec<String> = resolved
+            .split('/')
+            .filter(|c| !c.is_empty())
+            .map(str::to_string)
+            .collect();
+        Ok(Self::host_for_components(
+            &sandbox,
+            &system_root,
+            &components,
+        ))
+    }
+
+    /// Guest path for a resolved host path (realpath):
+    /// system paths strip the image root, sandbox paths
+    /// strip the sandbox root, so the result names the
+    /// same file in the guest view.
     fn guest_path_for(&self, host: &PathBuf, under_system: bool) -> String {
         if under_system {
             if let Some(root) = &self.system_root {
@@ -1659,6 +1742,15 @@ impl LibSysState {
                     return format!("/{}", rel.to_string_lossy());
                 }
             }
+        }
+        let sandbox = self.sandbox_dir.clone().unwrap_or_else(sandbox_base);
+        if let Ok(rel) = host.strip_prefix(&sandbox) {
+            let rel = rel.to_string_lossy();
+            return if rel.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{rel}")
+            };
         }
         host.to_string_lossy().to_string()
     }
@@ -1805,6 +1897,7 @@ const EPIPE: i32 = 32;
 const EAGAIN: i32 = 35;
 const ENOSYS: i32 = 78;
 const ENOTEMPTY: i32 = 66;
+const ELOOP: i32 = 62;
 
 fn read_cstr_lossy(core: &BridgeCore, addr: u64) -> String {
     if addr == 0 {
@@ -2400,7 +2493,14 @@ fn errno_of(err: &std::io::Error) -> i32 {
         ErrorKind::NotADirectory => ENOTDIR,
         ErrorKind::IsADirectory => EISDIR,
         ErrorKind::DirectoryNotEmpty => ENOTEMPTY,
-        _ => EIO,
+        _ => match err.raw_os_error() {
+            // Host errnos that share Darwin's numbering for
+            // the path-classification cases.
+            Some(2) => ENOENT,
+            Some(20) => ENOTDIR,
+            Some(40) => ELOOP,
+            _ => EIO,
+        },
     }
 }
 
@@ -2410,7 +2510,17 @@ fn open_guest_path(
     guest: &str,
     flags: u32,
 ) -> Result<i32, i32> {
-    let (host, under_system) = state.libsys.resolve_path(guest);
+    // O_NOFOLLOW (0x100) leaves a final symlink unfollowed
+    // and fails ELOOP on it, as the kernel does.
+    let nofollow = flags & 0x100 != 0;
+    let (host, under_system) = state.libsys.resolve_path_checked(guest, !nofollow)?;
+    if nofollow
+        && std::fs::symlink_metadata(&host)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+    {
+        return Err(ELOOP);
+    }
     state.libsys.open_paths.push(guest.to_string());
     let access = flags & 0x3;
     let write_intent = access != 0 || flags & 0x400 != 0 || flags & 0x200 != 0;
@@ -2709,7 +2819,13 @@ pub fn call_libsys_fn(
         f::STAT | f::LSTAT => {
             let path = read_cstr_lossy(core, x[0]);
             let mut state = cell.borrow_mut();
-            let (host, _) = state.libsys.resolve_path(&path);
+            let (host, _) = match state.libsys.resolve_path_checked(&path, index == f::STAT) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(core, &mut state, gate, e);
+                    return Ok(());
+                }
+            };
             let meta = if index == f::LSTAT {
                 std::fs::symlink_metadata(&host)
             } else {
@@ -2726,9 +2842,15 @@ pub fn call_libsys_fn(
         f::ACCESS => {
             let path = read_cstr_lossy(core, x[0]);
             let mut state = cell.borrow_mut();
-            let (host, under_system) = state.libsys.resolve_path(&path);
-            if !host.exists() {
-                fail(core, &mut state, gate, ENOENT);
+            let (host, under_system) = match state.libsys.resolve_path_checked(&path, true) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(core, &mut state, gate, e);
+                    return Ok(());
+                }
+            };
+            if let Err(e) = std::fs::metadata(&host) {
+                fail(core, &mut state, gate, errno_of(&e));
             } else if under_system && x[1] & 2 != 0 {
                 fail(core, &mut state, gate, EROFS);
             } else {
@@ -2749,7 +2871,13 @@ pub fn call_libsys_fn(
         f::TRUNCATE => {
             let path = read_cstr_lossy(core, x[0]);
             let mut state = cell.borrow_mut();
-            let (host, under_system) = state.libsys.resolve_path(&path);
+            let (host, under_system) = match state.libsys.resolve_path_checked(&path, true) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(core, &mut state, gate, e);
+                    return Ok(());
+                }
+            };
             if under_system {
                 fail(core, &mut state, gate, EROFS);
                 return Ok(());
@@ -2765,7 +2893,13 @@ pub fn call_libsys_fn(
         f::UNLINK => {
             let path = read_cstr_lossy(core, x[0]);
             let mut state = cell.borrow_mut();
-            let (host, under_system) = state.libsys.resolve_path(&path);
+            let (host, under_system) = match state.libsys.resolve_path_checked(&path, false) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(core, &mut state, gate, e);
+                    return Ok(());
+                }
+            };
             if under_system {
                 fail(core, &mut state, gate, EROFS);
                 return Ok(());
@@ -2779,8 +2913,20 @@ pub fn call_libsys_fn(
             let from = read_cstr_lossy(core, x[0]);
             let to = read_cstr_lossy(core, x[1]);
             let mut state = cell.borrow_mut();
-            let (host_from, sys_from) = state.libsys.resolve_path(&from);
-            let (host_to, sys_to) = state.libsys.resolve_path(&to);
+            let (host_from, sys_from) = match state.libsys.resolve_path_checked(&from, false) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(core, &mut state, gate, e);
+                    return Ok(());
+                }
+            };
+            let (host_to, sys_to) = match state.libsys.resolve_path_checked(&to, false) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(core, &mut state, gate, e);
+                    return Ok(());
+                }
+            };
             if sys_from || sys_to {
                 fail(core, &mut state, gate, EROFS);
                 return Ok(());
@@ -2793,7 +2939,13 @@ pub fn call_libsys_fn(
         f::MKDIR => {
             let path = read_cstr_lossy(core, x[0]);
             let mut state = cell.borrow_mut();
-            let (host, under_system) = state.libsys.resolve_path(&path);
+            let (host, under_system) = match state.libsys.resolve_path_checked(&path, false) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(core, &mut state, gate, e);
+                    return Ok(());
+                }
+            };
             if under_system {
                 fail(core, &mut state, gate, EROFS);
                 return Ok(());
@@ -2806,7 +2958,13 @@ pub fn call_libsys_fn(
         f::RMDIR => {
             let path = read_cstr_lossy(core, x[0]);
             let mut state = cell.borrow_mut();
-            let (host, under_system) = state.libsys.resolve_path(&path);
+            let (host, under_system) = match state.libsys.resolve_path_checked(&path, false) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(core, &mut state, gate, e);
+                    return Ok(());
+                }
+            };
             if under_system {
                 fail(core, &mut state, gate, EROFS);
                 return Ok(());
@@ -2831,19 +2989,31 @@ pub fn call_libsys_fn(
         f::CHDIR => {
             let path = read_cstr_lossy(core, x[0]);
             let mut state = cell.borrow_mut();
-            let (host, _) = state.libsys.resolve_path(&path);
-            if host.is_dir() {
-                ret(gate, 0);
-            } else {
-                fail(core, &mut state, gate, ENOENT);
+            let (host, _) = match state.libsys.resolve_path_checked(&path, true) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(core, &mut state, gate, e);
+                    return Ok(());
+                }
+            };
+            match std::fs::metadata(&host) {
+                Ok(m) if m.is_dir() => ret(gate, 0),
+                Ok(_) => fail(core, &mut state, gate, ENOTDIR),
+                Err(e) => fail(core, &mut state, gate, errno_of(&e)),
             }
         }
         f::REALPATH => {
             let path = read_cstr_lossy(core, x[0]);
             let mut state = cell.borrow_mut();
-            let (host, under_system) = state.libsys.resolve_path(&path);
-            if !host.exists() {
-                fail(core, &mut state, gate, ENOENT);
+            let (host, under_system) = match state.libsys.resolve_path_checked(&path, true) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(core, &mut state, gate, e);
+                    return Ok(());
+                }
+            };
+            if let Err(e) = std::fs::metadata(&host) {
+                fail(core, &mut state, gate, errno_of(&e));
                 return Ok(());
             }
             let guest = state.libsys.guest_path_for(&host, under_system);
@@ -3019,7 +3189,13 @@ pub fn call_libsys_fn(
         f::OPENDIR => {
             let path = read_cstr_lossy(core, x[0]);
             let mut state = cell.borrow_mut();
-            let (host, _) = state.libsys.resolve_path(&path);
+            let (host, _) = match state.libsys.resolve_path_checked(&path, true) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(core, &mut state, gate, e);
+                    return Ok(());
+                }
+            };
             match std::fs::read_dir(&host) {
                 Ok(read) => {
                     let mut entries: Vec<(String, u8)> =
@@ -3088,7 +3264,13 @@ pub fn call_libsys_fn(
         f::READLINK => {
             let path = read_cstr_lossy(core, x[0]);
             let mut state = cell.borrow_mut();
-            let (host, _) = state.libsys.resolve_path(&path);
+            let (host, _) = match state.libsys.resolve_path_checked(&path, false) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(core, &mut state, gate, e);
+                    return Ok(());
+                }
+            };
             match std::fs::read_link(&host) {
                 Ok(target) => {
                     let text = target.to_string_lossy().to_string();
@@ -3103,7 +3285,13 @@ pub fn call_libsys_fn(
             let target = read_cstr_lossy(core, x[0]);
             let path = read_cstr_lossy(core, x[1]);
             let mut state = cell.borrow_mut();
-            let (host, under_system) = state.libsys.resolve_path(&path);
+            let (host, under_system) = match state.libsys.resolve_path_checked(&path, false) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(core, &mut state, gate, e);
+                    return Ok(());
+                }
+            };
             if under_system {
                 fail(core, &mut state, gate, EROFS);
                 return Ok(());
@@ -3117,8 +3305,20 @@ pub fn call_libsys_fn(
             let from = read_cstr_lossy(core, x[0]);
             let to = read_cstr_lossy(core, x[1]);
             let mut state = cell.borrow_mut();
-            let (host_from, _) = state.libsys.resolve_path(&from);
-            let (host_to, under_system) = state.libsys.resolve_path(&to);
+            let (host_from, _) = match state.libsys.resolve_path_checked(&from, false) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(core, &mut state, gate, e);
+                    return Ok(());
+                }
+            };
+            let (host_to, under_system) = match state.libsys.resolve_path_checked(&to, false) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(core, &mut state, gate, e);
+                    return Ok(());
+                }
+            };
             if under_system {
                 fail(core, &mut state, gate, EROFS);
                 return Ok(());
@@ -3131,7 +3331,13 @@ pub fn call_libsys_fn(
         f::CHMOD => {
             let path = read_cstr_lossy(core, x[0]);
             let mut state = cell.borrow_mut();
-            let (host, under_system) = state.libsys.resolve_path(&path);
+            let (host, under_system) = match state.libsys.resolve_path_checked(&path, true) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(core, &mut state, gate, e);
+                    return Ok(());
+                }
+            };
             if under_system {
                 fail(core, &mut state, gate, EROFS);
                 return Ok(());
@@ -5301,11 +5507,12 @@ fn call_libsys_fn_tail(
             match open_guest_path(&mut state, &path, x[2] as u32) {
                 Ok(fd) => {
                     let addr = core.data_alloc(32, 8);
-                    let (host, _) = state.libsys.resolve_path(&path);
-                    state.libsys.io_objects.insert(
-                        addr,
-                        IoState { fd, path: Some(host) },
-                    );
+                    let host = state
+                        .libsys
+                        .resolve_path_checked(&path, true)
+                        .ok()
+                        .map(|(host, _)| host);
+                    state.libsys.io_objects.insert(addr, IoState { fd, path: host });
                     ret(gate, addr);
                 }
                 Err(_) => ret(gate, 0),
@@ -7540,8 +7747,18 @@ fn call_libsys_fn_census(
             ret(gate, core.data_slot(&[0x5au8; 8]));
         }
         f::STATFS => {
-            fill_statfs(core, x[1]);
-            ret(gate, 0);
+            let path = read_cstr_lossy(core, x[0]);
+            let mut state = cell.borrow_mut();
+            match state.libsys.resolve_path_checked(&path, true) {
+                Ok((host, _)) => match std::fs::metadata(&host) {
+                    Ok(_) => {
+                        fill_statfs(core, x[1]);
+                        ret(gate, 0);
+                    }
+                    Err(e) => fail(core, &mut state, gate, errno_of(&e)),
+                },
+                Err(e) => fail(core, &mut state, gate, e),
+            }
         }
         f::FSTATFS => {
             fill_statfs(core, x[1]);
@@ -8131,6 +8348,63 @@ mod tests {
             entries.push(read_cstr_lossy(&core, addr));
         }
         assert!(entries.iter().any(|e| e == "CA_DISABLE_ASYNCHRONOUS=1"));
+    }
+
+    #[test]
+    fn dotdot_lookup_table_against_sandbox() {
+        let root = std::env::temp_dir().join(format!("dotdot-libsys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["dir/sub", "other/dir"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("dir/file"), b"dir").unwrap();
+        std::fs::write(root.join("file"), b"root").unwrap();
+        std::fs::write(root.join("other/file"), b"other").unwrap();
+        std::os::unix::fs::symlink("/other/dir", root.join("link")).unwrap();
+        let mut libsys = LibSysState::new();
+        libsys.sandbox_dir = Some(root.clone());
+        let ok = |libsys: &mut LibSysState, path: &str| {
+            libsys.resolve_path_checked(path, true).map(|(host, _)| {
+                host.strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            })
+        };
+        assert_eq!(ok(&mut libsys, "/dir/file/.."), Err(ENOTDIR));
+        assert_eq!(ok(&mut libsys, "/file/."), Err(ENOTDIR));
+        assert_eq!(ok(&mut libsys, "/missing/../dir"), Err(ENOENT));
+        assert_eq!(ok(&mut libsys, "/dir/sub/../file").unwrap(), "dir/file");
+        assert_eq!(ok(&mut libsys, "/dir/.").unwrap(), "dir");
+        // The symlink's parent wins over the lexical parent.
+        assert_eq!(ok(&mut libsys, "/link/../file").unwrap(), "other/file");
+        assert_eq!(ok(&mut libsys, "/link").unwrap(), "other/dir");
+        // `..` at the sandbox root stays inside the sandbox.
+        assert_eq!(ok(&mut libsys, "/../file").unwrap(), "file");
+        assert_eq!(ok(&mut libsys, "/../../other/file").unwrap(), "other/file");
+        // lstat shape: the final symlink stands.
+        let (host, _) = libsys.resolve_path_checked("/link", false).unwrap();
+        assert_eq!(host, root.join("link"));
+        // Escape attempts stay inside the sandbox: a symlink
+        // naming a host file outside the root resolves as a
+        // guest path under the root, and a relative symlink
+        // climbing past the root clamps at the root.
+        let outside = std::env::temp_dir().join(format!("dotdot-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), b"SECRET").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), root.join("escape")).unwrap();
+        std::os::unix::fs::symlink(
+            format!("../../{}", outside.file_name().unwrap().to_string_lossy()),
+            root.join("relescape"),
+        )
+        .unwrap();
+        let (host, _) = libsys.resolve_path_checked("/escape", true).unwrap();
+        assert!(host.starts_with(&root), "escape stays in sandbox: {host:?}");
+        assert_ne!(std::fs::read(&host).ok().as_deref(), Some(b"SECRET".as_slice()));
+        assert_eq!(ok(&mut libsys, "/relescape/secret"), Err(ENOENT));
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
