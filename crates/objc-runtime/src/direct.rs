@@ -405,6 +405,187 @@ pub const C_FN_SLOTS: u64 = 1024;
 pub const BULK_SLOTS: u64 = 512;
 pub const HOST_BLOCK_SLOTS: u64 = 64;
 
+/// Guest synchronization fast paths (round 38, lunaria shape).
+///
+/// Five `kind::C_FN` entries whose already-initialized case is
+/// decidable from the guest control word alone get a small
+/// guest stub in front of their normal direct stub. The fast
+/// stub acquire-loads the control word (`ldar`/`ldarb`); the
+/// done state returns 0 in guest code without a host trap,
+/// and every other state branches to the normal stub, which
+/// runs the host handler exactly as before. First-init and
+/// contended cases therefore serialize through the host path
+/// unchanged; guard release/abort have no fast stub.
+///
+/// The indices and done values mirror the host handlers in
+/// `crates/android-bridge/src/guest_libsystem.rs`
+/// (`libsys_fn`); a host test there pins the two tables
+/// together. Done values, as written by the host handlers:
+/// guard byte nonzero, pthread word 1, dispatch and swift
+/// words -1, C++ flag nonzero. A null control pointer takes
+/// the host path (the host handler tolerates it). Control
+/// words are naturally aligned by their C types, which the
+/// acquire loads require.
+pub mod once_fastpath {
+    /// `___cxa_guard_acquire`: done when the guard byte is
+    /// nonzero; the fast return is 0 (do not initialize).
+    pub const CXA_GUARD_ACQUIRE: u64 = 463;
+    /// `_pthread_once`: done when the predicate word is 1,
+    /// the value the host writes after the initializer ran.
+    /// The host `once_done`/`once_running` sets stay the
+    /// authority for every other word value.
+    pub const PTHREAD_ONCE: u64 = 504;
+    /// `_dispatch_once_f`: done when the predicate is -1.
+    pub const DISPATCH_ONCE_F: u64 = 717;
+    /// `std::__call_once`: done when the flag is nonzero.
+    pub const CXX_CALL_ONCE: u64 = 974;
+    /// `_swift_once`: done when the token is -1. Any other
+    /// nonzero token (an in-progress marker) takes the host
+    /// path.
+    pub const SWIFT_ONCE: u64 = 1023;
+}
+
+/// How a fast stub tests its control word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FastpathTest {
+    /// `ldarb w9, [x0]`; done when the byte is nonzero.
+    GuardByte,
+    /// `ldar x9, [x0]`; done when the word equals 1.
+    WordEqOne,
+    /// `ldar x9, [x0]`; done when the word equals -1.
+    WordEqMinusOne,
+    /// `ldar x9, [x0]`; done when the word is nonzero.
+    WordNonZero,
+}
+
+/// Fast-stub table: C_FN index -> control-word test, in
+/// fast-stub slot order.
+const ONCE_FASTPATHS: [(u64, FastpathTest); 5] = [
+    (once_fastpath::CXA_GUARD_ACQUIRE, FastpathTest::GuardByte),
+    (once_fastpath::PTHREAD_ONCE, FastpathTest::WordEqOne),
+    (once_fastpath::DISPATCH_ONCE_F, FastpathTest::WordEqMinusOne),
+    (once_fastpath::CXX_CALL_ONCE, FastpathTest::WordNonZero),
+    (once_fastpath::SWIFT_ONCE, FastpathTest::WordEqMinusOne),
+];
+/// Bytes per fast stub slot: 7 instructions + padding.
+const FASTPATH_SLOT: usize = 64;
+/// Byte offset of the slow-path branch inside a fast stub.
+const FASTPATH_SLOW_OFF: i32 = 24;
+
+/// Slot position of `index` in the fast-stub table.
+fn fastpath_position(index: u64) -> Option<usize> {
+    ONCE_FASTPATHS.iter().position(|(i, _)| *i == index)
+}
+
+/// Number of normal stub slots before the fast stubs.
+fn normal_stub_slots() -> usize {
+    6 + runtime_fn::COUNT as usize
+        + C_FN_SLOTS as usize
+        + BULK_SLOTS as usize
+        + HOST_BLOCK_SLOTS as usize
+}
+
+/// Byte offset of the fast-stub region in the stub mapping.
+fn fastpath_base_offset() -> usize {
+    normal_stub_slots() * STUB_SLOT
+}
+
+/// Byte offset of the normal stub slot for (kind, index).
+fn normal_stub_offset(stub_kind: u64, index: u64) -> usize {
+    let slot = match stub_kind {
+        kind::MSGSEND => 0,
+        kind::MSGSEND_STRET => 1,
+        kind::MSGSEND_SUPER => 2,
+        kind::MSGSEND_SUPER_STRET => 3,
+        kind::MSGSEND_SUPER2 => 4,
+        kind::MSGSEND_SUPER2_STRET => 5,
+        kind::RUNTIME_FN => 6 + index as usize,
+        kind::C_FN => 6 + runtime_fn::COUNT as usize + index as usize,
+        kind::BULK_TRAP => {
+            6 + runtime_fn::COUNT as usize + C_FN_SLOTS as usize + index as usize
+        }
+        kind::HOST_BLOCK => {
+            6 + runtime_fn::COUNT as usize
+                + C_FN_SLOTS as usize
+                + BULK_SLOTS as usize
+                + index as usize
+        }
+        _ => 0,
+    };
+    slot * STUB_SLOT
+}
+
+fn enc_cbz_x(rt: u32, byte_off: i32) -> u32 {
+    0xb400_0000 | (((byte_off / 4) as u32 & 0x7_ffff) << 5) | rt
+}
+fn enc_cbz_w(rt: u32, byte_off: i32) -> u32 {
+    0x3400_0000 | (((byte_off / 4) as u32 & 0x7_ffff) << 5) | rt
+}
+fn enc_ldar_x(rt: u32, rn: u32) -> u32 {
+    0xc8df_fc00 | (rn << 5) | rt
+}
+fn enc_ldarb_w(rt: u32, rn: u32) -> u32 {
+    0x08df_fc00 | (rn << 5) | rt
+}
+fn enc_cmp_imm_x(rn: u32, imm: u32) -> u32 {
+    0xf100_0000 | (imm << 10) | (rn << 5) | 31
+}
+fn enc_cmn_imm_x(rn: u32, imm: u32) -> u32 {
+    0xb100_0000 | (imm << 10) | (rn << 5) | 31
+}
+fn enc_b_cond(cond: u32, byte_off: i32) -> u32 {
+    0x5400_0000 | (((byte_off / 4) as u32 & 0x7_ffff) << 5) | cond
+}
+fn enc_b(byte_off: i32) -> u32 {
+    0x1400_0000 | ((byte_off / 4) as u32 & 0x3ff_ffff)
+}
+fn enc_movz_x(rd: u32, imm: u32) -> u32 {
+    0xd280_0000 | (imm << 5) | rd
+}
+
+/// Emit one synchronization fast stub. `slow_target_off` is
+/// the byte offset of the normal stub slot from this slot's
+/// first instruction; the slow path tail-branches there with
+/// x0-x8, the stack pointer, and the link register intact,
+/// so the normal stub sees the original call. Only x9 (a
+/// caller-saved temporary) is clobbered on either path; the
+/// done path sets x0 to 0 and returns.
+fn emit_once_fastpath_stub(test: FastpathTest, slow_target_off: i32) -> [u8; FASTPATH_SLOT] {
+    let slow = FASTPATH_SLOW_OFF;
+    let words: [u32; 7] = [
+        // A null control pointer is the host handler's to
+        // tolerate, not a load to fault on.
+        enc_cbz_x(0, slow),
+        match test {
+            FastpathTest::GuardByte => enc_ldarb_w(9, 0),
+            _ => enc_ldar_x(9, 0),
+        },
+        match test {
+            FastpathTest::GuardByte => enc_cbz_w(9, slow - 8),
+            FastpathTest::WordNonZero => enc_cbz_x(9, slow - 8),
+            FastpathTest::WordEqOne => enc_cmp_imm_x(9, 1),
+            FastpathTest::WordEqMinusOne => enc_cmn_imm_x(9, 1),
+        },
+        match test {
+            FastpathTest::WordEqOne | FastpathTest::WordEqMinusOne => {
+                enc_b_cond(1, slow - 12) // b.ne slow
+            }
+            _ => enc_nop(),
+        },
+        enc_movz_x(0, 0),
+        enc_ret(),
+        enc_b(slow_target_off - slow),
+    ];
+    let mut out = [0u8; FASTPATH_SLOT];
+    for (i, w) in words.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    for i in words.len()..FASTPATH_SLOT / 4 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&enc_nop().to_le_bytes());
+    }
+    out
+}
+
 /// Emit one direct stub. `host_fn` is the address of
 /// `hle_direct_entry`.
 fn emit_direct_stub(kind: u64, index: u64, host_fn: u64) -> [u8; STUB_SLOT] {
@@ -797,6 +978,16 @@ impl BridgeCore {
         for i in 0..HOST_BLOCK_SLOTS {
             emit(kind::HOST_BLOCK, i);
         }
+        // Synchronization fast stubs sit after the normal
+        // slots; each tail-branches to its normal C_FN slot
+        // on the slow path.
+        debug_assert_eq!(stub_bytes.len(), fastpath_base_offset());
+        for (position, (index, test)) in ONCE_FASTPATHS.iter().enumerate() {
+            let slot_off = fastpath_base_offset() + position * FASTPATH_SLOT;
+            let slow_target_off =
+                normal_stub_offset(kind::C_FN, *index) as i32 - slot_off as i32;
+            stub_bytes.extend_from_slice(&emit_once_fastpath_stub(*test, slow_target_off));
+        }
         let shim_addr = stub_bytes.len() as u64;
         let shim_words = entry_shim_words();
         for w in shim_words {
@@ -1186,32 +1377,34 @@ impl BridgeCore {
         addr
     }
 
-    /// Address of the stub for (kind, index).
+    /// Address of the stub for (kind, index). The five
+    /// synchronization entries in [`once_fastpath`] resolve
+    /// to their fast stub, which returns the done case in
+    /// guest code and tail-branches to the normal stub
+    /// otherwise.
     pub fn stub_addr(&self, stub_kind: u64, index: u64) -> u64 {
-        let slot = match stub_kind {
-            kind::MSGSEND => 0,
-            kind::MSGSEND_STRET => 1,
-            kind::MSGSEND_SUPER => 2,
-            kind::MSGSEND_SUPER_STRET => 3,
-            kind::MSGSEND_SUPER2 => 4,
-            kind::MSGSEND_SUPER2_STRET => 5,
-            kind::RUNTIME_FN => 6 + index as usize,
-            kind::C_FN => 6 + runtime_fn::COUNT as usize + index as usize,
-            kind::BULK_TRAP => {
-                6 + runtime_fn::COUNT as usize + C_FN_SLOTS as usize + index as usize
+        let offset = if stub_kind == kind::C_FN {
+            match fastpath_position(index) {
+                Some(position) => fastpath_base_offset() + position * FASTPATH_SLOT,
+                None => normal_stub_offset(stub_kind, index),
             }
-            kind::HOST_BLOCK => {
-                6 + runtime_fn::COUNT as usize
-                    + C_FN_SLOTS as usize
-                    + BULK_SLOTS as usize
-                    + index as usize
-            }
-            _ => 0,
+        } else {
+            normal_stub_offset(stub_kind, index)
         };
         // Stub addresses are handed to guest code as callable
         // pointers (GOT binds, block invokes): always the
         // stripped canonical address.
-        guest_memory::pac::strip_pac(self.stub_base + (slot * STUB_SLOT) as u64)
+        guest_memory::pac::strip_pac(self.stub_base + offset as u64)
+    }
+
+    /// Address of the normal (host-trapping) stub for a
+    /// synchronization entry, bypassing its fast stub. The
+    /// fast stub's slow path branches here; tests use it to
+    /// count dispatches with and without the fast path.
+    pub fn once_slow_stub_addr(&self, index: u64) -> u64 {
+        guest_memory::pac::strip_pac(
+            self.stub_base + normal_stub_offset(kind::C_FN, index) as u64,
+        )
     }
 
     /// Guest address of the bulk-trap stub for an unimplemented
@@ -4631,6 +4824,112 @@ mod tests {
     }
 
     #[test]
+    fn once_fastpath_stub_words_match_assembler() {
+        // Words from the NDK assembler for each fast-stub
+        // shape, with a slow target 0x100 bytes ahead of the
+        // slot start. The slow branch sits at byte 24.
+        let cases: [(FastpathTest, [u32; 7]); 4] = [
+            (
+                FastpathTest::GuardByte,
+                [
+                    0xb400_00c0, // cbz x0, slow
+                    0x08df_fc09, // ldarb w9, [x0]
+                    0x3400_0089, // cbz w9, slow
+                    0xd503_201f, // nop
+                    0xd280_0000, // mov x0, #0
+                    0xd65f_03c0, // ret
+                    0x1400_003a, // b slow_target
+                ],
+            ),
+            (
+                FastpathTest::WordEqOne,
+                [
+                    0xb400_00c0,
+                    0xc8df_fc09, // ldar x9, [x0]
+                    0xf100_053f, // cmp x9, #1
+                    0x5400_0061, // b.ne slow
+                    0xd280_0000,
+                    0xd65f_03c0,
+                    0x1400_003a,
+                ],
+            ),
+            (
+                FastpathTest::WordEqMinusOne,
+                [
+                    0xb400_00c0,
+                    0xc8df_fc09,
+                    0xb100_053f, // cmn x9, #1
+                    0x5400_0061,
+                    0xd280_0000,
+                    0xd65f_03c0,
+                    0x1400_003a,
+                ],
+            ),
+            (
+                FastpathTest::WordNonZero,
+                [
+                    0xb400_00c0,
+                    0xc8df_fc09,
+                    0xb400_0089, // cbz x9, slow
+                    0xd503_201f,
+                    0xd280_0000,
+                    0xd65f_03c0,
+                    0x1400_003a,
+                ],
+            ),
+        ];
+        for (test, want) in cases {
+            let stub = emit_once_fastpath_stub(test, 0x100);
+            for (i, want) in want.iter().enumerate() {
+                let got = u32::from_le_bytes(stub[i * 4..i * 4 + 4].try_into().unwrap());
+                assert_eq!(got, *want, "{test:?} word {i}");
+            }
+            for i in want.len()..FASTPATH_SLOT / 4 {
+                let got = u32::from_le_bytes(stub[i * 4..i * 4 + 4].try_into().unwrap());
+                assert_eq!(got, enc_nop(), "{test:?} padding word {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn once_fastpath_slow_branch_targets_normal_stub() {
+        // Every fast stub's slow branch must land exactly on
+        // its normal C_FN slot, and stub_addr must route the
+        // five indices to the fast region while neighbours
+        // (guard release/abort) stay on the normal slots.
+        let core = BridgeCore::new().unwrap();
+        for (position, (index, _)) in ONCE_FASTPATHS.iter().enumerate() {
+            let fast = core.stub_addr(kind::C_FN, *index);
+            let slow = core.once_slow_stub_addr(*index);
+            assert_ne!(fast, slow, "index {index} has a fast stub");
+            assert_eq!(
+                fast,
+                core.stub_base
+                    + (fastpath_base_offset() + position * FASTPATH_SLOT) as u64,
+                "index {index} fast slot"
+            );
+            // Decode the slow branch at byte 24 of the fast
+            // slot from the emitted mapping.
+            let bytes = core
+                .read_bytes(fast + FASTPATH_SLOW_OFF as u64, 4)
+                .unwrap();
+            let word = u32::from_le_bytes(bytes.try_into().unwrap());
+            assert_eq!(word & 0xfc00_0000, 0x1400_0000, "index {index} slow is b");
+            let imm26 = (word & 0x3ff_ffff) as i32;
+            let imm26 = (imm26 << 6) >> 6;
+            let target = fast + FASTPATH_SLOW_OFF as u64 + (imm26 * 4) as u64;
+            assert_eq!(target, slow, "index {index} slow target");
+        }
+        for index in [464u64, 465, 503, 505, 716, 718, 973, 975, 1022] {
+            assert_eq!(
+                core.stub_addr(kind::C_FN, index),
+                core.once_slow_stub_addr(index),
+                "index {index} stays host-only"
+            );
+        }
+    }
+
+    #[test]
     fn entry_shim_literals_target_the_pool() {
         // Both ldr literals must resolve to byte 36, where
         // the shim slot address is stored after the 9 words.
@@ -5159,6 +5458,344 @@ mod guest_tests {
         assert!(bridge.core.fatal.is_none(), "{:?}", bridge.core.fatal);
         assert!(deallocated.load(Ordering::SeqCst), "dealloc hook ran");
         assert!(bridge.core.calls >= 8, "stub calls: {}", bridge.core.calls);
+    }
+
+    /// Host handler mirroring the guest_libsystem
+    /// synchronization handlers and their guest-word
+    /// encodings, counting dispatches per index. The real
+    /// handlers are pinned to the same encodings by a host
+    /// test in guest_libsystem.rs.
+    struct CountingOnceHandler {
+        counts: Arc<std::sync::Mutex<HashMap<u32, u64>>>,
+        once_done: HashSet<u64>,
+        once_running: HashSet<u64>,
+    }
+
+    impl CFnHandler for CountingOnceHandler {
+        fn call_c_fn(
+            &mut self,
+            core: &mut BridgeCore,
+            index: u32,
+            gate: &mut DirectGate,
+        ) -> Result<(), BridgeError> {
+            *self.counts.lock().unwrap().entry(index).or_insert(0) += 1;
+            let x = gate.x;
+            gate.x[0] = 0;
+            match index as u64 {
+                once_fastpath::CXA_GUARD_ACQUIRE => {
+                    let byte = core
+                        .read_bytes(x[0], 1)
+                        .ok()
+                        .and_then(|b| b.first().copied())
+                        .unwrap_or(0);
+                    if byte == 0 {
+                        let _ = core.write_bytes(x[0], &[1u8]);
+                        gate.x[0] = 1;
+                    }
+                }
+                464 => {
+                    let _ = core.write_bytes(x[0], &[1u8]);
+                }
+                465 => {
+                    let _ = core.write_bytes(x[0], &[0u8]);
+                }
+                once_fastpath::PTHREAD_ONCE => {
+                    let should_run = if self.once_done.contains(&x[0])
+                        || self.once_running.contains(&x[0])
+                    {
+                        false
+                    } else {
+                        self.once_running.insert(x[0]);
+                        true
+                    };
+                    if should_run {
+                        let result = core.call_guest_fn(x[1], &[], &[]);
+                        self.once_running.remove(&x[0]);
+                        self.once_done.insert(x[0]);
+                        core.write_u64(x[0], 1);
+                        result?;
+                    }
+                }
+                once_fastpath::DISPATCH_ONCE_F => {
+                    if core.read_u64(x[0]).unwrap_or(0) != u64::MAX {
+                        core.call_guest_fn(x[2], &[x[1]], &[])?;
+                        core.write_u64(x[0], u64::MAX);
+                    }
+                }
+                once_fastpath::CXX_CALL_ONCE => {
+                    if core.read_u64(x[0]).unwrap_or(0) == 0 {
+                        core.call_guest_fn(x[2], &[x[1]], &[])?;
+                        core.write_u64(x[0], 1);
+                    }
+                }
+                once_fastpath::SWIFT_ONCE => {
+                    if core.read_u64(x[0]).unwrap_or(0) == 0 {
+                        core.call_guest_fn(x[1], &[], &[])?;
+                        core.write_u64(x[0], u64::MAX);
+                    }
+                }
+                other => {
+                    return Err(BridgeError::Dispatch(format!(
+                        "unexpected C fn {other} in once test"
+                    )));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Run the synchronization scenario in guest code.
+    /// `fast` selects the fast stubs; otherwise every call
+    /// goes through the normal host-trapping stub, giving
+    /// the before counts. Returns (dispatch counts per
+    /// index, initializer runs).
+    ///
+    /// Guest execution here is single-threaded (the bridge
+    /// is thread-local and host entries nest on one thread),
+    /// so the concurrent-first-call interleaving the model
+    /// allows is re-entry from inside an initializer: the
+    /// recursive pthread_once below calls pthread_once on
+    /// its own predicate while the outer call is in flight.
+    #[cfg(target_arch = "aarch64")]
+    fn run_once_scenario(fast: bool) -> (HashMap<u32, u64>, u64) {
+        let counts = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let mut bridge = DirectBridge::new(
+            Box::new(TestDispatcher {
+                deallocated: Arc::new(AtomicBool::new(false)),
+            }),
+            Box::new(CountingOnceHandler {
+                counts: counts.clone(),
+                once_done: HashSet::new(),
+                once_running: HashSet::new(),
+            }),
+        )
+        .unwrap();
+        let stub = |core: &BridgeCore, index: u64| {
+            if fast {
+                core.stub_addr(kind::C_FN, index)
+            } else {
+                core.once_slow_stub_addr(index)
+            }
+        };
+        let guard_acquire = stub(&bridge.core, once_fastpath::CXA_GUARD_ACQUIRE);
+        let guard_release = bridge.core.stub_addr(kind::C_FN, 464);
+        let guard_abort = bridge.core.stub_addr(kind::C_FN, 465);
+        let pthread_once = stub(&bridge.core, once_fastpath::PTHREAD_ONCE);
+        let dispatch_once = stub(&bridge.core, once_fastpath::DISPATCH_ONCE_F);
+        let cxx_once = stub(&bridge.core, once_fastpath::CXX_CALL_ONCE);
+        let swift_once = stub(&bridge.core, once_fastpath::SWIFT_ONCE);
+
+        let counter = bridge.core.data_alloc(8, 8);
+        let guard = bridge.core.data_alloc(8, 8);
+        let pred = bridge.core.data_alloc(16, 8);
+        let pred2 = bridge.core.data_alloc(16, 8);
+        let dispatch_pred = bridge.core.data_alloc(8, 8);
+        let cxx_flag = bridge.core.data_alloc(8, 8);
+        let swift_token = bridge.core.data_alloc(8, 8);
+
+        // plain_init: counter += 1; ret
+        let mut init_words: Vec<u32> = Vec::new();
+        load64(&mut init_words, 9, counter);
+        init_words.push(enc_ldr_u64(10, 9, 0));
+        init_words.push(enc_add_imm(10, 10, 1));
+        init_words.push(enc_str_u64(10, 9, 0));
+        init_words.push(enc_ret());
+        let mut init_bytes = Vec::new();
+        for word in &init_words {
+            init_bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        let init_prog = RealMapping::new_with_prot(
+            &init_bytes,
+            guest_memory::PROT_READ | guest_memory::PROT_EXEC,
+        )
+        .unwrap();
+        let plain_init = init_prog.as_ptr() as u64;
+
+        // recursive_init: pthread_once(pred2, plain_init)
+        // (must not run plain_init: the outer call is in
+        // flight), then counter += 1.
+        let mut rec_words: Vec<u32> = Vec::new();
+        rec_words.push(STP_FP_LR);
+        load64(&mut rec_words, 0, pred2);
+        load64(&mut rec_words, 1, plain_init);
+        load64(&mut rec_words, 9, pthread_once);
+        rec_words.push(enc_blr(9));
+        load64(&mut rec_words, 9, counter);
+        rec_words.push(enc_ldr_u64(10, 9, 0));
+        rec_words.push(enc_add_imm(10, 10, 1));
+        rec_words.push(enc_str_u64(10, 9, 0));
+        rec_words.push(LDP_FP_LR);
+        rec_words.push(enc_ret());
+        let mut rec_bytes = Vec::new();
+        for word in &rec_words {
+            rec_bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        let rec_prog = RealMapping::new_with_prot(
+            &rec_bytes,
+            guest_memory::PROT_READ | guest_memory::PROT_EXEC,
+        )
+        .unwrap();
+        let recursive_init = rec_prog.as_ptr() as u64;
+
+        let mut w: Vec<u32> = Vec::new();
+        w.push(STP_FP_LR);
+        load64(&mut w, 19, guard_acquire);
+        load64(&mut w, 20, guard_release);
+        load64(&mut w, 21, guard_abort);
+        load64(&mut w, 22, pthread_once);
+        load64(&mut w, 23, dispatch_once);
+        load64(&mut w, 24, cxx_once);
+        load64(&mut w, 25, swift_once);
+        load64(&mut w, 26, plain_init);
+        load64(&mut w, 27, recursive_init);
+        load64(&mut w, 28, counter);
+        let fail = std::cell::Cell::new(0u32);
+        let check_x0 = |w: &mut Vec<u32>, want: u32| {
+            fail.set(fail.get() + 1);
+            w.push(enc_cmp_imm(0, want));
+            check_eq(w, fail.get());
+        };
+        let check_counter = |w: &mut Vec<u32>, want: u32| {
+            fail.set(fail.get() + 1);
+            w.push(enc_ldr_u64(9, 28, 0));
+            w.push(enc_cmp_imm(9, want));
+            check_eq(w, fail.get());
+        };
+        // Guard: acquire 1, acquire 0, release, acquire 0,
+        // abort, acquire 1, release, then five acquires 0.
+        // Total acquires: 10, of which 2 take the host path
+        // by state (first, post-abort) plus the null call.
+        load64(&mut w, 0, guard);
+        w.push(enc_blr(19));
+        check_x0(&mut w, 1);
+        load64(&mut w, 0, guard);
+        w.push(enc_blr(19));
+        check_x0(&mut w, 0);
+        load64(&mut w, 0, guard);
+        w.push(enc_blr(20));
+        load64(&mut w, 0, guard);
+        w.push(enc_blr(19));
+        check_x0(&mut w, 0);
+        load64(&mut w, 0, guard);
+        w.push(enc_blr(21));
+        load64(&mut w, 0, guard);
+        w.push(enc_blr(19));
+        check_x0(&mut w, 1);
+        load64(&mut w, 0, guard);
+        w.push(enc_blr(20));
+        for _ in 0..5 {
+            load64(&mut w, 0, guard);
+            w.push(enc_blr(19));
+            check_x0(&mut w, 0);
+        }
+        // Null guard: host path, returns 1, no fault.
+        w.push(enc_movz(0, 0, 0));
+        w.push(enc_blr(19));
+        check_x0(&mut w, 1);
+        // pthread_once x3: initializer runs once.
+        for _ in 0..3 {
+            load64(&mut w, 0, pred);
+            w.push(enc_add_imm(1, 26, 0));
+            w.push(enc_blr(22));
+            check_x0(&mut w, 0);
+        }
+        check_counter(&mut w, 1);
+        // Recursive first call: outer runs recursive_init
+        // once; the inner call must not run plain_init.
+        load64(&mut w, 0, pred2);
+        w.push(enc_add_imm(1, 27, 0));
+        w.push(enc_blr(22));
+        check_x0(&mut w, 0);
+        check_counter(&mut w, 2);
+        load64(&mut w, 0, pred2);
+        w.push(enc_add_imm(1, 26, 0));
+        w.push(enc_blr(22));
+        check_counter(&mut w, 2);
+        // dispatch_once_f x3.
+        for _ in 0..3 {
+            load64(&mut w, 0, dispatch_pred);
+            w.push(enc_movz(1, 0, 0));
+            w.push(enc_add_imm(2, 26, 0));
+            w.push(enc_blr(23));
+        }
+        check_counter(&mut w, 3);
+        // __call_once x3.
+        for _ in 0..3 {
+            load64(&mut w, 0, cxx_flag);
+            w.push(enc_movz(1, 0, 0));
+            w.push(enc_add_imm(2, 26, 0));
+            w.push(enc_blr(24));
+        }
+        check_counter(&mut w, 4);
+        // swift_once x3.
+        for _ in 0..3 {
+            load64(&mut w, 0, swift_token);
+            w.push(enc_add_imm(1, 26, 0));
+            w.push(enc_blr(25));
+        }
+        check_counter(&mut w, 5);
+        w.push(LDP_FP_LR);
+        w.push(enc_movz(0, 0, 0));
+        w.push(enc_ret());
+
+        let mut bytes = Vec::new();
+        for word in &w {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        let prog = RealMapping::new_with_prot(
+            &bytes,
+            guest_memory::PROT_READ | guest_memory::PROT_EXEC,
+        )
+        .unwrap();
+        let stack = RealMapping::new_stack(1 << 20).unwrap();
+        let mut state = GuestState {
+            pc: prog.as_ptr() as u64,
+            sp: stack.as_ptr() as u64 + (1 << 20),
+            ..Default::default()
+        };
+        let _guard = bridge.activate();
+        let ret = enter_guest(&mut state).unwrap();
+        assert_eq!(
+            ret, 0,
+            "fast={fast} guest fail code {ret}; fatal: {:?}",
+            bridge.core.fatal
+        );
+        assert!(bridge.core.fatal.is_none(), "{:?}", bridge.core.fatal);
+        let runs = bridge.core.read_u64(counter).unwrap();
+        (counts.lock().unwrap().clone(), runs)
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn once_fastpath_skips_host_after_init() {
+        let (before, before_runs) = run_once_scenario(false);
+        let (after, after_runs) = run_once_scenario(true);
+        eprintln!("once fastpath dispatches before: {before:?}");
+        eprintln!("once fastpath dispatches after: {after:?}");
+        assert_eq!(before_runs, 5, "initializers run once each (slow)");
+        assert_eq!(after_runs, 5, "initializers run once each (fast)");
+        let count = |m: &HashMap<u32, u64>, index: u64| m.get(&(index as u32)).copied().unwrap_or(0);
+        // Before: every call traps. Guard acquires 11
+        // (10 on the guard + 1 null), releases 2, abort 1;
+        // pthread_once 5 calls from main + 1 recursive inner
+        // = 6; dispatch/cxx/swift 3 each.
+        assert_eq!(count(&before, once_fastpath::CXA_GUARD_ACQUIRE), 11);
+        assert_eq!(count(&before, 464), 2);
+        assert_eq!(count(&before, 465), 1);
+        assert_eq!(count(&before, once_fastpath::PTHREAD_ONCE), 6);
+        assert_eq!(count(&before, once_fastpath::DISPATCH_ONCE_F), 3);
+        assert_eq!(count(&before, once_fastpath::CXX_CALL_ONCE), 3);
+        assert_eq!(count(&before, once_fastpath::SWIFT_ONCE), 3);
+        // After: only first-init, post-abort, null, and the
+        // recursive inner call reach the host. Repeated
+        // done-state acquires/onces add zero dispatches.
+        assert_eq!(count(&after, once_fastpath::CXA_GUARD_ACQUIRE), 3);
+        assert_eq!(count(&after, 464), 2, "release stays host-side");
+        assert_eq!(count(&after, 465), 1, "abort stays host-side");
+        assert_eq!(count(&after, once_fastpath::PTHREAD_ONCE), 3);
+        assert_eq!(count(&after, once_fastpath::DISPATCH_ONCE_F), 1);
+        assert_eq!(count(&after, once_fastpath::CXX_CALL_ONCE), 1);
+        assert_eq!(count(&after, once_fastpath::SWIFT_ONCE), 1);
     }
 
     #[test]
