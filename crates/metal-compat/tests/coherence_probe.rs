@@ -7,11 +7,21 @@
 //! while an encoder is open, or after unbound writes.
 //! Semantics follow the round 39 written-range coherence
 //! notes in `docs/reference/metal2vulkan.md` (oracle only).
+//!
+//! The range-budget probes (`verify/coherence-range-budget`)
+//! hold the recording shape: writes append without merging
+//! and the merged view read back equals the old
+//! merge-on-every-write result, a block over the sync range
+//! cap collapses to one span while a block at the cap stays
+//! exact, a Shared-heap render target written with no
+//! `use_heap` declaration still settles, and a read-declared
+//! block flushes whole and invalidates nothing. Semantics
+//! follow the round 40 notes in the same reference.
 
 use metal_compat::{
-    ArgumentResourceRef, BlockInfo, ByteRange, MTLDevice, MTLHeap, MTLRegion,
-    MTLRenderPassDescriptor, MTLResourceUsage, MTLStorageMode, MTLTextureDescriptor,
-    SharedRange, SyncStats,
+    align_range, merge_ranges, ArgumentResourceRef, BlockInfo, ByteRange, MTLDevice, MTLHeap,
+    MTLRegion, MTLRenderPassDescriptor, MTLResourceUsage, MTLStorageMode, MTLTextureDescriptor,
+    SharedRange, SyncStats, MAX_SYNC_RANGES,
 };
 
 const ATOM: u64 = 64;
@@ -124,19 +134,20 @@ fn written_ranges_sync_exactly_and_read_back() {
     assert!(!cmd.wrote_block(21));
     assert_eq!(
         cmd.written_ranges(22),
-        &[ByteRange::new(100, 50), ByteRange::new(1000, 24)]
+        vec![ByteRange::new(100, 50), ByteRange::new(1000, 24)]
     );
+    // Atom-aligned: 100..150 -> 64..192, 1000..1024 -> 960..1024.
     let invalidate = cmd.invalidate_plan_for(22, ATOM, noncoherent(4096));
     assert_eq!(
         invalidate,
         vec![
             SharedRange::new(22, 64, 128),
-            SharedRange::new(22, 960, 128),
+            SharedRange::new(22, 960, 64),
         ]
     );
     let stats = stats_for(&invalidate, true);
     assert_eq!(stats.invalidate_calls, 1);
-    assert_eq!(stats.invalidate_bytes, 256);
+    assert_eq!(stats.invalidate_bytes, 192);
     // Coherent device: same record, no sync calls.
     assert!(cmd.invalidate_plan_for(22, ATOM, coherent(4096)).is_empty());
 
@@ -157,8 +168,8 @@ fn written_ranges_sync_exactly_and_read_back() {
     enc.draw_primitives(3);
     enc.end_encoding();
     assert!(cmd.wrote_block(23));
-    assert_eq!(cmd.written_ranges(23), &[ByteRange::new(0, 16 * 16 * 4)]);
-    assert_eq!(cmd.read_ranges(23), &[ByteRange::new(0, 16 * 16 * 4)]);
+    assert_eq!(cmd.written_ranges(23), vec![ByteRange::new(0, 16 * 16 * 4)]);
+    assert_eq!(cmd.read_ranges(23), vec![ByteRange::new(0, 16 * 16 * 4)]);
 
     // Compute slots: writable slot written, read slot only read.
     let input = device.new_buffer(24, 256).unwrap();
@@ -287,7 +298,7 @@ fn heap_placed_texture_tracks_heap_block() {
     assert!(!cmd.wrote_block(42), "writes land on the heap block, not the texture id");
     assert_eq!(
         cmd.written_ranges(900),
-        &[ByteRange::new(second.offset as u64, 16 * 16 * 4)]
+        vec![ByteRange::new(second.offset as u64, 16 * 16 * 4)]
     );
     let invalidate = cmd.invalidate_plan_for(900, ATOM, noncoherent(64 * 1024));
     assert_eq!(
@@ -301,12 +312,14 @@ fn heap_placed_texture_tracks_heap_block() {
     blit2.use_heap(&heap, MTLResourceUsage::ReadWrite);
     blit2.end_encoding();
     assert!(cmd2.wrote_block(900));
+    // The two placements touch (second starts where first
+    // ends), so the merged view is one span over both.
     assert_eq!(
         cmd2.written_ranges(900),
-        &[
-            ByteRange::new(first.offset as u64, 16 * 16 * 4),
-            ByteRange::new(second.offset as u64, 16 * 16 * 4),
-        ]
+        vec![ByteRange::new(
+            first.offset as u64,
+            (second.offset - first.offset) as u64 + 16 * 16 * 4,
+        )]
     );
 
     // Region writes record the region span inside the block.
@@ -328,12 +341,223 @@ fn heap_placed_texture_tracks_heap_block() {
     let last_byte = second.offset as u64 + 2 * pitch + 6 * 4;
     assert_eq!(
         cmd3.written_ranges(900),
-        &[ByteRange::new(first_byte, last_byte - first_byte)]
+        vec![ByteRange::new(first_byte, last_byte - first_byte)]
     );
 
     eprintln!(
         "heap block 900: texture 42 at offset {} invalidate_bytes={}",
         second.offset,
         invalidate.iter().map(|r| r.size).sum::<u64>(),
+    );
+}
+
+/// Many-write command buffer: recording appends, so the
+/// merged view read back must equal what merging after every
+/// write produced for the same sequence, and membership
+/// answers must be exact before any merged view is read.
+#[test]
+fn many_write_command_buffer_merges_on_read() {
+    let device = MTLDevice::default_device();
+    let mut queue = device.new_command_queue();
+    let mut cmd = queue.make_command_buffer();
+
+    let mut dst = device.new_buffer(51, 8192).unwrap();
+    // Out of order, overlapping, touching, repeated, disjoint.
+    let fills: [(usize, usize); 7] = [
+        (1000, 24),
+        (100, 50),
+        (120, 10),
+        (150, 10),
+        (4096, 64),
+        (1000, 24),
+        (2000, 128),
+    ];
+    let mut blit = cmd.blit_command_encoder();
+    for (offset, len) in fills {
+        blit.fill_buffer(&mut dst, offset, len, 0x5A).unwrap();
+    }
+    blit.end_encoding();
+
+    // Membership is exact before any merged view is read.
+    assert!(cmd.wrote_block(51));
+    assert!(!cmd.wrote_block(52));
+
+    // Pre-change behavior, simulated: merge after every write.
+    let mut incremental: Vec<ByteRange> = Vec::new();
+    for (offset, len) in fills {
+        incremental.push(ByteRange::new(offset as u64, len as u64));
+        incremental = merge_ranges(&incremental);
+    }
+    let expected = vec![
+        ByteRange::new(100, 60),
+        ByteRange::new(1000, 24),
+        ByteRange::new(2000, 128),
+        ByteRange::new(4096, 64),
+    ];
+    assert_eq!(incremental, expected);
+    assert_eq!(cmd.written_ranges(51), expected);
+    // Repeated reads serve the same merged view.
+    assert_eq!(cmd.written_ranges(51), expected);
+
+    // The invalidate plan is the atom-aligned merged view.
+    let invalidate = cmd.invalidate_plan_for(51, ATOM, noncoherent(8192));
+    assert_eq!(
+        invalidate,
+        vec![
+            SharedRange::new(51, 64, 128),
+            SharedRange::new(51, 960, 64),
+            SharedRange::new(51, 1984, 192),
+            SharedRange::new(51, 4096, 64),
+        ]
+    );
+
+    eprintln!(
+        "many-write buffer: {} fills merged to {} ranges, invalidate_bytes={}",
+        fills.len(),
+        cmd.written_ranges(51).len(),
+        invalidate.iter().map(|r| r.size).sum::<u64>(),
+    );
+}
+
+/// Range cap: a block written in more disjoint spans than
+/// the cap settles with one whole-span invalidate; a block
+/// exactly at the cap keeps its exact range list.
+#[test]
+fn range_cap_collapses_long_sync_list() {
+    let device = MTLDevice::default_device();
+    let mut queue = device.new_command_queue();
+
+    let block_size = 128 * (MAX_SYNC_RANGES as u64 + 2);
+    let fill_spans = |cmd: &mut metal_compat::MTLCommandBuffer,
+                      dst: &mut metal_compat::MTLBuffer,
+                      count: usize| {
+        let mut blit = cmd.blit_command_encoder();
+        for i in 0..count {
+            blit.fill_buffer(dst, i * 128, 64, 0xA5).unwrap();
+        }
+        blit.end_encoding();
+    };
+
+    // Over the cap: one collapsed span, first to last.
+    let mut cmd = queue.make_command_buffer();
+    let mut dst = device.new_buffer(61, block_size as usize).unwrap();
+    fill_spans(&mut cmd, &mut dst, MAX_SYNC_RANGES + 1);
+    assert_eq!(cmd.written_ranges(61).len(), MAX_SYNC_RANGES + 1);
+    let span_end = MAX_SYNC_RANGES as u64 * 128 + 64;
+    let invalidate = cmd.invalidate_plan_for(61, ATOM, noncoherent(block_size));
+    assert_eq!(invalidate, vec![SharedRange::new(61, 0, span_end)]);
+    let stats = stats_for(&invalidate, true);
+    assert_eq!(stats.invalidate_calls, 1);
+    assert_eq!(stats.invalidate_bytes, span_end);
+
+    // Exactly at the cap: no collapse, exact ranges.
+    let mut cmd2 = queue.make_command_buffer();
+    let mut dst2 = device.new_buffer(62, block_size as usize).unwrap();
+    fill_spans(&mut cmd2, &mut dst2, MAX_SYNC_RANGES);
+    let invalidate2 = cmd2.invalidate_plan_for(62, ATOM, noncoherent(block_size));
+    assert_eq!(invalidate2.len(), MAX_SYNC_RANGES);
+    assert_eq!(invalidate2[0], SharedRange::new(62, 0, 64));
+    assert_eq!(
+        invalidate2[MAX_SYNC_RANGES - 1],
+        SharedRange::new(62, (MAX_SYNC_RANGES as u64 - 1) * 128, 64)
+    );
+
+    eprintln!(
+        "range cap {}: over-cap block -> {} range ({} bytes), at-cap block -> {} ranges",
+        MAX_SYNC_RANGES,
+        invalidate.len(),
+        stats.invalidate_bytes,
+        invalidate2.len(),
+    );
+}
+
+/// A render target placed in a Shared heap block and cleared
+/// with no `use_heap` declaration still settles: the pass
+/// write records against the heap block, so the heap block
+/// appears in the invalidate plan on a non-coherent device
+/// and plans nothing on a coherent one.
+#[test]
+fn heap_render_target_without_use_heap_settles() {
+    let device = MTLDevice::default_device();
+    let mut queue = device.new_command_queue();
+    let mut cmd = queue.make_command_buffer();
+
+    let mut heap = MTLHeap::new_shared(910, 64 * 1024).unwrap();
+    let placement = heap.new_texture(71, 16, 16).unwrap();
+    let mut tex = device.new_texture(71, 16, 16, "VK_FORMAT_R8G8B8A8_UNORM").unwrap();
+    tex.place_in_shared_block(910, placement.offset as u64);
+    assert_eq!(tex.shared_range(), heap.shared_range(71));
+
+    // Clear pass on the heap target. No use_heap anywhere.
+    let descriptor = MTLRenderPassDescriptor::new([0.25, 0.5, 0.75, 1.0])
+        .with_color_attachment(&tex);
+    let mut enc = cmd.render_command_encoder(&descriptor);
+    enc.draw_primitives(3);
+    enc.end_encoding();
+
+    assert!(cmd.wrote_block(910), "pass write lands on the heap block");
+    assert!(!cmd.wrote_block(71), "not on the texture's own id");
+    assert!(cmd.resident_resources().is_empty(), "no use_heap declared");
+
+    let heap_range = heap.shared_range(71).unwrap();
+    let aligned = align_range(heap_range.byte_range(), ATOM, 64 * 1024);
+    let expected = SharedRange::new(910, aligned.offset, aligned.size);
+    let invalidate = cmd.invalidate_plan_for(910, ATOM, noncoherent(64 * 1024));
+    assert_eq!(invalidate, vec![expected]);
+    let stats = stats_for(&invalidate, true);
+    assert_eq!(stats.invalidate_calls, 1);
+    assert_eq!(stats.invalidate_bytes, aligned.size);
+    // Same record on a coherent device: nothing to settle.
+    assert!(cmd.invalidate_plan_for(910, ATOM, coherent(64 * 1024)).is_empty());
+
+    eprintln!(
+        "heap target without use_heap: block 910 invalidate {}..{} ({} bytes)",
+        expected.offset,
+        expected.offset + expected.size,
+        stats.invalidate_bytes,
+    );
+}
+
+/// A read-declared block flushes its whole CPU-written
+/// ranges (even the parts no recorded read touches) and
+/// invalidates nothing.
+#[test]
+fn read_declared_block_flushes_whole_and_invalidates_nothing() {
+    let device = MTLDevice::default_device();
+    let mut queue = device.new_command_queue();
+    let mut cmd = queue.make_command_buffer();
+
+    // A partial recorded read of block 81 (16 bytes at 0)...
+    let src = device.new_buffer(81, 4096).unwrap();
+    let mut dst = device.new_buffer(82, 4096).unwrap();
+    let mut blit = cmd.blit_command_encoder();
+    blit.copy_buffer_to_buffer(&src, 0, &mut dst, 0, 16).unwrap();
+    blit.end_encoding();
+    // ...plus a whole-block read declaration.
+    cmd.declare_read_block(81);
+
+    assert!(cmd.coherence_tracker().read_block(81));
+    assert!(!cmd.wrote_block(81));
+
+    // CPU wrote 2000..2100, outside the recorded read span:
+    // the declaration still flushes the whole CPU range.
+    let cpu_written = [SharedRange::new(81, 2000, 100)];
+    let flush = cmd.flush_plan(&cpu_written, ATOM, |_| noncoherent(4096));
+    assert_eq!(flush, vec![SharedRange::new(81, 1984, 128)]);
+    let stats = stats_for(&flush, false);
+    assert_eq!(stats.flush_calls, 1);
+    assert_eq!(stats.flush_bytes, 128);
+
+    // Read-declared is not written: nothing invalidates.
+    let invalidate = cmd.invalidate_plan_for(81, ATOM, noncoherent(4096));
+    assert!(invalidate.is_empty());
+    let stats = stats_for(&invalidate, true);
+    assert_eq!(stats.invalidate_calls, 0);
+    assert_eq!(stats.invalidate_bytes, 0);
+
+    eprintln!(
+        "read-declared block 81: flush_bytes={} invalidate_bytes={}",
+        flush.iter().map(|r| r.size).sum::<u64>(),
+        stats.invalidate_bytes,
     );
 }

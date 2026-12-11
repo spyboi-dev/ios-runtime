@@ -38,8 +38,23 @@
 //! sites record Shared writes, heap-placed textures resolve to
 //! their heap block, and read-only sampled textures trigger no
 //! invalidation.
+//!
+//! Recording is append-only: `record_write` and `record_read`
+//! push the range onto the block's list and stop. Merging runs
+//! once when a merged view is read (a plan, `written_ranges`,
+//! `read_ranges`), and the merged view is cached per block
+//! until the next record for that block, so encode cost stays
+//! flat no matter how many ranges a command buffer records.
+//! Block membership (`wrote_block`, `read_block`) is a direct
+//! set lookup maintained at record time, independent of the
+//! range lists. A plan emits at most [`MAX_SYNC_RANGES`]
+//! ranges per block; past the cap the block's sync collapses
+//! to the single span from its first to its last range, which
+//! is cheaper to hand the driver than a long list of small
+//! ranges and syncs a superset of the recorded bytes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Mutex;
 
 /// Identifies one Shared backing block: a standalone resource's
 /// own allocation, or a heap block several resources are placed
@@ -50,6 +65,17 @@ pub type SharedBlockId = u32;
 /// it to the block size (or keep it when the size is unknown,
 /// which the Vulkan layer turns into `VK_WHOLE_SIZE`).
 pub const WHOLE_BLOCK: u64 = u64::MAX;
+
+/// Cap on the sync ranges one block contributes to a flush or
+/// invalidate plan. 64 disjoint ranges is far past the point
+/// where per-range precision pays: each range is a driver-side
+/// cache-maintenance entry, and a command buffer that touched
+/// more than 64 disjoint spans of one block is cheaper to
+/// settle with the single span covering them all. At or under
+/// the cap plans are exact; over it, the block collapses to
+/// its whole first-to-last span (still atom-aligned, still
+/// clamped to the block).
+pub const MAX_SYNC_RANGES: usize = 64;
 
 /// One contiguous byte range inside a block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -136,6 +162,21 @@ pub fn align_ranges(ranges: &[ByteRange], atom: u64, block_size: u64) -> Vec<Byt
         .map(|r| align_range(*r, atom, block_size))
         .collect();
     merge_ranges(&aligned)
+}
+
+/// Apply the per-block sync range cap to an aligned, merged,
+/// sorted range list: at or under [`MAX_SYNC_RANGES`] the list
+/// passes through unchanged; over the cap it collapses to the
+/// single span from the first range's offset to the last
+/// range's end. The input is already atom-aligned, so the
+/// span is aligned too.
+fn cap_sync_ranges(ranges: Vec<ByteRange>) -> Vec<ByteRange> {
+    if ranges.len() <= MAX_SYNC_RANGES {
+        return ranges;
+    }
+    let first = ranges.first().expect("over-cap list is non-empty");
+    let last = ranges.last().expect("over-cap list is non-empty");
+    vec![ByteRange::new(first.offset, last.end() - first.offset)]
 }
 
 /// Where a resource sits inside a Shared block.
@@ -238,15 +279,48 @@ impl SyncPlan {
 /// non-coherent devices alike, so a device change never needs
 /// a different encode path. The conservative queries and the
 /// exact planner read the same record.
+///
+/// `written` and `read` hold raw recorded ranges in record
+/// order: recording appends and never merges. The merged view
+/// of a block is computed on first read and cached in
+/// `written_merged` / `read_merged`; recording another range
+/// for the block drops its cache entry. `written_set` and
+/// `read_set` carry block membership for the `wrote_block` /
+/// `read_block` queries, so those answers never scan ranges
+/// and stay exact before any merge has run. The tracker has
+/// no reset: it is created per command buffer and dropped
+/// with it, which is also when the sets and caches go away.
 #[derive(Debug, Default)]
 pub struct CoherenceTracker {
     written: BTreeMap<SharedBlockId, Vec<ByteRange>>,
     read: BTreeMap<SharedBlockId, Vec<ByteRange>>,
+    written_merged: Mutex<BTreeMap<SharedBlockId, Vec<ByteRange>>>,
+    read_merged: Mutex<BTreeMap<SharedBlockId, Vec<ByteRange>>>,
+    written_set: HashSet<SharedBlockId>,
+    read_set: HashSet<SharedBlockId>,
     declared_read_blocks: BTreeSet<SharedBlockId>,
     reads_unbound_flag: bool,
     writes_unbound_flag: bool,
     open_encoders: u32,
     committed: bool,
+}
+
+/// Merged view of one block's raw ranges, through the cache:
+/// a hit clones the cached merge, a miss merges the raw list
+/// once and stores it. The lock is held only for the map
+/// operation and the merge, never across caller work.
+fn merged_ranges(
+    raw: &BTreeMap<SharedBlockId, Vec<ByteRange>>,
+    cache: &Mutex<BTreeMap<SharedBlockId, Vec<ByteRange>>>,
+    block: SharedBlockId,
+) -> Vec<ByteRange> {
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(merged) = cache.get(&block) {
+        return merged.clone();
+    }
+    let merged = raw.get(&block).map_or_else(Vec::new, |r| merge_ranges(r));
+    cache.insert(block, merged.clone());
+    merged
 }
 
 impl CoherenceTracker {
@@ -256,25 +330,39 @@ impl CoherenceTracker {
 
     /// Record a GPU write of `range` (a blit destination, a
     /// render attachment, a writable compute slot, a
-    /// `use_resource` write declaration).
+    /// `use_resource` write declaration). Append-only: the
+    /// merge runs when a plan or `written_ranges` is read.
     pub fn record_write(&mut self, range: SharedRange) {
         if range.size == 0 {
             return;
         }
-        let ranges = self.written.entry(range.block).or_default();
-        ranges.push(range.byte_range());
-        *ranges = merge_ranges(ranges);
+        self.written
+            .entry(range.block)
+            .or_default()
+            .push(range.byte_range());
+        self.written_set.insert(range.block);
+        self.written_merged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&range.block);
     }
 
     /// Record a GPU read of `range` (a blit source, a sampled
-    /// texture, a vertex buffer, a read slot).
+    /// texture, a vertex buffer, a read slot). Append-only,
+    /// like `record_write`.
     pub fn record_read(&mut self, range: SharedRange) {
         if range.size == 0 {
             return;
         }
-        let ranges = self.read.entry(range.block).or_default();
-        ranges.push(range.byte_range());
-        *ranges = merge_ranges(ranges);
+        self.read
+            .entry(range.block)
+            .or_default()
+            .push(range.byte_range());
+        self.read_set.insert(range.block);
+        self.read_merged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&range.block);
     }
 
     /// Record a write whose target block is unknown (a pass
@@ -348,10 +436,12 @@ impl CoherenceTracker {
     /// `true` while committed, while an encoder is open, or
     /// after an unbound write (the write may have landed in
     /// any block); otherwise exact against the recorded set.
+    /// Membership is one set lookup, maintained at record
+    /// time, so the answer is exact before any merge runs
+    /// and its cost does not grow with the number of written
+    /// blocks or ranges.
     pub fn wrote_block(&self, block: SharedBlockId) -> bool {
-        self.uncertain()
-            || self.writes_unbound_flag
-            || self.written.contains_key(&block)
+        self.uncertain() || self.writes_unbound_flag || self.written_set.contains(&block)
     }
 
     /// Whether this command buffer reads `block`, with the
@@ -360,7 +450,7 @@ impl CoherenceTracker {
         self.uncertain()
             || self.reads_unbound_flag
             || self.declared_read_blocks.contains(&block)
-            || self.read.contains_key(&block)
+            || self.read_set.contains(&block)
     }
 
     /// The raw unbound-write flag, without the committed or
@@ -374,14 +464,17 @@ impl CoherenceTracker {
         self.reads_unbound_flag
     }
 
-    /// Recorded written ranges for `block`, merged and sorted.
-    pub fn written_ranges(&self, block: SharedBlockId) -> &[ByteRange] {
-        self.written.get(&block).map_or(&[], Vec::as_slice)
+    /// Recorded written ranges for `block`, merged and
+    /// sorted. The merge runs on first read after a record
+    /// and is cached until the next record for the block.
+    pub fn written_ranges(&self, block: SharedBlockId) -> Vec<ByteRange> {
+        merged_ranges(&self.written, &self.written_merged, block)
     }
 
-    /// Recorded read ranges for `block`, merged and sorted.
-    pub fn read_ranges(&self, block: SharedBlockId) -> &[ByteRange] {
-        self.read.get(&block).map_or(&[], Vec::as_slice)
+    /// Recorded read ranges for `block`, merged and sorted,
+    /// cached like `written_ranges`.
+    pub fn read_ranges(&self, block: SharedBlockId) -> Vec<ByteRange> {
+        merged_ranges(&self.read, &self.read_merged, block)
     }
 
     /// Every block with a recorded write.
@@ -402,7 +495,9 @@ impl CoherenceTracker {
     /// unbound write. Empty for coherent blocks and for blocks
     /// this command buffer only read. An unknown block is
     /// treated as non-coherent with unknown size, so its
-    /// written ranges still invalidate (safe direction).
+    /// written ranges still invalidate (safe direction). A
+    /// block whose aligned ranges exceed [`MAX_SYNC_RANGES`]
+    /// collapses to its whole first-to-last span.
     pub fn invalidate_plan_for(
         &self,
         block: SharedBlockId,
@@ -418,9 +513,9 @@ impl CoherenceTracker {
         let ranges: Vec<ByteRange> = if self.writes_unbound_flag {
             vec![ByteRange::new(0, block_size)]
         } else {
-            self.written_ranges(block).to_vec()
+            self.written_ranges(block)
         };
-        align_ranges(&ranges, atom, block_size)
+        cap_sync_ranges(align_ranges(&ranges, atom, block_size))
             .into_iter()
             .map(|r| SharedRange::new(block, r.offset, r.size))
             .collect()
@@ -448,7 +543,9 @@ impl CoherenceTracker {
     /// Recorded reads intersect exactly; a declared read block
     /// flushes its whole CPU-written ranges; an unbound read
     /// flushes everything CPU-written. Coherent blocks flush
-    /// nothing.
+    /// nothing. Per block, aligned ranges past
+    /// [`MAX_SYNC_RANGES`] collapse to the whole first-to-last
+    /// span, like invalidate planning.
     pub fn flush_plan(
         &self,
         cpu_written: &[SharedRange],
@@ -481,7 +578,7 @@ impl CoherenceTracker {
         let mut plan = Vec::new();
         for (block, ranges) in per_block {
             let block_size = block_info(block).map_or(WHOLE_BLOCK, |i| i.size);
-            for range in align_ranges(&ranges, atom, block_size) {
+            for range in cap_sync_ranges(align_ranges(&ranges, atom, block_size)) {
                 plan.push(SharedRange::new(block, range.offset, range.size));
             }
         }
@@ -578,12 +675,14 @@ mod tests {
         tracker.record_write(SharedRange::new(3, 1000, 24));
         tracker.record_write(SharedRange::new(4, 0, 4096));
         // Block 3: only the two written spans, atom-aligned.
+        // 100..150 aligns to 64..192; 1000..1024 aligns to
+        // 960..1024 (the end is already an atom multiple).
         let plan3 = tracker.invalidate_plan_for(3, 64, noncoherent(4096));
         assert_eq!(
             plan3,
             vec![
                 SharedRange::new(3, 64, 128),
-                SharedRange::new(3, 960, 128),
+                SharedRange::new(3, 960, 64),
             ]
         );
         // Coherent blocks never invalidate, even when written.
@@ -668,5 +767,133 @@ mod tests {
         let cpu_written = [SharedRange::new(8, 100, 50)];
         let plan = tracker.flush_plan(&cpu_written, 64, |_| noncoherent(4096));
         assert_eq!(plan, vec![SharedRange::new(8, 64, 128)]);
+    }
+
+    #[test]
+    fn recording_appends_and_merges_on_read() {
+        // Fixed write sequence: out of order, overlapping,
+        // touching, and disjoint spans.
+        let writes = [
+            ByteRange::new(1000, 24),
+            ByteRange::new(100, 50),
+            ByteRange::new(120, 10),
+            ByteRange::new(150, 10),
+            ByteRange::new(4096, 64),
+            ByteRange::new(1000, 24),
+        ];
+        let mut tracker = CoherenceTracker::new();
+        for range in writes {
+            tracker.record_write(SharedRange::new(3, range.offset, range.size));
+        }
+        // Recording appended every range and merged nothing:
+        // the raw list still holds one entry per record call,
+        // and membership answers are already exact.
+        assert_eq!(tracker.written[&3].len(), writes.len());
+        assert!(tracker.wrote_block(3));
+        assert!(!tracker.wrote_block(4));
+
+        // The merged view equals the old merge-on-every-write
+        // result for the same sequence.
+        let mut incremental: Vec<ByteRange> = Vec::new();
+        for range in writes {
+            incremental.push(range);
+            incremental = merge_ranges(&incremental);
+        }
+        let expected = vec![
+            ByteRange::new(100, 60),
+            ByteRange::new(1000, 24),
+            ByteRange::new(4096, 64),
+        ];
+        assert_eq!(incremental, expected);
+        assert_eq!(tracker.written_ranges(3), expected);
+        // A repeated read serves the cached merge unchanged.
+        assert_eq!(tracker.written_ranges(3), expected);
+
+        // Recording after a read drops the cache: the next
+        // read re-merges and sees the new span (160..200
+        // touches 100..160, so the first range grows).
+        tracker.record_write(SharedRange::new(3, 160, 40));
+        assert_eq!(
+            tracker.written_ranges(3),
+            vec![
+                ByteRange::new(100, 100),
+                ByteRange::new(1000, 24),
+                ByteRange::new(4096, 64),
+            ]
+        );
+
+        // Reads record append-only too.
+        tracker.record_read(SharedRange::new(3, 0, 32));
+        tracker.record_read(SharedRange::new(3, 16, 32));
+        assert_eq!(tracker.read[&3].len(), 2);
+        assert_eq!(tracker.read_ranges(3), vec![ByteRange::new(0, 48)]);
+        assert!(tracker.read_block(3));
+    }
+
+    #[test]
+    fn sync_range_cap_collapses_only_over_the_cap() {
+        // Disjoint 64-byte spans every 128 bytes stay disjoint
+        // under atom-64 alignment, so the aligned count equals
+        // the written count.
+        let block_size = 128 * (MAX_SYNC_RANGES as u64 + 2);
+        let write_spans = |tracker: &mut CoherenceTracker, count: usize| {
+            for i in 0..count {
+                tracker.record_write(SharedRange::new(5, i as u64 * 128, 64));
+            }
+        };
+
+        // Exactly at the cap: no collapse, one range per span.
+        let mut at_cap = CoherenceTracker::new();
+        write_spans(&mut at_cap, MAX_SYNC_RANGES);
+        let plan = at_cap.invalidate_plan_for(5, 64, noncoherent(block_size));
+        assert_eq!(plan.len(), MAX_SYNC_RANGES);
+        assert_eq!(plan[0], SharedRange::new(5, 0, 64));
+        assert_eq!(
+            plan[MAX_SYNC_RANGES - 1],
+            SharedRange::new(5, (MAX_SYNC_RANGES as u64 - 1) * 128, 64)
+        );
+
+        // One over the cap: the whole list collapses to the
+        // single first-to-last span.
+        let mut over_cap = CoherenceTracker::new();
+        write_spans(&mut over_cap, MAX_SYNC_RANGES + 1);
+        let span_end = MAX_SYNC_RANGES as u64 * 128 + 64;
+        assert_eq!(
+            over_cap.invalidate_plan_for(5, 64, noncoherent(block_size)),
+            vec![SharedRange::new(5, 0, span_end)]
+        );
+        // The cap is a plan-time budget only: the recorded
+        // merged view still lists every span.
+        assert_eq!(over_cap.written_ranges(5).len(), MAX_SYNC_RANGES + 1);
+
+        // Flush planning caps the same way: a whole-block CPU
+        // write intersected with over-cap read spans collapses.
+        let mut reader = CoherenceTracker::new();
+        for i in 0..=MAX_SYNC_RANGES {
+            reader.record_read(SharedRange::new(6, i as u64 * 128, 64));
+        }
+        let cpu_written = [SharedRange::new(6, 0, block_size)];
+        assert_eq!(
+            reader.flush_plan(&cpu_written, 64, |_| noncoherent(block_size)),
+            vec![SharedRange::new(6, 0, span_end)]
+        );
+    }
+
+    #[test]
+    fn wrote_block_membership_is_set_backed() {
+        let mut tracker = CoherenceTracker::new();
+        for block in 0..500u32 {
+            tracker.record_write(SharedRange::new(block, 0, 16));
+        }
+        // Exact answers with no merge ever read.
+        assert!(tracker.wrote_block(0));
+        assert!(tracker.wrote_block(499));
+        assert!(!tracker.wrote_block(500));
+        assert_eq!(tracker.written_blocks().len(), 500);
+        // Conservative states still override the set.
+        tracker.encoder_opened();
+        assert!(tracker.wrote_block(500));
+        tracker.encoder_closed();
+        assert!(!tracker.wrote_block(500));
     }
 }
