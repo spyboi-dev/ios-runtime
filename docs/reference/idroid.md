@@ -1039,3 +1039,42 @@ non-OK-status-only rule. No separate slice.
   binary-only. Our foundation plist parser already detects
   XML/binary/OpenStep; the transferable rule is surfacing the
   parser's own error instead of blaming app keys.
+
+## Round 26 update (2026-12-11): small GPU floor for Mali-G78 (#346), disk size from statfs (#384)
+
+- Small floor (4d6d72d, #346): a Mali-G78 (Pixel 6, driver
+  v1.r54p3) misses metal2vulkan's floor by two items alone —
+  `shaderOutputLayer` and 512-thread compute workgroups
+  instead of 1024. The full floor stays for phone workloads
+  (they blend into R32Float). A second, small floor
+  (`M2V_SMALL_FLOOR`) drops those two items; workloads that
+  never use layered rendering then draw on the GPU (watch
+  apps: ClockFace at 32 command buffers/s with compute),
+  while the window server — two-plane deep framebuffer with
+  blends the translator refuses (TwoPlaneBlend) — stays on
+  the CPU (`--gpu-not backboardd`). The decision is a pure
+  function of the feature set (`floor::decide_under`): a
+  Mali-G78-shaped device is over the small floor with layer
+  output left off; 511 threads, or any other missing item,
+  is under the small floor too. The GPU check tries the
+  small floor and reports per device ("faces and apps drawn
+  by the GPU, screen put together on the processor"), not a
+  process-cached answer. Our `driver_floor.rs` is
+  single-tier and `DriverFeatures` has no workgroup-size
+  field, so a Mali-G78-class device falls to CPU for every
+  draw. Adopted as verify/small-floor-gpu: workgroup
+  invocations in the feature set, small floor without
+  `shaderOutputLayer` at >=512, layered draws refused typed
+  under the small floor, capability report distinguishing
+  full / small / none.
+- Disk size from statfs (a374cc2, #384): Settings computes
+  used space as disk size minus statfs free space. A
+  registry `disk0` fixed at 128 GB against a phone statfs
+  reporting more free space produced negative used space
+  (-135.66 GB of 138 GB). The registry's IOMedia sizes now
+  come from statfs at load: total and free share one
+  source. Our `GuestStatfs` geometry is fixed (1,000,000
+  blocks x 4096) with free derived from registered file
+  bytes only. Deferred: statfs-host-storage slice (host
+  storage total/free as the single source, guest file
+  accounting reconciled against it).

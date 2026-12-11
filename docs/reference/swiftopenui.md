@@ -245,3 +245,31 @@ Source: SwiftOpenUI PR #412 (87ebaf5, MIT).
   measure rule. Deferred slice: swiftui-symbol-sizing (ink-fit
   box, body=default, imageScale relative, parity scenario for
   spacing-text-image).
+
+## Round 26 update (2026-12-11): .fill symbols (#419), text-style weights (#417)
+
+- Filled symbols (2ec4271, #419): SF `.fill` names drew
+  outlined on every non-macOS backend because the bundled
+  symbol font is a static FILL=0 instance. The shared rule:
+  a name is filled when any dot-separated part is `fill`
+  (`SFSymbolCompatibility.isFilled`), the glyph map is
+  unchanged (same glyph, drawn filled), and `.font()`
+  resizing keeps the filled family. Probe: a filled heart
+  has more than twice an outlined heart's ink; both were
+  602 px before the fix. Our `render_symbol` detects
+  filled only with `ends_with(".fill")` and strips only
+  the suffix, so mid-name fill variants miss the fill and
+  the base glyph lookup.
+- Text-style weights (#417): in SwiftUI every text style
+  is regular except `.headline` (semibold). A preset that
+  is not headline writes no weight at all, so it cannot
+  override a `.bold()` or `.fontWeight` on the same text.
+  Our UIKit `text_style_metrics` already matches
+  (headline 0.3, all other presets 0.0); recorded as a
+  parity rule for the SwiftUI host model.
+- Combined with round 25's sizing find (#412: ink ~1.1x
+  the font size, box fits the glyph around the centering
+  point, `.font(.body)` equals no font, `.imageScale`
+  relative to that em), adopted as
+  verify/swiftui-symbol-sizing: fill-component rule,
+  ink-fit box, filled-vs-outlined ink probe.

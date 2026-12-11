@@ -124,3 +124,17 @@ Folded into the round-17 teardown-timing slice
 expectations: the >=20 ms line carries the hand-over
 thread and the wait-to-begin. Diagnostic only, no
 separate slice.
+
+## Round 26 update (2026-12-11): teardown hand-over diagnostics (52f7aaf)
+
+A long teardown's debug line now names the thread that
+handed the teardown over and the microseconds from
+hand-over to begin, on the teardown's own clock. The
+platform thread with a near-zero wait puts the gap in the
+release of the view's import; the worker thread (or a
+wait near the full gap) puts it in the worker's queue —
+a 206 ms gap before a 115.6 ms teardown was ambiguous
+without this. Folded into surface-repaint/teardown
+expectations: slow-release logs name the handing-over
+thread and the queue wait, separating release cost from
+queue cost.

@@ -309,3 +309,14 @@ wiring lands, a handle extracted from an aggregate is
 traced per member with the plain-buffer fallback to
 whole-aggregate sources, and the one-member-compiles /
 three-member-refused pair is a probe case.
+
+## Round 26 update (2026-12-11): structural triage v93 (b579997)
+
+A handle read out of an aggregate whose members hold no
+plain buffer value takes that member's sources alone —
+aggregate reads are classified member by member, so a
+helper packing texture and sampler parameters beside a
+constant-buffer pointer and float arithmetic raises
+nothing. Folded into metal-depth shader-validation
+expectations: classify aggregate member reads per member,
+not per aggregate.
