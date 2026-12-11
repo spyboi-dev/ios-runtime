@@ -1264,7 +1264,11 @@ pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeSetHostVolumeMi
 
 /// Reports the device motor's capabilities for the haptics
 /// fallback ladder. Masks carry one bit per primitive /
-/// predefined-effect id.
+/// predefined-effect id. The vendor tier rides along:
+/// `oppo_linear_motor` flags the OPPO vendor feature, and
+/// `richtap_kind`/`richtap_milli` carry the RichTap version
+/// (kind 0 = absent, 1 = numeric engine version, 2 =
+/// Xiaomi MiHaptic string version parsed to thousandths).
 #[no_mangle]
 pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeSetHapticCaps(
     _env: *mut std::ffi::c_void,
@@ -1273,13 +1277,42 @@ pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeSetHapticCaps(
     effect_mask: c_int,
     amplitude_control: c_int,
     has_vibrator: c_int,
+    oppo_linear_motor: c_int,
+    richtap_kind: c_int,
+    richtap_milli: c_int,
 ) {
+    let richtap = match richtap_kind {
+        1 => Some(uikit::haptics::RichTapVersion::Engine(
+            richtap_milli.clamp(0, u16::MAX as c_int) as u16,
+        )),
+        2 => Some(uikit::haptics::RichTapVersion::MiHaptic(
+            richtap_milli.clamp(0, u16::MAX as c_int) as u16,
+        )),
+        _ => None,
+    };
     crate::haptics::set_caps(uikit::haptics::MotorCaps {
         has_vibrator: has_vibrator != 0,
         primitive_mask: primitive_mask as u32,
         effect_mask: effect_mask as u32,
         amplitude_control: amplitude_control != 0,
+        vendor: uikit::haptics::VendorCaps {
+            oppo_linear_motor: oppo_linear_motor != 0,
+            richtap,
+        },
     });
+}
+
+/// Reports that a vendor tap was rejected by the vendor
+/// interface (`kind` is the encoding kind: 4 = OPPO, 5 =
+/// RichTap). The vendor is demoted for the session and
+/// later taps re-select from the remaining tiers.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeReportHapticVendorReject(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    kind: c_int,
+) {
+    crate::haptics::report_vendor_reject(kind);
 }
 
 /// Pulls the next guest haptic request into `out` (encoding:
