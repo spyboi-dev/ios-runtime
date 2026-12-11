@@ -1818,6 +1818,16 @@ impl LibSysState {
         if self.closed_fds.contains(&fd) {
             return -1;
         }
+        if let Some(Fd::Socket(sock)) = self.fds.get(&fd) {
+            let sock = Rc::clone(sock);
+            return match sock.borrow_mut().send(bytes, 0) {
+                Ok(n) => n as i64,
+                Err(e) => {
+                    self.fd_errno = e;
+                    -1
+                }
+            };
+        }
         match self.fds.get_mut(&fd) {
             Some(Fd::Stdout) => {
                 self.write_stdout(log_lines, bytes, false);
@@ -1840,16 +1850,6 @@ impl LibSysState {
                     -1
                 }
             }
-            Some(Fd::Socket(sock)) => {
-                let sock = Rc::clone(sock);
-                match sock.borrow_mut().send(bytes, 0) {
-                    Ok(n) => n as i64,
-                    Err(e) => {
-                        self.fd_errno = e;
-                        -1
-                    }
-                }
-            }
             _ => -1,
         }
     }
@@ -1857,6 +1857,16 @@ impl LibSysState {
     fn fd_read(&mut self, fd: i32, out: &mut [u8]) -> i64 {
         if self.closed_fds.contains(&fd) {
             return -1;
+        }
+        if let Some(Fd::Socket(sock)) = self.fds.get(&fd) {
+            let sock = Rc::clone(sock);
+            return match sock.borrow_mut().recv(out, 0) {
+                Ok((n, _)) => n as i64,
+                Err(e) => {
+                    self.fd_errno = e;
+                    -1
+                }
+            };
         }
         match self.fds.get_mut(&fd) {
             Some(Fd::Stdin) => 0,
@@ -1875,16 +1885,6 @@ impl LibSysState {
                         n as i64
                     }
                     None => -1,
-                }
-            }
-            Some(Fd::Socket(sock)) => {
-                let sock = Rc::clone(sock);
-                match sock.borrow_mut().recv(out, 0) {
-                    Ok((n, _)) => n as i64,
-                    Err(e) => {
-                        self.fd_errno = e;
-                        -1
-                    }
                 }
             }
             _ => -1,
@@ -2681,7 +2681,8 @@ fn fd_writable(state: &HleState, fd: i32, _depth: u32) -> bool {
     match state.libsys.fds.get(&fd) {
         Some(Fd::Socket(sock)) => {
             let sock = Rc::clone(sock);
-            sock.borrow_mut().writable()
+            let ready = sock.borrow_mut().writable();
+            ready
         }
         Some(Fd::PipeWrite(_)) => true,
         Some(Fd::File(_)) | Some(Fd::Stdout) | Some(Fd::Stderr) => true,
@@ -2693,7 +2694,8 @@ fn fd_exception(state: &HleState, fd: i32) -> bool {
     match state.libsys.fds.get(&fd) {
         Some(Fd::Socket(sock)) => {
             let sock = Rc::clone(sock);
-            sock.borrow_mut().pending_error() != 0
+            let err = sock.borrow_mut().pending_error();
+            err != 0
         }
         _ => false,
     }

@@ -256,6 +256,23 @@ pub fn format_sockaddr(addr: &GuestAddr) -> Vec<u8> {
     }
 }
 
+/// MSG_PEEK on a raw fd (std's Unix peek is unstable).
+fn peek_stream(fd: i32, buf: &mut [u8]) -> std::io::Result<usize> {
+    let n = unsafe {
+        libc::recv(
+            fd,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len(),
+            libc::MSG_PEEK,
+        )
+    };
+    if n < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
+}
+
 /// The loopback-only bind rule: a non-loopback bind address
 /// becomes the loopback address of its family, same port.
 fn loopback_bind(addr: SocketAddr) -> SocketAddr {
@@ -871,7 +888,7 @@ impl GuestSocket {
                 loop {
                     let slice = &mut out[filled..];
                     let got = if peek {
-                        stream.peek(slice)
+                        peek_stream(stream.as_raw_fd(), slice)
                     } else {
                         stream.read(slice)
                     };
@@ -1107,7 +1124,7 @@ impl GuestSocket {
             }
             Inner::Unix(stream) => {
                 let mut buf = [0u8; 8192];
-                stream.peek(&mut buf).unwrap_or(0) as i64
+                peek_stream(stream.as_raw_fd(), &mut buf).unwrap_or(0) as i64
             }
             Inner::Udp(sock) => {
                 let mut buf = [0u8; 65536];
@@ -1115,7 +1132,7 @@ impl GuestSocket {
             }
             Inner::UnixDgram(sock) => {
                 let mut buf = [0u8; 65536];
-                sock.peek(&mut buf).unwrap_or(0) as i64
+                peek_stream(sock.as_raw_fd(), &mut buf).unwrap_or(0) as i64
             }
             Inner::TcpListener(_) | Inner::UnixListener(_) => 1,
             Inner::Unbound => 0,
@@ -1465,7 +1482,14 @@ mod tests {
 
         let mut client = GuestSocket::new(AF_INET, SOCK_DGRAM, 0).unwrap();
         client.connect(&addr, None).unwrap();
-        client.send(b"hello", 0).unwrap();
+        // Some sandboxes refuse UDP sendto outright (EPERM);
+        // the echo assertions run wherever UDP is permitted
+        // (CI, device).
+        match client.send(b"hello", 0) {
+            Ok(_) => {}
+            Err(1) => return,
+            Err(e) => panic!("udp send failed: {e}"),
+        }
 
         let mut buf = [0u8; 32];
         let (n, from) = server.recv(&mut buf, 0).unwrap();
