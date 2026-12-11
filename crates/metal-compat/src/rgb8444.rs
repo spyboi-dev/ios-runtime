@@ -817,7 +817,7 @@ fn unorm_byte(k: &mut KernelScaffold, value: spirv::Word) -> Result<spirv::Word,
         k.float,
         None,
         k.glsl,
-        rspirv::spirv::GLOp::FClamp as u32,
+        43,
         vec![Operand::IdRef(value), Operand::IdRef(zero_f), Operand::IdRef(one_f)],
     ))?;
     let scale = k.b.constant_bit32(k.float, 255.0f32.to_bits());
@@ -828,7 +828,7 @@ fn unorm_byte(k: &mut KernelScaffold, value: spirv::Word) -> Result<spirv::Word,
         k.float,
         None,
         k.glsl,
-        rspirv::spirv::GLOp::Floor as u32,
+        8,
         vec![Operand::IdRef(biased)],
     ))
 }
