@@ -16,7 +16,6 @@ MP4 playback: ISO-BMFF demuxing (`crates/avfoundation/src/mp4.rs`) parses ftyp/m
 
 Mach clock at the guest's rate: `mach_absolute_time` now returns a virtual 24 MHz counter (`ticks = elapsed_ns * 24 / 1000` from the session start instant, monotonic non-decreasing) and `mach_timebase_info` reports numer 125 / denom 3 (125/3 ns per tick), replacing elapsed nanoseconds with a 1/1 timebase. Guest code converting with Apple's hardcoded 1/24000000 constant and guest code converting through the timebase now agree; before, the constant path was off by 41.67x. One elapsed source (`MachClock` in `crates/android-bridge/src/guest_libsystem.rs`) backs the tick counter, `mach_continuous_time` and its approximate variants (aliased to the same counter; no sleep model, so continuous equals absolute), `clock_gettime` monotonic ids, `CACurrentMediaTime`, display-link timestamps, and the frame pacer. `clock_getres` reports 42 ns for monotonic ids (one tick, rounded up). Gate: `mach_clock_probe` (timebase 125/3; a 250 ms virtual advance moves the counter 6,000,000 ticks within scheduling slack; hardcoded-constant and timebase conversions agree; media and monotonic clocks agree; monotonic over 100,000 calls). Oracle: iDroid #447 (research round 28, `docs/reference/idroid.md`); semantics only, our own code.
 
-
 ## v0.144.0 (2026-12-11)
 
 ## Unreleased
