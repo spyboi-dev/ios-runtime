@@ -46,8 +46,30 @@
 //! pending for the next one. Any uncertain state (size
 //! change, missing retained frame) falls back to a
 //! full-frame copy rather than reusing a stale region.
+//!
+//! Tile hashing fans out over horizontal tile-row bands
+//! on a small persistent thread pool: each band hashes
+//! its rows into its own slots of the output, so the
+//! hash set is bit-identical to the serial loop for
+//! every frame. Small frames and hosts without spare
+//! threads stay serial, and
+//! `IOS_RUNTIME_PARALLEL_DAMAGE_HASH=0` pins the serial
+//! path.
+//!
+//! An active-motion bypass covers sustained full-screen
+//! animation, where hashing a 10-18 MiB scanout costs
+//! more than the copy it saves: a frame arriving under
+//! 40 ms after the previous one and changing at least
+//! half its pixels switches the next 24 presents to
+//! full-damage copies with no hashing. A pause of 40 ms
+//! or more exits the bypass and the next present hashes
+//! again (rehashing the retained frame once, since
+//! bypass copies leave its hashes stale). Bypass state
+//! is reported in `PresentStats`.
 
 use std::cell::Cell;
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Edge length of one hash tile, in frame pixels. Tiles
 /// clip at the right and bottom frame edges.
@@ -56,6 +78,18 @@ pub const TILE_SIZE: u32 = 64;
 /// Most rects a damage set keeps before folding into its
 /// bounding box.
 pub const MAX_DAMAGE_RECTS: usize = 8;
+
+/// Fewest tiles a frame needs before parallel hashing
+/// pays for the fan-out; smaller frames hash serially.
+pub const PARALLEL_MIN_TILES: u32 = 64;
+
+/// Frame gap under which a present counts as active
+/// motion for the bypass trigger and the bypass hold.
+pub const MOTION_BYPASS_GAP: Duration = Duration::from_millis(40);
+
+/// Presents a motion trigger switches to full-damage
+/// copies before the bypass re-probes on its own.
+pub const MOTION_BYPASS_FRAMES: u32 = 24;
 
 /// One damaged rectangle in frame pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -343,6 +377,244 @@ pub fn tile_hashes(frame: &[u8], w: u32, h: u32) -> Vec<u64> {
     hashes
 }
 
+/// Whether parallel tile hashing is on. On unless
+/// `IOS_RUNTIME_PARALLEL_DAMAGE_HASH=0` pins the serial
+/// path. Read once per process.
+pub fn parallel_damage_hash_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parallel_enabled_from(std::env::var("IOS_RUNTIME_PARALLEL_DAMAGE_HASH").ok().as_deref()))
+}
+
+fn parallel_enabled_from(value: Option<&str>) -> bool {
+    value != Some("0")
+}
+
+/// Hash the tile rows in `[row_lo, row_hi)` into `out`
+/// (row-major over the full grid). The one hashing loop
+/// both the serial and banded paths run, so banded
+/// output is bit-identical by construction.
+fn hash_tile_rows(frame: &[u8], w: u32, h: u32, row_lo: u32, row_hi: u32, out: &mut [u64]) {
+    let (tiles_x, _) = tile_grid(w, h);
+    for ty in row_lo..row_hi {
+        for tx in 0..tiles_x {
+            out[(ty * tiles_x + tx) as usize] = hash_tile(frame, w, tile_rect(tx, ty, w, h));
+        }
+    }
+}
+
+/// One banded hashing job shared with the pool workers.
+/// The frame and output pointers stay valid for the
+/// whole job: the present thread blocks until every
+/// band reports done before touching either again.
+struct HashJob {
+    frame: *const u8,
+    frame_len: usize,
+    w: u32,
+    h: u32,
+    out: *mut u64,
+    tiles_y: u32,
+    bands: u32,
+}
+
+// SAFETY: the job's pointers are only dereferenced by
+// workers while the submitting thread waits for the
+// band completion count, and bands write disjoint
+// output slots.
+unsafe impl Send for HashJob {}
+
+struct PoolState {
+    generation: u64,
+    job: Option<HashJob>,
+    remaining: usize,
+}
+
+/// Persistent band workers for tile hashing. Workers
+/// park on a condvar between presents; the present
+/// thread takes band 0 itself and waits for the rest.
+struct HashPool {
+    state: Mutex<PoolState>,
+    wake: Condvar,
+    done: Condvar,
+    workers: usize,
+}
+
+impl HashPool {
+    fn new(workers: usize) -> Option<std::sync::Arc<Self>> {
+        let pool = std::sync::Arc::new(Self {
+            state: Mutex::new(PoolState {
+                generation: 0,
+                job: None,
+                remaining: 0,
+            }),
+            wake: Condvar::new(),
+            done: Condvar::new(),
+            workers,
+        });
+        for band in 1..=workers {
+            let worker_pool = std::sync::Arc::clone(&pool);
+            let spawned = std::thread::Builder::new()
+                .name(format!("damage-hash-{band}"))
+                .spawn(move || worker_pool.worker_loop(band as u32));
+            if spawned.is_err() {
+                // A worker failed to spawn; the pool would
+                // wait forever for its band. Drop the pool
+                // and stay serial. Already-spawned workers
+                // park on the condvar and never wake,
+                // which is harmless.
+                return None;
+            }
+        }
+        Some(pool)
+    }
+
+    fn worker_loop(&self, band: u32) {
+        let mut seen_generation = 0u64;
+        loop {
+            let job = {
+                let mut state = self.state.lock().expect("hash pool lock");
+                while state.generation == seen_generation {
+                    state = self.wake.wait(state).expect("hash pool wait");
+                }
+                seen_generation = state.generation;
+                match &state.job {
+                    Some(job) => HashJob {
+                        frame: job.frame,
+                        frame_len: job.frame_len,
+                        w: job.w,
+                        h: job.h,
+                        out: job.out,
+                        tiles_y: job.tiles_y,
+                        bands: job.bands,
+                    },
+                    None => continue,
+                }
+            };
+            if band < job.bands {
+                let (row_lo, row_hi) = band_rows(job.tiles_y, job.bands, band);
+                if row_lo < row_hi {
+                    // SAFETY: see HashJob. Bands partition
+                    // the tile rows, so output slots are
+                    // disjoint across bands.
+                    let frame = unsafe { std::slice::from_raw_parts(job.frame, job.frame_len) };
+                    let (tiles_x, _) = tile_grid(job.w, job.h);
+                    let out = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            job.out,
+                            (tiles_x * job.tiles_y) as usize,
+                        )
+                    };
+                    hash_tile_rows(frame, job.w, job.h, row_lo, row_hi, out);
+                }
+            }
+            let mut state = self.state.lock().expect("hash pool lock");
+            state.remaining -= 1;
+            if state.remaining == 0 {
+                self.done.notify_all();
+            }
+        }
+    }
+
+    /// Hash `frame` across the pool; the calling thread
+    /// runs band 0. Returns the hash set and whether the
+    /// pool actually ran (false = serial fallback).
+    fn hash(&self, frame: &[u8], w: u32, h: u32) -> (Vec<u64>, bool) {
+        let (tiles_x, tiles_y) = tile_grid(w, h);
+        let bands = ((self.workers + 1) as u32).min(tiles_y);
+        if bands < 2 {
+            return (tile_hashes(frame, w, h), false);
+        }
+        let mut out = vec![0u64; (tiles_x * tiles_y) as usize];
+        {
+            let mut state = self.state.lock().expect("hash pool lock");
+            state.job = Some(HashJob {
+                frame: frame.as_ptr(),
+                frame_len: frame.len(),
+                w,
+                h,
+                out: out.as_mut_ptr(),
+                tiles_y,
+                bands,
+            });
+            state.remaining = self.workers;
+            state.generation += 1;
+            self.wake.notify_all();
+        }
+        let (row_lo, row_hi) = band_rows(tiles_y, bands, 0);
+        hash_tile_rows(frame, w, h, row_lo, row_hi, &mut out);
+        let mut state = self.state.lock().expect("hash pool lock");
+        while state.remaining > 0 {
+            state = self.done.wait(state).expect("hash pool wait");
+        }
+        state.job = None;
+        (out, true)
+    }
+}
+
+/// Tile-row range of one band: bands partition
+/// `[0, tiles_y)` as evenly as integer division allows.
+fn band_rows(tiles_y: u32, bands: u32, band: u32) -> (u32, u32) {
+    let lo = tiles_y * band / bands;
+    let hi = tiles_y * (band + 1) / bands;
+    (lo, hi)
+}
+
+/// The process-wide hash pool, spawned on first use.
+/// `None` when the host reports one core (or thread
+/// spawn fails): hashing stays serial.
+fn hash_pool() -> Option<&'static std::sync::Arc<HashPool>> {
+    static POOL: OnceLock<Option<std::sync::Arc<HashPool>>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8);
+        if threads < 2 {
+            return None;
+        }
+        HashPool::new(threads - 1)
+    })
+    .as_ref()
+}
+
+/// Hash every tile of a frame across the persistent
+/// pool's row bands. Bit-identical to `tile_hashes`
+/// for every frame; falls back to the serial loop when
+/// the pool is unavailable or the grid has one tile
+/// row. Ignores the env kill-switch and the small-frame
+/// floor: `tile_hashes_auto` applies those.
+pub fn tile_hashes_parallel(frame: &[u8], w: u32, h: u32) -> Vec<u64> {
+    hash_frame_pooled(frame, w, h).0
+}
+
+fn hash_frame_pooled(frame: &[u8], w: u32, h: u32) -> (Vec<u64>, bool) {
+    if frame.len() != (w * h * 4) as usize {
+        return (Vec::new(), false);
+    }
+    match hash_pool() {
+        Some(pool) => pool.hash(frame, w, h),
+        None => (tile_hashes(frame, w, h), false),
+    }
+}
+
+/// Hash a frame the way presents do: parallel when the
+/// kill-switch allows it and the frame clears
+/// `PARALLEL_MIN_TILES`, serial otherwise. Returns the
+/// hashes and whether the pool ran.
+pub fn tile_hashes_auto(frame: &[u8], w: u32, h: u32) -> (Vec<u64>, bool) {
+    hash_frame(frame, w, h, parallel_damage_hash_enabled())
+}
+
+fn hash_frame(frame: &[u8], w: u32, h: u32, parallel_allowed: bool) -> (Vec<u64>, bool) {
+    if frame.len() != (w * h * 4) as usize {
+        return (Vec::new(), false);
+    }
+    let (tiles_x, tiles_y) = tile_grid(w, h);
+    if !parallel_allowed || tiles_x * tiles_y < PARALLEL_MIN_TILES || tiles_y < 2 {
+        return (tile_hashes(frame, w, h), false);
+    }
+    hash_frame_pooled(frame, w, h)
+}
+
 /// Which tiles changed between two hash sets of the same
 /// grid. A length mismatch marks every tile changed.
 fn changed_tiles(fresh: &[u64], retained: &[u64]) -> Vec<bool> {
@@ -364,7 +636,10 @@ pub fn tile_diff_rects(fresh: &[u8], retained: &[u8], w: u32, h: u32) -> Vec<Dam
     if fresh.len() != (w * h * 4) as usize || retained.len() != fresh.len() {
         return vec![DamageRect::full(w, h)];
     }
-    let changed = changed_tiles(&tile_hashes(fresh, w, h), &tile_hashes(retained, w, h));
+    let changed = changed_tiles(
+        &tile_hashes_auto(fresh, w, h).0,
+        &tile_hashes_auto(retained, w, h).0,
+    );
     let (tiles_x, tiles_y) = tile_grid(w, h);
     let mut rects = Vec::new();
     for ty in 0..tiles_y {
@@ -387,7 +662,10 @@ pub fn tile_refined_diff_rects(fresh: &[u8], retained: &[u8], w: u32, h: u32) ->
     if fresh.len() != (w * h * 4) as usize || retained.len() != fresh.len() {
         return vec![DamageRect::full(w, h)];
     }
-    let changed = changed_tiles(&tile_hashes(fresh, w, h), &tile_hashes(retained, w, h));
+    let changed = changed_tiles(
+        &tile_hashes_auto(fresh, w, h).0,
+        &tile_hashes_auto(retained, w, h).0,
+    );
     refined_rects(fresh, retained, w, h, &changed)
 }
 
@@ -457,6 +735,43 @@ fn refined_rects(
         rects.push(done);
     }
     rects
+}
+
+/// Exact count of pixels that differ between two
+/// same-size frames, scanning only changed tiles
+/// (unchanged tiles contribute zero by hash equality).
+/// The motion-bypass trigger reads this as a fraction
+/// of `w * h`.
+fn changed_pixel_count(fresh: &[u8], retained: &[u8], w: u32, h: u32, changed: &[bool]) -> u64 {
+    let (tiles_x, tiles_y) = tile_grid(w, h);
+    let row_bytes = (w * 4) as usize;
+    let mut count: u64 = 0;
+    for ty in 0..tiles_y {
+        for tx in 0..tiles_x {
+            if !changed
+                .get((ty * tiles_x + tx) as usize)
+                .copied()
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let rect = tile_rect(tx, ty, w, h);
+            for row in 0..rect.h as usize {
+                let start = (rect.y as usize + row) * row_bytes + rect.x as usize * 4;
+                let f = &fresh[start..start + (rect.w * 4) as usize];
+                let r = &retained[start..start + (rect.w * 4) as usize];
+                if f == r {
+                    continue;
+                }
+                for x in 0..rect.w as usize {
+                    if f[x * 4..x * 4 + 4] != r[x * 4..x * 4 + 4] {
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    count
 }
 
 /// Monotonic damage epoch. Bumped on any noted damage,
@@ -596,6 +911,19 @@ pub struct PresentStats {
     pub full_bytes: u64,
     /// Damage rects blitted, after coalescing and capping.
     pub rects: u64,
+    /// Presents that hashed on the parallel pool.
+    pub parallel_hashes: u64,
+    /// Presents that hashed serially (small frame,
+    /// kill-switch, or no pool).
+    pub serial_hashes: u64,
+    /// Presents copied full-frame under the active-motion
+    /// bypass (hashing skipped).
+    pub bypass_presents: u64,
+    /// Times a motion trigger entered the bypass.
+    pub bypass_entries: u64,
+    /// Whether the bypass is holding right now: the next
+    /// present inside the motion gap skips hashing.
+    pub bypass_active: bool,
 }
 
 /// A retained frame + letterboxed canvas pair. The window
@@ -621,11 +949,56 @@ pub struct PresentCanvas {
     /// and fallback presents; rechecked after hashing.
     epoch: DamageEpoch,
     stats: PresentStats,
+    /// When the previous present landed, for the motion
+    /// gap. `None` before the first present.
+    last_present_at: Option<Instant>,
+    /// Bypass presents still owed; 0 = hashing normally.
+    bypass_remaining: u32,
+    /// The retained frame moved under bypass copies, so
+    /// `tile_hashes` no longer describes it. The next
+    /// hashed present rehashes the retained frame first.
+    hashes_stale: bool,
+    /// Test/probe knob: pin hashing to the serial path
+    /// regardless of the env kill-switch.
+    force_serial_hash: bool,
 }
 
 impl PresentCanvas {
     pub fn stats(&self) -> PresentStats {
-        self.stats
+        let mut stats = self.stats;
+        stats.bypass_active = self.bypass_remaining > 0;
+        stats
+    }
+
+    /// Bypass presents still owed before hashing resumes
+    /// on its own (a pause of `MOTION_BYPASS_GAP` or more
+    /// exits sooner).
+    pub fn bypass_remaining(&self) -> u32 {
+        self.bypass_remaining
+    }
+
+    /// Pin this canvas to serial (`true`) or pooled
+    /// (`false`) tile hashing. Probes use it to run the
+    /// serial and parallel paths side by side; production
+    /// canvases leave it off and follow
+    /// `IOS_RUNTIME_PARALLEL_DAMAGE_HASH`.
+    pub fn set_force_serial_hash(&mut self, force_serial: bool) {
+        self.force_serial_hash = force_serial;
+    }
+
+    fn hash_fresh(&mut self, frame: &[u8], w: u32, h: u32) -> Vec<u64> {
+        let (hashes, pooled) = hash_frame(
+            frame,
+            w,
+            h,
+            parallel_damage_hash_enabled() && !self.force_serial_hash,
+        );
+        if pooled {
+            self.stats.parallel_hashes += 1;
+        } else {
+            self.stats.serial_hashes += 1;
+        }
+        hashes
     }
 
     pub fn generation(&self) -> u64 {
@@ -661,7 +1034,7 @@ impl PresentCanvas {
         noted: &[DamageRect],
         noted_full: bool,
     ) -> Vec<u8> {
-        self.present_with_hook(
+        self.present_at(
             fresh,
             frame_w,
             frame_h,
@@ -671,6 +1044,38 @@ impl PresentCanvas {
             offset_y,
             noted,
             noted_full,
+            Instant::now(),
+        )
+    }
+
+    /// `present` at an explicit arrival time. The motion
+    /// bypass reads frame gaps from `now`; probes drive
+    /// it with synthetic times so bypass entry, hold, and
+    /// pause-exit are deterministic.
+    pub fn present_at(
+        &mut self,
+        fresh: &[u8],
+        frame_w: u32,
+        frame_h: u32,
+        canvas_w: u32,
+        canvas_h: u32,
+        offset_x: u32,
+        offset_y: u32,
+        noted: &[DamageRect],
+        noted_full: bool,
+        now: Instant,
+    ) -> Vec<u8> {
+        self.present_timed(
+            fresh,
+            frame_w,
+            frame_h,
+            canvas_w,
+            canvas_h,
+            offset_x,
+            offset_y,
+            noted,
+            noted_full,
+            now,
             &|_| {},
         )
     }
@@ -694,6 +1099,35 @@ impl PresentCanvas {
         noted_full: bool,
         mid_diff: &dyn Fn(&DamageEpoch),
     ) -> Vec<u8> {
+        self.present_timed(
+            fresh,
+            frame_w,
+            frame_h,
+            canvas_w,
+            canvas_h,
+            offset_x,
+            offset_y,
+            noted,
+            noted_full,
+            Instant::now(),
+            mid_diff,
+        )
+    }
+
+    fn present_timed(
+        &mut self,
+        fresh: &[u8],
+        frame_w: u32,
+        frame_h: u32,
+        canvas_w: u32,
+        canvas_h: u32,
+        offset_x: u32,
+        offset_y: u32,
+        noted: &[DamageRect],
+        noted_full: bool,
+        now: Instant,
+        mid_diff: &dyn Fn(&DamageEpoch),
+    ) -> Vec<u8> {
         let frame_bytes = (frame_w * frame_h * 4) as usize;
         let full_copy_bytes = frame_bytes as u64 * 2;
         self.stats.presents += 1;
@@ -707,8 +1141,29 @@ impl PresentCanvas {
             && fresh.len() == frame_bytes;
         if !size_ok || noted_full {
             return self.present_full(
-                fresh, frame_w, frame_h, canvas_w, canvas_h, offset_x, offset_y,
+                fresh, frame_w, frame_h, canvas_w, canvas_h, offset_x, offset_y, now,
             );
+        }
+
+        // Motion gap since the previous present. A pause
+        // of MOTION_BYPASS_GAP or more exits the bypass:
+        // this present hashes again (the re-probe).
+        let gap = self
+            .last_present_at
+            .map(|last| now.saturating_duration_since(last));
+        let in_motion = gap.is_some_and(|gap| gap < MOTION_BYPASS_GAP);
+        if self.bypass_remaining > 0 {
+            if in_motion {
+                // Bypass hold: full-damage copy, no
+                // hashing. Noted damage is covered by the
+                // full copy; the epoch recheck guards
+                // diffs, and there is no diff to guard.
+                self.bypass_remaining -= 1;
+                return self.present_bypass_copy(
+                    fresh, frame_w, frame_h, canvas_w, offset_x, offset_y, now,
+                );
+            }
+            self.bypass_remaining = 0;
         }
 
         // Noted damage is an epoch event; it is included in
@@ -719,19 +1174,37 @@ impl PresentCanvas {
             self.epoch.bump();
         }
         let epoch_before = self.epoch.get();
-        let fresh_hashes = tile_hashes(fresh, frame_w, frame_h);
+        if self.hashes_stale {
+            // Bypass copies moved the retained frame
+            // without hashing it; rehash it once so the
+            // diff compares like with like.
+            let retained = std::mem::take(&mut self.frame);
+            self.tile_hashes = self.hash_fresh(&retained, frame_w, frame_h);
+            self.frame = retained;
+            self.hashes_stale = false;
+        }
+        let fresh_hashes = self.hash_fresh(fresh, frame_w, frame_h);
         mid_diff(&self.epoch);
         if self.epoch.get() != epoch_before {
             // The diff raced a damage or fallback event:
             // discard it and repair in full, never skip.
             return self.present_full(
-                fresh, frame_w, frame_h, canvas_w, canvas_h, offset_x, offset_y,
+                fresh, frame_w, frame_h, canvas_w, canvas_h, offset_x, offset_y, now,
             );
         }
 
         // Damage = guest-noted rects union the tile-filtered
         // frame diff, coalesced and capped.
         let changed = changed_tiles(&fresh_hashes, &self.tile_hashes);
+        // Motion trigger: a frame inside the motion gap
+        // changing at least half its pixels switches the
+        // next MOTION_BYPASS_FRAMES presents to bypass
+        // copies. This frame still diffs and blits
+        // normally; the count reads the pre-blit retained
+        // frame.
+        let trigger = in_motion
+            && changed_pixel_count(fresh, &self.frame, frame_w, frame_h, &changed) * 2
+                >= frame_w as u64 * frame_h as u64;
         let mut damage = DamageSet::new();
         for rect in noted {
             damage.add_clipped(*rect, frame_w, frame_h);
@@ -767,6 +1240,42 @@ impl PresentCanvas {
         self.stats.copied_bytes += copied;
         self.stats.rects += damage.len() as u64;
         self.generation += 1;
+        self.last_present_at = Some(now);
+        if trigger {
+            self.bypass_remaining = MOTION_BYPASS_FRAMES;
+            self.stats.bypass_entries += 1;
+        }
+        self.canvas.clone()
+    }
+
+    /// One bypass present: the whole frame copies into
+    /// the retained frame and the canvas with no hashing
+    /// and no diff. The retained hashes go stale until
+    /// the next hashed present rehashes the frame.
+    fn present_bypass_copy(
+        &mut self,
+        fresh: &[u8],
+        frame_w: u32,
+        frame_h: u32,
+        canvas_w: u32,
+        offset_x: u32,
+        offset_y: u32,
+        now: Instant,
+    ) -> Vec<u8> {
+        self.frame.copy_from_slice(fresh);
+        let row_bytes = (frame_w * 4) as usize;
+        let canvas_row = (canvas_w * 4) as usize;
+        for y in 0..frame_h as usize {
+            let src = y * row_bytes;
+            let dst = (offset_y as usize + y) * canvas_row + offset_x as usize * 4;
+            self.canvas[dst..dst + row_bytes].copy_from_slice(&fresh[src..src + row_bytes]);
+        }
+        self.hashes_stale = true;
+        self.stats.bypass_presents += 1;
+        self.stats.copied_bytes += (frame_w * frame_h * 4) as u64 * 2;
+        self.stats.rects += 1;
+        self.generation += 1;
+        self.last_present_at = Some(now);
         self.canvas.clone()
     }
 
@@ -779,16 +1288,21 @@ impl PresentCanvas {
         canvas_h: u32,
         offset_x: u32,
         offset_y: u32,
+        now: Instant,
     ) -> Vec<u8> {
         // A full present is a fallback event (first frame,
-        // size change, forced full, epoch repair).
+        // size change, forced full, epoch repair). It
+        // rehashes the retained frame, so any bypass ends
+        // here.
         self.epoch.bump();
+        self.bypass_remaining = 0;
+        self.hashes_stale = false;
         self.frame_w = frame_w;
         self.frame_h = frame_h;
         self.canvas_w = canvas_w;
         self.canvas_h = canvas_h;
         self.frame = fresh.to_vec();
-        self.tile_hashes = tile_hashes(fresh, frame_w, frame_h);
+        self.tile_hashes = self.hash_fresh(fresh, frame_w, frame_h);
         self.canvas = vec![0u8; (canvas_w * canvas_h * 4) as usize];
         for pixel in self.canvas.chunks_exact_mut(4) {
             pixel[3] = 255;
@@ -804,6 +1318,7 @@ impl PresentCanvas {
         self.stats.copied_bytes += (frame_w * frame_h * 4) as u64 * 2;
         self.stats.rects += 1;
         self.generation += 1;
+        self.last_present_at = Some(now);
         self.canvas.clone()
     }
 }
@@ -1379,6 +1894,346 @@ mod tests {
         canvas.present_with_hook(&f3, w, h, w, h, 0, 0, &[], false, &|_| {});
         assert_eq!(canvas.stats().full_presents, 2);
         assert_eq!(canvas.stats().copied_bytes - copied_before, 4 * 4 * 4 * 2);
+    }
+
+    fn noisy_frame(w: u32, h: u32, seed: u64) -> Vec<u8> {
+        // Deterministic xorshift fill: every tile differs.
+        let mut state = seed | 1;
+        let mut v = vec![0u8; (w * h * 4) as usize];
+        for chunk in v.chunks_exact_mut(8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            chunk.copy_from_slice(&state.to_le_bytes());
+        }
+        v
+    }
+
+    #[test]
+    fn parallel_hashes_match_serial_bit_for_bit() {
+        // Full tiles, clipped edges, single tile row, and
+        // a scanout-sized frame: banded output equals the
+        // serial loop everywhere.
+        for (w, h) in [(64, 64), (100, 70), (200, 150), (640, 640), (1170, 2532), (1920, 64)] {
+            let f = noisy_frame(w, h, 0x9e37_79b9 ^ (w as u64) << 16 ^ h as u64);
+            assert_eq!(
+                tile_hashes_parallel(&f, w, h),
+                tile_hashes(&f, w, h),
+                "{w}x{h}"
+            );
+            assert_eq!(tile_hashes_auto(&f, w, h).0, tile_hashes(&f, w, h), "{w}x{h}");
+        }
+        // Bad length stays empty on every path.
+        assert!(tile_hashes_parallel(&[0u8; 12], 64, 64).is_empty());
+        assert!(tile_hashes_auto(&[0u8; 12], 64, 64).0.is_empty());
+    }
+
+    #[test]
+    fn parallel_kill_switch_parsing() {
+        assert!(!parallel_enabled_from(Some("0")));
+        assert!(parallel_enabled_from(Some("1")));
+        assert!(parallel_enabled_from(Some("")));
+        assert!(parallel_enabled_from(None));
+    }
+
+    #[test]
+    fn band_rows_partition_tile_rows() {
+        for tiles_y in 1..40u32 {
+            for bands in 1..9u32 {
+                let mut covered = 0;
+                for band in 0..bands {
+                    let (lo, hi) = band_rows(tiles_y, bands, band);
+                    assert_eq!(lo, covered, "tiles_y={tiles_y} bands={bands}");
+                    assert!(hi >= lo);
+                    covered = hi;
+                }
+                assert_eq!(covered, tiles_y, "tiles_y={tiles_y} bands={bands}");
+            }
+        }
+    }
+
+    #[test]
+    fn serial_and_parallel_canvases_copy_identically() {
+        let (w, h) = (640, 480);
+        let mut serial = PresentCanvas::default();
+        serial.set_force_serial_hash(true);
+        let mut pooled = PresentCanvas::default();
+        let t0 = Instant::now();
+        let frames: Vec<Vec<u8>> = (0..4)
+            .map(|i| {
+                let mut f = frame(w, h, [10, 20, 30, 255]);
+                paint(
+                    &mut f,
+                    w,
+                    DamageRect {
+                        x: 30 + i * 50,
+                        y: 40 + i * 30,
+                        w: 90,
+                        h: 70,
+                    },
+                    [200, i as u8 * 40, 0, 255],
+                );
+                f
+            })
+            .collect();
+        // Slow cadence (100 ms gaps): no bypass on either
+        // canvas, so copied bytes must match per present.
+        for (i, f) in frames.iter().enumerate() {
+            let at = t0 + Duration::from_millis(100 * i as u64);
+            let out_s = serial.present_at(f, w, h, w, h, 0, 0, &[], false, at);
+            let out_p = pooled.present_at(f, w, h, w, h, 0, 0, &[], false, at);
+            assert_eq!(out_s, out_p, "frame {i}");
+            assert_eq!(out_s, present_full_copy(f, w, h, w, h, 0, 0), "frame {i}");
+            let (ss, sp) = (serial.stats(), pooled.stats());
+            assert_eq!(ss.copied_bytes, sp.copied_bytes, "frame {i}");
+            assert_eq!(ss.rects, sp.rects, "frame {i}");
+            assert_eq!(ss.full_presents, sp.full_presents, "frame {i}");
+        }
+        assert_eq!(serial.stats().parallel_hashes, 0);
+        assert!(serial.stats().serial_hashes > 0);
+        // The pooled canvas reports pooled hashes when a
+        // pool exists on this host; on a single-core host
+        // it reports serial and the identity above is the
+        // whole claim.
+        if hash_pool().is_some() {
+            assert!(pooled.stats().parallel_hashes > 0, "{:?}", pooled.stats());
+        }
+    }
+
+    #[test]
+    fn motion_bypass_enters_holds_and_exits_on_pause() {
+        let (w, h) = (320, 240);
+        let full_bytes = (w * h * 4) as u64 * 2;
+        let mut canvas = PresentCanvas::default();
+        let t0 = Instant::now();
+        let f1 = frame(w, h, [10, 10, 10, 255]);
+        canvas.present_at(&f1, w, h, w, h, 0, 0, &[], false, t0);
+        assert_eq!(canvas.stats().full_presents, 1);
+        assert!(!canvas.stats().bypass_active);
+
+        // 8 ms later, 75% of pixels change: the trigger
+        // frame still diffs normally, then the bypass
+        // arms for the next 24 presents.
+        let mut f2 = f1.clone();
+        paint(
+            &mut f2,
+            w,
+            DamageRect {
+                x: 0,
+                y: 0,
+                w,
+                h: h * 3 / 4,
+            },
+            [220, 0, 0, 255],
+        );
+        let copied_before = canvas.stats().copied_bytes;
+        let out = canvas.present_at(
+            &f2,
+            w,
+            h,
+            w,
+            h,
+            0,
+            0,
+            &[],
+            false,
+            t0 + Duration::from_millis(8),
+        );
+        assert_eq!(out, present_full_copy(&f2, w, h, w, h, 0, 0));
+        assert_eq!(
+            canvas.stats().copied_bytes - copied_before,
+            (w * (h * 3 / 4) * 4) as u64 * 2,
+            "trigger frame copies its refined damage, not full"
+        );
+        assert!(canvas.stats().bypass_active);
+        assert_eq!(canvas.bypass_remaining(), MOTION_BYPASS_FRAMES);
+        assert_eq!(canvas.stats().bypass_entries, 1);
+
+        // Motion continues at 8 ms cadence: bypass frames
+        // copy full damage and stay byte-identical.
+        let mut prev = f2.clone();
+        for i in 0..3u64 {
+            let mut f = prev.clone();
+            paint(
+                &mut f,
+                w,
+                DamageRect {
+                    x: 10 + i as u32 * 20,
+                    y: 200,
+                    w: 30,
+                    h: 20,
+                },
+                [0, 0, 220, 255],
+            );
+            let copied_before = canvas.stats().copied_bytes;
+            let hashes_before =
+                canvas.stats().parallel_hashes + canvas.stats().serial_hashes;
+            let out = canvas.present_at(
+                &f,
+                w,
+                h,
+                w,
+                h,
+                0,
+                0,
+                &[],
+                false,
+                t0 + Duration::from_millis(16 + 8 * i),
+            );
+            assert_eq!(out, present_full_copy(&f, w, h, w, h, 0, 0), "bypass {i}");
+            assert_eq!(
+                canvas.stats().copied_bytes - copied_before,
+                full_bytes,
+                "bypass {i} copies full damage"
+            );
+            assert_eq!(
+                canvas.stats().parallel_hashes + canvas.stats().serial_hashes,
+                hashes_before,
+                "bypass {i} hashes nothing"
+            );
+            assert_eq!(canvas.bypass_remaining(), MOTION_BYPASS_FRAMES - 1 - i as u32);
+            prev = f;
+        }
+        assert_eq!(canvas.stats().bypass_presents, 3);
+
+        // A 50 ms pause exits the bypass: the next present
+        // hashes again and a small change copies small.
+        let mut f3 = prev.clone();
+        paint(
+            &mut f3,
+            w,
+            DamageRect {
+                x: 5,
+                y: 5,
+                w: 4,
+                h: 4,
+            },
+            [0, 220, 0, 255],
+        );
+        let copied_before = canvas.stats().copied_bytes;
+        let out = canvas.present_at(
+            &f3,
+            w,
+            h,
+            w,
+            h,
+            0,
+            0,
+            &[],
+            false,
+            t0 + Duration::from_millis(16 + 24 + 50),
+        );
+        assert_eq!(out, present_full_copy(&f3, w, h, w, h, 0, 0));
+        assert_eq!(canvas.stats().copied_bytes - copied_before, 4 * 4 * 4 * 2);
+        assert!(!canvas.stats().bypass_active);
+        assert_eq!(canvas.bypass_remaining(), 0);
+        assert_eq!(canvas.stats().bypass_entries, 1, "small change re-triggers nothing");
+
+        // The retained hashes are live again: an unchanged
+        // frame copies zero bytes.
+        let copied_before = canvas.stats().copied_bytes;
+        canvas.present_at(
+            &f3,
+            w,
+            h,
+            w,
+            h,
+            0,
+            0,
+            &[],
+            false,
+            t0 + Duration::from_millis(200),
+        );
+        assert_eq!(canvas.stats().copied_bytes, copied_before);
+    }
+
+    #[test]
+    fn slow_or_small_motion_never_triggers_bypass() {
+        let (w, h) = (320, 240);
+        let mut canvas = PresentCanvas::default();
+        let t0 = Instant::now();
+        let f1 = frame(w, h, [10, 10, 10, 255]);
+        canvas.present_at(&f1, w, h, w, h, 0, 0, &[], false, t0);
+        // 75% change but 100 ms later: no trigger.
+        let mut f2 = f1.clone();
+        paint(
+            &mut f2,
+            w,
+            DamageRect {
+                x: 0,
+                y: 0,
+                w,
+                h: h * 3 / 4,
+            },
+            [220, 0, 0, 255],
+        );
+        canvas.present_at(
+            &f2,
+            w,
+            h,
+            w,
+            h,
+            0,
+            0,
+            &[],
+            false,
+            t0 + Duration::from_millis(100),
+        );
+        assert!(!canvas.stats().bypass_active);
+        // 25% change 8 ms later: under the half-frame bar.
+        let mut f3 = f2.clone();
+        paint(
+            &mut f3,
+            w,
+            DamageRect {
+                x: 0,
+                y: h * 3 / 4,
+                w,
+                h: h / 4,
+            },
+            [0, 220, 0, 255],
+        );
+        canvas.present_at(
+            &f3,
+            w,
+            h,
+            w,
+            h,
+            0,
+            0,
+            &[],
+            false,
+            t0 + Duration::from_millis(108),
+        );
+        assert!(!canvas.stats().bypass_active);
+        assert_eq!(canvas.stats().bypass_entries, 0);
+        // Exactly half the pixels at 8 ms: triggers.
+        let mut f4 = f3.clone();
+        paint(
+            &mut f4,
+            w,
+            DamageRect {
+                x: 0,
+                y: 0,
+                w,
+                h: h / 2,
+            },
+            [0, 0, 220, 255],
+        );
+        canvas.present_at(
+            &f4,
+            w,
+            h,
+            w,
+            h,
+            0,
+            0,
+            &[],
+            false,
+            t0 + Duration::from_millis(116),
+        );
+        assert!(canvas.stats().bypass_active);
+        assert_eq!(canvas.stats().bypass_entries, 1);
     }
 
     #[test]

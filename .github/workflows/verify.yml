@@ -61,6 +61,8 @@ jobs:
           - guest_snapshot_probe
           - guest_xpc_probe
           - damage_present_probe
+          - damage_tiles_probe
+          - parallel_damage_hash_probe
           - real_ipa_probe
     steps:
       - uses: actions/checkout@v4
