@@ -425,7 +425,13 @@ unsafe impl Send for HashJob {}
 struct PoolState {
     generation: u64,
     job: Option<HashJob>,
-    remaining: usize,
+    /// Worker bands that have finished hashing for the
+    /// current generation. The submitter waits for
+    /// `bands - 1` (band 0 is its own); each worker
+    /// counts at most once per generation and only when
+    /// its band exists in the job, so reaching the count
+    /// means every band's rows are written.
+    bands_done: u32,
 }
 
 /// Persistent band workers for tile hashing. Workers
@@ -448,7 +454,7 @@ impl HashPool {
             state: Mutex::new(PoolState {
                 generation: 0,
                 job: None,
-                remaining: 0,
+                bands_done: 0,
             }),
             wake: Condvar::new(),
             done: Condvar::new(),
@@ -475,46 +481,51 @@ impl HashPool {
     fn worker_loop(&self, band: u32) {
         let mut seen_generation = 0u64;
         loop {
-            let job = {
+            let (job, generation) = {
                 let mut state = self.state.lock().expect("hash pool lock");
                 while state.generation == seen_generation {
                     state = self.wake.wait(state).expect("hash pool wait");
                 }
                 seen_generation = state.generation;
                 match &state.job {
-                    Some(job) => HashJob {
-                        frame: job.frame,
-                        frame_len: job.frame_len,
-                        w: job.w,
-                        h: job.h,
-                        out: job.out,
-                        tiles_y: job.tiles_y,
-                        bands: job.bands,
-                    },
+                    Some(job) => (
+                        HashJob {
+                            frame: job.frame,
+                            frame_len: job.frame_len,
+                            w: job.w,
+                            h: job.h,
+                            out: job.out,
+                            tiles_y: job.tiles_y,
+                            bands: job.bands,
+                        },
+                        state.generation,
+                    ),
                     None => continue,
                 }
             };
-            if band < job.bands {
-                let (row_lo, row_hi) = band_rows(job.tiles_y, job.bands, band);
-                if row_lo < row_hi {
-                    // SAFETY: see HashJob. Bands partition
-                    // the tile rows, so output slots are
-                    // disjoint across bands.
-                    let frame = unsafe { std::slice::from_raw_parts(job.frame, job.frame_len) };
-                    let (tiles_x, _) = tile_grid(job.w, job.h);
-                    let out = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            job.out,
-                            (tiles_x * job.tiles_y) as usize,
-                        )
-                    };
-                    hash_tile_rows(frame, job.w, job.h, row_lo, row_hi, out);
-                }
+            if band >= job.bands {
+                continue;
+            }
+            let (row_lo, row_hi) = band_rows(job.tiles_y, job.bands, band);
+            if row_lo < row_hi {
+                // SAFETY: see HashJob. Bands partition
+                // the tile rows, so output slots are
+                // disjoint across bands, and the submitter
+                // waits for every band's completion count
+                // before touching the output again.
+                let frame = unsafe { std::slice::from_raw_parts(job.frame, job.frame_len) };
+                let (tiles_x, _) = tile_grid(job.w, job.h);
+                let out = unsafe {
+                    std::slice::from_raw_parts_mut(job.out, (tiles_x * job.tiles_y) as usize)
+                };
+                hash_tile_rows(frame, job.w, job.h, row_lo, row_hi, out);
             }
             let mut state = self.state.lock().expect("hash pool lock");
-            state.remaining -= 1;
-            if state.remaining == 0 {
-                self.done.notify_all();
+            if state.generation == generation {
+                state.bands_done += 1;
+                if state.bands_done >= job.bands - 1 {
+                    self.done.notify_all();
+                }
             }
         }
     }
@@ -541,14 +552,14 @@ impl HashPool {
                 tiles_y,
                 bands,
             });
-            state.remaining = self.workers;
+            state.bands_done = 0;
             state.generation += 1;
             self.wake.notify_all();
         }
         let (row_lo, row_hi) = band_rows(tiles_y, bands, 0);
         hash_tile_rows(frame, w, h, row_lo, row_hi, &mut out);
         let mut state = self.state.lock().expect("hash pool lock");
-        while state.remaining > 0 {
+        while state.bands_done < bands - 1 {
             state = self.done.wait(state).expect("hash pool wait");
         }
         state.job = None;

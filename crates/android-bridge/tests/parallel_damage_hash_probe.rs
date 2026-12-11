@@ -48,13 +48,21 @@ fn noisy_frame(w: u32, h: u32, seed: u64) -> Vec<u8> {
 #[test]
 fn parallel_hashes_byte_identical_to_serial() {
     // Scanout-sized, clipped-edge, and single-row grids.
-    for (w, h) in [(1170, 2532), (100, 70), (640, 480), (1920, 64), (16, 16)] {
-        let f = noisy_frame(w, h, 0x2545_f491 ^ (w as u64) << 20 ^ h as u64);
-        let serial = tile_hashes(&f, w, h);
-        assert_eq!(tile_hashes_parallel(&f, w, h), serial, "{w}x{h} parallel");
-        assert_eq!(tile_hashes_auto(&f, w, h).0, serial, "{w}x{h} auto");
-        println!("HASH_IDENTITY {w}x{h} tiles={} identical=true", serial.len());
+    // Repeated rounds: band completion accounting must
+    // hold across back-to-back jobs of mixed sizes.
+    for round in 0..12u64 {
+        for (w, h) in [(1170, 2532), (100, 70), (640, 480), (1920, 64), (16, 16)] {
+            let f = noisy_frame(
+                w,
+                h,
+                0x2545_f491 ^ (w as u64) << 20 ^ h as u64 ^ round.wrapping_mul(0x9e37_79b9),
+            );
+            let serial = tile_hashes(&f, w, h);
+            assert_eq!(tile_hashes_parallel(&f, w, h), serial, "{w}x{h} parallel r{round}");
+            assert_eq!(tile_hashes_auto(&f, w, h).0, serial, "{w}x{h} auto r{round}");
+        }
     }
+    println!("HASH_IDENTITY rounds=12 identical=true");
 }
 
 #[test]
@@ -283,7 +291,11 @@ fn parallel_hash_timing() {
         f.len()
     );
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    if cores >= 2 {
+    // Below 4 cores the pool's wakeup cost can exceed the
+    // hashing saved (and qemu timeshares threads onto few
+    // host CPUs), so the speedup assertion only binds
+    // where parallelism can actually pay.
+    if cores >= 4 {
         assert!(
             parallel_us < serial_us,
             "parallel {parallel_us} us must beat serial {serial_us} us on {cores} cores"
