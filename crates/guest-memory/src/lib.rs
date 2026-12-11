@@ -2486,11 +2486,17 @@ mod tests {
         let (maddr, mlen) =
             host_range_within(base, mapping.host_len(), base + 4096, 4096, 16384).unwrap();
         // Base may be only host-page aligned under a forced
-        // granule; the seam clamps to the mapping, so the
-        // rounded range starts at the mapping base and ends
-        // at or before the granule end inside the mapping.
-        assert_eq!(maddr, base);
-        assert!(mlen >= 8192 && maddr + mlen <= base + mapping.host_len());
+        // granule (mmap under qemu returns 4K-aligned bases
+        // at any granule offset). The seam rounds the
+        // requested range outward to granule boundaries and
+        // clamps to the mapping: the result starts at the
+        // granule floor of the request or the mapping base,
+        // whichever is later, and covers the whole request.
+        let floor = (base + 4096) & !(16384 - 1);
+        assert_eq!(maddr, floor.max(base));
+        assert!(maddr <= base + 4096);
+        assert!(maddr + mlen >= base + 8192);
+        assert!(maddr + mlen <= base + mapping.host_len());
         mapping.protect_range(4096, 4096, PROT_READ).unwrap();
         assert_eq!(mapping.as_slice()[0], 0x11);
         assert_eq!(mapping.as_slice()[4096], 0x22);

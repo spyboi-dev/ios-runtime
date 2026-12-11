@@ -174,27 +174,20 @@ pub fn authenticate(ptr: u64, key: u8, diversifier: u64) -> u64 {
             // the authentication.
             return strip_pac(ptr);
         }
-        let mut out = ptr;
-        // autia/autib/autda/autdb x0, x1.
-        macro_rules! aut {
-            ($enc:literal) => {
-                unsafe {
-                    core::arch::asm!(
-                        concat!(".inst ", $enc),
-                        inout("x0") out,
-                        in("x1") diversifier,
-                        options(nostack, nomem)
-                    );
-                }
-            };
+        // Authenticate by re-signing instead of executing
+        // autia/autib/autda/autdb: on FEAT_FPAC silicon a
+        // failed AUT* raises SIGILL instead of poisoning,
+        // which would crash the runtime on a bad guest
+        // fixup. Signing never traps, and the comparison
+        // gives the same verdict on FPAC and classic
+        // PAuth hardware.
+        let stripped = strip_pac(ptr);
+        let expected = sign_unauthenticated(stripped, key, diversifier);
+        if expected == ptr {
+            stripped
+        } else {
+            stripped | (1u64 << 63)
         }
-        match key & 3 {
-            KEY_IB => aut!("0xdac11420"),
-            KEY_DA => aut!("0xdac11820"),
-            KEY_DB => aut!("0xdac11c20"),
-            _ => aut!("0xdac11020"),
-        }
-        out
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
