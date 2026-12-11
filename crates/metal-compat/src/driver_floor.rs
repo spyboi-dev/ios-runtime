@@ -262,6 +262,12 @@ impl EffectiveDriver {
             Self::CpuFallback => "cpu",
         }
     }
+
+    /// True when rendering stays on the CPU rasterizer
+    /// because no attempted driver cleared the floor.
+    pub fn is_cpu_fallback(self) -> bool {
+        self == Self::CpuFallback
+    }
 }
 
 impl From<DriverChoice> for EffectiveDriver {
@@ -460,6 +466,34 @@ pub fn apply_turnip_env_defaults() {
     std::env::set_var("TU_DEBUG", resolved);
 }
 
+/// Guest environment variable that keeps Core Animation
+/// off its asynchronous layer path.
+pub const CA_DISABLE_ASYNCHRONOUS: &str = "CA_DISABLE_ASYNCHRONOUS";
+
+/// The `CA_DISABLE_ASYNCHRONOUS` value for a guest process
+/// environment, or `None` when the variable stays unset.
+///
+/// On the CPU rendering path, Core Animation's asynchronous
+/// layers can abort the compositor on a Home transition
+/// (`retain_surface` / `push_surface`, timing-dependent),
+/// so a `CpuFallback` verdict defaults the variable to
+/// `1`. A GPU verdict (system or Turnip) sets nothing. An
+/// explicit same-name override from the guest environment
+/// configuration wins over the default in both directions:
+/// `0` on the CPU path re-enables asynchronous layers, `1`
+/// on a GPU path disables them. (iDroid 77df9aa semantics,
+/// GPL-3.0 oracle only; see `docs/reference/idroid.md`,
+/// round 16.)
+pub fn resolve_ca_async_env(
+    driver: EffectiveDriver,
+    explicit_override: Option<&str>,
+) -> Option<String> {
+    if let Some(value) = explicit_override {
+        return Some(value.to_string());
+    }
+    driver.is_cpu_fallback().then(|| "1".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,5 +588,31 @@ mod tests {
         assert_eq!(resolve_tu_debug(Some("")), "noubwc");
         assert_eq!(resolve_tu_debug(Some("  ")), "noubwc");
         assert_eq!(resolve_tu_debug(Some("ubwc")), "ubwc");
+    }
+
+    #[test]
+    fn ca_async_env_defaults_on_only_for_cpu_fallback() {
+        assert_eq!(
+            resolve_ca_async_env(EffectiveDriver::CpuFallback, None).as_deref(),
+            Some("1")
+        );
+        assert_eq!(resolve_ca_async_env(EffectiveDriver::System, None), None);
+        assert_eq!(resolve_ca_async_env(EffectiveDriver::Turnip, None), None);
+    }
+
+    #[test]
+    fn ca_async_env_override_wins_in_both_directions() {
+        assert_eq!(
+            resolve_ca_async_env(EffectiveDriver::CpuFallback, Some("0")).as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            resolve_ca_async_env(EffectiveDriver::System, Some("1")).as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            resolve_ca_async_env(EffectiveDriver::Turnip, Some("1")).as_deref(),
+            Some("1")
+        );
     }
 }

@@ -1252,21 +1252,56 @@ pub fn set_sandbox_override(dir: Option<PathBuf>) {
         .unwrap() = dir;
 }
 
+/// Build the guest process environment. `CA_DISABLE_ASYNCHRONOUS`
+/// follows the driver verdict: `1` when rendering falls back
+/// to the CPU (Core Animation's asynchronous layers can abort
+/// the compositor on a Home transition there), unset on a GPU
+/// verdict. An explicit same-name override wins over the
+/// verdict default in both directions.
+fn build_guest_env(
+    driver: metal_compat::EffectiveDriver,
+    ca_override: Option<&str>,
+) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    env.insert("ICU_DATA".to_string(), "/usr/share/icu".to_string());
+    env.insert(
+        "HOME".to_string(),
+        "/var/mobile/Containers/Data/Application/GuestApp".to_string(),
+    );
+    env.insert("TMPDIR".to_string(), "/tmp/".to_string());
+    env.insert("PATH".to_string(), "/usr/bin:/bin:/usr/sbin:/sbin".to_string());
+    env.insert("LANG".to_string(), "en_US.UTF-8".to_string());
+    env.insert("TZ".to_string(), "UTC".to_string());
+    env.insert("USER".to_string(), "mobile".to_string());
+    env.insert("LOGNAME".to_string(), "mobile".to_string());
+    env.insert("SHELL".to_string(), "/bin/sh".to_string());
+    if let Some(value) = metal_compat::resolve_ca_async_env(driver, ca_override) {
+        env.insert(metal_compat::CA_DISABLE_ASYNCHRONOUS.to_string(), value);
+    }
+    env
+}
+
 impl LibSysState {
+    /// Spawn state for a guest process: the environment is
+    /// keyed to the process-wide driver verdict, and a
+    /// host-set `CA_DISABLE_ASYNCHRONOUS` (the launcher's
+    /// guest-environment configuration) overrides the
+    /// verdict default. XPC helper processes exec this
+    /// binary with the host environment inherited, so they
+    /// resolve the same verdict and override.
     pub fn new() -> Self {
-        let mut env = HashMap::new();
-        env.insert("ICU_DATA".to_string(), "/usr/share/icu".to_string());
-        env.insert(
-            "HOME".to_string(),
-            "/var/mobile/Containers/Data/Application/GuestApp".to_string(),
-        );
-        env.insert("TMPDIR".to_string(), "/tmp/".to_string());
-        env.insert("PATH".to_string(), "/usr/bin:/bin:/usr/sbin:/sbin".to_string());
-        env.insert("LANG".to_string(), "en_US.UTF-8".to_string());
-        env.insert("TZ".to_string(), "UTC".to_string());
-        env.insert("USER".to_string(), "mobile".to_string());
-        env.insert("LOGNAME".to_string(), "mobile".to_string());
-        env.insert("SHELL".to_string(), "/bin/sh".to_string());
+        let ca_override = std::env::var(metal_compat::CA_DISABLE_ASYNCHRONOUS).ok();
+        Self::with_guest_env(metal_compat::effective_driver(), ca_override.as_deref())
+    }
+
+    /// Spawn state with an explicit driver verdict and
+    /// `CA_DISABLE_ASYNCHRONOUS` override, for probes and
+    /// callers that already hold the verdict.
+    pub fn with_guest_env(
+        driver: metal_compat::EffectiveDriver,
+        ca_override: Option<&str>,
+    ) -> Self {
+        let env = build_guest_env(driver, ca_override);
         Self {
             heap_free: Vec::new(),
             heap_used: HashMap::new(),
@@ -1545,6 +1580,13 @@ impl LibSysState {
         self.environ_slot = core.data_alloc(8, 8);
         core.write_u64(self.environ_slot, array);
         self.environ_slot
+    }
+
+    /// Host-side read of one guest environment variable:
+    /// the value `getenv` would return, or `None` when
+    /// unset.
+    pub fn env_value(&self, name: &str) -> Option<&str> {
+        self.env.get(name).map(String::as_str)
     }
 
     fn env_value_addr(&mut self, core: &mut BridgeCore, name: &str) -> u64 {
@@ -8024,6 +8066,71 @@ mod tests {
         let obj = core.data_alloc(64, 8);
         core.write_u64(obj, vptr);
         obj
+    }
+
+    #[test]
+    fn ca_async_off_env_set_on_cpu_fallback() {
+        let libsys = LibSysState::with_guest_env(metal_compat::EffectiveDriver::CpuFallback, None);
+        assert_eq!(
+            libsys.env_value(metal_compat::CA_DISABLE_ASYNCHRONOUS),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn ca_async_off_env_absent_on_gpu_verdict() {
+        for driver in [
+            metal_compat::EffectiveDriver::System,
+            metal_compat::EffectiveDriver::Turnip,
+        ] {
+            let libsys = LibSysState::with_guest_env(driver, None);
+            assert_eq!(
+                libsys.env_value(metal_compat::CA_DISABLE_ASYNCHRONOUS),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn ca_async_off_env_override_zero_wins_on_cpu_path() {
+        let libsys =
+            LibSysState::with_guest_env(metal_compat::EffectiveDriver::CpuFallback, Some("0"));
+        assert_eq!(
+            libsys.env_value(metal_compat::CA_DISABLE_ASYNCHRONOUS),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn ca_async_off_env_override_one_wins_on_gpu_path() {
+        for driver in [
+            metal_compat::EffectiveDriver::System,
+            metal_compat::EffectiveDriver::Turnip,
+        ] {
+            let libsys = LibSysState::with_guest_env(driver, Some("1"));
+            assert_eq!(
+                libsys.env_value(metal_compat::CA_DISABLE_ASYNCHRONOUS),
+                Some("1")
+            );
+        }
+    }
+
+    #[test]
+    fn ca_async_off_reaches_guest_environ_on_cpu_path() {
+        let mut core = BridgeCore::new().unwrap();
+        let mut libsys =
+            LibSysState::with_guest_env(metal_compat::EffectiveDriver::CpuFallback, None);
+        let slot = libsys.ensure_environ(&mut core);
+        let array = core.read_u64(slot).unwrap();
+        let mut entries = Vec::new();
+        for i in 0..64u64 {
+            let addr = core.read_u64(array + i * 8).unwrap();
+            if addr == 0 {
+                break;
+            }
+            entries.push(read_cstr_lossy(&core, addr));
+        }
+        assert!(entries.iter().any(|e| e == "CA_DISABLE_ASYNCHRONOUS=1"));
     }
 
     #[test]
