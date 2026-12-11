@@ -31,6 +31,14 @@ pub enum SpirvError {
     Type(String),
     UnknownName(String),
     Invalid(String),
+    /// A named expression bound refused the shader before
+    /// emission recursed over it (see `msl::check_expr_bounds`).
+    BoundExceeded {
+        bound: &'static str,
+        structure: &'static str,
+        limit: usize,
+        observed: usize,
+    },
 }
 
 impl fmt::Display for SpirvError {
@@ -40,6 +48,15 @@ impl fmt::Display for SpirvError {
             SpirvError::Type(what) => write!(f, "SPIR-V type error: {what}"),
             SpirvError::UnknownName(name) => write!(f, "SPIR-V unknown name: {name}"),
             SpirvError::Invalid(what) => write!(f, "invalid SPIR-V: {what}"),
+            SpirvError::BoundExceeded {
+                bound,
+                structure,
+                limit,
+                observed,
+            } => write!(
+                f,
+                "SPIR-V bound exceeded: {structure} exceeds the {bound} bound of {limit} (observed {observed})"
+            ),
         }
     }
 }
@@ -82,6 +99,26 @@ pub fn push_constant_bytes(uniforms: &Uniforms) -> Vec<u8> {
 /// one combined image sampler at descriptor set 0, binding 0.
 /// Programs outside that shape run on the CPU interpreter.
 pub fn compile_msl_to_spirv(program: &MslProgram) -> SpirvResult<CompiledShaders> {
+    // Emission recurses over the expression trees. A parsed
+    // program fits the parse bounds by construction; check
+    // anyway, without recursion, so a hand-built program past
+    // the bounds refuses typed instead of overflowing here.
+    for body in [&program.vertex.body, &program.fragment.body] {
+        super::msl::check_expr_bounds(body).map_err(|e| match e {
+            super::msl::MslError::BoundExceeded {
+                bound,
+                structure,
+                limit,
+                observed,
+            } => SpirvError::BoundExceeded {
+                bound,
+                structure,
+                limit,
+                observed,
+            },
+            other => SpirvError::Type(other.to_string()),
+        })?;
+    }
     let (pos_comp, _) = program.vertex_layout();
     if !(2..=4).contains(&pos_comp) {
         return Err(SpirvError::Type(
@@ -864,5 +901,32 @@ mod tests {
     fn bad_magic_is_rejected() {
         assert!(validate_spirv(&[0x1234_5678, 0, 0, 0]).is_err());
         assert!(validate_spirv(&[]).is_err());
+    }
+
+    #[test]
+    fn deep_hand_built_program_refuses_before_emission() {
+        // Emission recurses over the tree, so a program past
+        // the expression bounds refuses typed at the gate
+        // instead of overflowing the emitter. A parsed
+        // program cannot be this deep; build one by hand.
+        let mut program = MslProgram::parse(PROGRAM).unwrap();
+        let mut deep = Expr::Number(1.0);
+        for _ in 0..300 {
+            deep = Expr::Binary('+', Box::new(deep), Box::new(Expr::Number(1.0)));
+        }
+        program.fragment.body = deep;
+        match compile_msl_to_spirv(&program) {
+            Err(SpirvError::BoundExceeded {
+                bound,
+                structure,
+                limit,
+                observed,
+            }) => {
+                assert_eq!(bound, "expression tree depth");
+                assert_eq!(structure, "binary expression");
+                assert!(observed > limit);
+            }
+            other => panic!("expected BoundExceeded, got {other:?}"),
+        }
     }
 }
