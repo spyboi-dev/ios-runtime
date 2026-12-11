@@ -12,6 +12,7 @@ pub mod compute;
 pub mod driver_floor;
 pub mod encoders;
 pub mod framebuffer_fetch;
+pub mod metallib;
 pub mod mps;
 pub mod msl;
 pub mod pipeline_cache;
@@ -68,6 +69,10 @@ pub use framebuffer_fetch::{
     rounded_card_push_constants, rounded_card_sdf, rounded_card_shaders,
     solid_color_shaders, FetchError, FetchPlan, FetchRequest, FetchTargetFormat,
     FramebufferFetchCapabilities, RoundedCard, FETCH_BINDING,
+};
+pub use metallib::{
+    parse_metallib, AirStage, CensusEntry, CensusStatus, MetallibCensus, MetallibError,
+    MetallibFunction, MetallibLibrary, NameSource,
 };
 pub use mps::{gaussian_blur_rgba, histogram_rgba, sobel_rgba, MpsHistogram};
 pub use msl::{MslError, MslKernel, MslProgram, Uniforms};
