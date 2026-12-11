@@ -153,3 +153,26 @@ requirement does not fit.
   fast worker only when its resource or FIFO cutoff is reached;
   idle observers notified when queues drain; both workers woken on
   shutdown. Folded into multiproc/GPU wake expectations.
+
+## Round 27 update (2026-12-11): parallel tile hashing + active-motion bypass (PR #241)
+
+- Parallel tile hashing (55800aa4, PR #241, merged): single-threaded
+  tile hashing over a 10-18 MiB scanout cost copy mean 2,774 us
+  (max 16.59 ms) even when 0 bytes were copied, and 9,674 us mean
+  (max 33-61 ms) during 120 Hz animation at 99.8% copied — over the
+  8.33 ms frame budget, thermally clamping CPUs. Fix: fan horizontal
+  tile-row bands across 4 persistent threads with bit-identical
+  hashes, zero single-threaded full-frame work on the frame path.
+  Host-tested: parallel matches serial across strips.
+- Active-motion bypass (same PR): a frame arriving <40 ms after the
+  previous and changing >=50% of pixels bypasses tile hashing for
+  the next 24 frames, probing again on pause >=40 ms, going
+  straight to parallel copy so the scanout is not read twice.
+- Our gap: verify/damage-tiles tile_hashes() is a sequential loop
+  over all tiles on the present thread, no motion bypass, no
+  threads — the same cost shape at 120 Hz. Adopted as
+  verify/parallel-damage-hash: row-band parallel hashing
+  bit-identical to serial, active-motion bypass with pause probe,
+  stacked on verify/damage-tiles.
+- PR #241 also carries gpsd suppression and a FairPlay relay fix —
+  device/App Store scope, not adopted.

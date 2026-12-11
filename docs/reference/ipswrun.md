@@ -101,3 +101,16 @@ Source: ipswrun 27a6d68 + ee47b95 (MIT, oracle).
 - Our gap: darwin-kernel launchd.rs has the service registry
   and job monitors (1001/1002) but no extension endpoint model
   and no manager gating. Adoption: verify/extension-endpoints.
+
+## Round 27 update (2026-12-11): service-bundle endpoint answer (b7fff80)
+
+- launchd routine 712 must answer for a framework service bundle's
+  process (ViewBridgeAuxiliary, started by a login): an XPC bundle
+  named as its bundle, service type 5, adaptive, with its bundle's
+  version or 1.0.0. No answer stopped the request, broke
+  runningboardd's launchd connection for good, and no app extension
+  launched after it. Measured natively (macOS 27.2).
+- Folded into extension-endpoint expectations: routine 712 answers
+  cover service-bundle processes, not only extension jobs. No
+  separate slice; the verify/extension-endpoints slice's guest MIG
+  712/1009 dispatch wiring carries this case.

@@ -1078,3 +1078,29 @@ non-OK-status-only rule. No separate slice.
   bytes only. Deferred: statfs-host-storage slice (host
   storage total/free as the single source, guest file
   accounting reconciled against it).
+
+## Round 27 update (2026-12-11): dot-dot lookup (#399), zero time stamp (#407, deferred)
+
+- Dot-dot lookup (64774fb, #399): XNU namei looks up "." and ".."
+  in the directory, so "/dir/file/.." is ENOTDIR (prefix is a file)
+  and "/missing/../dir" is ENOENT. Lexical walking resolved both to
+  "/dir", skipping the components before them, for every path-based
+  BSD syscall. Fix: lstat the prefix before taking "." or "..".
+  Our gap: guest_libsystem host-path mapping collapses "." and pops
+  ".." lexically (parts.pop()), and darwin-kernel normalize_path5
+  does the same — a guest opening "/file/../x" or "/missing/../x"
+  reaches the wrong target instead of ENOTDIR/ENOENT. Adopted as
+  verify/dotdot-lookup: prefix checked before ./.. in guest path
+  resolution, ENOTDIR/ENOENT classification, probe table. Note the
+  symlink case falls out of prefix checking: ".." after a symlink
+  resolves against the target's directory, not the lexical parent.
+- Zero time stamp (5d6d429, #407, deferred): GetZeroTimeStamp
+  advanced at most one period per call, so after a stall the HAL's
+  sample-time/host-time pair lagged for as many calls as the stall
+  was long and IO scheduled late. Fix computes the current period
+  from the anchor directly, monotonic (10.5 periods after anchor:
+  old answered period 1, now period 10 on the first call). Our gap:
+  no CoreAudio device-clock / zero-timestamp surface exists
+  (registry entries only; audio_output has no sample/host time
+  pair). Deferred: zero-timestamp slice when the audio device
+  clock lands (compute-from-anchor, never advance-one-per-call).
