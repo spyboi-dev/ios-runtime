@@ -54,6 +54,17 @@ impl MTLLibrary {
         })
     }
 
+    /// Ingest a precompiled `.metallib` container: MTLB
+    /// parse, bitcode wrapper extraction, and the Air
+    /// metadata census. The MSL source path (`new`) is
+    /// unchanged. Extracted functions refuse SPIR-V
+    /// compilation typed until AIR emission lands.
+    pub fn from_metallib(
+        bytes: &[u8],
+    ) -> Result<super::metallib::MetallibLibrary, super::metallib::MetallibError> {
+        super::metallib::parse_metallib(bytes)
+    }
+
     pub fn function_names(&self) -> Vec<String> {
         vec![
             self.program.vertex.name.clone(),
