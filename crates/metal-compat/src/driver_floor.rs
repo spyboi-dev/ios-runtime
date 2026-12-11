@@ -16,6 +16,24 @@
 //!   features and produces a typed verdict naming every
 //!   missing feature. Nothing is inferred from the device
 //!   name.
+//! - The floor has two tiers (iDroid #163 semantics, round
+//!   19). Required features gate device creation: a driver
+//!   missing one cannot render and falls back as before.
+//!   Optional features (`robustImageAccess2`,
+//!   `shaderClipDistance`,
+//!   `shaderTessellationAndGeometryPointSize`,
+//!   `multiViewport`, `vertexPipelineStoresAndAtomics`) do
+//!   not gate the device: a Mali-class part missing some of
+//!   them renders on GPU, and a pipeline that actually
+//!   needs an absent optional feature is refused per
+//!   pipeline with a typed error naming the feature (see
+//!   [`PipelineRequirements`]). `VK_EXT_robustness2`
+//!   `nullDescriptor` stays required.
+//! - Vendor workarounds key on the
+//!   `VkPhysicalDeviceDriverProperties` driver id alone
+//!   (see [`VendorWorkaround`]), never on device name or
+//!   vendor id: a workaround keyed looser runs on drivers
+//!   that never had the defect.
 //! - `VK_EXT_calibrated_timestamps` is optional, never part
 //!   of the floor. Turnip on KGSL reads calibration through
 //!   `IOCTL_KGSL_READ_CALIBRATED_TIMESTAMPS`, absent on some
@@ -72,25 +90,54 @@ pub const TURNIP_DEBUG_DEFAULT: &str = "noubwc";
 /// this from `VkPhysicalDeviceFeatures`,
 /// `VkPhysicalDeviceVulkan12Features` (or the
 /// `VK_EXT_shader_viewport_index_layer` feature struct on
-/// pre-1.2 devices), and the device extension list.
+/// pre-1.2 devices), `VkPhysicalDeviceRobustness2FeaturesEXT`
+/// when `VK_EXT_robustness2` is offered, and the device
+/// extension list.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DriverFeatures {
-    /// `VkPhysicalDeviceFeatures.shaderInt64`.
+    /// `VkPhysicalDeviceFeatures.shaderInt64`. Required.
     pub shader_int64: bool,
     /// `shaderOutputLayer` (Vulkan 1.2 core feature).
+    /// Required.
     pub shader_output_layer: bool,
     /// `shaderOutputViewportIndex` (Vulkan 1.2 core feature).
+    /// Required.
     pub shader_output_viewport_index: bool,
     /// `VkPhysicalDeviceFeatures.largePoints`: point size
     /// above 1.0, which Metal point primitives require.
+    /// Required.
     pub large_points: bool,
+    /// `VK_EXT_robustness2` `nullDescriptor`. Required: the
+    /// translation binds null descriptors for unbound Metal
+    /// resources, so a driver without it cannot render.
+    /// Absent when the extension is not offered.
+    pub null_descriptor: bool,
+    /// `VK_EXT_robustness2` `robustImageAccess2`. Optional.
+    pub robust_image_access2: bool,
+    /// `VkPhysicalDeviceFeatures.shaderClipDistance`.
+    /// Optional.
+    pub shader_clip_distance: bool,
+    /// `VkPhysicalDeviceFeatures`
+    /// `shaderTessellationAndGeometryPointSize`. Optional.
+    pub shader_tessellation_and_geometry_point_size: bool,
+    /// `VkPhysicalDeviceFeatures.multiViewport`. Optional.
+    pub multi_viewport: bool,
+    /// `VkPhysicalDeviceFeatures`
+    /// `vertexPipelineStoresAndAtomics`. Optional.
+    pub vertex_pipeline_stores_and_atomics: bool,
+    /// `VK_EXT_rasterization_order_attachment_access`
+    /// color attachment access. Not a floor feature either
+    /// way; it drives the in-place attachment-read barrier
+    /// gate in `render_pass.rs`.
+    pub rasterization_order_color_attachment_access: bool,
     /// `VK_EXT_calibrated_timestamps` (or its KHR promotion)
     /// is present. Optional; see [`TimingMode`].
     pub calibrated_timestamps: bool,
 }
 
 impl DriverFeatures {
-    /// Every floor feature present. Calibrated timestamps
+    /// Every required and optional floor feature present.
+    /// Calibrated timestamps and rasterization-order access
     /// are not part of the floor and stay false here.
     pub fn full_floor() -> Self {
         Self {
@@ -98,18 +145,28 @@ impl DriverFeatures {
             shader_output_layer: true,
             shader_output_viewport_index: true,
             large_points: true,
+            null_descriptor: true,
+            robust_image_access2: true,
+            shader_clip_distance: true,
+            shader_tessellation_and_geometry_point_size: true,
+            multi_viewport: true,
+            vertex_pipeline_stores_and_atomics: true,
+            rasterization_order_color_attachment_access: false,
             calibrated_timestamps: false,
         }
     }
 }
 
-/// One feature the translation floor requires.
+/// One feature the translation floor requires. A driver
+/// missing any of these cannot render; selection falls
+/// back to Turnip or the CPU rasterizer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FloorFeature {
     ShaderInt64,
     ShaderOutputLayer,
     ShaderOutputViewportIndex,
     LargePoints,
+    NullDescriptor,
 }
 
 impl FloorFeature {
@@ -121,6 +178,7 @@ impl FloorFeature {
             Self::ShaderOutputLayer => "shaderOutputLayer",
             Self::ShaderOutputViewportIndex => "shaderOutputViewportIndex",
             Self::LargePoints => "largePoints",
+            Self::NullDescriptor => "nullDescriptor",
         }
     }
 
@@ -130,33 +188,228 @@ impl FloorFeature {
             Self::ShaderOutputLayer => features.shader_output_layer,
             Self::ShaderOutputViewportIndex => features.shader_output_viewport_index,
             Self::LargePoints => features.large_points,
+            Self::NullDescriptor => features.null_descriptor,
         }
     }
 }
 
-/// The floor features, in report order.
-pub const FLOOR_FEATURES: [FloorFeature; 4] = [
+/// The required floor features, in report order.
+pub const FLOOR_FEATURES: [FloorFeature; 5] = [
     FloorFeature::ShaderInt64,
     FloorFeature::ShaderOutputLayer,
     FloorFeature::ShaderOutputViewportIndex,
     FloorFeature::LargePoints,
+    FloorFeature::NullDescriptor,
 ];
 
-/// Typed result of evaluating one driver against the floor.
+/// One optional floor feature. Absence never gates the
+/// device; it refuses only pipelines that need the feature
+/// (see [`PipelineRequirements::check`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptionalFeature {
+    RobustImageAccess2,
+    ShaderClipDistance,
+    ShaderTessellationAndGeometryPointSize,
+    MultiViewport,
+    VertexPipelineStoresAndAtomics,
+}
+
+impl OptionalFeature {
+    /// The Vulkan feature name, as logs and the capability
+    /// line spell it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::RobustImageAccess2 => "robustImageAccess2",
+            Self::ShaderClipDistance => "shaderClipDistance",
+            Self::ShaderTessellationAndGeometryPointSize => {
+                "shaderTessellationAndGeometryPointSize"
+            }
+            Self::MultiViewport => "multiViewport",
+            Self::VertexPipelineStoresAndAtomics => "vertexPipelineStoresAndAtomics",
+        }
+    }
+
+    pub fn present(self, features: &DriverFeatures) -> bool {
+        match self {
+            Self::RobustImageAccess2 => features.robust_image_access2,
+            Self::ShaderClipDistance => features.shader_clip_distance,
+            Self::ShaderTessellationAndGeometryPointSize => {
+                features.shader_tessellation_and_geometry_point_size
+            }
+            Self::MultiViewport => features.multi_viewport,
+            Self::VertexPipelineStoresAndAtomics => features.vertex_pipeline_stores_and_atomics,
+        }
+    }
+}
+
+/// The optional floor features, in report order.
+pub const OPTIONAL_FEATURES: [OptionalFeature; 5] = [
+    OptionalFeature::RobustImageAccess2,
+    OptionalFeature::ShaderClipDistance,
+    OptionalFeature::ShaderTessellationAndGeometryPointSize,
+    OptionalFeature::MultiViewport,
+    OptionalFeature::VertexPipelineStoresAndAtomics,
+];
+
+/// Typed result of evaluating one driver against the floor,
+/// split by tier: missing-required gates the device,
+/// missing-optional travels with the capability report and
+/// refuses individual pipelines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FloorEvaluation {
-    /// Floor features the driver lacks, in report order.
-    /// Empty means the driver clears the floor.
-    pub missing: Vec<FloorFeature>,
+    /// Required features the driver lacks, in report order.
+    /// Empty means the driver clears the floor and renders.
+    pub missing_required: Vec<FloorFeature>,
+    /// Optional features the driver lacks, in report order.
+    /// Never gates the device.
+    pub missing_optional: Vec<OptionalFeature>,
 }
 
 impl FloorEvaluation {
     pub fn meets_floor(&self) -> bool {
-        self.missing.is_empty()
+        self.missing_required.is_empty()
     }
 
-    /// Comma-joined missing feature names for logs and the
+    /// Comma-joined missing-required names for logs and the
     /// capability line; empty when the floor is met.
+    pub fn missing_names(&self) -> String {
+        self.missing_required
+            .iter()
+            .map(|f| f.name())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// Comma-joined missing-optional names, named distinctly
+    /// from required misses; empty when every optional
+    /// feature is present.
+    pub fn optional_missing_names(&self) -> String {
+        self.missing_optional
+            .iter()
+            .map(|f| f.name())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+/// Evaluate `features` against the translation floor.
+/// Calibrated timestamps and rasterization-order access
+/// never affect the outcome.
+pub fn evaluate_floor(features: &DriverFeatures) -> FloorEvaluation {
+    FloorEvaluation {
+        missing_required: FLOOR_FEATURES
+            .iter()
+            .copied()
+            .filter(|f| !f.present(features))
+            .collect(),
+        missing_optional: OPTIONAL_FEATURES
+            .iter()
+            .copied()
+            .filter(|f| !f.present(features))
+            .collect(),
+    }
+}
+
+/// Optional features one pipeline needs. A pipeline whose
+/// needs are all present creates normally on any
+/// floor-clearing device; a pipeline needing an absent
+/// optional feature is refused at creation instead of the
+/// device being rejected wholesale.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PipelineRequirements {
+    pub robust_image_access2: bool,
+    pub shader_clip_distance: bool,
+    pub shader_tessellation_and_geometry_point_size: bool,
+    pub multi_viewport: bool,
+    pub vertex_pipeline_stores_and_atomics: bool,
+}
+
+impl PipelineRequirements {
+    /// The optional features this pipeline needs, in report
+    /// order.
+    pub fn needed(&self) -> Vec<OptionalFeature> {
+        OPTIONAL_FEATURES
+            .iter()
+            .copied()
+            .filter(|f| match f {
+                OptionalFeature::RobustImageAccess2 => self.robust_image_access2,
+                OptionalFeature::ShaderClipDistance => self.shader_clip_distance,
+                OptionalFeature::ShaderTessellationAndGeometryPointSize => {
+                    self.shader_tessellation_and_geometry_point_size
+                }
+                OptionalFeature::MultiViewport => self.multi_viewport,
+                OptionalFeature::VertexPipelineStoresAndAtomics => {
+                    self.vertex_pipeline_stores_and_atomics
+                }
+            })
+            .collect()
+    }
+
+    /// Refuse the pipeline when it needs an optional feature
+    /// the device lacks. The refusal names every missing
+    /// feature the pipeline needs.
+    pub fn check(&self, features: &DriverFeatures) -> Result<(), PipelineRefusal> {
+        let missing: Vec<OptionalFeature> = self
+            .needed()
+            .into_iter()
+            .filter(|f| !f.present(features))
+            .collect();
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(PipelineRefusal { missing })
+        }
+    }
+
+    /// Derive requirements from a graphics pipeline's shader
+    /// modules and viewport count:
+    ///
+    /// - `ClipDistance` SPIR-V capability (3) in either
+    ///   module needs `shaderClipDistance`.
+    /// - `TessellationPointSize` (23) or
+    ///   `GeometryPointSize` (24) capability needs
+    ///   `shaderTessellationAndGeometryPointSize`.
+    /// - A vertex module that declares a storage-buffer or
+    ///   storage-image variable and stores or atomically
+    ///   updates through one needs
+    ///   `vertexPipelineStoresAndAtomics`. The scan is
+    ///   conservative: any store/atomic opcode alongside a
+    ///   storage variable counts, so a vertex shader that
+    ///   only reads storage is not refused.
+    /// - More than one viewport needs `multiViewport`.
+    ///
+    /// `robustImageAccess2` has no SPIR-V signal; pipelines
+    /// relying on out-of-bounds image reads returning zero
+    /// set it directly. The current scene and triangle
+    /// pipelines sample in-bounds with clamp-to-edge and
+    /// leave it false. Malformed SPIR-V yields no
+    /// requirements here; module creation rejects it later.
+    pub fn from_spirv(vert_spv: &[u32], frag_spv: &[u32], viewport_count: u32) -> Self {
+        let mut requirements = Self {
+            multi_viewport: viewport_count > 1,
+            ..Self::default()
+        };
+        for module in [vert_spv, frag_spv] {
+            scan_spirv_capabilities(module, &mut requirements);
+        }
+        if spirv_vertex_stores(vert_spv) {
+            requirements.vertex_pipeline_stores_and_atomics = true;
+        }
+        requirements
+    }
+}
+
+/// Typed refusal of one pipeline on a device missing an
+/// optional feature the pipeline needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelineRefusal {
+    /// Needed optional features the device lacks, in report
+    /// order. Never empty.
+    pub missing: Vec<OptionalFeature>,
+}
+
+impl PipelineRefusal {
+    /// Comma-joined names of the missing features.
     pub fn missing_names(&self) -> String {
         self.missing
             .iter()
@@ -166,16 +419,190 @@ impl FloorEvaluation {
     }
 }
 
-/// Evaluate `features` against the translation floor.
-/// Calibrated timestamps never affect the outcome.
-pub fn evaluate_floor(features: &DriverFeatures) -> FloorEvaluation {
-    FloorEvaluation {
-        missing: FLOOR_FEATURES
-            .iter()
-            .copied()
-            .filter(|f| !f.present(features))
-            .collect(),
+impl std::fmt::Display for PipelineRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "pipeline refused: device lacks optional Vulkan feature(s) {}",
+            self.missing_names()
+        )
     }
+}
+
+impl std::error::Error for PipelineRefusal {}
+
+/// SPIR-V opcode `OpCapability`.
+const SPIRV_OP_CAPABILITY: u32 = 17;
+/// SPIR-V opcode `OpVariable`.
+const SPIRV_OP_VARIABLE: u32 = 59;
+/// SPIR-V opcode `OpStore`.
+const SPIRV_OP_STORE: u32 = 62;
+/// SPIR-V opcode `OpImageWrite`.
+const SPIRV_OP_IMAGE_WRITE: u32 = 98;
+/// SPIR-V atomic opcodes run `OpAtomicLoad` (227) through
+/// `OpAtomicIAdd` and peers (238).
+const SPIRV_OP_ATOMIC_FIRST: u32 = 227;
+const SPIRV_OP_ATOMIC_LAST: u32 = 238;
+/// SPIR-V storage class `Image` (storage image).
+const SPIRV_STORAGE_IMAGE: u32 = 11;
+/// SPIR-V storage class `StorageBuffer`.
+const SPIRV_STORAGE_BUFFER: u32 = 12;
+
+/// Walk a SPIR-V module's instructions, calling `visit`
+/// with (opcode, operands). Stops at the first malformed
+/// instruction; a bad module is rejected at shader-module
+/// creation, not here.
+fn walk_spirv(module: &[u32], mut visit: impl FnMut(u32, &[u32])) {
+    if module.first() != Some(&0x0723_0203) {
+        return;
+    }
+    let mut index = 5; // magic, version, generator, bound, schema
+    while index < module.len() {
+        let word = module[index];
+        let word_count = (word >> 16) as usize;
+        let opcode = word & 0xffff;
+        if word_count == 0 || index + word_count > module.len() {
+            return;
+        }
+        visit(opcode, &module[index + 1..index + word_count]);
+        index += word_count;
+    }
+}
+
+fn scan_spirv_capabilities(module: &[u32], requirements: &mut PipelineRequirements) {
+    walk_spirv(module, |opcode, operands| {
+        if opcode == SPIRV_OP_CAPABILITY {
+            match operands.first() {
+                // Capability ClipDistance.
+                Some(3) => requirements.shader_clip_distance = true,
+                // Capabilities TessellationPointSize,
+                // GeometryPointSize.
+                Some(23) | Some(24) => {
+                    requirements.shader_tessellation_and_geometry_point_size = true
+                }
+                _ => {}
+            }
+        }
+    });
+}
+
+fn spirv_vertex_stores(module: &[u32]) -> bool {
+    let mut has_storage_variable = false;
+    let mut has_store = false;
+    walk_spirv(module, |opcode, operands| {
+        match opcode {
+            SPIRV_OP_VARIABLE => {
+                // Operands: result type, result id, storage
+                // class.
+                if matches!(
+                    operands.get(2),
+                    Some(&SPIRV_STORAGE_IMAGE) | Some(&SPIRV_STORAGE_BUFFER)
+                ) {
+                    has_storage_variable = true;
+                }
+            }
+            SPIRV_OP_STORE | SPIRV_OP_IMAGE_WRITE => has_store = true,
+            SPIRV_OP_ATOMIC_FIRST..=SPIRV_OP_ATOMIC_LAST => has_store = true,
+            _ => {}
+        }
+    });
+    has_storage_variable && has_store
+}
+
+/// A `VkDriverId` value from
+/// `VkPhysicalDeviceDriverProperties`. Vendor workarounds
+/// key on this and nothing looser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DriverId(pub u32);
+
+impl DriverId {
+    /// No driver properties were readable (pre-1.2 device
+    /// without `VK_KHR_driver_properties`, or the query
+    /// failed). 0 is not a valid `VkDriverId`, so it never
+    /// matches a workaround.
+    pub const UNKNOWN: Self = Self(0);
+    pub const QUALCOMM_PROPRIETARY: Self = Self(8);
+    pub const ARM_PROPRIETARY: Self = Self(9);
+    pub const MESA_LLVMPIPE: Self = Self(13);
+    pub const MESA_TURNIP: Self = Self(18);
+
+    /// Stable log spelling for the capability line.
+    pub fn name(self) -> String {
+        match self {
+            Self::UNKNOWN => "unknown".to_string(),
+            Self::QUALCOMM_PROPRIETARY => "qualcomm-proprietary".to_string(),
+            Self::ARM_PROPRIETARY => "arm-proprietary".to_string(),
+            Self::MESA_LLVMPIPE => "mesa-llvmpipe".to_string(),
+            Self::MESA_TURNIP => "mesa-turnip".to_string(),
+            Self(value) => format!("driver-id-{value}"),
+        }
+    }
+}
+
+/// The selected driver's identity: the driver id the
+/// workaround guard keys on, plus the driver name for logs
+/// only. The name never selects a workaround.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverIdentity {
+    pub driver_id: DriverId,
+    pub driver_name: String,
+}
+
+impl Default for DriverIdentity {
+    fn default() -> Self {
+        Self {
+            driver_id: DriverId::UNKNOWN,
+            driver_name: String::new(),
+        }
+    }
+}
+
+/// A vendor-driver workaround, scoped to exactly one
+/// driver id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VendorWorkaround {
+    /// Adreno 840 FlexRender two-subpass own-inputs
+    /// workaround. Applies only under the Qualcomm
+    /// proprietary driver; Turnip on the same silicon does
+    /// not have the defect.
+    Adreno840FlexRenderTwoSubpass,
+}
+
+impl VendorWorkaround {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Adreno840FlexRenderTwoSubpass => "adreno840-flexrender-two-subpass",
+        }
+    }
+
+    /// The only driver id this workaround may run under.
+    pub fn required_driver_id(self) -> DriverId {
+        match self {
+            Self::Adreno840FlexRenderTwoSubpass => DriverId::QUALCOMM_PROPRIETARY,
+        }
+    }
+
+    /// Whether the workaround applies to `identity`. Keys
+    /// on the driver id alone: device name and vendor id
+    /// are never consulted, so the same silicon under
+    /// Turnip (or an unknown driver) does not get the
+    /// workaround.
+    pub fn applies_to(self, identity: &DriverIdentity) -> bool {
+        identity.driver_id == self.required_driver_id()
+    }
+}
+
+/// Every workaround, in report order.
+pub const VENDOR_WORKAROUNDS: [VendorWorkaround; 1] =
+    [VendorWorkaround::Adreno840FlexRenderTwoSubpass];
+
+/// Workarounds active for `identity`, in report order.
+pub fn active_workarounds(identity: &DriverIdentity) -> Vec<VendorWorkaround> {
+    VENDOR_WORKAROUNDS
+        .iter()
+        .copied()
+        .filter(|w| w.applies_to(identity))
+        .collect()
 }
 
 /// How GPU timestamps are handled on the selected driver.
@@ -498,12 +925,235 @@ mod tests {
                     ..full
                 },
             ),
+            (
+                FloorFeature::NullDescriptor,
+                DriverFeatures {
+                    null_descriptor: false,
+                    ..full
+                },
+            ),
         ] {
             let evaluation = evaluate_floor(&features);
             assert!(!evaluation.meets_floor());
-            assert_eq!(evaluation.missing, vec![feature]);
+            assert_eq!(evaluation.missing_required, vec![feature]);
             assert_eq!(evaluation.missing_names(), feature.name());
+            assert!(evaluation.missing_optional.is_empty());
         }
+    }
+
+    /// The Mali-G715 shape from iDroid #163: every required
+    /// feature present, some optional ones absent. The
+    /// device meets the floor and renders; the optional
+    /// misses are named distinctly.
+    fn mali_features() -> DriverFeatures {
+        DriverFeatures {
+            robust_image_access2: false,
+            shader_clip_distance: false,
+            shader_tessellation_and_geometry_point_size: false,
+            multi_viewport: false,
+            vertex_pipeline_stores_and_atomics: false,
+            ..DriverFeatures::full_floor()
+        }
+    }
+
+    #[test]
+    fn mali_shape_meets_floor_with_named_optional_misses() {
+        let evaluation = evaluate_floor(&mali_features());
+        assert!(evaluation.meets_floor());
+        assert!(evaluation.missing_required.is_empty());
+        assert_eq!(evaluation.missing_names(), "");
+        assert_eq!(evaluation.missing_optional, OPTIONAL_FEATURES.to_vec());
+        assert_eq!(
+            evaluation.optional_missing_names(),
+            "robustImageAccess2,shaderClipDistance,\
+             shaderTessellationAndGeometryPointSize,multiViewport,\
+             vertexPipelineStoresAndAtomics"
+        );
+    }
+
+    #[test]
+    fn each_optional_absence_meets_floor_individually() {
+        let full = DriverFeatures::full_floor();
+        for (feature, features) in [
+            (
+                OptionalFeature::RobustImageAccess2,
+                DriverFeatures {
+                    robust_image_access2: false,
+                    ..full
+                },
+            ),
+            (
+                OptionalFeature::ShaderClipDistance,
+                DriverFeatures {
+                    shader_clip_distance: false,
+                    ..full
+                },
+            ),
+            (
+                OptionalFeature::ShaderTessellationAndGeometryPointSize,
+                DriverFeatures {
+                    shader_tessellation_and_geometry_point_size: false,
+                    ..full
+                },
+            ),
+            (
+                OptionalFeature::MultiViewport,
+                DriverFeatures {
+                    multi_viewport: false,
+                    ..full
+                },
+            ),
+            (
+                OptionalFeature::VertexPipelineStoresAndAtomics,
+                DriverFeatures {
+                    vertex_pipeline_stores_and_atomics: false,
+                    ..full
+                },
+            ),
+        ] {
+            let evaluation = evaluate_floor(&features);
+            assert!(evaluation.meets_floor(), "{}", feature.name());
+            assert_eq!(evaluation.missing_optional, vec![feature]);
+            assert_eq!(evaluation.optional_missing_names(), feature.name());
+        }
+    }
+
+    #[test]
+    fn null_descriptor_absence_fails_required() {
+        // Everything else present, optional tier included:
+        // nullDescriptor alone gates the device.
+        let features = DriverFeatures {
+            null_descriptor: false,
+            ..DriverFeatures::full_floor()
+        };
+        let evaluation = evaluate_floor(&features);
+        assert!(!evaluation.meets_floor());
+        assert_eq!(
+            evaluation.missing_required,
+            vec![FloorFeature::NullDescriptor]
+        );
+        assert_eq!(evaluation.missing_names(), "nullDescriptor");
+    }
+
+    #[test]
+    fn pipeline_refusal_names_the_absent_optional_feature() {
+        let mali = mali_features();
+
+        // A pipeline needing nothing optional creates fine
+        // on the Mali shape.
+        assert_eq!(PipelineRequirements::default().check(&mali), Ok(()));
+
+        // A clip-distance pipeline is refused, naming the
+        // feature, while the device itself stays usable.
+        let clip = PipelineRequirements {
+            shader_clip_distance: true,
+            ..PipelineRequirements::default()
+        };
+        let refusal = clip.check(&mali).unwrap_err();
+        assert_eq!(refusal.missing, vec![OptionalFeature::ShaderClipDistance]);
+        assert_eq!(
+            refusal.to_string(),
+            "pipeline refused: device lacks optional Vulkan feature(s) shaderClipDistance"
+        );
+
+        // Multiple needs name every absent one, in report
+        // order, and pass once the features are present.
+        let broad = PipelineRequirements {
+            robust_image_access2: true,
+            multi_viewport: true,
+            vertex_pipeline_stores_and_atomics: true,
+            ..PipelineRequirements::default()
+        };
+        assert_eq!(
+            broad.check(&mali).unwrap_err().missing,
+            vec![
+                OptionalFeature::RobustImageAccess2,
+                OptionalFeature::MultiViewport,
+                OptionalFeature::VertexPipelineStoresAndAtomics,
+            ]
+        );
+        assert_eq!(broad.check(&DriverFeatures::full_floor()), Ok(()));
+    }
+
+    /// Minimal SPIR-V module: header plus the given
+    /// (opcode, operands) instructions.
+    fn spirv_module(instructions: &[(u32, &[u32])]) -> Vec<u32> {
+        let mut words = vec![0x0723_0203, 0x0001_0000, 0, 16, 0];
+        for (opcode, operands) in instructions {
+            words.push((((operands.len() + 1) as u32) << 16) | opcode);
+            words.extend_from_slice(operands);
+        }
+        words
+    }
+
+    #[test]
+    fn spirv_scan_derives_pipeline_requirements() {
+        let plain_vert = spirv_module(&[(SPIRV_OP_CAPABILITY, &[1])]);
+        let plain_frag = spirv_module(&[(SPIRV_OP_CAPABILITY, &[1])]);
+        let plain = PipelineRequirements::from_spirv(&plain_vert, &plain_frag, 1);
+        assert_eq!(plain, PipelineRequirements::default());
+
+        // ClipDistance capability in the fragment module.
+        let clip_frag = spirv_module(&[(SPIRV_OP_CAPABILITY, &[3])]);
+        assert!(PipelineRequirements::from_spirv(&plain_vert, &clip_frag, 1).shader_clip_distance);
+
+        // GeometryPointSize capability.
+        let geom_vert = spirv_module(&[(SPIRV_OP_CAPABILITY, &[24])]);
+        assert!(
+            PipelineRequirements::from_spirv(&geom_vert, &plain_frag, 1)
+                .shader_tessellation_and_geometry_point_size
+        );
+
+        // Vertex storage variable plus a store: stores and
+        // atomics. The variable alone (read-only use) does
+        // not need the feature.
+        let store_vert = spirv_module(&[
+            (SPIRV_OP_VARIABLE, &[2, 3, SPIRV_STORAGE_BUFFER]),
+            (SPIRV_OP_STORE, &[3, 4]),
+        ]);
+        assert!(
+            PipelineRequirements::from_spirv(&store_vert, &plain_frag, 1)
+                .vertex_pipeline_stores_and_atomics
+        );
+        let read_vert = spirv_module(&[(SPIRV_OP_VARIABLE, &[2, 3, SPIRV_STORAGE_BUFFER])]);
+        assert!(
+            !PipelineRequirements::from_spirv(&read_vert, &plain_frag, 1)
+                .vertex_pipeline_stores_and_atomics
+        );
+
+        // Two viewports need multiViewport; malformed SPIR-V
+        // yields no requirements (module creation rejects
+        // it later).
+        assert!(PipelineRequirements::from_spirv(&plain_vert, &plain_frag, 2).multi_viewport);
+        assert_eq!(
+            PipelineRequirements::from_spirv(&[0], &[0], 1),
+            PipelineRequirements::default()
+        );
+    }
+
+    #[test]
+    fn workaround_keys_on_driver_id_alone() {
+        let workaround = VendorWorkaround::Adreno840FlexRenderTwoSubpass;
+        let qualcomm = DriverIdentity {
+            driver_id: DriverId::QUALCOMM_PROPRIETARY,
+            driver_name: "Qualcomm Technologies Inc. Adreno Vulkan Driver".to_string(),
+        };
+        assert!(workaround.applies_to(&qualcomm));
+        assert_eq!(active_workarounds(&qualcomm), vec![workaround]);
+
+        // Same silicon, same marketing name, Turnip driver
+        // id: no workaround. The name is never consulted.
+        let turnip = DriverIdentity {
+            driver_id: DriverId::MESA_TURNIP,
+            driver_name: "Adreno 840".to_string(),
+        };
+        assert!(!workaround.applies_to(&turnip));
+        assert!(active_workarounds(&turnip).is_empty());
+
+        // Unknown identity never matches.
+        assert!(!workaround.applies_to(&DriverIdentity::default()));
+        assert_eq!(DriverId::UNKNOWN.name(), "unknown");
+        assert_eq!(DriverId(99).name(), "driver-id-99");
     }
 
     #[test]

@@ -36,6 +36,7 @@ fn adreno740_vendor_features() -> DriverFeatures {
         shader_output_viewport_index: false,
         large_points: false,
         calibrated_timestamps: true,
+        ..DriverFeatures::default()
     }
 }
 
@@ -52,7 +53,7 @@ fn below_floor_system_driver_falls_back_to_turnip() {
     assert!(!system.meets_floor());
     assert_eq!(
         system.missing_names(),
-        "shaderInt64,shaderOutputLayer,shaderOutputViewportIndex,largePoints"
+        "shaderInt64,shaderOutputLayer,shaderOutputViewportIndex,largePoints,nullDescriptor"
     );
 
     let turnip = evaluate_floor(&turnip_features());
@@ -89,7 +90,7 @@ fn above_floor_system_driver_stays_system() {
         ..DriverFeatures::full_floor()
     });
     assert!(system.meets_floor());
-    assert!(system.missing.is_empty());
+    assert!(system.missing_required.is_empty());
 
     // Above-floor device: system wins whether or not Turnip
     // is packaged, and the record holds the system driver.
