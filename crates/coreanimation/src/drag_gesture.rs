@@ -36,8 +36,13 @@ pub struct DragTracker {
 }
 
 impl DragTracker {
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        Self {
+            active: false,
+            start: CGPoint { x: 0.0, y: 0.0 },
+            last: CGPoint { x: 0.0, y: 0.0 },
+            steps: 0,
+        }
     }
 
     /// A touch/button went down: a drag session starts.

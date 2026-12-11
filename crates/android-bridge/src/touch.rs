@@ -31,7 +31,7 @@ pub struct TouchInjector {
 }
 
 impl TouchInjector {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             down_view: None,
             drag: DragTracker::new(),
