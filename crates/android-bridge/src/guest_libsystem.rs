@@ -1203,6 +1203,16 @@ struct PipeBuf {
     writers: usize,
 }
 
+impl PipeBuf {
+    fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.buf.len()
+    }
+}
+
 /// Per-descriptor flags: `FD_CLOEXEC`/`FD_CLOFORK` plus the
 /// `O_NONBLOCK` status a `pipe2`/`fcntl` set. Kept beside
 /// the fd table so the `Fd` kinds stay plain.
@@ -1907,6 +1917,23 @@ impl LibSysState {
     /// the system image. Relative paths root at the guest
     /// root (the process cwd this bridge reports).
     /// Returns (host path, under_system) or a Darwin errno.
+    /// Infallible path resolution for callers that create
+    /// or read best-effort (unix sockets, media assets):
+    /// the checked symlink-aware resolution when it
+    /// succeeds, else the lexical host mapping.
+    pub(crate) fn resolve_path(&mut self, guest: &str) -> (PathBuf, bool) {
+        if let Ok(resolved) = self.resolve_path_checked(guest, true) {
+            return resolved;
+        }
+        let sandbox = self.sandbox();
+        let components: Vec<String> = guest
+            .split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .map(str::to_string)
+            .collect();
+        Self::host_for_components(&sandbox, &self.system_root.clone(), &components)
+    }
+
     pub(crate) fn resolve_path_checked(
         &mut self,
         guest: &str,
@@ -3012,7 +3039,7 @@ fn setattrlist_guest(
             darwin_kernel::setattrlist::check_lookup_options(options)
                 .map_err(|_| ENOTSUP)?;
             if raw_path.starts_with('/') || dirfd == -100 {
-                state.libsys.resolve_path(&raw_path)
+                state.libsys.resolve_path_checked(&raw_path, options & FSOPT_NOFOLLOW == 0)?
             } else {
                 match state.libsys.fds.get(&dirfd) {
                     None => return Err(EBADF),
@@ -3042,7 +3069,7 @@ fn setattrlist_guest(
         _ => {
             darwin_kernel::setattrlist::check_lookup_options(options)
                 .map_err(|_| ENOTSUP)?;
-            state.libsys.resolve_path(&raw_path)
+            state.libsys.resolve_path_checked(&raw_path, options & FSOPT_NOFOLLOW == 0)?
         }
     };
 
@@ -3251,7 +3278,7 @@ fn fd_readable(state: &HleState, fd: i32, depth: u32) -> (bool, i64) {
                 return (false, 0);
             }
             let kq = Rc::clone(kq);
-            let now = state.libsys.start.elapsed().as_millis() as u64;
+            let now = state.libsys.clock.elapsed_ns() / 1_000_000;
             let readable = |ident: u64| fd_readable(state, ident as i32, depth + 1).0;
             let writable = |ident: u64| fd_writable(state, ident as i32, depth + 1);
             let pending = kq.borrow_mut().pending(now, &readable, &writable);
@@ -7746,7 +7773,7 @@ fn call_libsys_fn_tail(
             let mut state = cell.borrow_mut();
             match kqueue_of(&state, x[0] as i32) {
                 Ok(kq) => {
-                    let now = state.libsys.start.elapsed().as_millis() as u64;
+                    let now = state.libsys.clock.elapsed_ns() / 1_000_000;
                     let mut receipts = Vec::new();
                     if x[1] != 0 && x[2] > 0 {
                         let mut changes = Vec::new();
