@@ -726,3 +726,184 @@ representation and no refusal; no
 Adopted as `verify/abi-xnu-semantics`, including the
 probe discipline: observations recorded per case, a
 deviations list checked both ways.
+
+## Round 20 update (2026-12-11): RGBA16F IOSurface scanout
+
+Source: iDroid commit 530e5e5 (#224, GPL-3.0; semantics
+only, no code copied).
+
+Panel scanout accepts RGBA16F IOSurfaces. The RGhA fourcc
+with eight-byte pixels is recognized when selecting a
+framebuffer; half-float rows convert to opaque RGBA8 for
+the panel link while the BGRA8 path is retained. Front
+buffers are validated before scanout: non-planar
+1x1-element surfaces whose bytes_per_row covers
+width * bpp and whose final visible row fits within
+alloc_size, computed with overflow-safe arithmetic.
+RGBA16F pixels are copied via memcpy in scan() to avoid
+unaligned __fp16 loads.
+
+Our audit: iosurface_allocate (verify/iosurface-lossless)
+allocates BGRA/RGBA/420v/x420 only, so RGhA hits the
+UnknownFormat refusal and a wide-gamut/EDR guest surface
+(kCAContentsFormatRGBA16Float is in our registry) cannot
+allocate. The damage-present canvas is RGBA8 with no
+half-float conversion and no front-buffer row validation.
+Adopted as verify/iosurface-rgba16f, stacked on
+verify/iosurface-lossless: RGhA allocation at 8 bpp,
+front-buffer row-bounds validation, half-to-RGBA8 opaque
+conversion for present, unaligned-safe reads.
+
+## Round 21 update (2026-12-11): setattrlist, guest time zone, camera lifecycle
+
+Source: tiann/iDroid commits 43c0b38 (#147), 12e1b91
+(#287), 08f453e (#231). GPL-3.0, oracle only: semantics
+and architecture, our own code.
+
+### setattrlist / fsetattrlist / setattrlistat (#147)
+
+XNU order (setattrlist_internal): the file is found and
+held first, then the list is validated and the buffer
+unpacked, the caller is authorized for all of it, and
+only then is anything changed.
+
+- Held file: a path's file is opened O_PATH, a
+  descriptor's is duplicated; reads, authorization and
+  changes go through that held descriptor, so a rename or
+  an fd closed and reopened by another thread cannot
+  redirect the change to a different file. A descriptor
+  of a non-vnode (socket, pipe, kqueue) is EINVAL before
+  the list is read; a bad descriptor is EBADF.
+- Validation: bitmapcount must be 5. Settable masks:
+  common 0x51C7FF00 (ATTR_CMN_SETMASK), volume common
+  0x00006700, volume 0x80002000, file 0x20; dir and fork
+  have none. Anything outside is EINVAL. Buffer over
+  8192 bytes (ATTR_MAX_BUFFER) is ENOMEM. An empty request
+  (no bits, or volume info only) succeeds without a
+  buffer.
+- Unpack: attributes in bit order, each rounded up to 4
+  bytes; running past the buffer is EINVAL. Timespec
+  nanoseconds out of range are carried into the seconds
+  (XNU does; Linux would refuse, and UTIME_NOW/UTIME_OMIT
+  must never collide with a guest value). Kept: owner,
+  group, mode, flags, access and modification time.
+  Validated then dropped (no host home, as XNU's
+  vnode_setattr does on a filesystem without them):
+  creation/change/backup/added time, Finder info, ACL
+  (kauth_filesec must be whole: magic 0x012cc16d, count
+  -1 = no ACL or <=128 entries of 24 bytes, reference
+  length = whole length, offset never negative),
+  protection class. ATTR_FILE_DEVTYPE is EINVAL (XNU
+  refuses it too). Setting a volume name is ENOTSUP.
+- Authorization (vnode_authattr), all before any change:
+  times — owner any time; others only the current time
+  (FSOPT_UTIMES_NULL, as libsystem marks utimes(NULL))
+  and only on a file they may write, else EACCES. Mode —
+  non-owner EACCES (not EPERM). Flags — SF_* (upper half)
+  superuser only, else EPERM. Owner change superuser
+  only; group change owner-to-own-group. Set-id: only the
+  superuser sets setuid for another user or setgid for a
+  group the caller is not in; an owner/group in the
+  request without a mode strips both set-id bits.
+  Immutable/append-only (UF/SF_IMMUTABLE, UF/SF_APPEND)
+  blocks every other change unless the same call changes
+  one of those flags. Unchanged values are dropped before
+  authorization (setting the mode the file already has
+  needs no rights).
+- Restricted lookups: FSOPT_NOFOLLOW_ANY (0x800) and
+  FSOPT_RESOLVE_BENEATH (0x1000) are refused ENOTSUP
+  before any lookup. A guest path resolved to a host path
+  is looked up again per operation, so the restriction
+  cannot be held until the change; refusing beats
+  answering as if it held. Ten recorded ABI deviations.
+- Path copy-in: page-bounded reads (a string ending
+  before an unmapped page reads whole), ENAMETOOLONG at
+  MAXPATHLEN 1024. A trailing slash names a directory:
+  links followed, non-directories ENOTDIR. A relative
+  path from a non-directory dirfd is ENOTDIR before any
+  ".." resolution.
+
+Our audit: _setattrlist, _fsetattrlist and
+_setattrlistat exist only as api-registry entries; no
+guest dispatch and no darwin-kernel implementation
+(getattrlistat exists in round6). Adopted as
+verify/setattrlist-xnu: validate-unpack-authorize-apply
+order, held-file race rule, nanosecond carry, set-id
+strip, restricted-lookup typed refusal, probe in the
+oracle expected-table shape (deviations checked both
+ways).
+
+### Guest time zone follows Android's (#287)
+
+fwprep wrote /var/db/timezone/localtime -> UTC and
+nothing changed it, so the guest clock was the phone's
+minus its UTC offset. Fix: at every boot, point the link
+at Android's zone the way Settings writes it
+(/var/db/timezone/zoneinfo/ZONE, which tzinit keeps). A
+zone the guest tzdata lacks, or a name that is not a
+plain zone path, leaves the link as it is.
+
+Our audit: NSTimeZone localTimeZone/systemTimeZone
+return default_time_zone or "UTC"; locale
+local_time_zone() is hard-coded UTC; resetSystemTimeZone
+is a no-op; ZONES holds 7 zones. Adopted as
+verify/local-timezone: system zone sourced from the host
+(TZ, /etc/localtime, or the Android zone passed by the
+bridge), plain-path validation with UTC fallback,
+resetSystemTimeZone re-reads, system zone kept distinct
+from the settable default zone.
+
+### Camera capture lifecycle (#231), deferred
+
+D27 guest camera on Android Camera2 (YUV negotiation
+from the lens inventory; profile and provider
+provisioned by fwprep — route not adoptable). Lifecycle
+semantics recorded for our AVFoundation capture work:
+stream state (control fd, properties, session
+generation, pump lifecycle) under mutex/condvar;
+stop_stream waits for the pump to exit with a
+self-thread guard; control fd cleaned up on EOF so
+streams restart cleanly; shutter writes use
+MSG_DONTWAIT under lock (no fd-reuse race, no blocking,
+no SIGPIPE); descriptors opened CLOEXEC; lens facing
+carried in an immutable client handle; peers handled off
+the accept loop with a 5 s handshake timeout; camera
+release awaited briefly on close so quick stop/start
+does not hit CAMERA_IN_USE; SO_PEERCRED validated before
+writing the stream byte. Deferred until AVFoundation
+capture is the active gap.
+
+## Round 22 update (2026-12-11): Darwin 27 pipe2 + dup3
+
+Source: tiann/iDroid commit c49ed00 (#301). GPL-3.0, oracle
+only; semantics below, no code copied.
+
+Darwin 27 added SYS_pipe2 (148) and SYS_dup3 (149) in
+previously unused BSD syscall slots. Libraries built with the
+iOS 27 SDK (libcurl 8.23.0-DEV is the observed case) call
+pipe2(fds, O_CLOEXEC | O_NONBLOCK) during multi-handle wakeup
+setup. ENOSYS there made curl_multi_init() fail with
+CURLE_OUT_OF_MEMORY (27) before any network socket opened:
+a missing syscall surfaces as a bogus allocation failure,
+not as an obvious unsupported-call error.
+
+Arm64 ABI, per the oracle:
+
+- pipe2(fildes, flags): flags in a[1]; accepted bits are
+  O_NONBLOCK, O_CLOEXEC, O_CLOFORK; unknown bits are EINVAL.
+  The fd pair returns in x0/x1 like pipe(2); libsystem_kernel
+  writes fildes[] in user space.
+- dup3(from, to, flags): flags limited to O_CLOEXEC and
+  O_CLOFORK; from == to is EINVAL (unlike dup2, which is a
+  no-op there). Replacing a descriptor notifies kevent/net
+  watchers of the old descriptor.
+
+Our state: darwin-kernel implements pipe only; pipe2 and dup3
+do not exist on origin/main. Adoption: verify/pipe2-dup3 —
+syscall entries 148/149 with the flag validation above,
+O_NONBLOCK/O_CLOEXEC applied to both ends atomically (no
+window where a concurrent fork/exec sees a plain pipe),
+dup3 close-on-replace semantics with watcher notification,
+and a probe covering unknown-flag EINVAL, dup3 from==to
+EINVAL, and a pipe2(O_CLOEXEC|O_NONBLOCK) wakeup-pair round
+trip.

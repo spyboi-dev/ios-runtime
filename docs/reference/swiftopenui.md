@@ -91,3 +91,87 @@ views overflow see-through on the Direct2D backend: the
 transformed view's bounds grow and the overflow region
 shows what is behind it, matching the round 12 blur-halo
 note that effects need room beyond the view's bounds.
+
+## Round 20 update (2026-12-11): shadow layout space, drag moves
+
+Sources: SwiftOpenUI commit c705ab9 (#395) and PR #397,
+merge 29becab (MIT; semantics only).
+
+1. **A shadow never changes layout.** Their GTK backend
+   had made room for the shadow with CSS margins, so a
+   shadowed view grew by 2 x radius plus offset on each
+   side and moved its neighbors. The fix drops the
+   margin: the backend draws the shadow past the view's
+   allocation and clips only where SwiftUI clips
+   (.clipped, .clipShape, a frame smaller than its
+   content, scroll viewports). Measured after the fix:
+   the shadow profile is the same on all four sides, the
+   card sits flush in its row, and the neighbor no
+   longer moves.
+2. **A drag counts only moves with the button down.**
+   Taking mouse capture makes the OS deliver a move at
+   the real cursor position; treating it as a drag step
+   fired onChanged at wherever the cursor was. Moves
+   without the button flag are ignored: a buttonless
+   move mid-drag reaches no onChanged, and a real step
+   after it still does. The guest analogue: a move
+   delivered without an active touch-down (for example
+   after a recognizer takes over the touch stream) is
+   not a drag step.
+
+Our audit: the swiftui-layout-parity slice measures
+geometry but has no shadow scenario (shadowed size equal
+to unshadowed, neighbor unmoved, shadow drawn past
+bounds unless clipped), and the guest gesture path has
+no recorded rule that a move without an active
+touch-down is not a drag step. Adopted as
+verify/swiftui-shadow-layout: shadow parity scenarios
+plus clip-boundary cases in the host layout layer, and
+the buttonless-move rule in drag handling.
+
+## Round 21 update (2026-12-11): a single child stack stays one child
+
+Source: codelynx/SwiftOpenUI PR #402 (faf5e5c) and
+#403 (083e868). MIT.
+
+A stack's content splits into separate children only
+when it is list content (stackElements(of:)). A real
+stack, even as the only child of another stack, stays
+one child; flattening it into the parent changed
+spacing and alignment geometry on the GTK4 backend.
+
+Folded into swiftui-layout-parity and
+swiftui-shadow-layout expectations: a parity scenario
+with VStack { VStack { ... } } must keep the inner
+stack as one child carrying its own spacing, distinct
+from list content (ForEach/Group) which does split.
+
+## Round 22 update (2026-12-11): flexible Slider, Divider color, Stepper label
+
+Source: codelynx/SwiftOpenUI PR #405 (11bf578). MIT; method
+and measured values only.
+
+From a Win32/macOS/Web comparison of shared layout scenarios:
+
+- Slider is flexible. In `HStack { Slider; Text("50").frame(width: 32) }`
+  SwiftUI's slider takes the row's remaining width (measured
+  >500 of a 600 px row beside the 32 pt text). 200 pt is
+  only its width where nothing offers one. A fixed-width
+  slider in a stack is a layout bug, not a style choice.
+- Divider is black at 10% over the inherited background
+  (measured 214 on a 237 background), not a fixed gray: the
+  same divider reads differently on different surfaces.
+- Stepper's label inherits the background around it; a
+  control that paints its own dialog-gray box behind its
+  label fails parity on any colored surface (their probe:
+  label takes the brush of a red .background around it).
+
+Our state: crates/swiftui has Slider and Divider nodes, but
+the layout-parity scenario set has no flexible-slider row
+case, no divider separator-color case, and no
+stepper-label-background case. Adoption:
+verify/swiftui-flex-controls — parity scenarios for the
+600-row slider case (slider >500 beside a 32 pt text,
+200 unconstrained), divider rendered as 10% black over the
+inherited background, and stepper label background
+inheritance, stacked on verify/swiftui-layout-parity.
