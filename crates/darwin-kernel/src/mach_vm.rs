@@ -205,12 +205,90 @@ impl DarwinLayer {
         &mut self,
     ) -> Vec<super::configd::NetworkInterface> {
         self.sc_settle_interface_namer();
-        self.configd.sc_network_interface_copy_all_with_preferences()
+        self.configd
+            .sc_network_interface_copy_all_with_preferences()
     }
 
     /// configd's interface configuration.
     pub fn configd(&self) -> &super::configd::Configd {
         &self.configd
+    }
+
+    /// `SCDynamicStoreSetNotificationKeys` shape: register a
+    /// watcher on a key or `prefix*` pattern. The watcher
+    /// drains the keys that changed since its last drain
+    /// through [`DarwinLayer::sc_dynamic_store_drain_changes`].
+    pub fn sc_dynamic_store_watch(&mut self, pattern: &str) -> u64 {
+        self.dynamic_store.watch(pattern)
+    }
+
+    /// `SCDynamicStoreCopyNotifiedKeys` shape: the keys this
+    /// watcher has been notified about since its last drain.
+    pub fn sc_dynamic_store_drain_changes(&mut self, watcher: u64) -> Vec<String> {
+        self.dynamic_store.drain_changes(watcher)
+    }
+
+    /// Whether guest network access is on.
+    pub fn network_access(&self) -> bool {
+        self.configd.network_access()
+    }
+
+    /// Toggle guest network access. The running guest sees
+    /// it at once: AirPort power/link events in the change
+    /// log, store keys republished for watchers, and
+    /// reachability and the lookup/connect gate following
+    /// the new state. Returns false when already in that
+    /// state.
+    pub fn set_network_access(&mut self, on: bool) -> bool {
+        self.configd.set_network_access(on, &mut self.dynamic_store)
+    }
+
+    /// The joined Wi-Fi state for en0.
+    pub fn wifi_state(&self) -> super::configd::WifiState {
+        self.configd.wifi_state()
+    }
+
+    /// `SCNetworkReachabilityGetFlags` for a target created
+    /// with `SCNetworkReachabilityCreateWithName` or
+    /// `SCNetworkReachabilityCreateWithAddress`.
+    pub fn sc_network_reachability_get_flags(
+        &self,
+        target: &super::configd::ReachabilityTarget,
+    ) -> u32 {
+        self.configd.reachability_flags(target)
+    }
+
+    /// `SCNetworkCheckReachabilityByName`.
+    pub fn sc_network_check_reachability_by_name(&self, name: &str) -> bool {
+        self.configd.check_reachability_by_name(name)
+    }
+
+    /// `SCNetworkCheckReachabilityByAddress`.
+    pub fn sc_network_check_reachability_by_address(&self, address: &str) -> bool {
+        self.configd.check_reachability_by_address(address)
+    }
+
+    /// Gate a guest name lookup on the access state: past
+    /// loopback it fails and is counted while access is off.
+    pub fn gate_network_lookup(
+        &mut self,
+        name: &str,
+    ) -> Result<(), super::configd::BlockedAttempt> {
+        self.configd.gate_lookup(name)
+    }
+
+    /// Gate a guest connection on the access state, same
+    /// rule as [`DarwinLayer::gate_network_lookup`].
+    pub fn gate_network_connect(
+        &mut self,
+        target: &str,
+    ) -> Result<(), super::configd::BlockedAttempt> {
+        self.configd.gate_connect(target)
+    }
+
+    /// Guest attempts the access gate has refused.
+    pub fn blocked_network_attempts(&self) -> &[super::configd::BlockedAttempt] {
+        self.configd.blocked_attempts()
     }
 }
 
@@ -358,14 +436,79 @@ mod tests {
         let names: Vec<&str> = all.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, ["lo0", "en0"]);
         assert!(all.iter().all(|i| i.up));
-        assert_eq!(
-            layer.sc_network_interface_copy_all_with_preferences(),
-            all
-        );
+        assert_eq!(layer.sc_network_interface_copy_all_with_preferences(), all);
         // The key stays terminal after the copy.
         assert_eq!(
             layer.sc_dynamic_store_copy_value(INTERFACE_NAMER_KEY),
             Some("*COMPLETE*")
         );
+    }
+
+    #[test]
+    fn probe_network_state_joined_wifi_toggle_and_gate() {
+        // Probe gate (verify/network-state): joined Wi-Fi
+        // state readable at boot, a watcher notified on
+        // toggle, reachability flipping with access, the
+        // off-state gate failing and counting past loopback
+        // while loopback still works, idle boot counting
+        // nothing.
+        use crate::configd::{
+            reachability_flags, BlockedAttempt, ReachabilityTarget, EN0_AIRPORT_KEY, EN0_IPV4_KEY,
+            GLOBAL_IPV4_KEY, JOINED_SSID,
+        };
+        let mut layer = DarwinLayer::new();
+
+        // Joined at boot, nothing blocked yet.
+        assert!(layer.network_access());
+        assert_eq!(layer.wifi_state().ssid.as_deref(), Some(JOINED_SSID));
+        assert!(layer.blocked_network_attempts().is_empty());
+        assert!(layer
+            .sc_dynamic_store_copy_value(EN0_IPV4_KEY)
+            .unwrap()
+            .contains("Addresses=192.168.1.2"));
+        assert!(layer
+            .sc_dynamic_store_copy_value(GLOBAL_IPV4_KEY)
+            .unwrap()
+            .contains("PrimaryInterface=en0"));
+        assert!(layer
+            .sc_dynamic_store_copy_value(EN0_AIRPORT_KEY)
+            .unwrap()
+            .contains(&format!("SSID_STR={JOINED_SSID}")));
+
+        let internet = ReachabilityTarget::Name("example.com".to_string());
+        assert!(
+            layer.sc_network_reachability_get_flags(&internet) & reachability_flags::REACHABLE != 0
+        );
+        assert!(layer.sc_network_check_reachability_by_name("example.com"));
+
+        // Toggle off: the watcher drains the changed keys,
+        // reachability drops, and the gate refuses and counts.
+        let watcher = layer.sc_dynamic_store_watch("State:/Network/*");
+        assert!(layer.set_network_access(false));
+        let notified = layer.sc_dynamic_store_drain_changes(watcher);
+        assert!(notified.iter().any(|k| k == EN0_IPV4_KEY));
+        assert!(notified.iter().any(|k| k == EN0_AIRPORT_KEY));
+        assert_eq!(layer.sc_dynamic_store_copy_value(EN0_IPV4_KEY), None);
+        assert_eq!(layer.sc_network_reachability_get_flags(&internet), 0);
+        assert!(!layer.sc_network_check_reachability_by_address("93.184.216.34"));
+        assert_eq!(
+            layer.gate_network_lookup("example.com"),
+            Err(BlockedAttempt::Lookup("example.com".to_string()))
+        );
+        assert_eq!(
+            layer.gate_network_connect("93.184.216.34"),
+            Err(BlockedAttempt::Connect("93.184.216.34".to_string()))
+        );
+        assert_eq!(layer.blocked_network_attempts().len(), 2);
+        // Loopback still works while off.
+        assert!(layer.gate_network_connect("127.0.0.1").is_ok());
+        assert!(layer.sc_network_check_reachability_by_name("localhost"));
+        assert_eq!(layer.blocked_network_attempts().len(), 2);
+
+        // Toggle back on: joined again, gate passes.
+        assert!(layer.set_network_access(true));
+        assert!(layer.sc_dynamic_store_copy_value(EN0_IPV4_KEY).is_some());
+        assert!(layer.gate_network_lookup("example.com").is_ok());
+        assert_eq!(layer.blocked_network_attempts().len(), 2);
     }
 }
