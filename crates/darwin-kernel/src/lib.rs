@@ -39,6 +39,7 @@ pub mod round15;
 pub mod round16;
 pub mod sandbox;
 pub mod securityd;
+pub mod setattrlist;
 pub mod sources;
 pub mod sync;
 pub mod syscalls;
@@ -145,6 +146,11 @@ pub const SYS_KEVENT64: u32 = 369;
 pub const SYS_PSELECT: u32 = 394;
 pub const SYS_OPENAT: u32 = 463;
 pub const SYS_FSTATAT: u32 = 469;
+/// `setattrlist` is 221, `fsetattrlist` 229, and
+/// `setattrlistat` 524 in syscalls.master.
+pub const SYS_SETATTRLIST: u32 = 221;
+pub const SYS_FSETATTRLIST: u32 = 229;
+pub const SYS_SETATTRLISTAT: u32 = 524;
 
 /// Darwin signal numbers.
 pub const SIGINT: i32 = 2;
@@ -554,6 +560,9 @@ pub struct DarwinLayer {
     dynamic_store: round2::DynamicStore,
     /// The guest file descriptor table.
     fds: files::GuestFdTable,
+    /// The guest process credentials attribute
+    /// authorization runs against.
+    cred: setattrlist::GuestCred,
     /// The rights side of the Mach port namespace: rights with
     /// refcounts, port sets, attributes, and notifications.
     port_rights: mach_ports::MachPortRegistry,
@@ -610,6 +619,7 @@ impl DarwinLayer {
             configd,
             dynamic_store,
             fds: files::GuestFdTable::new(),
+            cred: setattrlist::GuestCred::mobile(),
             port_rights: mach_ports::MachPortRegistry::new(),
             heap_break: 0,
             madvise_log: Vec::new(),
@@ -740,19 +750,37 @@ impl DarwinLayer {
 
     /// Write a Darwin arm64 `struct stat` (64-bit inode, 144
     /// bytes, per `sys/stat.h`) into a live mapping: mode at 4,
-    /// nlink at 6, ino at 8, size at 96, blocks at 104, blksize
-    /// 4096 at 112. Times are left zero: the in-memory store
-    /// keeps no timestamps.
+    /// nlink at 6, ino at 8, uid at 16, gid at 20, atime at 32,
+    /// mtime at 48, ctime at 64, birthtime at 80 (the change
+    /// time; the store keeps no separate birth time), size at
+    /// 96, blocks at 104, blksize 4096 at 112, flags at 120.
+    /// Attribute fields come from the stored `FileAttrs`, so
+    /// a `setattrlist` change reads back through `stat`.
     fn write_stat(
         &mut self,
         addr: u64,
         stat: files::GuestStat,
         ino: u64,
+        attrs: Option<files::FileAttrs>,
     ) -> Result<(), DarwinError> {
         let mut buf = [0u8; 144];
         buf[4..6].copy_from_slice(&(stat.mode as u16).to_le_bytes());
         buf[6..8].copy_from_slice(&1u16.to_le_bytes());
         buf[8..16].copy_from_slice(&ino.to_le_bytes());
+        if let Some(attrs) = attrs {
+            buf[16..20].copy_from_slice(&attrs.uid.to_le_bytes());
+            buf[20..24].copy_from_slice(&attrs.gid.to_le_bytes());
+            for (off, (sec, nsec)) in [
+                (32, attrs.atime),
+                (48, attrs.mtime),
+                (64, attrs.ctime),
+                (80, attrs.ctime),
+            ] {
+                buf[off..off + 8].copy_from_slice(&sec.to_le_bytes());
+                buf[off + 8..off + 16].copy_from_slice(&nsec.to_le_bytes());
+            }
+            buf[120..124].copy_from_slice(&attrs.flags.to_le_bytes());
+        }
         buf[96..104].copy_from_slice(&(stat.size as i64).to_le_bytes());
         buf[104..112]
             .copy_from_slice(&(((stat.size + 511) / 512 * 512) as i64).to_le_bytes());
@@ -814,13 +842,14 @@ impl DarwinLayer {
         }
         let path = self.read_guest_cstr(path_addr)?;
         let stat = self.fds.stat_at(dirfd, &path)?;
+        let attrs = self.fds.attrs_at(dirfd, &path);
         // The inode is a hash of the path, as in `stat`.
         let mut ino: u64 = 0xcbf2_9ce4_8422_2325;
         for b in path.as_bytes() {
             ino ^= *b as u64;
             ino = ino.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        self.write_stat(buf_addr, stat, ino)
+        self.write_stat(buf_addr, stat, ino, attrs)
     }
 
     /// `readv(fd, iov, iovcnt)`: read into each iovec in turn.
@@ -948,13 +977,15 @@ impl DarwinLayer {
     /// `fstat(fd, buf)`.
     pub fn fstat(&mut self, fd: i32, buf_addr: u64) -> Result<(), DarwinError> {
         let stat = self.fds.fstat(fd)?;
-        self.write_stat(buf_addr, stat, fd as u64)
+        let attrs = self.fds.attrs_of_fd(fd);
+        self.write_stat(buf_addr, stat, fd as u64, attrs)
     }
 
     /// `stat(path, buf)`.
     pub fn stat(&mut self, path_addr: u64, buf_addr: u64) -> Result<(), DarwinError> {
         let path = self.read_guest_cstr(path_addr)?;
         let stat = self.fds.stat(&path)?;
+        let attrs = self.fds.attrs_at_path(&path);
         // The inode is a hash of the path: stable for one path,
         // distinct across paths in practice.
         let mut ino: u64 = 0xcbf2_9ce4_8422_2325;
@@ -962,7 +993,7 @@ impl DarwinLayer {
             ino ^= *b as u64;
             ino = ino.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        self.write_stat(buf_addr, stat, ino)
+        self.write_stat(buf_addr, stat, ino, attrs)
     }
 
     /// `truncate(path, len)`.
@@ -974,6 +1005,159 @@ impl DarwinLayer {
     /// `ftruncate(fd, len)`.
     pub fn ftruncate(&mut self, fd: i32, len: u64) -> Result<(), DarwinError> {
         self.fds.ftruncate(fd, len)
+    }
+
+    /// Set the guest process credentials attribute
+    /// authorization runs against.
+    pub fn set_cred(&mut self, cred: setattrlist::GuestCred) {
+        self.cred = cred;
+    }
+
+    /// Attributes of a registered guest file, or None.
+    pub fn guest_file_attrs(&self, path: &str) -> Option<files::FileAttrs> {
+        self.fds.attrs_at_path(path)
+    }
+
+    /// Read a guest path for an attribute call: copy-in
+    /// bounded by MAXPATHLEN (1024), so an over-long path
+    /// is `ENAMETOOLONG` and an unmapped one `EFAULT`,
+    /// as in XNU.
+    fn read_guest_path(&self, addr: u64) -> Result<String, DarwinError> {
+        let mut bytes = Vec::new();
+        for off in 0..1024u64 {
+            let byte = self.read_guest_bytes(addr + off, 1).map_err(|_| {
+                DarwinError::SystemCall {
+                    call: "setattrlist",
+                    errno: 14, // EFAULT
+                }
+            })?;
+            if byte[0] == 0 {
+                return String::from_utf8(bytes).map_err(|_| {
+                    DarwinError::SystemCall {
+                        call: "setattrlist",
+                        errno: 22, // EINVAL
+                    }
+                });
+            }
+            bytes.push(byte[0]);
+        }
+        Err(DarwinError::SystemCall {
+            call: "setattrlist",
+            errno: 63, // ENAMETOOLONG
+        })
+    }
+
+    /// Copy in the attrlist and attribute buffer for one
+    /// setattrlist-family call. An unmapped attrlist is
+    /// `EFAULT`; an oversize buffer is left unread (the
+    /// core returns `ENOMEM` for it after the empty
+    /// check, as XNU does).
+    fn read_attr_args(
+        &self,
+        alist_addr: u64,
+        buf_addr: u64,
+        buf_size: usize,
+    ) -> Result<(setattrlist::AttrList, Vec<u8>), DarwinError> {
+        let efault = || DarwinError::SystemCall {
+            call: "setattrlist",
+            errno: 14, // EFAULT
+        };
+        let alist_bytes = self
+            .read_guest_bytes(alist_addr, setattrlist::AttrList::GUEST_SIZE)
+            .map_err(|_| efault())?;
+        let al = setattrlist::AttrList::from_guest_bytes(&alist_bytes)
+            .ok_or_else(efault)?;
+        let buf = if buf_size == 0 || buf_size > 8192 {
+            Vec::new()
+        } else {
+            self.read_guest_bytes(buf_addr, buf_size)
+                .map_err(|_| efault())?
+        };
+        Ok((al, buf))
+    }
+
+    /// `setattrlist(path, alist, buf, size, options)`.
+    /// The file is held before the attrlist is copied
+    /// in, as in XNU: lookup errors beat a bad attrlist
+    /// pointer.
+    pub fn setattrlist(
+        &mut self,
+        path_addr: u64,
+        alist_addr: u64,
+        buf_addr: u64,
+        buf_size: usize,
+        options: u32,
+    ) -> Result<(), DarwinError> {
+        let path = self.read_guest_path(path_addr)?;
+        setattrlist::check_lookup_options(options)?;
+        let held = self.fds.hold_path(&path)?;
+        let (al, buf) = self.read_attr_args(alist_addr, buf_addr, buf_size)?;
+        let now = (self.clock_secs as i64, self.clock_nsecs as i64);
+        let cred = self.cred.clone();
+        setattrlist::setattrlist_held(
+            &mut self.fds,
+            &held,
+            &al,
+            &buf,
+            buf_size,
+            options,
+            &cred,
+            now,
+        )
+    }
+
+    /// `fsetattrlist(fd, alist, buf, size, options)`.
+    pub fn fsetattrlist(
+        &mut self,
+        fd: i32,
+        alist_addr: u64,
+        buf_addr: u64,
+        buf_size: usize,
+        options: u32,
+    ) -> Result<(), DarwinError> {
+        let held = self.fds.hold_fd(fd)?;
+        let (al, buf) = self.read_attr_args(alist_addr, buf_addr, buf_size)?;
+        let now = (self.clock_secs as i64, self.clock_nsecs as i64);
+        let cred = self.cred.clone();
+        setattrlist::setattrlist_held(
+            &mut self.fds,
+            &held,
+            &al,
+            &buf,
+            buf_size,
+            options,
+            &cred,
+            now,
+        )
+    }
+
+    /// `setattrlistat(dirfd, path, alist, buf, size,
+    /// options)`.
+    pub fn setattrlistat(
+        &mut self,
+        dirfd: i32,
+        path_addr: u64,
+        alist_addr: u64,
+        buf_addr: u64,
+        buf_size: usize,
+        options: u32,
+    ) -> Result<(), DarwinError> {
+        let path = self.read_guest_path(path_addr)?;
+        setattrlist::check_lookup_options(options)?;
+        let held = self.fds.hold_at(dirfd, &path)?;
+        let (al, buf) = self.read_attr_args(alist_addr, buf_addr, buf_size)?;
+        let now = (self.clock_secs as i64, self.clock_nsecs as i64);
+        let cred = self.cred.clone();
+        setattrlist::setattrlist_held(
+            &mut self.fds,
+            &held,
+            &al,
+            &buf,
+            buf_size,
+            options,
+            &cred,
+            now,
+        )
     }
 
     /// `fsync(fd)`.
@@ -2683,6 +2867,55 @@ impl DarwinCompat for DarwinLayer {
                 self.fstatat(args[0] as i32, args[1], args[2], args[3] as i32)?;
                 Ok(0)
             }
+            SYS_SETATTRLIST => {
+                if args.len() < 5 {
+                    return Err(DarwinError::InvalidArgument {
+                        call: "setattrlist",
+                        value: args.len() as u64,
+                    });
+                }
+                self.setattrlist(
+                    args[0],
+                    args[1],
+                    args[2],
+                    args[3] as usize,
+                    args[4] as u32,
+                )?;
+                Ok(0)
+            }
+            SYS_FSETATTRLIST => {
+                if args.len() < 5 {
+                    return Err(DarwinError::InvalidArgument {
+                        call: "fsetattrlist",
+                        value: args.len() as u64,
+                    });
+                }
+                self.fsetattrlist(
+                    args[0] as i32,
+                    args[1],
+                    args[2],
+                    args[3] as usize,
+                    args[4] as u32,
+                )?;
+                Ok(0)
+            }
+            SYS_SETATTRLISTAT => {
+                if args.len() < 6 {
+                    return Err(DarwinError::InvalidArgument {
+                        call: "setattrlistat",
+                        value: args.len() as u64,
+                    });
+                }
+                self.setattrlistat(
+                    args[0] as i32,
+                    args[1],
+                    args[2],
+                    args[3],
+                    args[4] as usize,
+                    args[5] as u32,
+                )?;
+                Ok(0)
+            }
             SYS_GETDIRENTRIES64 => {
                 if args.len() < 4 {
                     return Err(DarwinError::InvalidArgument {
@@ -3246,6 +3479,89 @@ mod tests {
             std::ptr::copy_nonoverlapping(s.as_ptr(), p, s.len());
             *p.add(s.len()) = 0;
         }
+    }
+
+    #[test]
+    fn syscall_setattrlist_round_trip() {
+        let mut layer = DarwinLayer::new();
+        layer.add_guest_file("/test.txt", b"0123456789");
+        layer.set_time(1_700_000_000, 0);
+        let page = mmap_page(&mut layer);
+        write_cstr(page, "/test.txt");
+        // attrlist: bitmapcount 5, commonattr MODTIME|ACCESSMASK.
+        let alist = page + 0x100;
+        let list = setattrlist::AttrList {
+            bitmapcount: 5,
+            commonattr: setattrlist::ATTR_CMN_MODTIME
+                | setattrlist::ATTR_CMN_ACCESSMASK,
+            ..Default::default()
+        };
+        layer
+            .write_guest_bytes(alist, &list.to_guest_bytes())
+            .unwrap();
+        // Buffer: timespec (1600000000, 1500000000) then mode 0640.
+        let buf = page + 0x200;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1_600_000_000i64.to_le_bytes());
+        bytes.extend_from_slice(&1_500_000_000i64.to_le_bytes());
+        bytes.extend_from_slice(&0o640u32.to_le_bytes());
+        layer.write_guest_bytes(buf, &bytes).unwrap();
+        layer
+            .syscall(
+                SYS_SETATTRLIST,
+                &[page, alist, buf, bytes.len() as u64, 0],
+            )
+            .unwrap();
+        let attrs = layer.guest_file_attrs("/test.txt").unwrap();
+        assert_eq!(attrs.mtime, (1_600_000_001, 500_000_000));
+        assert_eq!(attrs.mode, 0o640);
+        assert_eq!(attrs.ctime, (1_700_000_000, 0));
+        // stat reads the change back: mode at 4, uid at 16,
+        // mtime at 48.
+        let stat_buf = page + 0x300;
+        layer.syscall(SYS_STAT, &[page, stat_buf]).unwrap();
+        let stat = layer.read_guest_bytes(stat_buf, 144).unwrap();
+        assert_eq!(
+            u16::from_le_bytes(stat[4..6].try_into().unwrap()),
+            0o100640
+        );
+        assert_eq!(
+            u32::from_le_bytes(stat[16..20].try_into().unwrap()),
+            501
+        );
+        assert_eq!(
+            i64::from_le_bytes(stat[48..56].try_into().unwrap()),
+            1_600_000_001
+        );
+        // A restricted lookup is ENOTSUP before any lookup.
+        let err = layer
+            .syscall(
+                SYS_SETATTRLIST,
+                &[page, alist, buf, bytes.len() as u64, 0x800],
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            DarwinError::SystemCall {
+                call: "setattrlist",
+                errno: 45
+            }
+        );
+        // fsetattrlist on an unknown fd is EBADF.
+        let err = layer
+            .syscall(SYS_FSETATTRLIST, &[99, alist, buf, bytes.len() as u64, 0])
+            .unwrap_err();
+        assert_eq!(
+            err,
+            DarwinError::SystemCall {
+                call: "fsetattrlist",
+                errno: 9
+            }
+        );
+        // The table names all three calls.
+        assert_eq!(syscalls::syscall_name(221), Some("setattrlist"));
+        assert_eq!(syscalls::syscall_name(229), Some("fsetattrlist"));
+        assert_eq!(syscalls::syscall_name(524), Some("setattrlistat"));
     }
 
     #[test]

@@ -294,6 +294,9 @@ pub mod libsys_fn {
     pub const CMTIME_RANGE_GET_END: u32 = 665;
     pub const CMTIME_RANGE_GET_INTERSECTION: u32 = 666;
     pub const CMTIME_RANGE_GET_UNION: u32 = 667;
+    pub const SETATTRLIST: u32 = 668;
+    pub const FSETATTRLIST: u32 = 669;
+    pub const SETATTRLISTAT: u32 = 670;
     pub const MATH_BASE: u32 = 718;
     pub const SINCOS_STRET: u32 = 672;
     pub const SINCOSF_STRET: u32 = 673;
@@ -894,6 +897,9 @@ pub fn libsys_fn_for_symbol(name: &str) -> Option<u32> {
         "_statfs" => f::STATFS,
         "_fstatfs" => f::FSTATFS,
         "_utimes" | "_futimes" => f::UTIMES,
+        "_setattrlist" => f::SETATTRLIST,
+        "_fsetattrlist" => f::FSETATTRLIST,
+        "_setattrlistat" => f::SETATTRLISTAT,
         "_CFEqual" => f::CF_EQUAL,
         "_CFHash" => f::CF_HASH,
         "_CFNumberIsFloatType" => f::CG_ZERO,
@@ -1204,6 +1210,10 @@ pub struct LibSysState {
     cxx_si_typeinfo_vtable: u64,
     cxx_vmi_typeinfo_vtable: u64,
     cxx_length_error_vtable: u64,
+    /// setattrlist state the host filesystem cannot hold:
+    /// (uid, gid, flags) by (device, inode). Mode and
+    /// times live on the host file itself.
+    attr_overrides: HashMap<(u64, u64), (u32, u32, u32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -1372,6 +1382,7 @@ impl LibSysState {
             cxx_si_typeinfo_vtable: 0,
             cxx_vmi_typeinfo_vtable: 0,
             cxx_length_error_vtable: 0,
+            attr_overrides: HashMap::new(),
         }
     }
 
@@ -1791,6 +1802,9 @@ impl LibSysState {
 }
 
 const ENOENT: i32 = 2;
+const EFAULT: i32 = 14;
+const ENOTSUP: i32 = 45;
+const ENAMETOOLONG: i32 = 63;
 const EIO: i32 = 5;
 const EBADF: i32 = 9;
 const ENOMEM: i32 = 12;
@@ -2471,6 +2485,227 @@ fn fd_meta(state: &HleState, fd: i32) -> Option<std::fs::Metadata> {
         }
         _ => None,
     }
+}
+
+/// `setattrlist` / `fsetattrlist` / `setattrlistat`
+/// against the host filesystem. Validation,
+/// authorization, and planning run in darwin-kernel's
+/// XNU-semantics core (`setattrlist::plan_setattr`);
+/// this bridge resolves the target, reads its current
+/// attributes (mode and times from the host file,
+/// owner/group/flags from the override store, since
+/// the host cannot hold them), and applies the plan:
+/// times first, then mode, then the override store, so
+/// a host failure leaves the least partial state. The
+/// guest owner defaults to `mobile` (501:20) in the
+/// sandbox and root (0:0) under the system image.
+fn setattrlist_guest(
+    state: &mut HleState,
+    core: &BridgeCore,
+    index: u32,
+    x: &[u64],
+) -> Result<(), i32> {
+    use darwin_kernel::files::FileAttrs;
+    use darwin_kernel::setattrlist::{
+        plan_setattr, AttrList, GuestCred, FSOPT_NOFOLLOW,
+    };
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    // Argument positions differ per entry point.
+    let (alist_at, buf_at, size_at, options_at) = match index {
+        libsys_fn::SETATTRLISTAT => (2usize, 3usize, 4usize, 5usize),
+        _ => (1usize, 2usize, 3usize, 4usize),
+    };
+    let options = x[options_at] as u32;
+    let buf_size = x[size_at] as usize;
+
+    // Resolve and hold the target first, as XNU does:
+    // lookup errors beat a bad attrlist pointer. The
+    // held target is the host path plus, for the fd
+    // form, the descriptor itself (re-looked-up at
+    // apply time so the borrow stays short).
+    let raw_path = match index {
+        libsys_fn::SETATTRLISTAT => read_setattr_path(core, x[1])?,
+        libsys_fn::SETATTRLIST => read_setattr_path(core, x[0])?,
+        _ => String::new(),
+    };
+    let mut held_fd: Option<i32> = None;
+    let (host, under_system) = match index {
+        libsys_fn::FSETATTRLIST => {
+            let fd = x[0] as i32;
+            match state.libsys.fds.get(&fd) {
+                None => return Err(EBADF),
+                Some(Fd::File(_)) => {
+                    held_fd = Some(fd);
+                    (PathBuf::new(), false)
+                }
+                Some(Fd::Dir(path)) => (path.clone(), false),
+                Some(Fd::PipeRead(_)) | Some(Fd::PipeWrite(_)) => {
+                    return Err(EINVAL)
+                }
+                Some(Fd::Stdin) | Some(Fd::Stdout) | Some(Fd::Stderr) => {
+                    return Err(EINVAL)
+                }
+            }
+        }
+        libsys_fn::SETATTRLISTAT => {
+            let dirfd = x[0] as i32;
+            darwin_kernel::setattrlist::check_lookup_options(options)
+                .map_err(|_| ENOTSUP)?;
+            if raw_path.starts_with('/') || dirfd == -100 {
+                state.libsys.resolve_path(&raw_path)
+            } else {
+                match state.libsys.fds.get(&dirfd) {
+                    None => return Err(EBADF),
+                    Some(Fd::Dir(base)) => {
+                        // Join lexically, clamped at the
+                        // directory: `..` cannot escape it.
+                        let mut parts: Vec<&str> =
+                            base.to_str().unwrap_or("").split('/').collect();
+                        let floor = parts.len();
+                        for part in raw_path.split('/') {
+                            match part {
+                                "" | "." => {}
+                                ".." => {
+                                    if parts.len() > floor {
+                                        parts.pop();
+                                    }
+                                }
+                                p => parts.push(p),
+                            }
+                        }
+                        (PathBuf::from(parts.join("/")), false)
+                    }
+                    Some(_) => return Err(ENOTDIR),
+                }
+            }
+        }
+        _ => {
+            darwin_kernel::setattrlist::check_lookup_options(options)
+                .map_err(|_| ENOTSUP)?;
+            state.libsys.resolve_path(&raw_path)
+        }
+    };
+
+    // Current attributes from the held target. A
+    // trailing slash names a directory.
+    let meta = if let Some(fd) = held_fd {
+        match state.libsys.fds.get(&fd) {
+            Some(Fd::File(file)) => file.metadata().map_err(|e| errno_of(&e))?,
+            _ => return Err(EBADF),
+        }
+    } else {
+        let dir_only = raw_path.len() > 1 && raw_path.ends_with('/');
+        let meta = if options & FSOPT_NOFOLLOW != 0 && !dir_only {
+            std::fs::symlink_metadata(&host)
+        } else {
+            std::fs::metadata(&host)
+        }
+        .map_err(|e| errno_of(&e))?;
+        if dir_only && !meta.is_dir() {
+            return Err(ENOTDIR);
+        }
+        meta
+    };
+    let key = (meta.dev(), meta.ino());
+    let (def_uid, def_gid) = if under_system { (0, 0) } else { (501, 20) };
+    let (uid, gid, flags) = state
+        .libsys
+        .attr_overrides
+        .get(&key)
+        .copied()
+        .unwrap_or((def_uid, def_gid, 0));
+    let current = FileAttrs {
+        uid,
+        gid,
+        mode: meta.mode() & 0o7777,
+        flags,
+        atime: (meta.atime(), meta.atime_nsec()),
+        mtime: (meta.mtime(), meta.mtime_nsec()),
+        ctime: (meta.ctime(), meta.ctime_nsec()),
+    };
+
+    // Copy in the attrlist and buffer.
+    let alist_bytes = core
+        .read_bytes(x[alist_at], AttrList::GUEST_SIZE)
+        .map_err(|_| EFAULT)?;
+    let al = AttrList::from_guest_bytes(&alist_bytes).ok_or(EFAULT)?;
+    let buf = if buf_size == 0 || buf_size > 8192 {
+        Vec::new()
+    } else {
+        core.read_bytes(x[buf_at], buf_size)
+            .map_err(|_| EFAULT)?
+    };
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| (d.as_secs() as i64, d.subsec_nanos() as i64))
+        .unwrap_or((0, 0));
+    let new = plan_setattr(
+        &current,
+        &al,
+        &buf,
+        buf_size,
+        options,
+        &GuestCred::mobile(),
+        now,
+    )
+    .map_err(|e| match e {
+        darwin_kernel::DarwinError::SystemCall { errno, .. } => errno,
+        _ => EINVAL,
+    })?;
+    if new == current {
+        return Ok(());
+    }
+
+    // Apply: times, then mode, then the override store.
+    let to_system_time = |(sec, nsec): (i64, i64)| {
+        if sec >= 0 {
+            UNIX_EPOCH + std::time::Duration::new(sec as u64, nsec as u32)
+        } else {
+            UNIX_EPOCH
+                - std::time::Duration::new((-sec - 1) as u64, (1_000_000_000 - nsec) as u32)
+        }
+    };
+    if new.atime != current.atime || new.mtime != current.mtime {
+        let times = std::fs::FileTimes::new()
+            .set_accessed(to_system_time(new.atime))
+            .set_modified(to_system_time(new.mtime));
+        let result = match held_fd {
+            Some(fd) => match state.libsys.fds.get(&fd) {
+                Some(Fd::File(file)) => file.set_times(times),
+                _ => return Err(EBADF),
+            },
+            None => std::fs::File::open(&host).and_then(|f| f.set_times(times)),
+        };
+        result.map_err(|e| errno_of(&e))?;
+    }
+    if new.mode != current.mode {
+        let perms = std::fs::Permissions::from_mode(new.mode);
+        let result = match held_fd {
+            Some(fd) => match state.libsys.fds.get(&fd) {
+                Some(Fd::File(file)) => file.set_permissions(perms),
+                _ => return Err(EBADF),
+            },
+            None => std::fs::set_permissions(&host, perms),
+        };
+        result.map_err(|e| errno_of(&e))?;
+    }
+    state
+        .libsys
+        .attr_overrides
+        .insert(key, (new.uid, new.gid, new.flags));
+    Ok(())
+}
+
+/// Read a setattrlist path with the MAXPATHLEN copy-in
+/// bound: no NUL within 1024 bytes is `ENAMETOOLONG`.
+fn read_setattr_path(core: &BridgeCore, addr: u64) -> Result<String, i32> {
+    let bytes = read_cstr_bytes(core, addr, 1025);
+    if bytes.len() >= 1024 {
+        return Err(ENAMETOOLONG);
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// The libSystem C-function handler. Indices 396+ (see
@@ -7548,6 +7783,13 @@ fn call_libsys_fn_census(
             ret(gate, 0);
         }
         f::UTIMES => ret(gate, 0),
+        f::SETATTRLIST | f::FSETATTRLIST | f::SETATTRLISTAT => {
+            let mut state = cell.borrow_mut();
+            match setattrlist_guest(&mut state, core, index, &x) {
+                Ok(()) => ret(gate, 0),
+                Err(e) => fail(core, &mut state, gate, e),
+            }
+        }
         f::CF_EQUAL => {
             if x[0] == x[1] {
                 ret(gate, 1);

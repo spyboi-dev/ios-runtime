@@ -63,11 +63,65 @@ pub struct DirState {
     pub offset: usize,
 }
 
+/// A guest file's settable attributes: the state
+/// `setattrlist` reads and writes. `mode` holds only the
+/// permission and set-id bits (`0o7777`); the file-type bits
+/// come from the target kind. Times are `(seconds,
+/// nanoseconds)` with nanoseconds normalized to
+/// `0..1_000_000_000`. The default owner is the guest user
+/// (`mobile`, uid 501, gid 20), matching the libSystem
+/// bridge's password entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileAttrs {
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+    pub flags: u32,
+    pub atime: (i64, i64),
+    pub mtime: (i64, i64),
+    pub ctime: (i64, i64),
+}
+
+impl FileAttrs {
+    /// Defaults for a registered regular file.
+    pub fn file_default() -> Self {
+        Self {
+            uid: 501,
+            gid: 20,
+            mode: 0o644,
+            flags: 0,
+            atime: (0, 0),
+            mtime: (0, 0),
+            ctime: (0, 0),
+        }
+    }
+
+    /// Defaults for a registered directory.
+    pub fn dir_default() -> Self {
+        Self {
+            mode: 0o755,
+            ..Self::file_default()
+        }
+    }
+
+    /// Defaults for `/dev/null`: root-owned, world-writable,
+    /// as on a real system.
+    pub fn null_default() -> Self {
+        Self {
+            uid: 0,
+            gid: 0,
+            mode: 0o666,
+            ..Self::file_default()
+        }
+    }
+}
+
 /// A regular guest file's contents and read/write offset.
 #[derive(Debug)]
 pub struct FileState {
     pub data: Vec<u8>,
     pub offset: u64,
+    pub attrs: FileAttrs,
 }
 
 /// What a guest file descriptor points at. A regular file is
@@ -112,6 +166,21 @@ pub struct GuestFdTable {
     fds: HashMap<i32, FdEntry>,
     files: HashMap<String, Rc<RefCell<FileState>>>,
     dirs: HashMap<String, Vec<DirEntry>>,
+    dir_attrs: HashMap<String, FileAttrs>,
+    null_attrs: FileAttrs,
+}
+
+/// A file resolved and held for one attribute operation:
+/// the target `setattrlist` authorizes against and then
+/// mutates. Holding the shared file state (not the path)
+/// means a later re-registration of the path cannot
+/// redirect the change to a different file, the same rule
+/// XNU gets by opening the path `O_PATH` first.
+#[derive(Debug, Clone)]
+pub enum HeldTarget {
+    File(Rc<RefCell<FileState>>),
+    Dir(String),
+    Null,
 }
 
 impl GuestFdTable {
@@ -121,6 +190,8 @@ impl GuestFdTable {
             fds: HashMap::new(),
             files: HashMap::new(),
             dirs: HashMap::new(),
+            dir_attrs: HashMap::new(),
+            null_attrs: FileAttrs::null_default(),
         }
     }
 
@@ -128,6 +199,9 @@ impl GuestFdTable {
     /// entries are the names listed by `getdirentries64`; a
     /// name ending in `/` is a subdirectory entry.
     pub fn add_dir(&mut self, path: &str, entries: &[&str]) {
+        self.dir_attrs
+            .entry(path.to_string())
+            .or_insert_with(FileAttrs::dir_default);
         self.dirs.insert(
             path.to_string(),
             entries
@@ -155,6 +229,7 @@ impl GuestFdTable {
             Rc::new(RefCell::new(FileState {
                 data: bytes.to_vec(),
                 offset: 0,
+                attrs: FileAttrs::file_default(),
             })),
         );
     }
@@ -265,6 +340,7 @@ impl GuestFdTable {
             let file = Rc::new(RefCell::new(FileState {
                 data: Vec::new(),
                 offset: 0,
+                attrs: FileAttrs::file_default(),
             }));
             self.files.insert(path.to_string(), Rc::clone(&file));
             return Ok(self.alloc_fd(FdEntry {
@@ -320,6 +396,176 @@ impl GuestFdTable {
     ) -> Result<GuestStat, DarwinError> {
         let resolved = self.resolve_at(dirfd, path)?;
         self.stat(&resolved)
+    }
+
+    fn sys_errno(call: &'static str, errno: i32) -> DarwinError {
+        DarwinError::SystemCall { call, errno }
+    }
+
+    /// Hold the file at `path` for an attribute operation.
+    /// A trailing slash names a directory: the trimmed path
+    /// must be a directory, else `ENOTDIR`. The store has
+    /// no symlinks, so `FSOPT_NOFOLLOW` changes nothing.
+    /// Missing paths are `ENOENT`.
+    pub fn hold_path(&self, path: &str) -> Result<HeldTarget, DarwinError> {
+        let dir_only = path.len() > 1 && path.ends_with('/');
+        let trimmed = if dir_only {
+            path.trim_end_matches('/')
+        } else {
+            path
+        };
+        if trimmed == "/dev/null" {
+            if dir_only {
+                return Err(Self::sys_errno("setattrlist", 20)); // ENOTDIR
+            }
+            return Ok(HeldTarget::Null);
+        }
+        if self.dirs.contains_key(trimmed) {
+            return Ok(HeldTarget::Dir(trimmed.to_string()));
+        }
+        if let Some(file) = self.files.get(trimmed) {
+            if dir_only {
+                return Err(Self::sys_errno("setattrlist", 20)); // ENOTDIR
+            }
+            return Ok(HeldTarget::File(Rc::clone(file)));
+        }
+        Err(Self::sys_errno("setattrlist", 2)) // ENOENT
+    }
+
+    /// Hold the file at `dirfd`/`path` for an attribute
+    /// operation. An absolute path ignores `dirfd`;
+    /// `AT_FDCWD` looks the relative path up as given; any
+    /// other `dirfd` must be an open directory (`EBADF`
+    /// when unknown, `ENOTDIR` when not a directory), and
+    /// `.`/`..` components resolve lexically against it.
+    pub fn hold_at(
+        &self,
+        dirfd: i32,
+        path: &str,
+    ) -> Result<HeldTarget, DarwinError> {
+        if path.starts_with('/') || dirfd == AT_FDCWD {
+            return self.hold_path(path);
+        }
+        let entry = self
+            .fds
+            .get(&dirfd)
+            .ok_or_else(|| Self::sys_errno("setattrlistat", 9))?; // EBADF
+        let base = match &entry.target {
+            FdTarget::Dir(dir) => dir.borrow().path.clone(),
+            _ => return Err(Self::sys_errno("setattrlistat", 20)), // ENOTDIR
+        };
+        let mut parts: Vec<&str> = base.split('/').filter(|p| !p.is_empty()).collect();
+        let dir_only = path.len() > 1 && path.ends_with('/');
+        for part in path.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                p => parts.push(p),
+            }
+        }
+        let mut resolved = format!("/{}", parts.join("/"));
+        if dir_only {
+            resolved.push('/');
+        }
+        self.hold_path(&resolved)
+    }
+
+    /// Hold the file behind `fd` for an attribute
+    /// operation: an unknown descriptor is `EBADF`, a pipe
+    /// (not a vnode) is `EINVAL`.
+    pub fn hold_fd(&self, fd: i32) -> Result<HeldTarget, DarwinError> {
+        let entry = self
+            .fds
+            .get(&fd)
+            .ok_or_else(|| Self::sys_errno("fsetattrlist", 9))?; // EBADF
+        match &entry.target {
+            FdTarget::File(file) => Ok(HeldTarget::File(Rc::clone(file))),
+            FdTarget::Dir(dir) => Ok(HeldTarget::Dir(dir.borrow().path.clone())),
+            FdTarget::Null => Ok(HeldTarget::Null),
+            FdTarget::PipeRead(_) | FdTarget::PipeWrite(_) => {
+                Err(Self::sys_errno("fsetattrlist", 22)) // EINVAL
+            }
+        }
+    }
+
+    /// The current attributes of a held target.
+    pub fn attrs_of(&self, target: &HeldTarget) -> FileAttrs {
+        match target {
+            HeldTarget::File(file) => file.borrow().attrs,
+            HeldTarget::Dir(path) => self
+                .dir_attrs
+                .get(path)
+                .copied()
+                .unwrap_or_else(FileAttrs::dir_default),
+            HeldTarget::Null => self.null_attrs,
+        }
+    }
+
+    /// Replace a held target's attributes in one write, so
+    /// a planned change lands whole or not at all.
+    pub fn apply_attrs(&mut self, target: &HeldTarget, attrs: FileAttrs) {
+        match target {
+            HeldTarget::File(file) => file.borrow_mut().attrs = attrs,
+            HeldTarget::Dir(path) => {
+                self.dir_attrs.insert(path.clone(), attrs);
+            }
+            HeldTarget::Null => self.null_attrs = attrs,
+        }
+    }
+
+    /// Attributes of the file or directory at `path`, or
+    /// None when the path is not registered.
+    pub fn attrs_at_path(&self, path: &str) -> Option<FileAttrs> {
+        if path == "/dev/null" {
+            return Some(self.null_attrs);
+        }
+        if let Some(file) = self.files.get(path) {
+            return Some(file.borrow().attrs);
+        }
+        self.dir_attrs.get(path).copied()
+    }
+
+    /// Attributes of the file behind `fd`, or None for
+    /// pipes and unknown descriptors.
+    pub fn attrs_of_fd(&self, fd: i32) -> Option<FileAttrs> {
+        match self.fds.get(&fd).map(|e| &e.target) {
+            Some(FdTarget::File(file)) => Some(file.borrow().attrs),
+            Some(FdTarget::Dir(dir)) => self
+                .dir_attrs
+                .get(&dir.borrow().path)
+                .copied()
+                .or_else(|| Some(FileAttrs::dir_default())),
+            Some(FdTarget::Null) => Some(self.null_attrs),
+            _ => None,
+        }
+    }
+
+    /// Attributes at `dirfd`/`path`, resolved like
+    /// `stat_at`. None when unregistered or unresolvable.
+    pub fn attrs_at(&self, dirfd: i32, path: &str) -> Option<FileAttrs> {
+        let resolved = self.resolve_at(dirfd, path).ok()?;
+        self.attrs_at_path(&resolved)
+    }
+
+    /// Set the attributes stored for `path` directly.
+    /// Host-side setup for tests and fixtures; returns
+    /// false when the path is not registered.
+    pub fn set_attrs_at_path(&mut self, path: &str, attrs: FileAttrs) -> bool {
+        if path == "/dev/null" {
+            self.null_attrs = attrs;
+            return true;
+        }
+        if let Some(file) = self.files.get(path) {
+            file.borrow_mut().attrs = attrs;
+            return true;
+        }
+        if self.dirs.contains_key(path) {
+            self.dir_attrs.insert(path.to_string(), attrs);
+            return true;
+        }
+        false
     }
 
     /// `read(fd, len)`: up to `len` bytes from the descriptor's
@@ -621,13 +867,19 @@ impl GuestFdTable {
     }
 
     /// `fstat(fd)`: size and mode of the descriptor's file.
+    /// The mode's permission bits are the stored
+    /// attributes, so a `setattrlist` mode change reads
+    /// back here.
     pub fn fstat(&self, fd: i32) -> Result<GuestStat, DarwinError> {
         let entry = self.entry(fd)?;
         match &entry.target {
-            FdTarget::File(file) => Ok(GuestStat {
-                size: file.borrow().data.len() as u64,
-                mode: REGULAR_FILE_MODE,
-            }),
+            FdTarget::File(file) => {
+                let state = file.borrow();
+                Ok(GuestStat {
+                    size: state.data.len() as u64,
+                    mode: 0o100000 | state.attrs.mode,
+                })
+            }
             FdTarget::PipeRead(buffer) | FdTarget::PipeWrite(buffer) => {
                 Ok(GuestStat {
                     size: buffer.borrow().len() as u64,
@@ -636,11 +888,16 @@ impl GuestFdTable {
             }
             FdTarget::Null => Ok(GuestStat {
                 size: 0,
-                mode: NULL_DEVICE_MODE,
+                mode: 0o020000 | self.null_attrs.mode,
             }),
-            FdTarget::Dir(_) => Ok(GuestStat {
+            FdTarget::Dir(dir) => Ok(GuestStat {
                 size: 0,
-                mode: 0o040755, // S_IFDIR | 0755
+                mode: 0o040000
+                    | self
+                        .dir_attrs
+                        .get(&dir.borrow().path)
+                        .map(|a| a.mode)
+                        .unwrap_or(0o755),
             }),
         }
     }
@@ -651,22 +908,24 @@ impl GuestFdTable {
         if path == "/dev/null" {
             return Ok(GuestStat {
                 size: 0,
-                mode: NULL_DEVICE_MODE,
+                mode: 0o020000 | self.null_attrs.mode,
             });
         }
         if self.dirs.contains_key(path) {
             return Ok(GuestStat {
                 size: 0,
-                mode: 0o040755, // S_IFDIR | 0755
+                mode: 0o040000
+                    | self.dir_attrs.get(path).map(|a| a.mode).unwrap_or(0o755),
             });
         }
         let file = self.files.get(path).ok_or(DarwinError::InvalidArgument {
             call: "stat unknown path",
             value: 2, // ENOENT
         })?;
+        let state = file.borrow();
         Ok(GuestStat {
-            size: file.borrow().data.len() as u64,
-            mode: REGULAR_FILE_MODE,
+            size: state.data.len() as u64,
+            mode: 0o100000 | state.attrs.mode,
         })
     }
 }
