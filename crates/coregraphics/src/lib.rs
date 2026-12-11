@@ -741,18 +741,16 @@ impl CGContext {
         ])
     }
 
-    pub fn set_pixel(&mut self, x: usize, y: usize, color: CGColor) {
-        if x >= self.width || y >= self.height {
-            return;
-        }
-        // A clip rect rejects every pixel outside it.
+    /// True when the clip (rect or rounded) rejects the
+    /// pixel at `(x, y)`. Every paint path must honor it,
+    /// including shadow compositing: a clipped ancestor
+    /// cuts a descendant's shadow at its bounds.
+    fn pixel_clipped(&self, x: usize, y: usize) -> bool {
         if let Some(clip) = self.clip {
             if !clip.contains(CGPoint::new(x as f32 + 0.5, y as f32 + 0.5)) {
-                return;
+                return true;
             }
         }
-        // A rounded clip also rejects pixels in the cut
-        // corners.
         if let Some((rect, radius, corners)) = self.clip_rounded {
             if !Self::in_rounded_rect_corners(
                 rect,
@@ -761,8 +759,18 @@ impl CGContext {
                 x as f32 + 0.5,
                 y as f32 + 0.5,
             ) {
-                return;
+                return true;
             }
+        }
+        false
+    }
+
+    pub fn set_pixel(&mut self, x: usize, y: usize, color: CGColor) {
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        if self.pixel_clipped(x, y) {
+            return;
         }
         let off = (y * self.width + x) * 4;
         let dst = [
@@ -854,7 +862,7 @@ impl CGContext {
                     scratch[off + 2],
                     scratch[off + 3],
                 ];
-                if s[3] == 0 {
+                if s[3] == 0 || self.pixel_clipped(x, y) {
                     continue;
                 }
                 let dst = [

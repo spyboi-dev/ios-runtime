@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::fmt;
 
 pub mod animation_identity;
+pub mod drag_gesture;
+pub mod shadow_layout;
 pub mod display_link;
 pub mod emitter;
 pub mod gradient;
@@ -41,6 +43,12 @@ pub use animation_identity::{
     IdentityKey, PairedAnimation, PairingResult, StructuralPath, ViewNode,
 };
 pub use display_link::CADisplayLink;
+pub use drag_gesture::{DragStep, DragTracker};
+pub use shadow_layout::{
+    damage_rect, effective_shadow_rect, layout_bounds, layout_layers_row, layout_row,
+    layout_size, render_layer_shadow, shadow_rect, tree_damage_rect, visible_damage_rect,
+    AncestorClip, SHADOW_SIGMA_SUPPORT,
+};
 pub use emitter::{CAEmitterCell, CAEmitterLayer, Particle};
 pub use gradient::{CAGradientLayer, GradientType};
 pub use group::{CAAnimationGroup, GroupAnimation};

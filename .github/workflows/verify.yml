@@ -62,6 +62,7 @@ jobs:
           - guest_snapshot_probe
           - guest_xpc_probe
           - animation_identity_probe
+          - shadow_layout_probe
           - real_ipa_probe
           - commit_vsync_probe
           - arm64e_pac_probe

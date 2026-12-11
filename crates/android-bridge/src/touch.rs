@@ -7,6 +7,7 @@
 //! same view it went down on; lifting elsewhere cancels the tap,
 //! as in UIKit.
 
+use coreanimation::{DragStep, DragTracker};
 use coregraphics::CGPoint;
 use uikit::{UIKitError, UIKitRuntime, ViewId, WindowId};
 
@@ -21,11 +22,31 @@ pub enum TouchPhase {
 #[derive(Debug, Default)]
 pub struct TouchInjector {
     down_view: Option<ViewId>,
+    /// Drag step state machine: a move counts as a drag
+    /// step only while a touch is down (SwiftOpenUI
+    /// PR #397). A move delivered without an active
+    /// touch-down steps nothing.
+    drag: DragTracker,
+    last_drag_step: Option<DragStep>,
 }
 
 impl TouchInjector {
-    pub const fn new() -> Self {
-        Self { down_view: None }
+    pub fn new() -> Self {
+        Self {
+            down_view: None,
+            drag: DragTracker::new(),
+            last_drag_step: None,
+        }
+    }
+
+    /// Drag steps delivered in the current touch session.
+    pub fn drag_steps(&self) -> usize {
+        self.drag.steps()
+    }
+
+    /// The most recent drag step, if any.
+    pub fn last_drag_step(&self) -> Option<DragStep> {
+        self.last_drag_step
     }
 
     /// Inject one touch event at window coordinates `(x, y)`.
@@ -46,6 +67,8 @@ impl TouchInjector {
                     Some(view) => {
                         ui.touches_began(view)?;
                         self.down_view = Some(view);
+                        self.drag.on_down(CGPoint::new(x, y));
+                        self.last_drag_step = None;
                     }
                     None => {
                         self.down_view = None;
@@ -54,18 +77,30 @@ impl TouchInjector {
                 Ok(false)
             }
             TouchPhase::Move => {
-                if let Some(view) = self.down_view {
-                    ui.touches_moved(view)?;
+                // A move counts only with an active
+                // touch-down: buttonless moves (no down in
+                // flight, e.g. after a recognizer takeover)
+                // produce no drag step and no touchesMoved.
+                let step = self
+                    .drag
+                    .on_move(CGPoint::new(x, y), self.down_view.is_some());
+                if step.is_some() {
+                    self.last_drag_step = step;
+                    if let Some(view) = self.down_view {
+                        ui.touches_moved(view)?;
+                    }
                 }
                 Ok(false)
             }
             TouchPhase::Cancel => {
+                self.drag.on_cancel();
                 if let Some(view) = self.down_view.take() {
                     ui.touches_cancelled(view)?;
                 }
                 Ok(false)
             }
             TouchPhase::Up => {
+                self.drag.on_up();
                 let down = self.down_view.take();
                 match down {
                     Some(view) => {
