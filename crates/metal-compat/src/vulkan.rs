@@ -44,8 +44,7 @@ use crate::pipeline_cache::{
     PersistentPipelineCache, QuiesceOutcome, DEFAULT_QUIESCE_BUDGET,
 };
 use crate::framebuffer_fetch::{
-    plan_fetch, FetchError, FetchPlan, FetchRequest, FetchTargetFormat,
-    InPlaceAttachmentReadGate, FETCH_BINDING,
+    plan_fetch, FetchError, FetchPlan, FetchRequest, FetchTargetFormat, FETCH_BINDING,
 };
 use crate::rasterizer::{BlendState, DepthState};
 

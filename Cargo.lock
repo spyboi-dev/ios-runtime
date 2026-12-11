@@ -1955,6 +1955,7 @@ dependencies = [
  "javascriptcore",
  "native-executor",
  "persistence",
+ "serde_json",
  "test-fixtures",
  "uikit",
 ]

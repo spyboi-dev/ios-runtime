@@ -67,7 +67,7 @@ pub use framebuffer_fetch::{
     plan_fetch, quantize_unorm8, render_card_cpu, rounded_card_coverage,
     rounded_card_push_constants, rounded_card_sdf, rounded_card_shaders,
     solid_color_shaders, FetchError, FetchPlan, FetchRequest, FetchTargetFormat,
-    FramebufferFetchCapabilities, InPlaceAttachmentReadGate, RoundedCard, FETCH_BINDING,
+    FramebufferFetchCapabilities, RoundedCard, FETCH_BINDING,
 };
 pub use mps::{gaussian_blur_rgba, histogram_rgba, sobel_rgba, MpsHistogram};
 pub use msl::{MslError, MslKernel, MslProgram, Uniforms};
