@@ -58,6 +58,31 @@ fn parallel_hashes_byte_identical_to_serial() {
 }
 
 #[test]
+fn concurrent_submitters_hash_identically() {
+    // Four threads submit different frames to the shared
+    // pool at once; submitters serialize, so every result
+    // stays bit-identical to its serial hash.
+    let frames: Vec<(u32, u32, Vec<u8>, Vec<u64>)> = (0..4u64)
+        .map(|i| {
+            let (w, h) = (780, 1688);
+            let f = noisy_frame(w, h, 0x9e37_79b9 ^ i.wrapping_mul(0x85eb_ca6b));
+            let serial = tile_hashes(&f, w, h);
+            (w, h, f, serial)
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        for (w, h, f, serial) in &frames {
+            scope.spawn(move || {
+                for _ in 0..8 {
+                    assert_eq!(&tile_hashes_parallel(f, *w, *h), serial);
+                }
+            });
+        }
+    });
+    println!("CONCURRENT_SUBMITTERS threads=4 rounds=8 identical=true");
+}
+
+#[test]
 fn serial_and_parallel_presents_copy_identical_bytes() {
     let (w, h) = (780, 1688);
     let mut serial = PresentCanvas::default();

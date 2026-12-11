@@ -436,6 +436,10 @@ struct HashPool {
     wake: Condvar,
     done: Condvar,
     workers: usize,
+    /// Serializes submitters: one job at a time, so two
+    /// presenters hashing concurrently cannot overwrite
+    /// each other's posted job.
+    submit: Mutex<()>,
 }
 
 impl HashPool {
@@ -449,6 +453,7 @@ impl HashPool {
             wake: Condvar::new(),
             done: Condvar::new(),
             workers,
+            submit: Mutex::new(()),
         });
         for band in 1..=workers {
             let worker_pool = std::sync::Arc::clone(&pool);
@@ -518,6 +523,7 @@ impl HashPool {
     /// runs band 0. Returns the hash set and whether the
     /// pool actually ran (false = serial fallback).
     fn hash(&self, frame: &[u8], w: u32, h: u32) -> (Vec<u64>, bool) {
+        let _submit = self.submit.lock().expect("hash pool submit lock");
         let (tiles_x, tiles_y) = tile_grid(w, h);
         let bands = ((self.workers + 1) as u32).min(tiles_y);
         if bands < 2 {
