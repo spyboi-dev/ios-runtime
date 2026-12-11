@@ -35,6 +35,10 @@ pub mod speech;
 pub mod system_sounds;
 pub mod video;
 
+pub use audio_output::{
+    AudioTimeStamp, DeviceClock, FnHostClock, HostClock, MonotonicHostClock,
+    DEFAULT_PERIOD_FRAMES,
+};
 pub use engine::{AVAudioEngine, AVAudioMixerNode, AVAudioPlayerNode, AVAudioUnit};
 pub use export::{
     AVAssetExportSession, AVAssetExportSessionStatus, AVAssetReader, AVAssetReaderStatus,

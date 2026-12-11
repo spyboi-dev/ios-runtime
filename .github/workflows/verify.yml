@@ -71,6 +71,7 @@ jobs:
           - surface_repaint_probe
           - audio_drift_probe
           - mach_clock_probe
+          - audio_device_clock_probe
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

@@ -1503,6 +1503,9 @@ pub(crate) fn tick_players(cell: &Rc<RefCell<HleState>>, core: &mut BridgeCore) 
             spans.push(span);
         }
     }
+    // Device start for the output clock: anchor at this
+    // tick's mach time on the first audio tick.
+    crate::audio_out::anchor_clock(cell.borrow().libsys.clock.ticks());
     crate::audio_out::mix_tick(&spans);
     if trace {
         eprintln!("trace: tick_players done");
@@ -1669,6 +1672,7 @@ fn call_player_op(
         62 => {
             let (ended, span) = tick_one(cell, core, player_addr, v0);
             if let Some(span) = span {
+                crate::audio_out::anchor_clock(cell.borrow().libsys.clock.ticks());
                 crate::audio_out::mix_tick(&[span]);
             }
             gate.x[0] = ended as u64;

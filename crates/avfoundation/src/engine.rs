@@ -7,8 +7,12 @@
 //! numbers are the verification. `AVAudioUnit` is the base unit
 //! with named parameters and a bypass flag.
 
+use super::audio_output::{
+    AudioTimeStamp, DeviceClock, HostClock, MonotonicHostClock, DEFAULT_PERIOD_FRAMES,
+};
 use super::AVError;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 /// One node in an engine graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,17 +24,105 @@ pub struct AVAudioNode {
 /// `AVAudioEngine`: attach and connect nodes, start and stop.
 /// Starting requires at least one node; connecting requires
 /// both nodes to be attached.
-#[derive(Debug, Default)]
+///
+/// The engine owns the output device clock guest timing
+/// calls read (`lastRenderTime`-style sample/host pairs):
+/// `start` anchors it, `stop` freezes it, and a later
+/// `start` resumes from the frozen sample time. The host
+/// clock defaults to a monotonic nanosecond clock; the
+/// bridge injects the session mach clock with
+/// `set_host_clock` before starting.
 pub struct AVAudioEngine {
     nodes: Vec<AVAudioNode>,
     connections: Vec<(u32, u32)>,
     running: bool,
     next_id: u32,
+    clock: DeviceClock,
+    host_clock: Rc<dyn HostClock>,
+}
+
+impl std::fmt::Debug for AVAudioEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AVAudioEngine")
+            .field("nodes", &self.nodes)
+            .field("connections", &self.connections)
+            .field("running", &self.running)
+            .field("next_id", &self.next_id)
+            .field("clock", &self.clock)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for AVAudioEngine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AVAudioEngine {
     pub fn new() -> Self {
-        Self::default()
+        let host_clock: Rc<dyn HostClock> = Rc::new(MonotonicHostClock::new());
+        // 44.1 kHz default output format, anchored at
+        // construction and re-anchored on start.
+        let clock = DeviceClock::anchored(44100, DEFAULT_PERIOD_FRAMES, &*host_clock)
+            .expect("default device clock parameters are valid");
+        Self {
+            nodes: Vec::new(),
+            connections: Vec::new(),
+            running: false,
+            next_id: 0,
+            clock,
+            host_clock,
+        }
+    }
+
+    /// Inject the host-time source (the session mach
+    /// clock on the guest path). The device clock keeps
+    /// its sample time and re-anchors at the new source's
+    /// current tick; call before `start` for a clean
+    /// anchor at sample time 0.
+    pub fn set_host_clock(&mut self, host_clock: Rc<dyn HostClock>) {
+        // Before the first start the device has played
+        // nothing: anchor at sample 0, not at the
+        // construction clock's small elapsed sample.
+        let sample = if self.running || self.clock.is_frozen() {
+            self.clock.current_sample_time_now(&*self.host_clock)
+        } else {
+            0.0
+        };
+        let (rate, period) = (self.clock.sample_rate(), self.clock.period_frames());
+        if let Ok(clock) = DeviceClock::new(
+            rate,
+            period,
+            host_clock.ticks_per_second(),
+            sample,
+            host_clock.host_time(),
+        ) {
+            self.clock = clock;
+        }
+        self.host_clock = host_clock;
+    }
+
+    /// The output device clock.
+    pub fn device_clock(&self) -> &DeviceClock {
+        &self.clock
+    }
+
+    /// Zero timestamp: the (sample, host) pair at the
+    /// most recent IO period boundary, computed from the
+    /// anchor so one call after a stall lands on the
+    /// current period.
+    pub fn zero_timestamp(&self) -> AudioTimeStamp {
+        self.clock.zero_timestamp_now(&*self.host_clock)
+    }
+
+    /// Current (sample, host) pair from the device clock.
+    pub fn current_timestamp(&self) -> AudioTimeStamp {
+        self.clock.current_timestamp_now(&*self.host_clock)
+    }
+
+    pub fn current_sample_time(&self) -> f64 {
+        self.clock.current_sample_time_now(&*self.host_clock)
     }
 
     pub fn is_running(&self) -> bool {
@@ -70,11 +162,26 @@ impl AVAudioEngine {
         if self.nodes.is_empty() {
             return Err(AVError::NotStarted);
         }
+        // Resume the device clock: a frozen clock keeps
+        // its sample time; the first start anchors at
+        // sample 0; a redundant start while running keeps
+        // the running sample time.
+        if self.clock.is_frozen() {
+            self.clock.resume_at(self.host_clock.host_time());
+        } else if self.running {
+            let sample = self.clock.current_sample_time_now(&*self.host_clock);
+            self.clock.reanchor(sample, self.host_clock.host_time());
+        } else {
+            self.clock.reanchor(0.0, self.host_clock.host_time());
+        }
         self.running = true;
         Ok(())
     }
 
     pub fn stop(&mut self) {
+        if self.running {
+            self.clock.freeze_at(self.host_clock.host_time());
+        }
         self.running = false;
     }
 }
@@ -287,6 +394,39 @@ mod tests {
         let (left, right) = mixer.mix(&[1.0]);
         assert!(left.abs() < 0.0001);
         assert_eq!(right, 1.0);
+    }
+
+    #[test]
+    fn engine_device_clock_anchors_freezes_and_resumes() {
+        use crate::audio_output::FnHostClock;
+        use std::cell::Cell;
+        // 44.1 kHz, 512-frame periods, 24 MHz ticks: one
+        // period is 512 * 24e6 / 44100 ticks.
+        let ticks = Rc::new(Cell::new(5_000_000u64));
+        let read = Rc::clone(&ticks);
+        let mut engine = AVAudioEngine::new();
+        engine.set_host_clock(Rc::new(FnHostClock::new(move || read.get(), 24_000_000)));
+        engine.attach("AVAudioPlayerNode");
+        engine.start().unwrap();
+        // 10.5 periods after start: first query lands on
+        // period 10 (advance-one-per-call answered 1).
+        let period_ticks = 512u64 * 24_000_000 / 44100;
+        ticks.set(5_000_000 + 10 * period_ticks + period_ticks / 2);
+        let zero = engine.zero_timestamp();
+        assert_eq!(zero.period_index, 10);
+        assert_eq!(zero.sample_time, 5120.0);
+        let frozen_sample = engine.current_sample_time();
+        engine.stop();
+        ticks.set(5_000_000 + 100 * period_ticks);
+        assert_eq!(engine.current_sample_time(), frozen_sample);
+        // Resume: the stopped span adds no samples.
+        engine.start().unwrap();
+        ticks.set(5_000_000 + 101 * period_ticks);
+        let resumed = engine.current_sample_time();
+        assert!(
+            (resumed - (frozen_sample + 512.0)).abs() < 1.0,
+            "resumed {resumed} frozen {frozen_sample}"
+        );
     }
 
     #[test]
