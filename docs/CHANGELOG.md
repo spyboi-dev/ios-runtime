@@ -2,6 +2,10 @@
 
 Per-version history for ios-runtime. Newest first.
 
+## Unreleased
+
+Decrypted-dump IPA acceptance: real-world decrypted dumps now load robustly. The Mach-O parser checks the `LC_ENCRYPTION_INFO_64` region only while cryptid is nonzero, so a dump with cryptid 0 and stale `cryptoff`/`cryptsize` pointing outside the re-packed file parses; the 32-bit `LC_ENCRYPTION_INFO` form is recorded too, so its cryptid reaches the refusal logic. The IPA loader refuses a FairPlay-encrypted main executable typed (`IpaError::EncryptedExecutable`) instead of loading encrypted bytes, reads zip64 end records and per-entry zip64 extra fields, normalizes entry names (backslashes, `./` and leading-slash prefixes), and resolves duplicated entry names to the last occurrence. Ad-hoc or absent code signatures and a missing `SC_Info` were already accepted and stay so. Verification: `decrypted_dump_probe` builds store-style, dump, cryptid-1, truncated, and bad-magic variants of the guest-foundation fixture at test time; the dump variant launches to main_return 42 with dispatch counts identical to the original and 0 unknown, the cryptid-1 variant is refused typed, and truncated/bad-magic variants error typed; macho-parser and ipa-loader host tests pass. Limits: stored and deflate zip entries only (other methods refuse typed); no decryption or store access — already-decrypted inputs only.
+
 ## v0.144.0 (2026-12-11)
 
 ## Unreleased
