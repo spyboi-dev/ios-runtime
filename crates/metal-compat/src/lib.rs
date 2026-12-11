@@ -285,6 +285,11 @@ pub struct MTLDevice {
     pub name: String,
     pub vendor: String,
     pub supports_family: u32,
+    /// Physical-storage-buffer gate verdict for this
+    /// device, read from the Vulkan capability report at
+    /// device creation. Tier reporting and PSB argument
+    /// encoding read it.
+    pub psb_gate: PsbGateVerdict,
 }
 
 impl MTLDevice {
@@ -293,6 +298,34 @@ impl MTLDevice {
             name: "ios-runtime-vulkan".to_string(),
             vendor: "Vulkan".to_string(),
             supports_family: 1,
+            psb_gate: Self::queried_psb_gate(),
+        }
+    }
+
+    /// A device with an explicit PSB gate verdict: the
+    /// shape tests use for a device description with or
+    /// without `bufferDeviceAddress`.
+    pub fn with_psb_gate(psb_gate: PsbGateVerdict) -> Self {
+        Self {
+            name: "ios-runtime-vulkan".to_string(),
+            vendor: "Vulkan".to_string(),
+            supports_family: 1,
+            psb_gate,
+        }
+    }
+
+    /// The PSB gate verdict of the process-wide Vulkan
+    /// device. Targets without the Vulkan module (and
+    /// hosts with no Vulkan device) report every gate
+    /// feature missing.
+    fn queried_psb_gate() -> PsbGateVerdict {
+        #[cfg(any(target_arch = "x86_64", target_os = "android"))]
+        {
+            vulkan::capability_report().psb
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_os = "android")))]
+        {
+            PsbGateVerdict::unsupported()
         }
     }
 
@@ -309,22 +342,36 @@ impl MTLDevice {
     }
 
     /// The argument-buffer tier this device advertises
-    /// (`argumentBuffersSupport`). Tier 1: the encoder layout
-    /// is fully implemented, including the tier 2 nested
-    /// pointer slots, but the shader path does not chase
-    /// GPU-side argument-buffer pointers yet, so the device
-    /// does not claim tier 2. See `argument_encoder`.
+    /// (`argumentBuffersSupport`): tier 2 only when the PSB
+    /// capability gate passes and SPIR-V
+    /// physical-storage-buffer emission is available, so
+    /// encoded GPU addresses are dereferenced for real.
+    /// Otherwise tier 1; `argument_buffers_tier_report`
+    /// names the reason. See `argument_encoder`.
     pub fn argument_buffers_support(&self) -> MTLArgumentBuffersTier {
-        MTLArgumentBuffersTier::Tier1
+        self.argument_buffers_tier_report().tier
     }
 
-    /// An argument encoder at this device's tier
-    /// (`newArgumentEncoderWithArguments:` shape).
+    /// The tier report behind `argument_buffers_support`:
+    /// the tier plus, at tier 1, every blocking cause
+    /// named (missing gate features, missing emission).
+    pub fn argument_buffers_tier_report(&self) -> TierReport {
+        reported_argument_buffers_tier(&self.psb_gate, spirv::psb_emission_supported())
+    }
+
+    /// An argument encoder at this device's tier under its
+    /// PSB gate verdict (`newArgumentEncoderWithArguments:`
+    /// shape). PSB descriptors encode only on a tier 2
+    /// device with a green gate.
     pub fn new_argument_encoder(
         &self,
         descriptors: &[MTLArgumentDescriptor],
     ) -> ArgumentEncoderResult<MTLArgumentEncoder> {
-        MTLArgumentEncoder::new(self.argument_buffers_support(), descriptors)
+        MTLArgumentEncoder::new_with_psb_gate(
+            self.argument_buffers_support(),
+            descriptors,
+            self.psb_gate.clone(),
+        )
     }
 
     pub fn new_buffer(&self, id: u32, length: usize) -> Result<MTLBuffer, MetalError> {

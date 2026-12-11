@@ -19,6 +19,17 @@
 //! driver clears the floor the device reports
 //! `EffectiveDriver::CpuFallback` and `shared_device` withholds
 //! it, so rendering stays on the CPU rasterizer.
+//!
+//! Device creation also runs the physical-storage-buffer
+//! gate from `driver_floor.rs`: `bufferDeviceAddress` and
+//! physical-storage-buffer support are queried with the
+//! floor features, the enabled extension set derives from
+//! the floor table (never hand-listed here), and the
+//! capability report carries the typed PSB verdict. A green
+//! gate enables `bufferDeviceAddress` and the PSB probe
+//! (`run_psb_probe`) dereferences an encoded device address
+//! for real; a red gate leaves argument buffers at tier 1
+//! with the missing features named.
 
 use ash::vk;
 use std::ffi::CString;
@@ -27,11 +38,18 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use crate::driver_floor::{
-    apply_turnip_env_defaults, attempt_order, default_driver_record_path, evaluate_floor,
-    read_driver_selection, timing_mode, turnip_loader_path, write_driver_selection,
-    DriverChoice, DriverFeatures, EffectiveDriver, FloorEvaluation, TimingMode,
+use crate::argument_encoder::{
+    ArgumentDataType, MTLArgumentBuffersTier, MTLArgumentDescriptor, MTLArgumentEncoder,
 };
+use crate::driver_floor::{
+    apply_turnip_env_defaults, attempt_order, creation_extensions_to_enable,
+    default_driver_record_path, evaluate_floor, evaluate_psb_gate, read_driver_selection,
+    timing_mode, turnip_loader_path, write_driver_selection, CreationExtension, DriverChoice,
+    DriverFeatures, EffectiveDriver, FloorEvaluation, PsbGateVerdict, TimingMode,
+    CREATION_EXTENSIONS,
+};
+use crate::spirv::{compile_psb_probe, PSB_PROBE_LOCAL_SIZE};
+use crate::MTLBuffer;
 use crate::pipeline_cache::{
     default_cache_path, DriverFingerprint, GenerationInfo, PersistentPipelineCache,
     QuiesceOutcome, DEFAULT_QUIESCE_BUDGET,
@@ -272,6 +290,14 @@ pub struct GpuCapabilityReport {
     pub features: DriverFeatures,
     /// Floor evaluation of `features`.
     pub floor: FloorEvaluation,
+    /// Physical-storage-buffer gate evaluation of
+    /// `features`: supported, or the missing features
+    /// named. Argument-buffer tier reporting reads this.
+    pub psb: PsbGateVerdict,
+    /// Extensions device creation enabled, derived from
+    /// the floor table. Every entry is a
+    /// `CREATION_EXTENSIONS` member.
+    pub enabled_extensions: Vec<CreationExtension>,
     /// The driver selection outcome: which driver renders,
     /// or `CpuFallback` when none cleared the floor.
     pub driver: EffectiveDriver,
@@ -290,6 +316,8 @@ impl GpuCapabilityReport {
             depth_support: DepthFormatSupport::default(),
             depth_format: None,
             floor: evaluate_floor(&features),
+            psb: evaluate_psb_gate(&features),
+            enabled_extensions: Vec::new(),
             features,
             driver: EffectiveDriver::CpuFallback,
             timing: TimingMode::Untimed,
@@ -303,6 +331,7 @@ impl GpuCapabilityReport {
         depth_support: DepthFormatSupport,
         features: DriverFeatures,
         driver: EffectiveDriver,
+        enabled_extensions: Vec<CreationExtension>,
     ) -> Self {
         let depth_format = select_depth_format(depth_support);
         let floor = evaluate_floor(&features);
@@ -328,11 +357,19 @@ impl GpuCapabilityReport {
             depth_support,
             depth_format,
             floor,
+            psb: evaluate_psb_gate(&features),
+            enabled_extensions,
             timing: timing_mode(&features),
             features,
             driver,
             verdict,
         }
+    }
+
+    /// The floor table this report's enabled extensions
+    /// were derived from (one row per creation extension).
+    pub fn floor_table(&self) -> &'static [crate::driver_floor::FloorTableEntry] {
+        &crate::driver_floor::FLOOR_TABLE
     }
 
     /// The launcher's capability line, parsed by
@@ -343,9 +380,11 @@ impl GpuCapabilityReport {
     /// renders depth, reduced precision included); limited
     /// when the driver is below the floor with no Turnip
     /// fallback, or depth passes fall back to the CPU. Extra
-    /// `depth=`, `detail=`, `floor=`, `driver=`, and
-    /// `timing=` fields ride along for logs; the parser
-    /// ignores unknown keys.
+    /// `depth=`, `detail=`, `floor=`, `driver=`, `timing=`,
+    /// `ext=`, and `psb=` fields ride along for logs; the
+    /// parser ignores unknown keys. `psb=` is the PSB gate
+    /// verdict (`supported` or `missing:<features>`); it
+    /// never affects the launcher verdict.
     pub fn compact(&self) -> String {
         let name = self.device_name.replace([';', '='], "/");
         let vulkan = match self.verdict {
@@ -368,12 +407,22 @@ impl GpuCapabilityReport {
         } else {
             format!("fail:{}", self.floor.missing_names())
         };
+        let ext = if self.enabled_extensions.is_empty() {
+            "none".to_string()
+        } else {
+            self.enabled_extensions
+                .iter()
+                .map(|e| e.name())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         format!(
-            "device={name};vulkan={vulkan};d32={};verdict={verdict};depth={format};detail={};floor={floor};driver={};timing={}",
+            "device={name};vulkan={vulkan};d32={};verdict={verdict};depth={format};detail={};floor={floor};driver={};timing={};ext={ext};psb={}",
             u8::from(d32),
             self.verdict.detail(),
             self.driver.name(),
-            self.timing.name()
+            self.timing.name(),
+            self.psb.verdict_line()
         )
     }
 }
@@ -399,6 +448,85 @@ pub fn effective_driver() -> EffectiveDriver {
     capability_report().driver
 }
 
+/// A host-visible storage buffer with a real device
+/// address (`vkGetBufferDeviceAddress`). The address
+/// stays valid while this value lives; dropping it
+/// destroys the buffer and frees the allocation. Created
+/// by `VulkanSoftwareDevice::create_device_address_buffer`
+/// only under a green PSB gate.
+pub struct DeviceAddressBuffer {
+    device: ash::Device,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    /// The buffer's device address. Encoded PSB slots
+    /// hold this value plus a byte offset.
+    pub address: u64,
+    /// Bytes of payload the buffer was created with.
+    pub len: usize,
+}
+
+impl DeviceAddressBuffer {
+    /// Overwrite the buffer's first `bytes.len()` bytes.
+    pub fn write(&self, bytes: &[u8]) -> Result<(), VulkanError> {
+        if bytes.len() > self.len.max(8) {
+            return Err(VulkanError::LoadFailed(format!(
+                "device-address buffer write of {} bytes past {}",
+                bytes.len(),
+                self.len
+            )));
+        }
+        unsafe {
+            let ptr = self.device.map_memory(
+                self.memory,
+                0,
+                bytes.len() as u64,
+                vk::MemoryMapFlags::empty(),
+            )? as *mut u8;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            self.device.unmap_memory(self.memory);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DeviceAddressBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_buffer(self.buffer, None);
+            self.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// Outcome of the physical-storage-buffer probe: the
+/// kernel ran and read back, or the gate refused typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PsbProbeOutcome {
+    /// The probe kernel dereferenced the encoded address:
+    /// `output[i] = target[i] + i` over `target[i] = i*7+3`,
+    /// so `output[i] = i*8+3`. `encoded_address` is the
+    /// value the argument encoder wrote (device address +
+    /// 16).
+    Ran {
+        output: Vec<u32>,
+        encoded_address: u64,
+    },
+    /// The PSB gate is red on this device; the probe did
+    /// not run and the verdict names the missing features.
+    Skipped { gate: PsbGateVerdict },
+}
+
+/// Run the PSB probe on the shared device. No Vulkan
+/// device at all skips with every gate feature missing.
+pub fn psb_probe(count: usize) -> Result<PsbProbeOutcome, VulkanError> {
+    match shared_device() {
+        Some(device) => device.run_psb_probe(count),
+        None => Ok(PsbProbeOutcome::Skipped {
+            gate: PsbGateVerdict::unsupported(),
+        }),
+    }
+}
+
 fn query_depth_support(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
@@ -419,40 +547,68 @@ fn query_depth_support(
     }
 }
 
-/// Which calibrated-timestamps extension the device offers:
-/// the EXT original or its KHR promotion. `None` means
-/// command buffers run untimed (see `TimingMode::Untimed`).
-fn calibrated_timestamps_extension(
-    instance: &ash::Instance,
-    physical: vk::PhysicalDevice,
-) -> Option<&'static std::ffi::CStr> {
-    let extensions =
-        unsafe { instance.enumerate_device_extension_properties(physical) }.ok()?;
-    let offered = |name: &std::ffi::CStr| {
-        extensions.iter().any(|ext| {
-            ext.extension_name_as_c_str()
-                .map(|n| n.to_bytes() == name.to_bytes())
-                .unwrap_or(false)
-        })
-    };
-    if offered(vk::EXT_CALIBRATED_TIMESTAMPS_NAME) {
-        Some(vk::EXT_CALIBRATED_TIMESTAMPS_NAME)
-    } else if offered(vk::KHR_CALIBRATED_TIMESTAMPS_NAME) {
-        Some(vk::KHR_CALIBRATED_TIMESTAMPS_NAME)
-    } else {
-        None
+/// The ash extension name for one creation extension. The
+/// only ash-name mapping in the crate: exhaustive over
+/// `CreationExtension`, so a creation extension without a
+/// name mapping does not compile. A test pins each ash
+/// name to the floor-table name.
+fn creation_extension_name(extension: CreationExtension) -> &'static std::ffi::CStr {
+    match extension {
+        CreationExtension::CalibratedTimestampsExt => vk::EXT_CALIBRATED_TIMESTAMPS_NAME,
+        CreationExtension::CalibratedTimestampsKhr => vk::KHR_CALIBRATED_TIMESTAMPS_NAME,
+        CreationExtension::BufferDeviceAddressKhr => vk::KHR_BUFFER_DEVICE_ADDRESS_NAME,
+        CreationExtension::BufferDeviceAddressExt => vk::EXT_BUFFER_DEVICE_ADDRESS_NAME,
     }
 }
 
-/// Read the floor features from a physical device.
+/// Whether the device offers one creation extension, read
+/// from its extension list.
+fn device_offers_extension(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    extension: CreationExtension,
+) -> bool {
+    let Ok(extensions) = unsafe { instance.enumerate_device_extension_properties(physical) }
+    else {
+        return false;
+    };
+    let name = creation_extension_name(extension);
+    extensions.iter().any(|ext| {
+        ext.extension_name_as_c_str()
+            .map(|n| n.to_bytes() == name.to_bytes())
+            .unwrap_or(false)
+    })
+}
+
+/// The creation extensions the device offers, in
+/// `CREATION_EXTENSIONS` order.
+fn offered_creation_extensions(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+) -> Vec<CreationExtension> {
+    CREATION_EXTENSIONS
+        .iter()
+        .copied()
+        .filter(|ext| device_offers_extension(instance, physical, *ext))
+        .collect()
+}
+
+/// Read the floor and PSB features from a physical device.
 /// `shaderInt64` and `largePoints` come from the core
-/// feature set; `shaderOutputLayer` and
-/// `shaderOutputViewportIndex` from the Vulkan 1.2 feature
-/// struct, read only on 1.2+ devices through a 1.1+ instance
-/// (`vkGetPhysicalDeviceFeatures2`). Older devices read the
-/// output features as absent and fail the floor, which is
-/// the conservative verdict: the translation cannot rely on
-/// outputs the driver never advertised.
+/// feature set; `shaderOutputLayer`,
+/// `shaderOutputViewportIndex`, and `bufferDeviceAddress`
+/// from the Vulkan 1.2 feature struct, read only on 1.2+
+/// devices through a 1.1+ instance
+/// (`vkGetPhysicalDeviceFeatures2`). On pre-1.2 devices
+/// `bufferDeviceAddress` comes from the KHR/EXT
+/// buffer-device-address feature struct when the matching
+/// extension is offered. Calibrated timestamps and
+/// physical-storage-buffer support read the extension
+/// list through the floor table's creation extensions.
+/// Older devices read the output features as absent and
+/// fail the floor, which is the conservative verdict: the
+/// translation cannot rely on outputs the driver never
+/// advertised.
 fn query_driver_features(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
@@ -460,20 +616,43 @@ fn query_driver_features(
     device_api_version: u32,
 ) -> DriverFeatures {
     let core = unsafe { instance.get_physical_device_features(physical) };
+    let offered = offered_creation_extensions(instance, physical);
+    let bda_offered = offered.contains(&CreationExtension::BufferDeviceAddressKhr)
+        || offered.contains(&CreationExtension::BufferDeviceAddressExt);
+    let api_12 = device_api_version >= vk::make_api_version(0, 1, 2, 0);
     let mut features = DriverFeatures {
         shader_int64: core.shader_int64 != vk::FALSE,
         large_points: core.large_points != vk::FALSE,
-        calibrated_timestamps: calibrated_timestamps_extension(instance, physical).is_some(),
+        calibrated_timestamps: offered.contains(&CreationExtension::CalibratedTimestampsExt)
+            || offered.contains(&CreationExtension::CalibratedTimestampsKhr),
+        // The SPIR-V physical-storage-buffer path rides the
+        // BDA extension pre-1.2 and the core promotion from
+        // 1.2 on.
+        physical_storage_buffer: bda_offered || api_12,
         ..DriverFeatures::default()
     };
-    if instance_api_version >= vk::make_api_version(0, 1, 1, 0)
-        && device_api_version >= vk::make_api_version(0, 1, 2, 0)
-    {
+    if instance_api_version >= vk::make_api_version(0, 1, 1, 0) && api_12 {
         let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut v12);
         unsafe { instance.get_physical_device_features2(physical, &mut features2) };
         features.shader_output_layer = v12.shader_output_layer != vk::FALSE;
         features.shader_output_viewport_index = v12.shader_output_viewport_index != vk::FALSE;
+        features.buffer_device_address = v12.buffer_device_address != vk::FALSE;
+    } else if instance_api_version >= vk::make_api_version(0, 1, 1, 0) && bda_offered {
+        // Pre-1.2: the BDA feature struct of whichever
+        // extension the device offers (KHR struct type is
+        // the core alias; EXT has its own).
+        if offered.contains(&CreationExtension::BufferDeviceAddressKhr) {
+            let mut bda = vk::PhysicalDeviceBufferDeviceAddressFeatures::default();
+            let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut bda);
+            unsafe { instance.get_physical_device_features2(physical, &mut features2) };
+            features.buffer_device_address = bda.buffer_device_address != vk::FALSE;
+        } else {
+            let mut bda = vk::PhysicalDeviceBufferDeviceAddressFeaturesEXT::default();
+            let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut bda);
+            unsafe { instance.get_physical_device_features2(physical, &mut features2) };
+            features.buffer_device_address = bda.buffer_device_address != vk::FALSE;
+        }
     }
     features
 }
@@ -640,18 +819,33 @@ impl VulkanSoftwareDevice {
             props.api_version,
         );
         let floor = evaluate_floor(&features);
-        // Enable exactly the floor features the device
-        // reports; requesting an absent feature fails device
-        // creation, and shaders may only use what is enabled.
+        // Enable exactly the features the device reports;
+        // requesting an absent feature fails device
+        // creation, and shaders may only use what is
+        // enabled. The enabled extension set derives from
+        // the floor table: calibrated timestamps (first
+        // offered) and buffer device address (first offered,
+        // only with the feature present).
         let enabled_features = vk::PhysicalDeviceFeatures::default()
             .shader_int64(features.shader_int64)
             .large_points(features.large_points);
         let mut enabled_v12 = vk::PhysicalDeviceVulkan12Features::default()
             .shader_output_layer(features.shader_output_layer)
-            .shader_output_viewport_index(features.shader_output_viewport_index);
-        let calibrated = calibrated_timestamps_extension(&instance, physical);
-        let extension_names: Vec<*const std::ffi::c_char> =
-            calibrated.iter().map(|name| name.as_ptr()).collect();
+            .shader_output_viewport_index(features.shader_output_viewport_index)
+            .buffer_device_address(features.buffer_device_address);
+        let offered = offered_creation_extensions(&instance, physical);
+        let enabled_extensions = creation_extensions_to_enable(&features, &offered);
+        let extension_names: Vec<*const std::ffi::c_char> = enabled_extensions
+            .iter()
+            .map(|ext| creation_extension_name(*ext).as_ptr())
+            .collect();
+        // Pre-1.2 BDA feature structs, chained only when
+        // the matching extension enables (1.2+ carries the
+        // feature in the Vulkan 1.2 struct above).
+        let mut enabled_bda = vk::PhysicalDeviceBufferDeviceAddressFeatures::default()
+            .buffer_device_address(true);
+        let mut enabled_bda_ext = vk::PhysicalDeviceBufferDeviceAddressFeaturesEXT::default()
+            .buffer_device_address(true);
         let priorities = [1.0f32];
         let queue_info = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
@@ -662,6 +856,10 @@ impl VulkanSoftwareDevice {
             .enabled_extension_names(&extension_names);
         if props.api_version >= vk::make_api_version(0, 1, 2, 0) {
             device_info = device_info.push_next(&mut enabled_v12);
+        } else if enabled_extensions.contains(&CreationExtension::BufferDeviceAddressKhr) {
+            device_info = device_info.push_next(&mut enabled_bda);
+        } else if enabled_extensions.contains(&CreationExtension::BufferDeviceAddressExt) {
+            device_info = device_info.push_next(&mut enabled_bda_ext);
         }
         let device = unsafe { instance.create_device(physical, &device_info, None) }?;
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
@@ -679,6 +877,7 @@ impl VulkanSoftwareDevice {
             query_depth_support(&instance, physical),
             features,
             driver,
+            enabled_extensions,
         );
         // Seed a real pipeline cache from the persisted blob
         // so pipelines compiled by earlier runs (including
@@ -741,6 +940,336 @@ impl VulkanSoftwareDevice {
     /// the extension is present, untimed otherwise.
     pub fn timing_mode(&self) -> TimingMode {
         self.capability.timing
+    }
+
+    /// Physical-storage-buffer gate verdict for this
+    /// device: supported, or the missing features named.
+    pub fn psb_gate(&self) -> &PsbGateVerdict {
+        &self.capability.psb
+    }
+
+    /// Extensions device creation enabled, derived from
+    /// the floor table.
+    pub fn enabled_extensions(&self) -> &[CreationExtension] {
+        &self.capability.enabled_extensions
+    }
+
+    /// Create a host-visible storage buffer carrying
+    /// `bytes`, with `SHADER_DEVICE_ADDRESS` usage, and
+    /// return it with its device address
+    /// (`vkGetBufferDeviceAddress`). The returned buffer
+    /// owns the allocation: the address stays valid while
+    /// it lives, which is what an encoded PSB slot needs.
+    /// Callers must check the PSB gate first; on a device
+    /// without `bufferDeviceAddress` the address query is
+    /// not valid and this refuses.
+    pub fn create_device_address_buffer(
+        &self,
+        bytes: &[u8],
+    ) -> Result<DeviceAddressBuffer, VulkanError> {
+        if !self.capability.psb.supported() {
+            return Err(VulkanError::LoadFailed(format!(
+                "physical storage buffer gate missing {}",
+                self.capability.psb.missing_names()
+            )));
+        }
+        let size = (bytes.len().max(8) as u64).next_multiple_of(8);
+        let (buffer, memory) = self.create_host_buffer(
+            size,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        )?;
+        let address_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+        let address = unsafe { self.device.get_buffer_device_address(&address_info) };
+        if address == 0 {
+            unsafe {
+                self.device.destroy_buffer(buffer, None);
+                self.device.free_memory(memory, None);
+            }
+            return Err(VulkanError::LoadFailed(
+                "vkGetBufferDeviceAddress returned null".to_string(),
+            ));
+        }
+        let owned = DeviceAddressBuffer {
+            device: self.device.clone(),
+            buffer,
+            memory,
+            address,
+            len: bytes.len(),
+        };
+        owned.write(bytes)?;
+        Ok(owned)
+    }
+
+    /// One host-visible, host-coherent buffer of `size`
+    /// bytes with `usage`. The caller owns destruction.
+    fn create_host_buffer(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<(vk::Buffer, vk::DeviceMemory), VulkanError> {
+        let mem_props = unsafe {
+            self.instance
+                .get_physical_device_memory_properties(self.physical)
+        };
+        let buffer_info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buffer = unsafe { self.device.create_buffer(&buffer_info, None) }?;
+        let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
+        let mem_type = find_memory_type(
+            &mem_props,
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )
+        .ok_or(VulkanError::NoMemoryType)?;
+        // Device-address allocations need the allocation
+        // flagged when the usage asks for an address.
+        let mut flags_info = vk::MemoryAllocateFlagsInfo::default()
+            .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_type);
+        if usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS) {
+            alloc = alloc.push_next(&mut flags_info);
+        }
+        let memory = unsafe { self.device.allocate_memory(&alloc, None) }?;
+        unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }?;
+        Ok((buffer, memory))
+    }
+
+    /// Run the physical-storage-buffer probe: encode the
+    /// target buffer's real device address (plus a 16-byte
+    /// offset) into an argument buffer through
+    /// `MTLArgumentEncoder`, dispatch the PSB probe kernel
+    /// that dereferences the encoded address, and read the
+    /// output back. `count` elements of `target[i] = i*7+3`
+    /// sit behind 16 bytes of guard data; the kernel
+    /// stores `target[i] + i`, so a correct run reads back
+    /// `i*8+3`. When the PSB gate is red the probe skips
+    /// typed, naming the missing features; no pipeline is
+    /// created.
+    pub fn run_psb_probe(&self, count: usize) -> Result<PsbProbeOutcome, VulkanError> {
+        if !self.capability.psb.supported() {
+            return Ok(PsbProbeOutcome::Skipped {
+                gate: self.capability.psb.clone(),
+            });
+        }
+        if count == 0 {
+            return Err(VulkanError::LoadFailed(
+                "PSB probe needs at least one element".to_string(),
+            ));
+        }
+        let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let device = &self.device;
+        let local = PSB_PROBE_LOCAL_SIZE as usize;
+        let padded = count.div_ceil(local) * local;
+        let groups = (padded / local) as u32;
+
+        // Target: 16 guard bytes, then padded u32 data.
+        let mut target_bytes = Vec::with_capacity(16 + padded * 4);
+        for _ in 0..4 {
+            target_bytes.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        }
+        for i in 0..padded {
+            target_bytes.extend_from_slice(&((i as u32) * 7 + 3).to_le_bytes());
+        }
+        let target = self.create_device_address_buffer(&target_bytes)?;
+
+        // Encode the PSB slot through the argument encoder:
+        // real device address + 16, at layout offset 0.
+        let descriptors = [MTLArgumentDescriptor::new(
+            0,
+            ArgumentDataType::PhysicalStorageBuffer,
+        )];
+        let mut encoder = MTLArgumentEncoder::new_with_psb_gate(
+            MTLArgumentBuffersTier::Tier2,
+            &descriptors,
+            self.capability.psb.clone(),
+        )
+        .map_err(|e| VulkanError::LoadFailed(format!("PSB encode refused: {e}")))?;
+        let mtl_target = MTLBuffer::new(1, target_bytes.len())
+            .map_err(|e| VulkanError::LoadFailed(format!("PSB target buffer: {e:?}")))?;
+        encoder
+            .set_physical_storage_buffer(&mtl_target, target.address, 16, 0)
+            .map_err(|e| VulkanError::LoadFailed(format!("PSB encode refused: {e}")))?;
+        let encoded_address = u64::from_le_bytes(
+            encoder.contents()[0..8].try_into().unwrap(),
+        );
+        if encoded_address != target.address + 16 {
+            return Err(VulkanError::LoadFailed(format!(
+                "encoded PSB address {encoded_address:#x} != device address {:#x} + 16",
+                target.address
+            )));
+        }
+
+        // Argument buffer + output buffer as descriptors.
+        let (arg_buffer, arg_memory) = self.create_host_buffer(
+            encoder.encoded_length() as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+        )?;
+        let (out_buffer, out_memory) = self.create_host_buffer(
+            (padded * 4) as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+        )?;
+        let write_host = |memory: vk::DeviceMemory, bytes: &[u8]| -> Result<(), VulkanError> {
+            unsafe {
+                let ptr = device.map_memory(
+                    memory,
+                    0,
+                    bytes.len() as u64,
+                    vk::MemoryMapFlags::empty(),
+                )? as *mut u8;
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                device.unmap_memory(memory);
+            }
+            Ok(())
+        };
+        write_host(arg_memory, encoder.contents())?;
+        write_host(out_memory, &vec![0u8; padded * 4])?;
+
+        let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..2)
+            .map(|i| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(i)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            })
+            .collect();
+        let layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        let set_layout = unsafe { device.create_descriptor_set_layout(&layout_info, None) }?;
+        let pool_size = vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(2);
+        let pool_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(1)
+            .pool_sizes(std::slice::from_ref(&pool_size));
+        let pool = unsafe { device.create_descriptor_pool(&pool_info, None) }?;
+        let alloc_info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(pool)
+            .set_layouts(std::slice::from_ref(&set_layout));
+        let set = unsafe { device.allocate_descriptor_sets(&alloc_info) }?[0];
+        let buffer_infos = [
+            vk::DescriptorBufferInfo::default()
+                .buffer(arg_buffer)
+                .offset(0)
+                .range(encoder.encoded_length() as u64),
+            vk::DescriptorBufferInfo::default()
+                .buffer(out_buffer)
+                .offset(0)
+                .range((padded * 4) as u64),
+        ];
+        let writes: Vec<vk::WriteDescriptorSet> = buffer_infos
+            .iter()
+            .enumerate()
+            .map(|(i, info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(i as u32)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(info))
+            })
+            .collect();
+        unsafe { device.update_descriptor_sets(&writes, &[]) };
+
+        let spv = compile_psb_probe()
+            .map_err(|e| VulkanError::LoadFailed(format!("PSB probe SPIR-V: {e}")))?;
+        let module = unsafe {
+            device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&spv),
+                None,
+            )
+        }?;
+        let entry_name = CString::new("main").unwrap();
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(module)
+            .name(&entry_name);
+        let pipeline_layout_info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(std::slice::from_ref(&set_layout));
+        let pipeline_layout =
+            unsafe { device.create_pipeline_layout(&pipeline_layout_info, None) }?;
+        let pipeline_info = vk::ComputePipelineCreateInfo::default()
+            .stage(stage)
+            .layout(pipeline_layout);
+        let pipelines = unsafe {
+            device.create_compute_pipelines(
+                self.pipeline_cache,
+                std::slice::from_ref(&pipeline_info),
+                None,
+            )
+        };
+        let pipeline = match pipelines {
+            Ok(p) => p.into_iter().next().unwrap(),
+            Err((_, e)) => return Err(VulkanError::Vulkan(e)),
+        };
+        self.note_pipelines_created();
+
+        let cmd_pool_info = vk::CommandPoolCreateInfo::default()
+            .queue_family_index(self.queue_family)
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+        let cmd_pool = unsafe { device.create_command_pool(&cmd_pool_info, None) }?;
+        let cmd_alloc = vk::CommandBufferAllocateInfo::default()
+            .command_pool(cmd_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let cmd = unsafe { device.allocate_command_buffers(&cmd_alloc) }?[0];
+        let begin_info = vk::CommandBufferBeginInfo::default();
+        unsafe {
+            device.begin_command_buffer(cmd, &begin_info)?;
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+            device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                pipeline_layout,
+                0,
+                &[set],
+                &[],
+            );
+            device.cmd_dispatch(cmd, groups, 1, 1);
+            device.end_command_buffer(cmd)?;
+        }
+        let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }?;
+        let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd));
+        unsafe {
+            device.queue_submit(self.queue, std::slice::from_ref(&submit), fence)?;
+            device.wait_for_fences(std::slice::from_ref(&fence), true, u64::MAX)?;
+        }
+        let output = unsafe {
+            let ptr = device.map_memory(
+                out_memory,
+                0,
+                (count * 4) as u64,
+                vk::MemoryMapFlags::empty(),
+            )? as *const u8;
+            let mut bytes = vec![0u8; count * 4];
+            std::ptr::copy_nonoverlapping(ptr, bytes.as_mut_ptr(), count * 4);
+            device.unmap_memory(out_memory);
+            bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect::<Vec<u32>>()
+        };
+
+        unsafe {
+            device.destroy_fence(fence, None);
+            device.free_command_buffers(cmd_pool, &[cmd]);
+            device.destroy_command_pool(cmd_pool, None);
+            device.destroy_pipeline(pipeline, None);
+            device.destroy_pipeline_layout(pipeline_layout, None);
+            device.destroy_shader_module(module, None);
+            device.destroy_descriptor_pool(pool, None);
+            device.destroy_descriptor_set_layout(set_layout, None);
+            device.destroy_buffer(arg_buffer, None);
+            device.free_memory(arg_memory, None);
+            device.destroy_buffer(out_buffer, None);
+            device.free_memory(out_memory, None);
+        }
+        Ok(PsbProbeOutcome::Ran {
+            output,
+            encoded_address,
+        })
     }
 
     /// After a successful pipeline creation, offer the cache
@@ -3091,11 +3620,12 @@ mod tests {
             },
             above_floor,
             EffectiveDriver::System,
+            vec![CreationExtension::CalibratedTimestampsExt],
         );
         assert_eq!(full.verdict, GpuVerdict::Full);
         assert_eq!(
             full.compact(),
-            "device=Test GPU;vulkan=1.3;d32=1;verdict=ready;depth=D32_SFLOAT;detail=full;floor=pass;driver=system;timing=calibrated"
+            "device=Test GPU;vulkan=1.3;d32=1;verdict=ready;depth=D32_SFLOAT;detail=full;floor=pass;driver=system;timing=calibrated;ext=VK_EXT_calibrated_timestamps;psb=missing:bufferDeviceAddress,physicalStorageBuffer"
         );
 
         let packed = GpuCapabilityReport::from_device(
@@ -3107,6 +3637,7 @@ mod tests {
             },
             DriverFeatures::full_floor(),
             EffectiveDriver::System,
+            Vec::new(),
         );
         assert!(matches!(packed.verdict, GpuVerdict::Limited(_)));
         let packed_compact = packed.compact();
@@ -3124,6 +3655,7 @@ mod tests {
             DepthFormatSupport::default(),
             DriverFeatures::full_floor(),
             EffectiveDriver::System,
+            Vec::new(),
         );
         assert_eq!(none.depth_format, None);
         assert!(none
@@ -3155,6 +3687,7 @@ mod tests {
             },
             below_floor,
             EffectiveDriver::CpuFallback,
+            vec![CreationExtension::CalibratedTimestampsExt],
         );
         assert!(!report.floor.meets_floor());
         assert_eq!(
@@ -3181,6 +3714,7 @@ mod tests {
             },
             DriverFeatures::full_floor(),
             EffectiveDriver::Turnip,
+            Vec::new(),
         );
         assert_eq!(turnip.verdict, GpuVerdict::Full);
         assert!(turnip
@@ -3206,5 +3740,84 @@ mod tests {
         assert_eq!(report.driver, EffectiveDriver::System);
         assert_eq!(dev.effective_driver(), EffectiveDriver::System);
         assert_eq!(dev.timing_mode(), timing_mode(&report.features));
+    }
+
+    #[test]
+    fn creation_extension_ash_names_match_floor_table() {
+        for ext in CREATION_EXTENSIONS {
+            assert_eq!(
+                creation_extension_name(ext).to_bytes(),
+                ext.name().as_bytes(),
+                "{ext:?}"
+            );
+        }
+        assert!(crate::driver_floor::check_floor_table().is_clean());
+    }
+
+    #[test]
+    fn psb_verdict_rides_the_capability_report() {
+        let report = GpuCapabilityReport::from_device(
+            "Test GPU".to_string(),
+            (1, 3),
+            DepthFormatSupport {
+                d32_sfloat: true,
+                ..DepthFormatSupport::default()
+            },
+            DriverFeatures::full_psb(),
+            EffectiveDriver::System,
+            vec![CreationExtension::BufferDeviceAddressKhr],
+        );
+        assert!(report.psb.supported());
+        assert!(report
+            .compact()
+            .contains("ext=VK_KHR_buffer_device_address;psb=supported"));
+        // The floor table the report exposes places every
+        // enabled extension.
+        for ext in &report.enabled_extensions {
+            assert!(report
+                .floor_table()
+                .iter()
+                .any(|entry| entry.extension == *ext));
+        }
+    }
+
+    #[test]
+    fn psb_probe_dereferences_encoded_address_on_lavapipe() {
+        let dev = VulkanSoftwareDevice::new().expect("lavapipe device enumerates");
+        let report = dev.capability_report();
+        // The report's PSB verdict is the gate evaluation of
+        // its own features, and every enabled extension is
+        // a creation extension.
+        assert_eq!(report.psb, evaluate_psb_gate(&report.features));
+        for ext in dev.enabled_extensions() {
+            assert!(CREATION_EXTENSIONS.contains(ext));
+        }
+        match dev.run_psb_probe(64).expect("PSB probe runs or skips typed") {
+            PsbProbeOutcome::Ran {
+                output,
+                encoded_address,
+            } => {
+                assert!(report.psb.supported());
+                assert_ne!(encoded_address, 0);
+                assert_eq!(encoded_address % 8, 0);
+                let expected: Vec<u32> = (0..64u32).map(|i| i * 8 + 3).collect();
+                assert_eq!(output, expected);
+                eprintln!(
+                    "psb probe: ran on {} (encoded address {encoded_address:#x})",
+                    report.device_name
+                );
+            }
+            PsbProbeOutcome::Skipped { gate } => {
+                // Typed skip: the gate names the missing
+                // feature and matches the report.
+                assert!(!gate.supported());
+                assert_eq!(gate, report.psb);
+                eprintln!(
+                    "psb probe: skipped on {} (missing {})",
+                    report.device_name,
+                    gate.missing_names()
+                );
+            }
+        }
     }
 }

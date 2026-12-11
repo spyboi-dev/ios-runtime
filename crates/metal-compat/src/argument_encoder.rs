@@ -1158,13 +1158,26 @@ mod tests {
 
     #[test]
     fn device_tier_is_consistent_with_its_encoders() {
-        let device = MTLDevice::default_device();
+        // A device description without bufferDeviceAddress:
+        // tier 1, the report names the missing gate feature,
+        // nested and PSB descriptors refuse, flat encodes.
+        let features = crate::driver_floor::DriverFeatures {
+            physical_storage_buffer: true,
+            ..crate::driver_floor::DriverFeatures::full_floor()
+        };
+        let device = MTLDevice::with_psb_gate(crate::driver_floor::evaluate_psb_gate(&features));
         assert_eq!(device.argument_buffers_support(), MTLArgumentBuffersTier::Tier1);
-        // The device tier refuses nested argument buffers; a
-        // flat descriptor array encodes fine.
+        assert_eq!(
+            device.argument_buffers_tier_report().reason.as_deref(),
+            Some("physical storage buffer gate missing bufferDeviceAddress")
+        );
         assert_eq!(
             device.new_argument_encoder(&mixed_descriptors()).unwrap_err(),
             ArgumentEncoderError::NestedArgumentBufferOnTier1 { index: 3 }
+        );
+        assert_eq!(
+            device.new_argument_encoder(&psb_descriptors()).unwrap_err(),
+            ArgumentEncoderError::PhysicalStorageBufferOnTier1 { index: 1 }
         );
         let flat = vec![
             MTLArgumentDescriptor::new(0, ArgumentDataType::Pointer),
@@ -1173,6 +1186,35 @@ mod tests {
         let encoder = device.new_argument_encoder(&flat).unwrap();
         assert_eq!(encoder.tier(), MTLArgumentBuffersTier::Tier1);
         assert_eq!(encoder.encoded_length(), 16);
+
+        // A device description with the gate green: tier 2
+        // (emission is proven by the SPIR-V writer), nested
+        // and PSB descriptors encode.
+        let device = MTLDevice::with_psb_gate(crate::driver_floor::evaluate_psb_gate(
+            &crate::driver_floor::DriverFeatures::full_psb(),
+        ));
+        assert_eq!(device.argument_buffers_support(), MTLArgumentBuffersTier::Tier2);
+        assert_eq!(device.argument_buffers_tier_report().reason, None);
+        let encoder = device.new_argument_encoder(&mixed_descriptors()).unwrap();
+        assert_eq!(encoder.tier(), MTLArgumentBuffersTier::Tier2);
+        let mut encoder = device.new_argument_encoder(&psb_descriptors()).unwrap();
+        let target = device.new_buffer(7, 256).unwrap();
+        encoder
+            .set_physical_storage_buffer(&target, 0x0000_7f00_0000_1000, 16, 1)
+            .unwrap();
+        assert_eq!(read_u64(encoder.contents(), 8), 0x0000_7f00_0000_1010);
+
+        // The default device reports the tier its own gate
+        // verdict and the emission fact produce, whatever
+        // the host GPU is.
+        let device = MTLDevice::default_device();
+        let expected = reported_argument_buffers_tier(
+            &device.psb_gate,
+            crate::spirv::psb_emission_supported(),
+        );
+        assert_eq!(device.argument_buffers_tier_report(), expected);
+        let encoder = device.new_argument_encoder(&flat).unwrap();
+        assert_eq!(encoder.tier(), expected.tier);
     }
 
     fn psb_descriptors() -> Vec<MTLArgumentDescriptor> {
