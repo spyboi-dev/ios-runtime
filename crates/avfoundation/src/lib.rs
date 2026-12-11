@@ -11,6 +11,7 @@
 //! and a WAV file sink for verification.
 
 pub mod audio_output;
+pub mod audio_queue;
 pub mod engine;
 pub mod export;
 pub mod queue;
@@ -35,6 +36,10 @@ pub mod speech;
 pub mod system_sounds;
 pub mod video;
 
+pub use audio_queue::{
+    AudioQueueError, AudioQueueTable, AudioStreamFormat, AudioTimeStamp, DecodedPcmSource,
+    FrameSource, OfflineRenderOutcome,
+};
 pub use engine::{AVAudioEngine, AVAudioMixerNode, AVAudioPlayerNode, AVAudioUnit};
 pub use export::{
     AVAssetExportSession, AVAssetExportSessionStatus, AVAssetReader, AVAssetReaderStatus,

@@ -8,7 +8,7 @@
 use std::fmt;
 use std::path::Path;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum AudioOutputError {
     Io(String),
     WrongState { expected: &'static str, actual: OutputState },
