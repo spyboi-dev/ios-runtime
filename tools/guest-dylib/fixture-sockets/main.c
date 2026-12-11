@@ -157,6 +157,26 @@ extern int SCNetworkReachabilityGetFlags(SCNetworkReachabilityRef target, SCNetw
 extern int SCNetworkReachabilitySetCallback(SCNetworkReachabilityRef target, SCNetworkReachabilityCallBack callback, struct SCNetworkReachabilityContext *context);
 extern int SCNetworkReachabilityScheduleWithRunLoop(SCNetworkReachabilityRef target, const void *runLoop, const void *mode);
 
+static void say_fail(int check_no, int err_no) {
+    char buf[64];
+    int n = 0;
+    const char *p = "SOCKETS FAIL check=";
+    while (*p) buf[n++] = *p++;
+    char rev[16];
+    int ri = 0, v = check_no;
+    if (v == 0) rev[ri++] = '0';
+    while (v > 0) { rev[ri++] = (char)('0' + v % 10); v /= 10; }
+    while (ri > 0) buf[n++] = rev[--ri];
+    p = " errno=";
+    while (*p) buf[n++] = *p++;
+    ri = 0; v = err_no;
+    if (v == 0) rev[ri++] = '0';
+    while (v > 0) { rev[ri++] = (char)('0' + v % 10); v /= 10; }
+    while (ri > 0) buf[n++] = rev[--ri];
+    buf[n++] = '\n';
+    write(1, buf, n);
+}
+
 static int check_index = 0;
 static int reach_callback_count = 0;
 static SCNetworkReachabilityFlags reach_callback_flags = 0;
@@ -165,6 +185,7 @@ static SCNetworkReachabilityFlags reach_callback_flags = 0;
     do {                       \
         check_index++;         \
         if (!(cond)) {         \
+            say_fail(check_index, errno); \
             return 10 + check_index; \
         }                      \
     } while (0)
