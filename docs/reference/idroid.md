@@ -462,3 +462,56 @@ as consistent there, since signing and authentication are
 then both NOPs. No adoption; the recorded principle for
 any future kernel-feature gate is to probe the capability
 and never version-check it.
+
+## Round 17 update (2026-12-11): immersive mode and side gesture exclusions
+
+Commit b70ce2a (#164), GPL-3.0, oracle only. Two host-side
+behaviors a guest window needs on Android.
+
+Immersive mode, hardened. On API 30+ both system bars hide
+with BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE, so an edge swipe
+reveals transient bars instead of leaving fullscreen. An
+insets listener watches for bars that stay visible: when
+status or navigation bars are visible, the IME is not, the
+window has focus, and the activity is not in multi-window,
+it posts a rehide 2000 ms out; the rehide rechecks the same
+conditions when it fires, so a transient peek that already
+ended and a keyboard that opened in the meantime are not
+fought. The listener removes the pending rehide whenever
+the conditions stop holding. Pre-30 uses the legacy sticky
+immersive flag set. Immersive reapplies on resume and on
+window-focus gain; pending rehides drop on pause and focus
+loss. The window draws into the display cutout:
+LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS on API 30+,
+SHORT_EDGES on 28-29, so the guest status bar renders
+edge-to-edge around the camera.
+
+Side gesture exclusions. Android's system Back gesture
+starts at the left and right screen edges, exactly where
+iOS puts its own edge gestures. While iOS is showing, the
+panel excludes the middle 200 dp of each side edge (the
+per-edge vertical cap Android enforces) at 48 dp wide via
+setSystemGestureExclusionRects. The rects refresh on
+layout, draw, power, connection, and ready changes, are
+deduped by (width, height, density), and marshal to the
+main thread with a queued flag so off-thread callers post
+at most one refresh. While iOS is unavailable (boot,
+sleep, disconnect) the exclusions clear, so Android Back
+still exits the task; the guest only owns the edges while
+it is actually on screen.
+
+Our audit: MainActivity hides only the status bar in guest
+frame mode. The navigation bar stays visible over the
+guest window, there is no transient-bars behavior, no
+rehide listener, no cutout mode, and no
+setSystemGestureExclusionRects call anywhere in the
+launcher, so an Android side Back swipe steals the start
+of every guest edge gesture. Adopted as
+verify/gesture-exclusion: exclusion rects keyed to guest
+frame visibility (set while a guest window shows, cleared
+otherwise), both bars hidden with transient behavior and
+the delayed, rechecked rehide, cutout mode set once.
+The rect computation lands as a pure function so the
+200 dp cap, centering, density scaling, and clear-on-hide
+cases carry a JVM probe; the immersive wiring itself is
+device-verified only.
