@@ -19,6 +19,20 @@ public class RuntimeBridge {
     /** Loads an .ipa from its bytes and runs its launch sequence. Returns 0 on success. */
     public native int nativeLoadIpa(byte[] ipa);
 
+    /**
+     * Loads an .ipa from an app-owned file path. Picked
+     * documents are copied into app storage first, so the
+     * native side only ever receives a real path.
+     */
+    public native int nativeLoadIpaFile(String path);
+
+    /**
+     * User-facing reason the last IPA load failed (unreadable
+     * file, parse failure, encrypted executable, launch
+     * failure); empty after a successful load.
+     */
+    public native String nativeLoadError();
+
     public native int nativeShutdown();
 
     public native int nativeSetupDemoWindow();

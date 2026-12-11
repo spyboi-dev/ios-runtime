@@ -178,26 +178,28 @@ pub const FLOOR_FEATURES: [FloorFeature; 4] = [
 
 /// Which floor tier a driver clears.
 ///
-/// The floor features gate individual draws, not the whole
-/// GPU: the current translation emits no int64, layer,
-/// viewport-index, or large-point shader code, so a driver
-/// missing some of them still renders everything the
-/// translation actually produces. Draws that do need a
-/// missing feature are refused typed per draw (see
-/// [`check_draw_requirements`]) and fall back to the CPU
-/// for that work.
+/// The floor splits in two. The core floor
+/// (`shaderInt64`, `largePoints`, workgroup limit at or
+/// above the kernel size) gates the GPU path itself: a
+/// driver under it renders on the CPU. The layer and
+/// viewport-index outputs gate only the draws that use
+/// them: a driver missing just those renders everything
+/// else on the GPU, and layered or viewport-indexed draws
+/// refuse typed per draw (see [`check_draw_requirements`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FloorTier {
     /// Every floor feature present: all GPU rendering is
     /// available.
     Full,
-    /// Some floor features missing, workgroup limit at or
-    /// above the kernel size: GPU rendering proceeds; draws
-    /// needing a missing feature are refused typed.
+    /// Core floor met; `shaderOutputLayer` and/or
+    /// `shaderOutputViewportIndex` missing: GPU rendering
+    /// proceeds, draws needing a missing output refuse
+    /// typed.
     Small,
-    /// The workgroup limit is under the kernel size (or
-    /// unqueried): no GPU rendering, the CPU rasterizer
-    /// takes over.
+    /// Core floor missed (`shaderInt64` or `largePoints`
+    /// absent, or the workgroup limit under the kernel
+    /// size): no GPU rendering, the CPU rasterizer takes
+    /// over.
     BelowFloor,
 }
 
@@ -276,10 +278,11 @@ impl FloorEvaluation {
 
 /// Evaluate `features` against the floor tiers. Pure: the
 /// verdict depends only on the feature set. Calibrated
-/// timestamps never affect the outcome. Missing floor
-/// features land on the small tier (per-draw refusals),
-/// not below floor: the translation emits none of them
-/// today, so the GPU renders its actual output.
+/// timestamps never affect the outcome. Missing only the
+/// layer/viewport outputs lands on the small tier
+/// (per-draw refusals); missing a core feature
+/// (`shaderInt64`, `largePoints`) or a workgroup limit
+/// under the kernel size is below floor.
 pub fn evaluate_floor(features: &DriverFeatures) -> FloorEvaluation {
     let missing: Vec<FloorFeature> = FLOOR_FEATURES
         .iter()
@@ -287,9 +290,12 @@ pub fn evaluate_floor(features: &DriverFeatures) -> FloorEvaluation {
         .filter(|f| !f.present(features))
         .collect();
     let workgroups_ok = features.max_compute_workgroup_invocations >= KERNEL_WORKGROUP_SIZE;
+    let core_ok = workgroups_ok
+        && features.shader_int64
+        && features.large_points;
     let tier = if missing.is_empty() && workgroups_ok {
         FloorTier::Full
-    } else if workgroups_ok {
+    } else if core_ok {
         FloorTier::Small
     } else {
         FloorTier::BelowFloor

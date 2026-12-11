@@ -3420,25 +3420,26 @@ mod tests {
     }
 
     #[test]
-    fn missing_int64_still_renders_on_small_tier() {
-        // The device shape behind the 2026-12-12 "GPU
-        // limited" report: a working Vulkan device missing
-        // shaderInt64 (and the output features a pre-1.2
-        // query used to miss). The translation emits none
-        // of them, so the verdict is ready on the small
-        // tier, with the missing features named.
+    fn adreno_618_shape_ready_on_small_tier() {
+        // The device behind the 2026-12-12 "GPU limited"
+        // report: Snapdragon 720G, Adreno 618, Vulkan 1.1.
+        // Core floor present (shaderInt64, largePoints,
+        // D32 depth); the 1.2 output features absent and
+        // VK_EXT_shader_viewport_index_layer not offered.
+        // The verdict is ready on the small tier, layered
+        // draws refuse typed, and the missing features are
+        // named for the GPU card.
         let features = DriverFeatures {
-            shader_int64: false,
             shader_output_layer: false,
             shader_output_viewport_index: false,
             max_compute_workgroup_invocations: 256,
             ..DriverFeatures::full_floor()
         };
         let report = GpuCapabilityReport::from_device(
-            "Test GPU".to_string(),
+            "Adreno 618".to_string(),
             (1, 1),
             DepthFormatSupport {
-                d24_unorm_s8_uint: true,
+                d32_sfloat: true,
                 ..DepthFormatSupport::default()
             },
             features,
@@ -3448,14 +3449,67 @@ mod tests {
         assert!(report.floor.gpu_usable());
         let compact = report.compact();
         assert!(compact.contains("verdict=ready;"), "{compact}");
-        assert!(compact.contains("depth=D24_UNORM_S8_UINT;"), "{compact}");
+        assert!(compact.contains("depth=D32_SFLOAT;"), "{compact}");
         assert!(compact.contains("tier=small;"), "{compact}");
         assert!(
-            compact.contains(
-                "floor=small:shaderInt64,shaderOutputLayer,shaderOutputViewportIndex;"
-            ),
+            compact.contains("floor=small:shaderOutputLayer,shaderOutputViewportIndex;"),
             "{compact}"
         );
+        // Layered and viewport-indexed draws refuse typed;
+        // base draws proceed.
+        assert!(check_draw_requirements(
+            &report.floor,
+            DrawRequirements::BASE
+        )
+        .is_ok());
+        assert!(matches!(
+            check_draw_requirements(
+                &report.floor,
+                DrawRequirements {
+                    shader_output_layer: true,
+                    ..DrawRequirements::BASE
+                }
+            ),
+            Err(DrawRefusal::LayeredRendering { .. })
+        ));
+        assert!(matches!(
+            check_draw_requirements(
+                &report.floor,
+                DrawRequirements {
+                    shader_output_viewport_index: true,
+                    ..DrawRequirements::BASE
+                }
+            ),
+            Err(DrawRefusal::MissingFeature {
+                feature: FloorFeature::ShaderOutputViewportIndex,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn viewport_index_layer_extension_shape_full_ready() {
+        // Same 1.1 device with VK_EXT_shader_viewport_index_layer
+        // offered: query_driver_features reads both outputs
+        // as present, so the floor clears in full.
+        let features = DriverFeatures {
+            max_compute_workgroup_invocations: 256,
+            ..DriverFeatures::full_floor()
+        };
+        let report = GpuCapabilityReport::from_device(
+            "Adreno 618".to_string(),
+            (1, 1),
+            DepthFormatSupport {
+                d32_sfloat: true,
+                ..DepthFormatSupport::default()
+            },
+            features,
+            EffectiveDriver::System,
+        );
+        assert_eq!(report.floor.tier, FloorTier::Full);
+        assert_eq!(report.verdict, GpuVerdict::Full);
+        assert!(report.compact().contains("verdict=ready;"));
+        assert!(report.compact().contains("tier=full;"));
     }
 
     #[test]

@@ -81,24 +81,20 @@ fn layered_draws_refused_typed_under_small_floor() {
 }
 
 #[test]
-fn missing_features_render_small_and_refuse_per_draw() {
-    // Missing shaderInt64: the GPU still renders (the
-    // translation emits no int64), and only int64 draws
-    // refuse typed.
+fn core_misses_stay_below_floor_output_misses_render_small() {
+    // Missing shaderInt64: core floor missed, CPU renders.
     let no_int64 = DriverFeatures {
         shader_int64: false,
-        shader_output_layer: true,
         max_compute_workgroup_invocations: 512,
         ..DriverFeatures::full_floor()
     };
     let eval = evaluate_floor(&no_int64);
-    assert_eq!(eval.tier, FloorTier::Small);
-    assert!(eval.gpu_usable());
+    assert_eq!(eval.tier, FloorTier::BelowFloor);
+    assert!(!eval.gpu_usable());
     assert_eq!(eval.missing_names(), "shaderInt64");
-    assert_eq!(
-        check_draw_requirements(&eval, DrawRequirements::BASE),
-        Ok(())
-    );
+    let decision = decide_driver(None, &eval, None);
+    assert_eq!(decision.effective, EffectiveDriver::CpuFallback);
+    // The refusal stays typed if a draw reaches the gate.
     let refusal = check_draw_requirements(
         &eval,
         DrawRequirements {
@@ -116,31 +112,39 @@ fn missing_features_render_small_and_refuse_per_draw() {
     ));
     assert!(refusal.to_string().contains("shaderInt64"));
 
-    // Viewport-index and large-point needs refuse the
-    // same way on a driver missing them.
-    let bare = DriverFeatures {
-        shader_output_viewport_index: false,
+    // Missing largePoints: also core, also below floor.
+    let no_points = DriverFeatures {
         large_points: false,
-        max_compute_workgroup_invocations: 128,
+        max_compute_workgroup_invocations: 512,
         ..DriverFeatures::full_floor()
     };
-    let eval = evaluate_floor(&bare);
+    assert_eq!(evaluate_floor(&no_points).tier, FloorTier::BelowFloor);
+
+    // Missing only the outputs (Adreno 618 shape): small
+    // tier, GPU renders, output draws refuse typed.
+    let outputs_missing = DriverFeatures {
+        shader_output_layer: false,
+        shader_output_viewport_index: false,
+        max_compute_workgroup_invocations: 256,
+        ..DriverFeatures::full_floor()
+    };
+    let eval = evaluate_floor(&outputs_missing);
     assert_eq!(eval.tier, FloorTier::Small);
-    for requirements in [
-        DrawRequirements {
-            shader_output_viewport_index: true,
-            ..DrawRequirements::BASE
-        },
-        DrawRequirements {
-            large_points: true,
-            ..DrawRequirements::BASE
-        },
-    ] {
-        assert!(matches!(
-            check_draw_requirements(&eval, requirements),
-            Err(DrawRefusal::MissingFeature { .. })
-        ));
-    }
+    assert!(eval.gpu_usable());
+    assert_eq!(
+        check_draw_requirements(&eval, DrawRequirements::BASE),
+        Ok(())
+    );
+    assert!(matches!(
+        check_draw_requirements(
+            &eval,
+            DrawRequirements {
+                shader_output_viewport_index: true,
+                ..DrawRequirements::BASE
+            }
+        ),
+        Err(DrawRefusal::MissingFeature { .. })
+    ));
 }
 
 #[test]

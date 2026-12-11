@@ -627,10 +627,10 @@ public class MainActivity extends AppCompatActivity {
             return false;
         }
         try {
-            byte[] bytes = Files.readAllBytes(legacy.toPath());
-            if (bridge.nativeLoadIpa(bytes) == 0) {
+            bridge.nativeSetSandboxDir(importSandboxDir().getAbsolutePath());
+            if (bridge.nativeLoadIpaFile(legacy.getAbsolutePath()) == 0) {
                 String[] info = parseAppInfo(bridge.nativeLastAppInfo());
-                library.add(bytes, info[0], info[1], info[2]);
+                library.add(legacy, info[0], info[1], info[2]);
                 return true;
             }
         } catch (IOException ignored) {
@@ -662,8 +662,7 @@ public class MainActivity extends AppCompatActivity {
             if (item.entry != null) {
                 lastIconBounds = iconBounds;
                 lastIconBitmap = item.iconSource;
-                if (item.entry.usesMetal()
-                        && gpuResult.verdict == GpuCheck.Verdict.LIMITED) {
+                if (item.entry.usesMetal() && !gpuResult.gpuUsable()) {
                     homeView.showNotice("Metal app: CPU rendering on this GPU");
                 }
                 launchEntry(item.entry);
@@ -1521,16 +1520,22 @@ public class MainActivity extends AppCompatActivity {
 
     private void launchEntry(AppLibrary.Entry entry) {
         worker.execute(() -> {
-            byte[] bytes;
-            try {
-                bytes = library.readIpa(entry);
-            } catch (IOException e) {
-                showError("Could not read " + entry.name, e.getMessage());
+            if (!entry.ipaFile().isFile()) {
+                showError("Could not read " + entry.name,
+                        "The stored IPA file is missing.");
                 return;
             }
             bridge.nativeSetSandboxDir(entry.sandboxDir().getAbsolutePath());
-            loadAndShow(bytes, entry.name);
+            loadAndShow(entry.ipaFile(), entry.name);
         });
+    }
+
+    /** App-owned sandbox for import-time loads, before an entry exists. */
+    private File importSandboxDir() {
+        File dir = new File(getFilesDir(), "import-sandbox");
+        //noinspection ResultOfMethodCallIgnored
+        dir.mkdirs();
+        return dir;
     }
 
     private void showSnapshots(AppLibrary.Entry entry) {
@@ -1589,10 +1594,11 @@ public class MainActivity extends AppCompatActivity {
                 buttons, destructive, actions);
     }
 
-    private void loadAndShow(byte[] bytes, String fallbackName) {
-        int loaded = bridge.nativeLoadIpa(bytes);
+    private void loadAndShow(File ipaFile, String fallbackName) {
+        int loaded = bridge.nativeLoadIpaFile(ipaFile.getAbsolutePath());
         if (loaded != 0) {
-            showError("IPA load failed", "The runtime returned code " + loaded + ".");
+            showError("IPA load failed",
+                    IpaImport.loadErrorMessage(bridge.nativeLoadError(), loaded));
             return;
         }
         ipaLoaded = true;
@@ -1821,94 +1827,100 @@ public class MainActivity extends AppCompatActivity {
             homeView.setInstallProgress("waiting", 0f);
             homeView.showNotice("Installing…");
         });
-        byte[] bytes;
+        // Copy the picked document into app-owned storage
+        // first: the native side only ever receives a real
+        // filesystem path, and the copy streams instead of
+        // holding the whole IPA in memory.
+        File copied = new File(new File(getCacheDir(), "imports"),
+                "import-" + System.currentTimeMillis() + ".ipa");
         try {
-            bytes = readAll(uri, fraction -> runOnUiThread(
+            copyPickedDocument(uri, copied, fraction -> runOnUiThread(
                     () -> homeView.setInstallProgress("loading", fraction)));
         } catch (IOException e) {
             runOnUiThread(() -> homeView.setInstalling(false));
             showError("Import failed", "Could not read the picked file: " + e.getMessage());
             return;
         }
-        Bitmap icon = AppLibrary.extractIconBitmap(bytes);
-        if (icon != null) {
-            runOnUiThread(() -> homeView.setInstallIcon(icon));
-        }
-        runOnUiThread(() -> homeView.setInstallProgress("installing", 0.2f));
-        int loaded = bridge.nativeLoadIpa(bytes);
-        if (loaded != 0) {
-            runOnUiThread(() -> homeView.setInstalling(false));
-            showError("IPA load failed",
-                    "The runtime returned code " + loaded + " for " + uri);
-            return;
-        }
-        ipaLoaded = true;
-        audio.start();
-        runOnUiThread(() -> homeView.setInstallProgress("installing", 0.7f));
-        String[] info = parseAppInfo(bridge.nativeLastAppInfo());
-        AppLibrary.Entry added;
         try {
-            added = library.add(bytes, info[0], info[1], info[2]);
-        } catch (IOException e) {
-            runOnUiThread(() -> homeView.setInstalling(false));
-            showError("Import failed", "Could not store the IPA: " + e.getMessage());
-            return;
+            Bitmap icon = AppLibrary.extractIconBitmap(copied);
+            if (icon != null) {
+                runOnUiThread(() -> homeView.setInstallIcon(icon));
+            }
+            runOnUiThread(() -> homeView.setInstallProgress("installing", 0.2f));
+            bridge.nativeSetSandboxDir(importSandboxDir().getAbsolutePath());
+            int loaded = bridge.nativeLoadIpaFile(copied.getAbsolutePath());
+            if (loaded != 0) {
+                runOnUiThread(() -> homeView.setInstalling(false));
+                showError("IPA load failed",
+                        IpaImport.loadErrorMessage(bridge.nativeLoadError(), loaded));
+                return;
+            }
+            ipaLoaded = true;
+            audio.start();
+            runOnUiThread(() -> homeView.setInstallProgress("installing", 0.7f));
+            String[] info = parseAppInfo(bridge.nativeLastAppInfo());
+            AppLibrary.Entry added;
+            try {
+                added = library.add(copied, info[0], info[1], info[2]);
+            } catch (IOException e) {
+                runOnUiThread(() -> homeView.setInstalling(false));
+                showError("Import failed", "Could not store the IPA: " + e.getMessage());
+                return;
+            }
+            runOnUiThread(() -> homeView.setInstallProgress("installing", 1f));
+            refreshHome();
+            boolean metalCpu = added.usesMetal() && !gpuResult.gpuUsable();
+            runOnUiThread(() -> {
+                homeView.setInstalling(false);
+                homeView.showNotice(metalCpu
+                        ? "App installed. Metal apps use CPU rendering on this GPU."
+                        : "App installed.");
+            });
+            runtimeStatus = "Runtime ready. Guest proof program returned 42.";
+        } finally {
+            //noinspection ResultOfMethodCallIgnored
+            copied.delete();
         }
-        runOnUiThread(() -> homeView.setInstallProgress("installing", 1f));
-        refreshHome();
-        boolean metalLimited = added.usesMetal()
-                && gpuResult.verdict == GpuCheck.Verdict.LIMITED;
-        runOnUiThread(() -> {
-            homeView.setInstalling(false);
-            homeView.showNotice(metalLimited
-                    ? "App installed. Metal apps use CPU rendering on this GPU."
-                    : "App installed.");
-        });
-        runtimeStatus = "Runtime ready. Guest proof program returned 42.";
     }
 
-    private interface ReadProgress {
-        void onFraction(float fraction);
+    /** Opens a picked document (Downloads {@code msf:} ids included) and copies it to {@code dest}. */
+    private void copyPickedDocument(Uri uri, File dest, IpaImport.Progress progress)
+            throws IOException {
+        InputStream in = openUriStream(uri);
+        long total = queryUriSize(uri);
+        try (InputStream stream = in) {
+            IpaImport.copyToFile(stream, dest, total, progress);
+        }
     }
 
-    private byte[] readAll(Uri uri, ReadProgress progress) throws IOException {
-        InputStream in = null;
+    private InputStream openUriStream(Uri uri) throws IOException {
         try {
-            in = getContentResolver().openInputStream(uri);
+            InputStream in = getContentResolver().openInputStream(uri);
+            if (in != null) {
+                return in;
+            }
+            throw new IOException("the provider returned no stream");
         } catch (IOException | SecurityException first) {
             ParcelFileDescriptor descriptor = getContentResolver().openFileDescriptor(uri, "r");
             if (descriptor != null) {
-                in = new FileInputStream(descriptor.getFileDescriptor());
+                return new FileInputStream(descriptor.getFileDescriptor());
             }
-            if (in == null) {
-                throw first instanceof IOException
-                        ? (IOException) first
-                        : new IOException(first.getMessage());
-            }
+            throw first instanceof IOException
+                    ? (IOException) first
+                    : new IOException(first.getMessage());
         }
-        long total = -1;
+    }
+
+    private long queryUriSize(Uri uri) {
         try (android.database.Cursor cursor = getContentResolver().query(
                 uri, new String[]{android.provider.OpenableColumns.SIZE}, null, null, null)) {
             if (cursor != null && cursor.moveToFirst()) {
-                total = cursor.getLong(0);
+                return cursor.getLong(0);
             }
         } catch (Exception ignored) {
             // Size unknown: progress stays at the waiting stage.
         }
-        try (InputStream stream = in) {
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] chunk = new byte[64 * 1024];
-            int read;
-            long done = 0;
-            while ((read = stream.read(chunk)) != -1) {
-                out.write(chunk, 0, read);
-                done += read;
-                if (total > 0 && progress != null) {
-                    progress.onFraction(Math.min(1f, done / (float) total));
-                }
-            }
-            return out.toByteArray();
-        }
+        return -1;
     }
 
     // ------------------------------------------------------------ Helpers

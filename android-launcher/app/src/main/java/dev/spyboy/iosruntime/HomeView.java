@@ -121,6 +121,7 @@ public class HomeView extends FrameLayout {
     private LinearLayout gpuCard;
     private View gpuDot;
     private TextView gpuText;
+    private TextView gpuDetail;
     private LinearLayout emptyState;
     private TextView donePill;
     private TextView plusPill;
@@ -240,12 +241,21 @@ public class HomeView extends FrameLayout {
         gpuCard.setPadding(dp(14), dp(8), dp(14), dp(8));
         gpuDot = new View(getContext());
         gpuCard.addView(gpuDot, new LinearLayout.LayoutParams(dp(8), dp(8)));
+        LinearLayout gpuLines = new LinearLayout(getContext());
+        gpuLines.setOrientation(LinearLayout.VERTICAL);
         gpuText = new TextView(getContext());
         Design.text(gpuText, 13, Color.WHITE, true);
+        gpuLines.addView(gpuText, new LinearLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+        gpuDetail = new TextView(getContext());
+        Design.text(gpuDetail, 11, 0xB3FFFFFF, false);
+        gpuDetail.setVisibility(GONE);
+        gpuLines.addView(gpuDetail, new LinearLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
         LinearLayout.LayoutParams gpuTextParams = new LinearLayout.LayoutParams(
                 LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
         gpuTextParams.leftMargin = dp(8);
-        gpuCard.addView(gpuText, gpuTextParams);
+        gpuCard.addView(gpuLines, gpuTextParams);
         gpuCard.setOnClickListener(v -> listener.onGpuRecheck());
         if (!Design.reducedMotion(getContext())) {
             Design.addPressFeedback(gpuCard, Design.PRESS_SCALE_SOFT);
@@ -518,6 +528,9 @@ public class HomeView extends FrameLayout {
     /** Paints the GPU status card from a check result. */
     public void setGpuResult(GpuCheck.Result result) {
         gpuText.setText(result.verdictLine());
+        String detail = result.detailLine();
+        gpuDetail.setText(detail);
+        gpuDetail.setVisibility(detail.isEmpty() ? GONE : VISIBLE);
         int dotColor;
         switch (result.verdict) {
             case READY:
@@ -534,7 +547,9 @@ public class HomeView extends FrameLayout {
         dot.setShape(GradientDrawable.OVAL);
         dot.setColor(dotColor);
         gpuDot.setBackground(dot);
-        gpuCard.setContentDescription(result.verdictLine());
+        gpuCard.setContentDescription(detail.isEmpty()
+                ? result.verdictLine()
+                : result.verdictLine() + ". " + detail);
     }
 
     public void showNotice(String text) {

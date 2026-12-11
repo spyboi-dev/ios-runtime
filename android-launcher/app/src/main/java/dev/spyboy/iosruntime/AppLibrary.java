@@ -122,6 +122,44 @@ public class AppLibrary {
         return false;
     }
 
+    /** File form of {@link #ipaUsesMetal(byte[])}: streams the zip from disk. */
+    public static boolean ipaUsesMetal(File ipaFile) {
+        try (InputStream in = new FileInputStream(ipaFile)) {
+            return ipaUsesMetal(in);
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static boolean ipaUsesMetal(InputStream in) {
+        byte[] needle = "Metal.framework".getBytes(StandardCharsets.US_ASCII);
+        try (ZipInputStream zip = new ZipInputStream(in)) {
+            ZipEntry entry;
+            while ((entry = zip.getNextEntry()) != null) {
+                String name = entry.getName();
+                if (!name.startsWith("Payload/") || !name.contains(".app/")) {
+                    continue;
+                }
+                String leaf = name.substring(name.lastIndexOf('/') + 1);
+                String appName = name.substring("Payload/".length(),
+                        name.indexOf(".app/"));
+                if (!leaf.equals(appName)) {
+                    continue;
+                }
+                ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+                byte[] chunk = new byte[8192];
+                int read;
+                while ((read = zip.read(chunk)) != -1) {
+                    buffer.write(chunk, 0, read);
+                }
+                return contains(buffer.toByteArray(), needle);
+            }
+        } catch (IOException e) {
+            return false;
+        }
+        return false;
+    }
+
     private static boolean contains(byte[] haystack, byte[] needle) {
         outer:
         for (int i = 0; i + needle.length <= haystack.length; i++) {
@@ -185,8 +223,42 @@ public class AppLibrary {
             throw new IOException("could not create " + dir);
         }
         Files.write(new File(dir, "app.ipa").toPath(), ipaBytes);
+        return finishAdd(dir, name, version, bundleId,
+                ipaUsesMetal(ipaBytes), extractIconBitmap(ipaBytes));
+    }
+
+    /**
+     * File form of {@link #add(byte[], String, String, String)}:
+     * copies the app-owned import file into the library
+     * without holding the IPA in memory.
+     */
+    public Entry add(File ipaFile, String name, String version, String bundleId)
+            throws IOException {
+        String safeId = bundleId.replaceAll("[^A-Za-z0-9._-]", "_");
+        if (safeId.isEmpty()) {
+            safeId = "app-" + System.currentTimeMillis();
+        }
+        File dir = new File(root, safeId);
+        if (!dir.isDirectory() && !dir.mkdirs()) {
+            throw new IOException("could not create " + dir);
+        }
+        File stored = new File(dir, "app.ipa");
+        try (InputStream in = new FileInputStream(ipaFile);
+             FileOutputStream out = new FileOutputStream(stored)) {
+            byte[] chunk = new byte[64 * 1024];
+            int read;
+            while ((read = in.read(chunk)) != -1) {
+                out.write(chunk, 0, read);
+            }
+        }
+        return finishAdd(dir, name, version, bundleId,
+                ipaUsesMetal(ipaFile), extractIconBitmap(ipaFile));
+    }
+
+    private Entry finishAdd(File dir, String name, String version, String bundleId,
+                            boolean usesMetal, Bitmap icon) throws IOException {
         Files.write(new File(dir, "metal.flag").toPath(),
-                (ipaUsesMetal(ipaBytes) ? "1" : "0").getBytes(StandardCharsets.UTF_8));
+                (usesMetal ? "1" : "0").getBytes(StandardCharsets.UTF_8));
 
         Properties meta = new Properties();
         meta.setProperty("bundleId", bundleId);
@@ -197,7 +269,6 @@ public class AppLibrary {
             meta.store(out, null);
         }
 
-        Bitmap icon = extractIconBitmap(ipaBytes);
         File iconFile = new File(dir, "icon.png");
         if (icon != null) {
             try (FileOutputStream out = new FileOutputStream(iconFile)) {
@@ -248,9 +319,22 @@ public class AppLibrary {
      * icon (the UI draws a letter tile instead). Public so the
      * install tile can show the icon before the install ends.
      */
+    /** File form of {@link #extractIconBitmap(byte[])}. */
+    public static Bitmap extractIconBitmap(File ipaFile) {
+        try (InputStream in = new FileInputStream(ipaFile)) {
+            return extractIconBitmap(in);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
     public static Bitmap extractIconBitmap(byte[] ipaBytes) {
+        return extractIconBitmap(new ByteArrayInputStream(ipaBytes));
+    }
+
+    private static Bitmap extractIconBitmap(InputStream in) {
         byte[] best = null;
-        try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(ipaBytes))) {
+        try (ZipInputStream zip = new ZipInputStream(in)) {
             ZipEntry entry;
             while ((entry = zip.getNextEntry()) != null) {
                 String name = entry.getName();

@@ -39,6 +39,58 @@ public class GpuCheckTest {
     }
 
     @Test
+    public void parseAdreno618SmallTierReadyWithReason() {
+        // Snapdragon 720G / Adreno 618 shape: Vulkan 1.1,
+        // core floor met, layer/viewport outputs missing.
+        GpuCheck.Result r = GpuCheck.parse(
+                "device=Adreno 618;vulkan=1.1;d32=1;verdict=ready;"
+                        + "depth=D32_SFLOAT;"
+                        + "detail=limited:small Vulkan floor (missing "
+                        + "shaderOutputLayer,shaderOutputViewportIndex); draws "
+                        + "needing a missing feature are refused;"
+                        + "floor=small:shaderOutputLayer,shaderOutputViewportIndex;"
+                        + "tier=small;driver=system;timing=untimed");
+        assertEquals(GpuCheck.Verdict.READY, r.verdict);
+        assertTrue(r.gpuUsable());
+        assertEquals("GPU ready for Metal apps", r.verdictLine());
+        assertEquals("D32_SFLOAT", r.depthFormat);
+        assertEquals("small", r.tier);
+        assertEquals("shaderOutputLayer,shaderOutputViewportIndex",
+                r.missingFeatures);
+        assertEquals("Adreno 618 · Vulkan 1.1 · depth D32_SFLOAT · tier small"
+                + " · missing shaderOutputLayer,shaderOutputViewportIndex",
+                r.detailLine());
+    }
+
+    @Test
+    public void parseBelowFloorNamesMissingFeatures() {
+        GpuCheck.Result r = GpuCheck.parse(
+                "device=Adreno 740;vulkan=1.3;d32=1;verdict=limited;"
+                        + "depth=D32_SFLOAT;"
+                        + "detail=limited:below Vulkan floor (missing "
+                        + "shaderInt64,largePoints); CPU rendering;"
+                        + "floor=fail:shaderInt64,largePoints;"
+                        + "tier=none;driver=cpu;timing=calibrated");
+        assertEquals(GpuCheck.Verdict.LIMITED, r.verdict);
+        assertFalse(r.gpuUsable());
+        assertEquals("GPU limited: Metal apps use CPU rendering",
+                r.verdictLine());
+        assertEquals("shaderInt64,largePoints", r.missingFeatures);
+        assertTrue(r.detailLine().contains("missing shaderInt64,largePoints"));
+        assertTrue(r.detailLine().contains("tier none"));
+    }
+
+    @Test
+    public void parseDepthCpuFallbackStaysGpuUsable() {
+        GpuCheck.Result r = GpuCheck.parse(
+                "device=X;vulkan=1.1;d32=0;verdict=limited;depth=none;"
+                        + "floor=pass;tier=full;driver=system;timing=untimed");
+        assertEquals(GpuCheck.Verdict.LIMITED, r.verdict);
+        assertTrue(r.gpuUsable());
+        assertEquals("GPU ready: depth passes use CPU", r.verdictLine());
+    }
+
+    @Test
     public void parseDerivesVerdictFromD32() {
         assertEquals(GpuCheck.Verdict.READY,
                 GpuCheck.parse("device=X;vulkan=1.1;d32=1").verdict);
