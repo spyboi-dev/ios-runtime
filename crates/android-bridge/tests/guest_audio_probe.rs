@@ -196,6 +196,27 @@ fn player_audio_reaches_host_channel() {
             "JNI volume reads 500"
         );
 
+        // Host->guest: an Android media-volume change lands
+        // in the same session store op 70 reads, and the
+        // guest's own set overrides it back.
+        let gen_before = android_bridge::audio_out::session_volume_generation();
+        assert_eq!(android_bridge::ios_runtime_set_host_volume_milli(250), 250);
+        assert_eq!(
+            android_bridge::audio_out::session_volume(),
+            0.25,
+            "host volume reached the session store"
+        );
+        assert!(android_bridge::audio_out::session_volume_from_host());
+        assert_eq!(
+            android_bridge::audio_out::session_volume_generation(),
+            gen_before + 1,
+            "host change bumped the generation once"
+        );
+        tap_button(&mut session, "Vol");
+        assert!(has_label(&session, "V: 0.5"), "guest set overrides host");
+        assert_eq!(android_bridge::audio_out::session_volume(), 0.5);
+        assert!(!android_bridge::audio_out::session_volume_from_host());
+
         eprintln!("guest-run dispatches: {}", session.dispatch_count());
         eprintln!("guest IMP calls: {}", session.guest_imp_calls());
         eprintln!("unknown: {:?}", session.unknown_dispatches());

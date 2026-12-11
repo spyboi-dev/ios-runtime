@@ -42,6 +42,12 @@ public class RuntimeBridge {
     /** Guest AVAudioSession output volume in thousandths (0..1000). */
     public native int nativeAudioVolumeMilli();
 
+    /**
+     * Android media volume changed: sets the guest session
+     * volume (thousandths). Returns the applied value.
+     */
+    public native int nativeSetHostVolumeMilli(int milli);
+
     public native int nativeTouchDown(float x, float y);
 
     public native int nativeTouchMove(float x, float y);

@@ -692,10 +692,21 @@ pub extern "C" fn ios_runtime_pull_audio(out: *mut u8, capacity: usize) -> c_int
 }
 
 /// Guest AVAudioSession output volume in thousandths
-/// (0..=1000). The launcher applies it as AudioTrack volume.
+/// (0..=1000). The launcher applies it as Android's
+/// STREAM_MUSIC system volume (the single application
+/// point; AudioTrack gain stays 1.0).
 #[no_mangle]
 pub extern "C" fn ios_runtime_audio_volume_milli() -> c_int {
     (crate::audio_out::session_volume() * 1000.0).round() as c_int
+}
+
+/// Host-originated session volume in thousandths: Android's
+/// media volume changed, so the guest session follows.
+/// Returns the applied thousandths after clamping.
+#[no_mangle]
+pub extern "C" fn ios_runtime_set_host_volume_milli(milli: c_int) -> c_int {
+    let applied = crate::audio_out::set_session_volume_from_host(milli as f32 / 1000.0);
+    (applied * 1000.0).round() as c_int
 }
 
 /// Nul-terminated version string. The caller must not free it.
@@ -1206,6 +1217,17 @@ pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeAudioVolumeMill
     _class: *mut std::ffi::c_void,
 ) -> c_int {
     ios_runtime_audio_volume_milli()
+}
+
+/// Android media volume changed: push it into the guest
+/// session. Returns the applied thousandths.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeSetHostVolumeMilli(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    milli: c_int,
+) -> c_int {
+    ios_runtime_set_host_volume_milli(milli)
 }
 
 #[cfg(test)]
