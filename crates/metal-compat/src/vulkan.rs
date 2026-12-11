@@ -33,7 +33,8 @@ use crate::driver_floor::{
     DriverChoice, DriverFeatures, EffectiveDriver, FloorEvaluation, TimingMode,
 };
 use crate::pipeline_cache::{
-    default_cache_path, PersistentPipelineCache, QuiesceOutcome, DEFAULT_QUIESCE_BUDGET,
+    default_cache_path, DriverFingerprint, GenerationInfo, PersistentPipelineCache,
+    QuiesceOutcome, DEFAULT_QUIESCE_BUDGET,
 };
 use crate::rasterizer::{BlendState, DepthState};
 
@@ -488,9 +489,11 @@ pub struct VulkanSoftwareDevice {
     /// `vk::PipelineCache::null()` only when the driver
     /// refused to create one.
     pipeline_cache: vk::PipelineCache,
-    /// On-disk persistence for `pipeline_cache`: +25%
+    /// On-disk persistence for `pipeline_cache`:
+    /// generation-keyed by this driver's fingerprint, +25%
     /// growth-triggered atomic writes, bounded quiesce on
-    /// stop (see `pipeline_cache.rs`).
+    /// stop, stale generations pruned (see
+    /// `pipeline_cache.rs`).
     persistent_cache: Mutex<PersistentPipelineCache>,
 }
 
@@ -671,10 +674,22 @@ impl VulkanSoftwareDevice {
         // Seed a real pipeline cache from the persisted blob
         // so pipelines compiled by earlier runs (including
         // runs ended by SIGKILL) are reused instead of
-        // recompiled. A driver refusal falls back to the null
-        // cache: rendering still works, it just recompiles.
+        // recompiled. The blob is generation-keyed by this
+        // driver's fingerprint (pipeline-cache UUID,
+        // vendor/device, driver version), so a blob written
+        // by the other driver (system vs Turnip fallback) is
+        // never offered as initial data, and stale
+        // generations are pruned around the open. A driver
+        // refusal falls back to the null cache: rendering
+        // still works, it just recompiles.
+        let fingerprint = DriverFingerprint::new(
+            props.pipeline_cache_uuid,
+            props.vendor_id,
+            props.device_id,
+            props.driver_version,
+        );
         let (persistent_cache, initial_data) =
-            PersistentPipelineCache::open(default_cache_path());
+            PersistentPipelineCache::open_keyed(default_cache_path(), &fingerprint);
         let cache_info =
             vk::PipelineCacheCreateInfo::default().initial_data(&initial_data);
         let pipeline_cache = unsafe { device.create_pipeline_cache(&cache_info, None) }
@@ -764,6 +779,25 @@ impl VulkanSoftwareDevice {
             .lock()
             .map(|p| p.last_written_len())
             .unwrap_or(0)
+    }
+
+    /// Generation key of the pipeline-cache file this
+    /// device persists to (driver fingerprint: pipeline-
+    /// cache UUID, vendor/device, driver version).
+    pub fn pipeline_cache_generation_key(&self) -> Option<String> {
+        self.persistent_cache
+            .lock()
+            .ok()
+            .and_then(|p| p.generation_key())
+    }
+
+    /// Per-generation pipeline-cache report (keys, sizes,
+    /// entry validity) for diagnostics; loads no payloads.
+    pub fn inspect_pipeline_cache_generations(&self) -> Vec<GenerationInfo> {
+        self.persistent_cache
+            .lock()
+            .map(|p| p.inspect_generations())
+            .unwrap_or_default()
     }
 
     /// Render a triangle over a clear color with the built-in

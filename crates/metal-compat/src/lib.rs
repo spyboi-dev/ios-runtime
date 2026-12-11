@@ -71,7 +71,10 @@ pub use driver_floor::{
     TURNIP_SHIM_FILE_NAME,
 };
 pub use pipeline_cache::{
-    default_cache_path, PersistentPipelineCache, QuiesceOutcome, DEFAULT_QUIESCE_BUDGET,
+    default_cache_path, default_keyed_cache_path, generation_path, inspect_generations,
+    keyed_cache_path, prune_stale_generations, CacheFileInfo, DriverFingerprint,
+    EntryValidity, GenerationInfo, PersistentPipelineCache, PruneReport, QuiesceOutcome,
+    DEFAULT_QUIESCE_BUDGET, LEGACY_GENERATION_KEY,
 };
 pub use spirv::{
     compile_msl_to_spirv, push_constant_bytes, validate_spirv, CompiledShaders,
