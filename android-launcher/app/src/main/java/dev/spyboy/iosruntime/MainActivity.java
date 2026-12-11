@@ -6,12 +6,16 @@ import android.content.pm.PackageInfo;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -24,6 +28,7 @@ import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -73,6 +78,25 @@ public class MainActivity extends AppCompatActivity {
     private boolean guestFrameMode;
     /** Guest content bounds in canvas pixels, or null. */
     private int[] guestBounds;
+
+    // Immersive guest mode: both Android bars hidden with
+    // transient-by-swipe behavior, side-edge gesture
+    // exclusions held while the guest window shows. The
+    // rehide is delayed and rechecked so a transient peek or
+    // a keyboard opening in the meantime is never fought.
+    private static final long REHIDE_DELAY_MS = 2000;
+    private final Handler rehideHandler = new Handler(Looper.getMainLooper());
+    private final Runnable rehideRunnable = this::rehideBarsIfStillDue;
+    private boolean rehidePending;
+    private boolean lastBarsVisible;
+    private boolean lastImeVisible;
+    private boolean windowFocused;
+    // Last applied exclusion key; a refresh with the same
+    // (width, height, density, showing) is a no-op.
+    private int exclWidth = -1;
+    private int exclHeight = -1;
+    private float exclDensity = -1f;
+    private boolean exclShowing;
     private static final String PREFS = "home-order";
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -129,13 +153,32 @@ public class MainActivity extends AppCompatActivity {
         root.addView(runnerScreen);
         root.addView(preparationScreen);
 
+        // The guest window draws edge to edge around the
+        // camera cutout, the way the guest status bar expects.
+        WindowManager.LayoutParams windowAttrs = getWindow().getAttributes();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            windowAttrs.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            windowAttrs.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        }
+        getWindow().setAttributes(windowAttrs);
+
         ViewCompat.setOnApplyWindowInsetsListener(root, (view, insets) -> {
             Insets bars = insets.getInsets(
                     WindowInsetsCompat.Type.systemBars()
                             | WindowInsetsCompat.Type.displayCutout());
             view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            lastBarsVisible = insets.isVisible(WindowInsetsCompat.Type.statusBars())
+                    || insets.isVisible(WindowInsetsCompat.Type.navigationBars());
+            lastImeVisible = insets.isVisible(WindowInsetsCompat.Type.ime());
+            updateRehide();
             return insets;
         });
+        runnerScreen.addOnLayoutChangeListener(
+                (v, left, top, right, bottom, oLeft, oTop, oRight, oBottom) ->
+                        refreshGestureExclusions());
         setContentView(root);
 
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
@@ -938,7 +981,7 @@ public class MainActivity extends AppCompatActivity {
             runnerVisible = false;
             runnerScreen.setVisibility(View.GONE);
             homeView.setVisibility(View.VISIBLE);
-            setStatusBarHidden(false);
+            setRunnerBars(false);
         });
     }
 
@@ -946,17 +989,126 @@ public class MainActivity extends AppCompatActivity {
         runnerVisible = false;
         runnerScreen.setVisibility(View.GONE);
         homeView.setVisibility(View.VISIBLE);
-        setStatusBarHidden(false);
+        setRunnerBars(false);
     }
 
-    /** App view is full-bleed: the Android status bar hides while an app runs. */
-    private void setStatusBarHidden(boolean hidden) {
-        androidx.core.view.WindowInsetsControllerCompat controller =
-                new androidx.core.view.WindowInsetsControllerCompat(getWindow(), rootView);
-        if (hidden) {
+    /**
+     * Runner bar state. A guest window runs immersive: both
+     * bars hide with transient-by-swipe behavior (an edge
+     * swipe peeks, the rehide puts them back) and the side
+     * edges carry gesture exclusions. The placeholder window
+     * keeps the older status-bar-only hide. Leaving the
+     * runner restores both bars and clears the exclusions,
+     * so Android Back owns the edges again.
+     */
+    private void setRunnerBars(boolean runnerShowing) {
+        WindowInsetsControllerCompat controller =
+                new WindowInsetsControllerCompat(getWindow(), rootView);
+        if (runnerShowing && guestFrameMode) {
+            controller.setSystemBarsBehavior(
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            controller.hide(WindowInsetsCompat.Type.systemBars());
+        } else if (runnerShowing) {
             controller.hide(WindowInsetsCompat.Type.statusBars());
         } else {
-            controller.show(WindowInsetsCompat.Type.statusBars());
+            cancelRehide();
+            controller.show(WindowInsetsCompat.Type.systemBars());
+        }
+        refreshGestureExclusions();
+    }
+
+    /** True while the guest window owns the screen and its edges. */
+    private boolean guestShowing() {
+        return runnerVisible && guestFrameMode;
+    }
+
+    /**
+     * Applies the exclusion rects for the runner's current
+     * size, or clears them when no guest window shows.
+     * Deduped by (width, height, density, showing).
+     */
+    private void refreshGestureExclusions() {
+        if (runnerScreen == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return;
+        }
+        int width = runnerScreen.getWidth();
+        int height = runnerScreen.getHeight();
+        float density = getResources().getDisplayMetrics().density;
+        boolean showing = guestShowing();
+        if (width == exclWidth && height == exclHeight
+                && density == exclDensity && showing == exclShowing) {
+            return;
+        }
+        exclWidth = width;
+        exclHeight = height;
+        exclDensity = density;
+        exclShowing = showing;
+        List<android.graphics.Rect> rects = new ArrayList<>();
+        for (int[] r : GestureExclusion.rects(width, height, density, showing)) {
+            rects.add(new android.graphics.Rect(r[0], r[1], r[2], r[3]));
+        }
+        runnerScreen.setSystemGestureExclusionRects(rects);
+    }
+
+    /** Conditions under which visible bars should be put back. */
+    private boolean rehideDue() {
+        return guestShowing() && lastBarsVisible && !lastImeVisible
+                && windowFocused && !isInMultiWindowMode();
+    }
+
+    /** Schedules the delayed rehide, or drops it when conditions clear. */
+    private void updateRehide() {
+        if (rehideDue()) {
+            if (!rehidePending) {
+                rehidePending = true;
+                rehideHandler.postDelayed(rehideRunnable, REHIDE_DELAY_MS);
+            }
+        } else {
+            cancelRehide();
+        }
+    }
+
+    private void cancelRehide() {
+        if (rehidePending) {
+            rehidePending = false;
+            rehideHandler.removeCallbacks(rehideRunnable);
+        }
+    }
+
+    /** Fires 2 s after bars reappeared; rechecks before hiding. */
+    private void rehideBarsIfStillDue() {
+        rehidePending = false;
+        if (rehideDue()) {
+            new WindowInsetsControllerCompat(getWindow(), rootView)
+                    .hide(WindowInsetsCompat.Type.systemBars());
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (runnerVisible) {
+            setRunnerBars(true);
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        cancelRehide();
+        super.onPause();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        windowFocused = hasFocus;
+        if (hasFocus) {
+            if (runnerVisible) {
+                setRunnerBars(true);
+            }
+            updateRehide();
+        } else {
+            cancelRehide();
         }
     }
 
@@ -1034,7 +1186,7 @@ public class MainActivity extends AppCompatActivity {
         animateOpen(() -> {
             homeView.setVisibility(View.GONE);
             runnerScreen.setVisibility(View.VISIBLE);
-            setStatusBarHidden(true);
+            setRunnerBars(true);
             if (guestFrameMode && !Design.reducedMotion(this)) {
                 // The guest app owns the screen; the name chip
                 // steps aside once it has been read.
