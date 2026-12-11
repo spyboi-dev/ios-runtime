@@ -35,6 +35,22 @@ unsafe impl Sync for StageBuf {}
 
 static STAGE_BUF: StageBuf = StageBuf(std::cell::UnsafeCell::new([0; MAX_STAGE]));
 
+/// The current stage as bytes, for the signal-context crash
+/// record writer. Same publication rules as the handler's
+/// read: length Acquire, then at most that many bytes.
+pub fn stage_bytes() -> &'static [u8] {
+    let len = STAGE_LEN.load(Ordering::Acquire).min(MAX_STAGE);
+    // SAFETY: see StageBuf.
+    let stage = unsafe { &*STAGE_BUF.0.get() };
+    &stage[..len]
+}
+
+/// The current stage as text, for non-signal callers (the
+/// panic hook).
+pub fn current_stage() -> String {
+    String::from_utf8_lossy(stage_bytes()).into_owned()
+}
+
 /// Record the current startup stage for the signal handler.
 pub fn set_stage(stage: &str) {
     let bytes = stage.as_bytes();
@@ -135,6 +151,10 @@ extern "C" fn trail_handler(
     ctx: *mut libc::c_void,
 ) {
     write_signal_line(sig);
+    // Persist the full crash record (fault address,
+    // registers, return addresses) next to the one-line
+    // breadcrumb, for the next launch's diagnostics.
+    crate::crash_record::write_signal_record(sig, info, ctx);
     // Chain to the previous handler so ART's fault handling
     // (implicit null checks, stack-overflow detection) and
     // the platform crash path keep working.
@@ -189,6 +209,16 @@ pub fn install(path: &str) -> bool {
         }
         TRAIL_FD.store(fd, Ordering::Release);
         ok = true;
+        // The crash record lives beside the trail: pre-open
+        // its signal sink and run launch bookkeeping
+        // (previous.txt for a system-ended last launch,
+        // panic hook for runtime panics).
+        if let Some(files_dir) = std::path::Path::new(path).parent() {
+            crate::crash_record::set_files_dir(files_dir);
+            crate::crash_record::install_signal_sink(files_dir);
+            crate::crash_record::begin_launch(files_dir, std::path::Path::new(path));
+            crate::crash_record::install_panic_hook(files_dir);
+        }
         for (i, &sig) in SIGNALS.iter().enumerate() {
             let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
             action.sa_sigaction = trail_handler as *const () as usize;
@@ -202,12 +232,19 @@ pub fn install(path: &str) -> bool {
     ok
 }
 
+/// Serializes tests that mutate the shared stage buffer;
+/// without it the stage tests race each other under the
+/// default parallel test runner.
+#[cfg(test)]
+pub(crate) static STAGE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn stage_round_trips_through_buffer() {
+        let _guard = STAGE_TEST_LOCK.lock().unwrap();
         set_stage("gpu query start");
         let len = STAGE_LEN.load(Ordering::Acquire);
         let stage = unsafe { &*STAGE_BUF.0.get() };
@@ -220,12 +257,14 @@ mod tests {
 
     #[test]
     fn long_stage_truncates_to_buffer() {
+        let _guard = STAGE_TEST_LOCK.lock().unwrap();
         set_stage(&"x".repeat(200));
         assert_eq!(STAGE_LEN.load(Ordering::Acquire), MAX_STAGE);
     }
 
     #[test]
     fn signal_line_writes_to_fd() {
+        let _guard = STAGE_TEST_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join("ios-runtime-trail-test");
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("trail.txt");

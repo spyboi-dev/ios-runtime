@@ -36,6 +36,7 @@ pub mod frame;
 pub mod frame_pacer;
 pub mod guest_image;
 pub mod prebind;
+pub mod crash_record;
 pub mod startup_trail;
 pub mod guest_quartzcore;
 pub mod guest_libsystem;
@@ -765,6 +766,28 @@ pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeTrailStage<'loc
     if let Some(stage) = jni_string(&mut env, &stage) {
         startup_trail::set_stage(&stage);
     }
+}
+
+/// Mark this launch cleanly finished (home shown), so the
+/// next launch writes no previous-launch notes.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeCrashMarkClean(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) {
+    crash_record::mark_clean_exit_default();
+}
+
+/// The newest persisted crash record's text, or "" when
+/// none exists. The diagnostics card shows it and the log
+/// export includes it.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeLatestCrashRecord<'local>(
+    env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+) -> jni::objects::JString<'local> {
+    env.new_string(crash_record::latest_record_default())
+        .unwrap_or_else(|_| jni::objects::JString::from(jni::objects::JObject::null()))
 }
 
 #[no_mangle]

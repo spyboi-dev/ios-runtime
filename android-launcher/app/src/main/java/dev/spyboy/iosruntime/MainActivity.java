@@ -120,6 +120,7 @@ public class MainActivity extends AppCompatActivity {
     private TextView diagnosticsText;
     private TextView safeModeButton;
     private TextView continueButton;
+    private TextView shareLogButton;
     /** Previous launch outcome from the startup trail. */
     private StartupTrail.PreviousLaunch previousLaunch;
     /** True when safe mode engaged automatically this launch. */
@@ -466,6 +467,13 @@ public class MainActivity extends AppCompatActivity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         continueParams.topMargin = dp(8);
         card.addView(continueButton, continueParams);
+
+        shareLogButton = diagnosticsButton(false);
+        shareLogButton.setText("Share crash log");
+        LinearLayout.LayoutParams shareParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        shareParams.topMargin = dp(8);
+        card.addView(shareLogButton, shareParams);
         return card;
     }
 
@@ -501,6 +509,10 @@ public class MainActivity extends AppCompatActivity {
         if (previousLaunch != null && previousLaunch.crashed) {
             text.append(previousLaunch.describe()).append("\n");
         }
+        String crashSummary = CrashRecords.latestSummary(this, bridge);
+        if (crashSummary != null) {
+            text.append(crashSummary).append("\n");
+        }
         text.append("Safe mode is on: the GPU check and the guest proof are skipped.");
         diagnosticsText.setText(text.toString());
         safeModeButton.setText("Retry normal launch");
@@ -522,6 +534,15 @@ public class MainActivity extends AppCompatActivity {
         });
         continueButton.setText("Continue in safe mode");
         continueButton.setOnClickListener(v -> diagnosticsCard.setVisibility(View.GONE));
+        shareLogButton.setVisibility(
+                CrashRecords.hasEvidence(this) ? View.VISIBLE : View.GONE);
+        shareLogButton.setOnClickListener(v -> {
+            Intent share = new Intent(Intent.ACTION_SEND);
+            share.setType("text/plain");
+            share.putExtra(Intent.EXTRA_SUBJECT, "iOS Runtime crash log");
+            share.putExtra(Intent.EXTRA_TEXT, CrashRecords.exportText(this, bridge));
+            startActivity(Intent.createChooser(share, "Share crash log"));
+        });
         preparationBottom.setVisibility(View.VISIBLE);
         preparationBottom.setAlpha(1f);
         diagnosticsCard.setVisibility(View.VISIBLE);
