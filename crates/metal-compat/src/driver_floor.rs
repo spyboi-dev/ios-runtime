@@ -1428,7 +1428,7 @@ mod tests {
         assert_eq!(mali_eval.tier, FloorTier::Small);
         assert!(!mali_eval.meets_floor());
         assert!(mali_eval.gpu_usable());
-        assert_eq!(mali_eval.missing, vec![FloorFeature::ShaderOutputLayer]);
+        assert_eq!(mali_eval.missing_required, vec![FloorFeature::ShaderOutputLayer]);
         assert_eq!(mali_eval.missing_names(), "shaderOutputLayer");
         assert_eq!(mali_eval.workgroup_shortfall(), None);
 
@@ -1458,7 +1458,7 @@ mod tests {
         };
         let eval = evaluate_floor(&no_int64);
         assert_eq!(eval.tier, FloorTier::BelowFloor);
-        assert_eq!(eval.missing, vec![FloorFeature::ShaderInt64]);
+        assert_eq!(eval.missing_required, vec![FloorFeature::ShaderInt64]);
         assert_eq!(eval.missing_names(), "shaderInt64");
 
         // Layer missing plus one more feature: below, both

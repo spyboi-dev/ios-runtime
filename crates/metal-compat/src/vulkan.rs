@@ -4785,6 +4785,7 @@ mod tests {
                 driver_name: "ARM".to_string(),
             },
             EffectiveDriver::System,
+            FetchSupport::default(),
         );
         assert!(report.floor.meets_floor());
         assert!(matches!(report.verdict, GpuVerdict::Limited(_)));
@@ -4816,7 +4817,9 @@ mod tests {
                 ..DepthFormatSupport::default()
             },
             mali,
+            DriverIdentity::default(),
             EffectiveDriver::System,
+            FetchSupport::default(),
         );
         assert_eq!(report.floor.tier, FloorTier::Small);
         assert!(report.floor.gpu_usable());
@@ -4831,7 +4834,7 @@ mod tests {
             "{compact}"
         );
         assert!(
-            compact.contains("floor=small:shaderOutputLayer;driver=system;"),
+            compact.contains("floor=small:shaderOutputLayer;optional=none;driver=system;"),
             "{compact}"
         );
     }
