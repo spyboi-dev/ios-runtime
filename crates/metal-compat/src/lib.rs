@@ -55,12 +55,29 @@ pub use mps::{gaussian_blur_rgba, histogram_rgba, sobel_rgba, MpsHistogram};
 pub use msl::{MslError, MslKernel, MslProgram, Uniforms};
 pub use driver_floor::{
     apply_turnip_env_defaults, attempt_order, decide_driver, default_driver_record_path,
-    evaluate_floor, read_driver_selection, resolve_tu_debug, resolve_turnip_loader,
-    timing_mode, turnip_loader_path, write_driver_selection, DriverChoice, DriverDecision,
-    DriverFeatures, EffectiveDriver, FloorEvaluation, FloorFeature, TimingMode,
-    ADRENOTOOLS_FILE_NAME, FLOOR_FEATURES, TURNIP_DEBUG_DEFAULT, TURNIP_DRIVER_FILE_NAME,
-    TURNIP_SHIM_FILE_NAME,
+    evaluate_floor, read_driver_selection, resolve_ca_async_env, resolve_tu_debug,
+    resolve_turnip_loader, timing_mode, turnip_loader_path, write_driver_selection,
+    DriverChoice, DriverDecision, DriverFeatures, EffectiveDriver, FloorEvaluation,
+    FloorFeature, TimingMode, ADRENOTOOLS_FILE_NAME, CA_DISABLE_ASYNCHRONOUS, FLOOR_FEATURES,
+    TURNIP_DEBUG_DEFAULT, TURNIP_DRIVER_FILE_NAME, TURNIP_SHIM_FILE_NAME,
 };
+
+/// The process-wide driver verdict. On targets with the
+/// Vulkan module this is the floor-gate outcome for the
+/// shared device (`CpuFallback` when no driver cleared
+/// the floor or no device exists). Targets without the
+/// module have no GPU host, so rendering is on the CPU
+/// rasterizer and the verdict is `CpuFallback`.
+pub fn effective_driver() -> EffectiveDriver {
+    #[cfg(any(target_arch = "x86_64", target_os = "android"))]
+    {
+        vulkan::effective_driver()
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_os = "android")))]
+    {
+        EffectiveDriver::CpuFallback
+    }
+}
 pub use pipeline_cache::{
     default_cache_path, PersistentPipelineCache, QuiesceOutcome, DEFAULT_QUIESCE_BUDGET,
 };

@@ -389,6 +389,15 @@ pub fn capability_report() -> GpuCapabilityReport {
     }
 }
 
+/// The process-wide driver verdict: which driver renders,
+/// or `CpuFallback` when no attempted driver cleared the
+/// floor or no Vulkan device exists at all. Guest-process
+/// setup keys CPU-path behavior (such as disabling Core
+/// Animation's asynchronous layers) off this verdict.
+pub fn effective_driver() -> EffectiveDriver {
+    capability_report().driver
+}
+
 fn query_depth_support(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
