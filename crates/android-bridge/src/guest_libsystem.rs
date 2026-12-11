@@ -294,9 +294,18 @@ pub mod libsys_fn {
     pub const CMTIME_RANGE_GET_END: u32 = 665;
     pub const CMTIME_RANGE_GET_INTERSECTION: u32 = 666;
     pub const CMTIME_RANGE_GET_UNION: u32 = 667;
-    pub const SETATTRLIST: u32 = 668;
-    pub const FSETATTRLIST: u32 = 669;
-    pub const SETATTRLISTAT: u32 = 670;
+    // Darwin 27 additions (round 22), in the free slots
+    // before the math kinds so no existing index moves.
+    // 668 is the XPC bridge gate (guest_xpc::XPC_BRIDGE),
+    // which call_c_fn checks before this table.
+    pub const PIPE2: u32 = 669;
+    pub const DUP3: u32 = 670;
+    // setattrlist family (round 21) sits past MATH_BASE:
+    // 668 is the XPC gate and 669/670 are pipe2/dup3, so
+    // the original 668-670 assignment collided.
+    pub const SETATTRLIST: u32 = 719;
+    pub const FSETATTRLIST: u32 = 720;
+    pub const SETATTRLISTAT: u32 = 721;
     pub const MATH_BASE: u32 = 718;
     pub const SINCOS_STRET: u32 = 672;
     pub const SINCOSF_STRET: u32 = 673;
@@ -519,7 +528,9 @@ pub fn libsys_fn_for_symbol(name: &str) -> Option<u32> {
         "_ioctl" => f::IOCTL,
         "_dup" => f::DUP,
         "_dup2" => f::DUP2,
+        "_dup3" => f::DUP3,
         "_pipe" => f::PIPE,
+        "_pipe2" => f::PIPE2,
         "_isatty" => f::ISATTY,
         "_fsync" => f::FSYNC,
         "_opendir" => f::OPENDIR,
@@ -1109,6 +1120,34 @@ enum Fd {
     PipeWrite(u64),
 }
 
+/// One pipe's queue plus how many descriptors hold each
+/// end, so EOF (last writer gone) and EPIPE (last reader
+/// gone) are observable instead of every empty read
+/// looking like EOF.
+struct PipeBuf {
+    buf: VecDeque<u8>,
+    readers: usize,
+    writers: usize,
+}
+
+/// Per-descriptor flags: `FD_CLOEXEC`/`FD_CLOFORK` plus the
+/// `O_NONBLOCK` status a `pipe2`/`fcntl` set. Kept beside
+/// the fd table so the `Fd` kinds stay plain.
+#[derive(Clone, Copy, Default)]
+struct FdFlags {
+    cloexec: bool,
+    clofork: bool,
+    nonblock: bool,
+}
+
+/// Darwin flag values for the pipe2/dup3/fcntl paths
+/// (`sys/fcntl.h`).
+const O_NONBLOCK: i32 = 0x0004;
+const O_CLOEXEC: i32 = 0x0100_0000;
+const O_CLOFORK: i32 = 0x0800_0000;
+const FD_CLOEXEC: i32 = 1;
+const FD_CLOFORK: i32 = 2;
+
 struct DirState {
     entries: Vec<(String, u8)>,
     index: usize,
@@ -1148,9 +1187,10 @@ pub struct LibSysState {
     mutex_counts: HashMap<u64, u32>,
     semaphores: HashMap<u64, i64>,
     fds: HashMap<i32, Fd>,
+    fd_flags: HashMap<i32, FdFlags>,
     closed_fds: HashSet<i32>,
     next_fd: i32,
-    pipes: HashMap<u64, VecDeque<u8>>,
+    pipes: HashMap<u64, PipeBuf>,
     next_pipe: u64,
     files: HashMap<u64, i32>,
     file_pushback: HashMap<u64, Vec<u8>>,
@@ -1325,6 +1365,7 @@ impl LibSysState {
             mutex_counts: HashMap::new(),
             semaphores: HashMap::new(),
             fds: HashMap::new(),
+            fd_flags: HashMap::new(),
             closed_fds: HashSet::new(),
             next_fd: 3,
             pipes: HashMap::new(),
@@ -1737,67 +1778,174 @@ impl LibSysState {
     // --- fd IO ---
 
     fn fd_write(&mut self, log_lines: &mut Vec<String>, fd: i32, bytes: &[u8]) -> i64 {
+        match self.fd_write_errno(log_lines, fd, bytes) {
+            Ok(n) => n as i64,
+            Err(_) => -1,
+        }
+    }
+
+    /// `fd_write` with the errno kept: a pipe write with no
+    /// readers left is EPIPE, not a plain failure.
+    fn fd_write_errno(
+        &mut self,
+        log_lines: &mut Vec<String>,
+        fd: i32,
+        bytes: &[u8],
+    ) -> Result<usize, i32> {
         if self.closed_fds.contains(&fd) {
-            return -1;
+            return Err(EBADF);
         }
         match self.fds.get_mut(&fd) {
             Some(Fd::Stdout) => {
                 self.write_stdout(log_lines, bytes, false);
-                bytes.len() as i64
+                Ok(bytes.len())
             }
             Some(Fd::Stderr) => {
                 self.write_stdout(log_lines, bytes, true);
-                bytes.len() as i64
+                Ok(bytes.len())
             }
-            Some(Fd::File(file)) => match file.write(bytes) {
-                Ok(n) => n as i64,
-                Err(_) => -1,
-            },
+            Some(Fd::File(file)) => file.write(bytes).map_err(|e| errno_of(&e)),
             Some(Fd::PipeWrite(id)) => {
                 let id = *id;
-                if let Some(buf) = self.pipes.get_mut(&id) {
-                    buf.extend(bytes.iter().copied());
-                    bytes.len() as i64
-                } else {
-                    -1
+                match self.pipes.get_mut(&id) {
+                    Some(pipe) => {
+                        if pipe.readers == 0 && !bytes.is_empty() {
+                            return Err(EPIPE);
+                        }
+                        pipe.buf.extend(bytes.iter().copied());
+                        Ok(bytes.len())
+                    }
+                    None => Err(EBADF),
                 }
             }
-            _ => -1,
+            _ => Err(EBADF),
         }
     }
 
     fn fd_read(&mut self, fd: i32, out: &mut [u8]) -> i64 {
+        match self.fd_read_errno(fd, out) {
+            Ok(n) => n as i64,
+            Err(_) => -1,
+        }
+    }
+
+    /// `fd_read` with the errno kept: an empty nonblocking
+    /// pipe read with a writer still open is EAGAIN; with
+    /// no writer left it is EOF, like a blocking read.
+    fn fd_read_errno(&mut self, fd: i32, out: &mut [u8]) -> Result<usize, i32> {
         if self.closed_fds.contains(&fd) {
-            return -1;
+            return Err(EBADF);
         }
         match self.fds.get_mut(&fd) {
-            Some(Fd::Stdin) => 0,
-            Some(Fd::File(file)) => match file.read(out) {
-                Ok(n) => n as i64,
-                Err(_) => -1,
-            },
+            Some(Fd::Stdin) => Ok(0),
+            Some(Fd::File(file)) => file.read(out).map_err(|e| errno_of(&e)),
             Some(Fd::PipeRead(id)) => {
                 let id = *id;
+                let nonblock =
+                    self.fd_flags.get(&fd).map(|f| f.nonblock).unwrap_or(false);
                 match self.pipes.get_mut(&id) {
-                    Some(buf) => {
-                        let n = buf.len().min(out.len());
-                        for slot in out.iter_mut().take(n) {
-                            *slot = buf.pop_front().unwrap();
+                    Some(pipe) => {
+                        if pipe.buf.is_empty() && !out.is_empty() {
+                            if pipe.writers == 0 {
+                                return Ok(0);
+                            }
+                            if nonblock {
+                                return Err(EAGAIN);
+                            }
+                            return Ok(0);
                         }
-                        n as i64
+                        let n = pipe.buf.len().min(out.len());
+                        for slot in out.iter_mut().take(n) {
+                            *slot = pipe.buf.pop_front().unwrap();
+                        }
+                        Ok(n)
                     }
-                    None => -1,
+                    None => Err(EBADF),
                 }
             }
-            _ => -1,
+            _ => Err(EBADF),
         }
     }
 
     fn alloc_fd(&mut self, fd: Fd) -> i32 {
+        // Skip numbers a dup2/dup3 claimed ahead of the
+        // counter, so an allocation never overwrites a live
+        // descriptor.
+        while self.fds.contains_key(&self.next_fd) {
+            self.next_fd += 1;
+        }
         let id = self.next_fd;
         self.next_fd += 1;
         self.fds.insert(id, fd);
         id
+    }
+
+    /// Clone the kind behind `fd` for a dup-family call,
+    /// counting the new holder of a pipe end. None when
+    /// `fd` is not open or a file cannot be cloned.
+    fn clone_fd_kind(&mut self, fd: i32) -> Option<Fd> {
+        let cloned = match self.fds.get(&fd) {
+            Some(Fd::File(file)) => file.try_clone().ok().map(Fd::File),
+            Some(Fd::Dir(p)) => Some(Fd::Dir(p.clone())),
+            Some(Fd::Stdout) => Some(Fd::Stdout),
+            Some(Fd::Stderr) => Some(Fd::Stderr),
+            Some(Fd::Stdin) => Some(Fd::Stdin),
+            Some(Fd::PipeRead(id)) => Some(Fd::PipeRead(*id)),
+            Some(Fd::PipeWrite(id)) => Some(Fd::PipeWrite(*id)),
+            None => None,
+        }?;
+        self.retain_fd_kind(&cloned);
+        Some(cloned)
+    }
+
+    fn retain_fd_kind(&mut self, kind: &Fd) {
+        match kind {
+            Fd::PipeRead(id) => {
+                if let Some(pipe) = self.pipes.get_mut(id) {
+                    pipe.readers += 1;
+                }
+            }
+            Fd::PipeWrite(id) => {
+                if let Some(pipe) = self.pipes.get_mut(id) {
+                    pipe.writers += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Drop descriptor `fd`'s hold: its pipe-end count and
+    /// its flags. The caller removes the table entry.
+    fn release_fd(&mut self, fd: i32) {
+        if let Some(kind) = self.fds.get(&fd) {
+            match kind {
+                Fd::PipeRead(id) => {
+                    let id = *id;
+                    if let Some(pipe) = self.pipes.get_mut(&id) {
+                        pipe.readers = pipe.readers.saturating_sub(1);
+                    }
+                }
+                Fd::PipeWrite(id) => {
+                    let id = *id;
+                    if let Some(pipe) = self.pipes.get_mut(&id) {
+                        pipe.writers = pipe.writers.saturating_sub(1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.fd_flags.remove(&fd);
+    }
+
+    /// Install `kind` at `to`, closing whatever `to` held.
+    /// Flags for the new descriptor come from `flags`; the
+    /// caller composes them (dup clears the descriptor
+    /// flags, dup3 takes them from its argument).
+    fn install_fd(&mut self, to: i32, kind: Fd, flags: FdFlags) {
+        self.release_fd(to);
+        self.fds.insert(to, kind);
+        self.fd_flags.insert(to, flags);
+        self.closed_fds.remove(&to);
     }
 }
 
@@ -2869,34 +3017,53 @@ pub fn call_libsys_fn(
             let bytes = guest_bytes(core, x[1], x[2] as usize);
             let mut state = cell.borrow_mut();
             let HleState { libsys, log_lines, .. } = &mut *state;
-            let n = libsys.fd_write(log_lines, x[0] as i32, &bytes);
-            if n < 0 {
-                state.libsys.set_errno(core, EBADF);
+            match libsys.fd_write_errno(log_lines, x[0] as i32, &bytes) {
+                Ok(n) => ret_i64(gate, n as i64),
+                Err(e) => {
+                    state.libsys.set_errno(core, e);
+                    ret_i64(gate, -1);
+                }
             }
-            ret_i64(gate, n);
         }
         f::READ => {
             let mut buf = vec![0u8; x[2] as usize];
             let mut state = cell.borrow_mut();
-            let n = state.libsys.fd_read(x[0] as i32, &mut buf);
-            if n < 0 {
-                state.libsys.set_errno(core, EBADF);
-            } else if n > 0 {
-                put_bytes(core, x[1], &buf[..n as usize]);
+            match state.libsys.fd_read_errno(x[0] as i32, &mut buf) {
+                Ok(n) => {
+                    if n > 0 {
+                        put_bytes(core, x[1], &buf[..n]);
+                    }
+                    ret_i64(gate, n as i64);
+                }
+                Err(e) => {
+                    state.libsys.set_errno(core, e);
+                    ret_i64(gate, -1);
+                }
             }
-            ret_i64(gate, n);
         }
         f::OPEN => {
             let path = read_cstr_lossy(core, x[0]);
             let mut state = cell.borrow_mut();
             match open_guest_path(&mut state, &path, x[1] as u32) {
-                Ok(fd) => ret_i64(gate, fd as i64),
+                Ok(fd) => {
+                    let flags = x[1] as i32;
+                    state.libsys.fd_flags.insert(
+                        fd,
+                        FdFlags {
+                            cloexec: flags & O_CLOEXEC != 0,
+                            clofork: flags & O_CLOFORK != 0,
+                            nonblock: flags & O_NONBLOCK != 0,
+                        },
+                    );
+                    ret_i64(gate, fd as i64);
+                }
                 Err(e) => fail(core, &mut state, gate, e),
             }
         }
         f::CLOSE => {
             let mut state = cell.borrow_mut();
             let fd = x[0] as i32;
+            state.libsys.release_fd(fd);
             if state.libsys.fds.remove(&fd).is_some() {
                 if fd <= 2 {
                     state.libsys.closed_fds.insert(fd);
@@ -3130,33 +3297,78 @@ pub fn call_libsys_fn(
             let mut state = cell.borrow_mut();
             let fd = x[0] as i32;
             let cmd = x[1] as i32;
+            // fcntl is variadic: on Darwin arm64 the third
+            // argument rides the stack, not x2.
+            let arg = core.read_u64(gate.sp).unwrap_or(0) as i32;
             if !state.libsys.fds.contains_key(&fd) {
                 fail(core, &mut state, gate, EBADF);
                 return Ok(());
             }
             match cmd {
                 0 => {
-                    // F_DUPFD: duplicate to the lowest free fd.
-                    let cloned = match state.libsys.fds.get(&fd) {
-                        Some(Fd::File(file)) => file.try_clone().ok().map(Fd::File),
-                        Some(Fd::Dir(p)) => Some(Fd::Dir(p.clone())),
-                        Some(Fd::Stdout) => Some(Fd::Stdout),
-                        Some(Fd::Stderr) => Some(Fd::Stderr),
-                        Some(Fd::Stdin) => Some(Fd::Stdin),
-                        Some(Fd::PipeRead(id)) => Some(Fd::PipeRead(*id)),
-                        Some(Fd::PipeWrite(id)) => Some(Fd::PipeWrite(*id)),
-                        None => None,
-                    };
-                    match cloned {
+                    // F_DUPFD: duplicate to a fresh fd. The
+                    // minimum in arg is honored by allocation
+                    // order only loosely: descriptors are
+                    // handed out past the counter, never below
+                    // it, so a minimum under the counter is
+                    // met and a larger one is not searched for.
+                    match state.libsys.clone_fd_kind(fd) {
                         Some(new_fd_kind) => {
+                            let mut flags = state
+                                .libsys
+                                .fd_flags
+                                .get(&fd)
+                                .copied()
+                                .unwrap_or_default();
+                            flags.cloexec = false;
+                            flags.clofork = false;
                             let new_fd = state.libsys.alloc_fd(new_fd_kind);
+                            state.libsys.fd_flags.insert(new_fd, flags);
                             ret_i64(gate, new_fd as i64);
                         }
                         None => fail(core, &mut state, gate, EIO),
                     }
                 }
-                1 | 3 => ret(gate, 0),
-                2 | 4 => ret(gate, 0),
+                // F_GETFD: the descriptor flags pipe2/dup3 set.
+                1 => {
+                    let flags = state
+                        .libsys
+                        .fd_flags
+                        .get(&fd)
+                        .copied()
+                        .unwrap_or_default();
+                    ret_i64(
+                        gate,
+                        (if flags.cloexec { FD_CLOEXEC } else { 0 }
+                            | if flags.clofork { FD_CLOFORK } else { 0 })
+                            as i64,
+                    );
+                }
+                // F_SETFD.
+                2 => {
+                    let flags = state.libsys.fd_flags.entry(fd).or_default();
+                    flags.cloexec = arg & FD_CLOEXEC != 0;
+                    flags.clofork = arg & FD_CLOFORK != 0;
+                    ret(gate, 0);
+                }
+                // F_GETFL: this layer tracks O_NONBLOCK as
+                // the one status bit; access mode and append
+                // live in the host file, not the table.
+                3 => {
+                    let nonblock = state
+                        .libsys
+                        .fd_flags
+                        .get(&fd)
+                        .map(|f| f.nonblock)
+                        .unwrap_or(false);
+                    ret_i64(gate, if nonblock { O_NONBLOCK as i64 } else { 0 });
+                }
+                // F_SETFL.
+                4 => {
+                    let flags = state.libsys.fd_flags.entry(fd).or_default();
+                    flags.nonblock = arg & O_NONBLOCK != 0;
+                    ret(gate, 0);
+                }
                 _ => ret(gate, 0),
             }
         }
@@ -3182,19 +3394,18 @@ pub fn call_libsys_fn(
         f::DUP => {
             let mut state = cell.borrow_mut();
             let fd = x[0] as i32;
-            let cloned = match state.libsys.fds.get(&fd) {
-                Some(Fd::File(file)) => file.try_clone().ok().map(Fd::File),
-                Some(Fd::Dir(p)) => Some(Fd::Dir(p.clone())),
-                Some(Fd::Stdout) => Some(Fd::Stdout),
-                Some(Fd::Stderr) => Some(Fd::Stderr),
-                Some(Fd::Stdin) => Some(Fd::Stdin),
-                Some(Fd::PipeRead(id)) => Some(Fd::PipeRead(*id)),
-                Some(Fd::PipeWrite(id)) => Some(Fd::PipeWrite(*id)),
-                None => None,
-            };
-            match cloned {
+            match state.libsys.clone_fd_kind(fd) {
                 Some(kind) => {
+                    let mut flags = state
+                        .libsys
+                        .fd_flags
+                        .get(&fd)
+                        .copied()
+                        .unwrap_or_default();
+                    flags.cloexec = false;
+                    flags.clofork = false;
                     let new_fd = state.libsys.alloc_fd(kind);
+                    state.libsys.fd_flags.insert(new_fd, flags);
                     ret_i64(gate, new_fd as i64);
                 }
                 None => fail(core, &mut state, gate, EBADF),
@@ -3204,23 +3415,51 @@ pub fn call_libsys_fn(
             let mut state = cell.borrow_mut();
             let (from, to) = (x[0] as i32, x[1] as i32);
             if from == to {
-                ret_i64(gate, to as i64);
+                if state.libsys.fds.contains_key(&from) {
+                    ret_i64(gate, to as i64);
+                } else {
+                    fail(core, &mut state, gate, EBADF);
+                }
                 return Ok(());
             }
-            let cloned = match state.libsys.fds.get(&from) {
-                Some(Fd::File(file)) => file.try_clone().ok().map(Fd::File),
-                Some(Fd::Dir(p)) => Some(Fd::Dir(p.clone())),
-                Some(Fd::Stdout) => Some(Fd::Stdout),
-                Some(Fd::Stderr) => Some(Fd::Stderr),
-                Some(Fd::Stdin) => Some(Fd::Stdin),
-                Some(Fd::PipeRead(id)) => Some(Fd::PipeRead(*id)),
-                Some(Fd::PipeWrite(id)) => Some(Fd::PipeWrite(*id)),
-                None => None,
-            };
-            match cloned {
+            match state.libsys.clone_fd_kind(from) {
                 Some(kind) => {
-                    state.libsys.fds.insert(to, kind);
-                    state.libsys.closed_fds.remove(&to);
+                    let mut flags = state
+                        .libsys
+                        .fd_flags
+                        .get(&from)
+                        .copied()
+                        .unwrap_or_default();
+                    flags.cloexec = false;
+                    flags.clofork = false;
+                    state.libsys.install_fd(to, kind, flags);
+                    ret_i64(gate, to as i64);
+                }
+                None => fail(core, &mut state, gate, EBADF),
+            }
+        }
+        f::DUP3 => {
+            let mut state = cell.borrow_mut();
+            let (from, to, flags) = (x[0] as i32, x[1] as i32, x[2] as i32);
+            if flags & !(O_CLOEXEC | O_CLOFORK) != 0 || from == to {
+                fail(core, &mut state, gate, EINVAL);
+                return Ok(());
+            }
+            if !(0..1024).contains(&to) {
+                fail(core, &mut state, gate, EBADF);
+                return Ok(());
+            }
+            match state.libsys.clone_fd_kind(from) {
+                Some(kind) => {
+                    let mut new_flags = state
+                        .libsys
+                        .fd_flags
+                        .get(&from)
+                        .copied()
+                        .unwrap_or_default();
+                    new_flags.cloexec = flags & O_CLOEXEC != 0;
+                    new_flags.clofork = flags & O_CLOFORK != 0;
+                    state.libsys.install_fd(to, kind, new_flags);
                     ret_i64(gate, to as i64);
                 }
                 None => fail(core, &mut state, gate, EBADF),
@@ -3230,9 +3469,45 @@ pub fn call_libsys_fn(
             let mut state = cell.borrow_mut();
             let id = state.libsys.next_pipe;
             state.libsys.next_pipe += 1;
-            state.libsys.pipes.insert(id, VecDeque::new());
+            state.libsys.pipes.insert(
+                id,
+                PipeBuf {
+                    buf: VecDeque::new(),
+                    readers: 1,
+                    writers: 1,
+                },
+            );
             let read_fd = state.libsys.alloc_fd(Fd::PipeRead(id));
             let write_fd = state.libsys.alloc_fd(Fd::PipeWrite(id));
+            core.write_u64(x[0], ((write_fd as u64) << 32) | (read_fd as u64 & 0xffff_ffff));
+            ret(gate, 0);
+        }
+        f::PIPE2 => {
+            let mut state = cell.borrow_mut();
+            let flags = x[1] as i32;
+            if flags & !(O_NONBLOCK | O_CLOEXEC | O_CLOFORK) != 0 {
+                fail(core, &mut state, gate, EINVAL);
+                return Ok(());
+            }
+            let id = state.libsys.next_pipe;
+            state.libsys.next_pipe += 1;
+            state.libsys.pipes.insert(
+                id,
+                PipeBuf {
+                    buf: VecDeque::new(),
+                    readers: 1,
+                    writers: 1,
+                },
+            );
+            let pair_flags = FdFlags {
+                cloexec: flags & O_CLOEXEC != 0,
+                clofork: flags & O_CLOFORK != 0,
+                nonblock: flags & O_NONBLOCK != 0,
+            };
+            let read_fd = state.libsys.alloc_fd(Fd::PipeRead(id));
+            state.libsys.fd_flags.insert(read_fd, pair_flags);
+            let write_fd = state.libsys.alloc_fd(Fd::PipeWrite(id));
+            state.libsys.fd_flags.insert(write_fd, pair_flags);
             core.write_u64(x[0], ((write_fd as u64) << 32) | (read_fd as u64 & 0xffff_ffff));
             ret(gate, 0);
         }
@@ -8261,6 +8536,35 @@ fn sscanf_into(core: &mut BridgeCore, input: &str, format: &str, va: &mut VaCurs
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipe2_dup3_indices_clear_of_bridges_and_math() {
+        // call_c_fn checks the bridge gates before the
+        // libSystem range, and call_libsys_fn checks the
+        // math range before its match: a libsys index on
+        // either would dispatch to the wrong handler.
+        for index in [libsys_fn::PIPE2, libsys_fn::DUP3] {
+            assert!(
+                (libsys_fn::FIRST..=libsys_fn::LAST).contains(&index),
+                "index {index} inside the libSystem range"
+            );
+            assert!(
+                !(libsys_fn::MATH_BASE..libsys_fn::MATH_BASE + 160).contains(&index),
+                "index {index} outside the math kinds"
+            );
+            for bridge in [
+                crate::guest_xpc::XPC_BRIDGE,
+                crate::guest_nib::NIB_BRIDGE,
+                crate::guest_media::MEDIA_BRIDGE,
+                crate::guest_metal::METAL_BRIDGE,
+                crate::guest_uikit::guest_fn::GESTURE_BRIDGE,
+            ] {
+                assert_ne!(index, bridge, "index {index} is a bridge gate");
+            }
+        }
+        assert_eq!(libsys_fn_for_symbol("_pipe2"), Some(libsys_fn::PIPE2));
+        assert_eq!(libsys_fn_for_symbol("_dup3"), Some(libsys_fn::DUP3));
+    }
 
     fn write_cstr(core: &mut BridgeCore, text: &str) -> u64 {
         let addr = core.data_alloc(text.len() + 1, 1);

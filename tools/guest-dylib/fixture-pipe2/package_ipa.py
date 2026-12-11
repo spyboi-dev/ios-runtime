@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Package the pipe2/dup3 fixture executable as an .ipa."""
+import sys
+import zipfile
+
+INFO = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+\t<key>CFBundleExecutable</key>
+\t<string>GuestPipe2App</string>
+\t<key>CFBundleIdentifier</key>
+\t<string>com.example.guestpipe2app</string>
+\t<key>CFBundleName</key>
+\t<string>GuestPipe2App</string>
+\t<key>CFBundleShortVersionString</key>
+\t<string>1.0</string>
+\t<key>CFBundleVersion</key>
+\t<string>1</string>
+\t<key>MinimumOSVersion</key>
+\t<string>15.0</string>
+</dict>
+</plist>
+"""
+
+
+def main() -> None:
+    exe_path, out_path = sys.argv[1], sys.argv[2]
+    exe = open(exe_path, "rb").read()
+    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as z:
+        zi = zipfile.ZipInfo("Payload/GuestPipe2App.app/GuestPipe2App")
+        zi.external_attr = 0o755 << 16
+        z.writestr(zi, exe)
+        z.writestr("Payload/GuestPipe2App.app/Info.plist", INFO)
+        z.writestr("Payload/GuestPipe2App.app/PkgInfo", b"APPL????")
+
+
+if __name__ == "__main__":
+    main()

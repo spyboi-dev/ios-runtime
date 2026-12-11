@@ -75,6 +75,14 @@ pub const SYS_MPROTECT: u32 = 74;
 pub const SYS_MADVISE: u32 = 75;
 pub const SYS_MINCORE: u32 = 78;
 pub const SYS_DUP2: u32 = 90;
+/// Darwin 27 filled two previously unused BSD slots:
+/// `pipe2` is 148 and `dup3` is 149 (round 22 reference,
+/// `docs/reference/idroid.md`). Libraries built with the
+/// iOS 27 SDK call `pipe2` during wakeup-pair setup, and an
+/// ENOSYS there surfaces as a bogus allocation failure, so
+/// both are dispatched for real.
+pub const SYS_PIPE2: u32 = 148;
+pub const SYS_DUP3: u32 = 149;
 pub const SYS_FSYNC: u32 = 95;
 /// `stat` is 188 in syscalls.master, not 38: 38 is the old
 /// `stat`, now `sys_crossarch_trap` in xnu-8796. `fstat` is
@@ -959,9 +967,12 @@ impl DarwinLayer {
         Ok(n as u64)
     }
 
-    /// `close(fd)`.
+    /// `close(fd)`: the descriptor's kevent watches drop
+    /// with it, as they do on Darwin.
     pub fn close(&mut self, fd: i32) -> Result<(), DarwinError> {
-        self.fds.close(fd)
+        self.fds.close(fd)?;
+        self.notify_fd_closed(fd);
+        Ok(())
     }
 
     /// `lseek(fd, offset, whence)`.
@@ -1170,19 +1181,83 @@ impl DarwinLayer {
         self.fds.dup(fd)
     }
 
-    /// `dup2(from, to)`.
+    /// `dup2(from, to)`. Replacing an open `to` closes it,
+    /// so its kevent watches drop with it.
     pub fn dup2(&mut self, from: i32, to: i32) -> Result<i32, DarwinError> {
-        self.fds.dup2(from, to)
+        let replaced = from != to && self.fds.is_open(to);
+        let fd = self.fds.dup2(from, to)?;
+        if replaced {
+            self.notify_fd_closed(to);
+        }
+        Ok(fd)
+    }
+
+    /// `dup3(from, to, flags)`: `dup2` with descriptor flags.
+    /// Replacing an open `to` closes it first, and the
+    /// replaced descriptor's kevent watches are dropped, the
+    /// way a close drops them.
+    pub fn dup3(
+        &mut self,
+        from: i32,
+        to: i32,
+        flags: i32,
+    ) -> Result<i32, DarwinError> {
+        let replaced = self.fds.is_open(to);
+        let fd = self.fds.dup3(from, to, flags)?;
+        if replaced {
+            self.notify_fd_closed(to);
+        }
+        Ok(fd)
     }
 
     /// `pipe(fds)`: writes the read end then the write end as
     /// two i32s into a live mapping.
     pub fn pipe(&mut self, fds_addr: u64) -> Result<(), DarwinError> {
         let (read, write) = self.fds.pipe();
+        self.write_pipe_fds(fds_addr, read, write)
+    }
+
+    /// `pipe2(fds, flags)`: `pipe` with both ends born
+    /// carrying `flags` (`O_NONBLOCK`/`O_CLOEXEC`/`O_CLOFORK`).
+    /// The pair lands in guest memory exactly as `pipe`
+    /// writes it; the syscall bridge returns one value in x0
+    /// and reserves x1 for errno, so the fildes write is the
+    /// observable contract, as it already is for `pipe`.
+    pub fn pipe2(&mut self, fds_addr: u64, flags: i32) -> Result<(), DarwinError> {
+        let (read, write) = self.fds.pipe2(flags)?;
+        self.write_pipe_fds(fds_addr, read, write)
+    }
+
+    fn write_pipe_fds(
+        &mut self,
+        fds_addr: u64,
+        read: i32,
+        write: i32,
+    ) -> Result<(), DarwinError> {
         let mut buf = [0u8; 8];
         buf[0..4].copy_from_slice(&read.to_le_bytes());
         buf[4..8].copy_from_slice(&write.to_le_bytes());
         self.write_guest_bytes(fds_addr, &buf)
+    }
+
+    /// `fcntl(fd, cmd, arg)`: descriptor and status flags.
+    pub fn fcntl(&mut self, fd: i32, cmd: i32, arg: i32) -> Result<i32, DarwinError> {
+        self.fds.fcntl(fd, cmd, arg)
+    }
+
+    /// Tell every kqueue that descriptor `fd` closed: its
+    /// READ/WRITE/VNODE registrations drop, so a later
+    /// description on the same number does not inherit the
+    /// old one's watches. Dispatch sources watch host
+    /// descriptors, not guest ones, so kevent is the only
+    /// guest watcher surface to notify.
+    fn notify_fd_closed(&mut self, fd: i32) {
+        if fd < 0 {
+            return;
+        }
+        for queue in self.kqueues.values_mut() {
+            queue.forget_fd(fd as u64);
+        }
     }
 
     /// `sbrk(increment)`: move the emulated heap break and
@@ -3038,6 +3113,41 @@ impl DarwinCompat for DarwinLayer {
                 self.pipe(args[0])?;
                 Ok(0)
             }
+            SYS_PIPE2 => {
+                if args.len() < 2 {
+                    return Err(DarwinError::InvalidArgument {
+                        call: "pipe2",
+                        value: args.len() as u64,
+                    });
+                }
+                self.pipe2(args[0], args[1] as i32)?;
+                Ok(0)
+            }
+            SYS_DUP3 => {
+                if args.len() < 3 {
+                    return Err(DarwinError::InvalidArgument {
+                        call: "dup3",
+                        value: args.len() as u64,
+                    });
+                }
+                let fd = self.dup3(
+                    args[0] as i32,
+                    args[1] as i32,
+                    args[2] as i32,
+                )?;
+                Ok(fd as u64)
+            }
+            SYS_FCNTL => {
+                if args.len() < 2 {
+                    return Err(DarwinError::InvalidArgument {
+                        call: "fcntl",
+                        value: args.len() as u64,
+                    });
+                }
+                let arg = args.get(2).copied().unwrap_or(0) as i32;
+                let value = self.fcntl(args[0] as i32, args[1] as i32, arg)?;
+                Ok(value as u64)
+            }
             SYS_MADVISE => {
                 if args.len() < 3 {
                     return Err(DarwinError::InvalidArgument {
@@ -4497,6 +4607,129 @@ mod tests {
             layer.syscall(SYS_WAIT4, &[1, 0, 0, 0]),
             Err(DarwinError::NotImplemented(_))
         ));
+    }
+
+    #[test]
+    fn syscall_pipe2_dup3_fcntl_round_trip() {
+        // Round 22 probe: the Darwin 27 pipe2/dup3 pair the
+        // iOS 27 SDK's wakeup setup calls, through the
+        // syscall dispatch a guest actually reaches.
+        let mut layer = DarwinLayer::new();
+        let buf = layer
+            .syscall(
+                SYS_MMAP,
+                &[
+                    0,
+                    0x1000,
+                    (VM_PROT_READ | VM_PROT_WRITE) as u64,
+                    (MAP_PRIVATE | MAP_ANON) as u64,
+                    u64::MAX,
+                    0,
+                ],
+            )
+            .unwrap();
+        let fds_buf = buf + 0x300;
+        let data = buf + 0x100;
+        let errno_of = |result: Result<u64, DarwinError>| match result {
+            Err(DarwinError::SystemCall { errno, .. }) => errno,
+            other => panic!("expected an errno error, got {other:?}"),
+        };
+        // Unknown flag bits are EINVAL and allocate nothing.
+        assert_eq!(
+            errno_of(layer.syscall(SYS_PIPE2, &[fds_buf, files::O_APPEND as u64])),
+            files::EINVAL
+        );
+        // pipe2(O_CLOEXEC|O_NONBLOCK): the wakeup pair.
+        let flags = (files::O_CLOEXEC | files::O_NONBLOCK) as u64;
+        assert!(layer.syscall(SYS_PIPE2, &[fds_buf, flags]).is_ok());
+        let (read_end, write_end) = unsafe {
+            let p = fds_buf as *const i32;
+            (p.read_unaligned(), p.add(1).read_unaligned())
+        };
+        // Empty nonblocking read: EAGAIN, not 0 and not a wait.
+        assert_eq!(
+            errno_of(layer.syscall(SYS_READ, &[read_end as u64, data, 1])),
+            files::EAGAIN
+        );
+        unsafe {
+            std::ptr::copy_nonoverlapping(b"w".as_ptr(), data as *mut u8, 1);
+        }
+        assert_eq!(
+            layer.syscall(SYS_WRITE, &[write_end as u64, data, 1]).unwrap(),
+            1
+        );
+        assert_eq!(
+            layer.syscall(SYS_READ, &[read_end as u64, data, 1]).unwrap(),
+            1
+        );
+        // The close-on-exec bit pipe2 set is visible via fcntl.
+        assert_eq!(
+            layer
+                .syscall(
+                    SYS_FCNTL,
+                    &[read_end as u64, files::F_GETFD as u64, 0]
+                )
+                .unwrap(),
+            files::FD_CLOEXEC as u64
+        );
+        // dup3 validation: from == to and bad flags are EINVAL.
+        assert_eq!(
+            errno_of(layer.syscall(
+                SYS_DUP3,
+                &[read_end as u64, read_end as u64, 0]
+            )),
+            files::EINVAL
+        );
+        assert_eq!(
+            errno_of(layer.syscall(
+                SYS_DUP3,
+                &[read_end as u64, 20, files::O_NONBLOCK as u64]
+            )),
+            files::EINVAL
+        );
+        // Watch the write end, then replace it with the read
+        // end through dup3: the watch drops with the replaced
+        // descriptor, and the pipe loses its only writer.
+        let kq = layer.kqueue_create();
+        layer
+            .kevent(
+                kq,
+                &[events::Kevent::new(
+                    write_end as u64,
+                    events::EVFILT_WRITE,
+                    events::EV_ADD,
+                )],
+            )
+            .unwrap();
+        assert_eq!(
+            layer
+                .syscall(
+                    SYS_DUP3,
+                    &[read_end as u64, write_end as u64, files::O_CLOEXEC as u64]
+                )
+                .unwrap(),
+            write_end as u64
+        );
+        assert!(
+            layer.kevent(kq, &[]).unwrap().is_empty(),
+            "the replaced descriptor's watch must be gone"
+        );
+        assert_eq!(
+            layer
+                .syscall(
+                    SYS_FCNTL,
+                    &[write_end as u64, files::F_GETFD as u64, 0]
+                )
+                .unwrap(),
+            files::FD_CLOEXEC as u64
+        );
+        // No writer remains: the read end is at EOF.
+        assert_eq!(
+            layer.syscall(SYS_READ, &[read_end as u64, data, 1]).unwrap(),
+            0
+        );
+        assert!(layer.syscall(SYS_CLOSE, &[read_end as u64]).is_ok());
+        assert!(layer.syscall(SYS_CLOSE, &[write_end as u64]).is_ok());
     }
 
     #[test]
