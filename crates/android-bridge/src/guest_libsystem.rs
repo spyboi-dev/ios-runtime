@@ -3032,6 +3032,9 @@ fn setattrlist_guest(
                 Some(Fd::Stdin) | Some(Fd::Stdout) | Some(Fd::Stderr) => {
                     return Err(EINVAL)
                 }
+                Some(Fd::Socket(_)) | Some(Fd::Kqueue(_)) => {
+                    return Err(EINVAL)
+                }
             }
         }
         libsys_fn::SETATTRLISTAT => {
