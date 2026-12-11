@@ -210,7 +210,7 @@ pub fn call_layer_fn(
     match index {
         layer_fn::MEDIA_TIME => {
             let state = cell.borrow();
-            gate.v[0] = state.media_epoch.elapsed().as_secs_f64().to_bits() as u128;
+            gate.v[0] = state.libsys.clock.media_time_secs().to_bits() as u128;
             return Ok(());
         }
         layer_fn::DISPLAY_LINK_SET => {
@@ -708,7 +708,7 @@ pub(crate) fn tick_display_links(cell: &Rc<RefCell<HleState>>, core: &mut Bridge
             .filter(|(_, paused)| !**paused)
             .map(|(addr, _)| *addr)
             .collect();
-        (links, state.media_epoch.elapsed().as_secs_f64())
+        (links, state.libsys.clock.media_time_secs())
     };
     for link in links {
         let _ = guest_call_full(cell, core, link, "gu_fire:", &[], &[timestamp]);

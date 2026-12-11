@@ -278,8 +278,6 @@ pub struct HleState {
     /// Guest recognizers currently in a begun/changed
     /// sequence (shouldBegin already passed).
     pub(crate) gesture_begun: Vec<u64>,
-    /// Session start for CACurrentMediaTime.
-    pub(crate) media_epoch: std::time::Instant,
     /// Guest view controller address to its UIKit controller
     /// handle: the HLE half of a guest controller.
     guest_controllers: HashMap<u64, u64>,
@@ -433,9 +431,12 @@ struct BridgeTouch {
 
 impl HleState {
     /// Monotonic nanoseconds since session start: the
-    /// pacer's clock (grid anchor 0 = session start).
+    /// pacer's clock (grid anchor 0 = session start),
+    /// from the session mach clock so pacing, media
+    /// time, and the guest tick counter share one
+    /// elapsed source.
     pub(crate) fn now_ns(&self) -> u64 {
-        self.media_epoch.elapsed().as_nanos() as u64
+        self.libsys.clock.elapsed_ns()
     }
 
     fn new() -> Self {
@@ -470,7 +471,6 @@ impl HleState {
             ),
             present_damage_rects: Vec::new(),
             present_damage_full: false,
-            media_epoch: std::time::Instant::now(),
             guest_controllers: HashMap::new(),
             guest_cells: HashMap::new(),
             stub_classes: HashSet::new(),

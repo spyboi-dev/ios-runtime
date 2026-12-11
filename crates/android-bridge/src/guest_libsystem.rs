@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use objc_runtime::bridge::BridgeError;
@@ -601,6 +601,10 @@ pub fn libsys_fn_for_symbol(name: &str) -> Option<u32> {
         "_gettimeofday" => f::GETTIMEOFDAY,
         "_time" => f::TIME,
         "_mach_absolute_time" => f::MACH_ABSOLUTE_TIME,
+        // No sleep model: continuous time (which counts
+        // sleep on hardware) coincides with absolute time.
+        "_mach_continuous_time" | "_mach_continuous_approximate_time"
+        | "_mach_approximate_time" => f::MACH_ABSOLUTE_TIME,
         "_mach_timebase_info" => f::MACH_TIMEBASE_INFO,
         "_nanosleep" => f::NANOSLEEP,
         "_usleep" => f::USLEEP,
@@ -1252,6 +1256,107 @@ struct ReachState {
 }
 
 /// libSystem bridge state, held in HleState.
+/// Guest mach counter rate: every iPhone counter runs at
+/// 24 MHz, and Apple audio libraries convert
+/// `mach_absolute_time` with a hardcoded 1/24000000
+/// constant instead of asking `mach_timebase_info`. The
+/// guest therefore sees a virtual 24 MHz counter so both
+/// conversion styles agree (research round 28, iDroid
+/// #447; semantics only, our own code).
+pub const MACH_TICKS_PER_SECOND: u64 = 24_000_000;
+/// `mach_timebase_info` numer: nanoseconds per tick is
+/// 125/3, i.e. one tick every 41.67 ns at 24 MHz.
+pub const MACH_TIMEBASE_NUMER: u32 = 125;
+/// `mach_timebase_info` denom.
+pub const MACH_TIMEBASE_DENOM: u32 = 3;
+
+/// 24 MHz ticks for an elapsed nanosecond count.
+pub fn mach_ticks_from_ns(ns: u64) -> u64 {
+    ((ns as u128 * 24) / 1000) as u64
+}
+
+/// Elapsed nanoseconds for a 24 MHz tick count, through
+/// the 125/3 timebase.
+pub fn mach_ns_from_ticks(ticks: u64) -> u64 {
+    ((ticks as u128 * MACH_TIMEBASE_NUMER as u128) / MACH_TIMEBASE_DENOM as u128) as u64
+}
+
+/// The session mach clock: the single elapsed source
+/// behind `mach_absolute_time`, `mach_continuous_time`,
+/// `clock_gettime(CLOCK_MONOTONIC)`, `CACurrentMediaTime`,
+/// display-link timestamps, and the frame pacer. Ticks
+/// are `elapsed_ns * 24 / 1000` from the session start
+/// instant, guarded monotonic non-decreasing. There is
+/// no sleep model, so continuous time (sleep-inclusive
+/// on hardware) equals absolute time here.
+pub struct MachClock {
+    start: Instant,
+    /// Probe hook component: nanoseconds added to the
+    /// wall elapsed so probes can advance the clock by a
+    /// known amount. Guest code cannot reach this.
+    virtual_ns: Cell<u64>,
+    last_ns: Cell<u64>,
+    last_ticks: Cell<u64>,
+}
+
+impl MachClock {
+    pub fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            virtual_ns: Cell::new(0),
+            last_ns: Cell::new(0),
+            last_ticks: Cell::new(0),
+        }
+    }
+
+    /// Monotonic elapsed nanoseconds since session start.
+    pub fn elapsed_ns(&self) -> u64 {
+        let raw = (self.start.elapsed().as_nanos().min(u64::MAX as u128) as u64)
+            .saturating_add(self.virtual_ns.get());
+        let value = raw.max(self.last_ns.get());
+        self.last_ns.set(value);
+        value
+    }
+
+    /// Current 24 MHz tick count, non-decreasing.
+    pub fn ticks(&self) -> u64 {
+        let value = mach_ticks_from_ns(self.elapsed_ns()).max(self.last_ticks.get());
+        self.last_ticks.set(value);
+        value
+    }
+
+    /// `mach_timebase_info` (numer, denom).
+    pub fn timebase(&self) -> (u32, u32) {
+        (MACH_TIMEBASE_NUMER, MACH_TIMEBASE_DENOM)
+    }
+
+    /// `clock_gettime(CLOCK_MONOTONIC)` (sec, nsec) from
+    /// the same elapsed source as the tick counter.
+    pub fn monotonic_timespec(&self) -> (i64, i64) {
+        let ns = self.elapsed_ns();
+        ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64)
+    }
+
+    /// `CACurrentMediaTime` seconds, derived from the
+    /// tick count through the timebase so media time and
+    /// mach conversions agree to one tick.
+    pub fn media_time_secs(&self) -> f64 {
+        mach_ns_from_ticks(self.ticks()) as f64 / 1_000_000_000.0
+    }
+
+    /// Advance the virtual component by `ns` (probe hook).
+    pub fn advance_virtual_ns(&self, ns: u64) {
+        self.virtual_ns
+            .set(self.virtual_ns.get().saturating_add(ns));
+    }
+}
+
+impl Default for MachClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct LibSysState {
     heap_free: Vec<(u64, u64)>,
     heap_used: HashMap<u64, (u64, u64, u64)>,
@@ -1318,7 +1423,8 @@ pub struct LibSysState {
     queue_specifics: HashMap<(u64, u64), u64>,
     queue_labels: HashMap<u64, String>,
     io_objects: HashMap<u64, IoState>,
-    start: Instant,
+    /// Session mach clock (24 MHz virtual counter).
+    pub clock: MachClock,
     pub stack_base: u64,
     pub stack_size: u64,
     pub progname: String,
@@ -1493,7 +1599,7 @@ impl LibSysState {
             queue_specifics: HashMap::new(),
             queue_labels: HashMap::new(),
             io_objects: HashMap::new(),
-            start: Instant::now(),
+            clock: MachClock::new(),
             stack_base: 0,
             stack_size: 0,
             progname: String::new(),
@@ -4263,9 +4369,13 @@ pub fn call_libsys_fn(
             let (sec, nsec) = if clk == 0 {
                 now_realtime()
             } else {
+                // Monotonic family (CLOCK_MONOTONIC and the
+                // raw/uptime variants): same elapsed source
+                // as the mach counter. No sleep model, so
+                // sleep-inclusive and sleep-exclusive ids
+                // coincide.
                 let state = cell.borrow();
-                let d = state.libsys.start.elapsed();
-                (d.as_secs() as i64, d.subsec_nanos() as i64)
+                state.libsys.clock.monotonic_timespec()
             };
             let mut b = [0u8; 16];
             b[0..8].copy_from_slice(&sec.to_le_bytes());
@@ -4274,8 +4384,12 @@ pub fn call_libsys_fn(
             ret(gate, 0);
         }
         f::CLOCK_GETRES => {
+            // Monotonic resolution is one 24 MHz tick
+            // (125/3 ns, reported rounded up); realtime
+            // keeps the host nanosecond resolution.
+            let res_ns: i64 = if x[0] as i32 == 0 { 1 } else { 42 };
             let mut b = [0u8; 16];
-            b[8..16].copy_from_slice(&1i64.to_le_bytes());
+            b[8..16].copy_from_slice(&res_ns.to_le_bytes());
             put_bytes(core, x[1], &b);
             ret(gate, 0);
         }
@@ -4296,12 +4410,14 @@ pub fn call_libsys_fn(
         }
         f::MACH_ABSOLUTE_TIME => {
             let state = cell.borrow();
-            ret(gate, state.libsys.start.elapsed().as_nanos() as u64);
+            ret(gate, state.libsys.clock.ticks());
         }
         f::MACH_TIMEBASE_INFO => {
+            let state = cell.borrow();
+            let (numer, denom) = state.libsys.clock.timebase();
             let mut b = [0u8; 8];
-            b[0..4].copy_from_slice(&1u32.to_le_bytes());
-            b[4..8].copy_from_slice(&1u32.to_le_bytes());
+            b[0..4].copy_from_slice(&numer.to_le_bytes());
+            b[4..8].copy_from_slice(&denom.to_le_bytes());
             put_bytes(core, x[0], &b);
             ret(gate, 0);
         }
@@ -9929,6 +10045,64 @@ mod tests {
         let obj = core.data_alloc(64, 8);
         core.write_u64(obj, vptr);
         obj
+    }
+
+    #[test]
+    fn mach_timebase_is_24mhz() {
+        let clock = MachClock::new();
+        assert_eq!(clock.timebase(), (125, 3));
+        // 125/3 ns per tick at 24 MHz is exactly 1 s.
+        assert_eq!(mach_ns_from_ticks(MACH_TICKS_PER_SECOND), 1_000_000_000);
+        assert_eq!(mach_ticks_from_ns(1_000_000_000), MACH_TICKS_PER_SECOND);
+        // The pre-slice 1/1 timebase misconverts the
+        // hardcoded 24 MHz constant by 41.67x; one second
+        // of ticks must read as one second both ways.
+        let ticks = mach_ticks_from_ns(1_000_000_000);
+        assert_eq!(ticks as f64 / 24_000_000.0, 1.0);
+        assert_eq!(mach_ns_from_ticks(ticks) as f64 / 1e9, 1.0);
+    }
+
+    #[test]
+    fn mach_clock_virtual_advance_moves_ticks_at_24mhz() {
+        let clock = MachClock::new();
+        let before = clock.ticks();
+        clock.advance_virtual_ns(250_000_000);
+        let after = clock.ticks();
+        let delta = after - before;
+        // 250 ms at 24 MHz is 6,000,000 ticks; the real
+        // elapsed between the two reads only adds.
+        assert!(delta >= 6_000_000, "delta {delta}");
+        assert!(delta <= 6_000_000 + 240_000, "delta {delta}");
+    }
+
+    #[test]
+    fn mach_clock_is_monotonic_and_guarded() {
+        let clock = MachClock::new();
+        let mut last = clock.ticks();
+        for _ in 0..10_000 {
+            let now = clock.ticks();
+            assert!(now >= last, "ticks went backwards {last} -> {now}");
+            last = now;
+        }
+        // Guard: a raw reading below the last handed-out
+        // value never surfaces.
+        clock.last_ns.set(u64::MAX / 2);
+        assert!(clock.elapsed_ns() >= u64::MAX / 2);
+    }
+
+    #[test]
+    fn mach_clock_media_and_monotonic_agree() {
+        let clock = MachClock::new();
+        clock.advance_virtual_ns(1_500_000_000);
+        let media = clock.media_time_secs();
+        let (sec, nsec) = clock.monotonic_timespec();
+        let mono = sec as f64 + nsec as f64 / 1e9;
+        // Same elapsed source: agreement to one tick
+        // (41.67 ns) plus the gap between the two calls.
+        assert!((media - mono).abs() < 0.01, "media {media} mono {mono}");
+        // Tick truncation can land media exactly on the
+        // 1.5 s advance.
+        assert!(media >= 1.5, "media {media}");
     }
 
     #[test]

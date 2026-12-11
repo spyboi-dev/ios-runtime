@@ -80,6 +80,7 @@ jobs:
           - guest_sockets_probe
           - dotdot_lookup_probe
           - statfs_host_probe
+          - mach_clock_probe
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
