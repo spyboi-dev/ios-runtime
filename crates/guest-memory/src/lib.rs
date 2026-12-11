@@ -28,6 +28,7 @@ pub mod round12;
 pub mod round13;
 pub mod round14;
 pub mod round15;
+pub mod teardown_timing;
 
 pub const PROT_READ: u32 = 0x1;
 pub const PROT_WRITE: u32 = 0x2;
@@ -1555,6 +1556,9 @@ impl RealMapping {
             let errno = std::io::Error::last_os_error()
                 .raw_os_error()
                 .unwrap_or(-1);
+            // Setup-abort cleanup: this mapping never became
+            // guest-visible, so the unmap is not a teardown and
+            // stays untimed (see `teardown_timing`).
             unsafe {
                 libc::munmap(maddr as *mut libc::c_void, mlen);
             }
@@ -1651,6 +1655,9 @@ impl RealMapping {
         let rc = unsafe { libc::mprotect(maddr as *mut libc::c_void, mlen, host_prot) };
         if rc != 0 {
             let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+            // Setup-abort cleanup: this mapping never became
+            // guest-visible, so the unmap is not a teardown and
+            // stays untimed (see `teardown_timing`).
             unsafe {
                 libc::munmap(maddr as *mut libc::c_void, mlen);
             }
@@ -1977,7 +1984,9 @@ impl Drop for RealMapping {
             // to the granule and clamps to [base, base +
             // host_len), so drop never unmaps outside the
             // rounded range and never leaves a granule tail
-            // mapped.
+            // mapped. The unmap is timed so a slow teardown is
+            // attributable instead of stalling invisibly on the
+            // calling guest thread; see `teardown_timing`.
             if let Some((maddr, mlen)) = host_range_within(
                 self.base as usize,
                 self.host_len,
@@ -1985,10 +1994,11 @@ impl Drop for RealMapping {
                 self.host_len,
                 self.granule,
             ) {
-                unsafe {
+                teardown_timing::time_teardown(mlen as u64, 1, || unsafe {
                     libc::munmap(maddr as *mut libc::c_void, mlen);
-                }
+                });
             }
+        }
         }
     }
 }
