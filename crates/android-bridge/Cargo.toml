@@ -32,6 +32,7 @@ libc = "0.2"
 jni = "0.21"
 
 [dev-dependencies]
+libc = "0.2"
 diagnostics = { path = "../diagnostics" }
 foundation = { path = "../foundation" }
 objc-runtime = { path = "../objc-runtime" }
