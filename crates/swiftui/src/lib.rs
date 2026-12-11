@@ -7997,9 +7997,11 @@ mod tests {
             rt.async_image_of(subviews[8]),
             Some(&("https://example.com/21.png".to_string(), true))
         );
+        // The empty view keeps its zero-size laid-out
+        // frame: it occupies no space in the stack.
         assert_eq!(
             rt.ui.view(subviews[9]).unwrap().frame.width(),
-            1.0
+            0.0
         );
         assert_eq!(
             rt.ui.view(subviews[10]).unwrap().background_color,
