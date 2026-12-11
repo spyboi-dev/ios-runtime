@@ -485,3 +485,60 @@ their placed set from it; a test asserts exact equality, so
 enabling a new extension (tile-image landed in
 verify/tile-image-fetch) without a floor placement fails.
 Stacked on verify/tile-image-fetch.
+
+### Round 39 update (2026-12-12): RGB8_444_2P render targets, written-range coherence
+
+Source: steelbrain/metal2vulkan PR #47 (280a9fd) and PR #48
+(9defa27), GPL/LGPL, oracle only.
+
+RGB8_444_2P render target. Their translator already compiled
+render pipelines targeting RGB8_444_2P (FormatEmulation::
+YCbCrRendered -> VK_FORMAT_R32G32B32A32_SFLOAT) while the runtime
+refused RenderTarget usage on the format. The runtime now
+accepts it through a lazy private RGBA32Float backing target:
+LoadAction::Load first runs a fullscreen conversion from the
+luma and chroma planes into the backing target, the pass renders
+into the backing target, and Store runs the inverse conversion
+(RGBA32F -> R8_UNORM luma = G, RG8_UNORM chroma = (B, R), values
+clamped). Helper pipelines and ring blocks are pre-allocated
+before any state marks; partial pass reach is supported;
+GENERAL-home in-place planes avoid unnecessary transitions;
+in-pass reads of the underlying planes are refused typed
+(Gap::Draw of AttachmentRead). Textures created without explicit
+TextureUsage::RENDER_TARGET stay read-only so sampling paths pick
+up no extra copies. Exercised live via iDroid on a Pixel 10 Pro
+XL (PowerVR DXT-48): zero RGB8_444_2P refusals, pixel-accurate
+Weather, Calendar and Apple News widgets.
+
+Written-range coherence. On non-coherent Shared memory, a
+copied_shared texture now joins the written set only when the
+command buffer writes unbound; read-only sampled textures no
+longer trigger vkInvalidateMappedMemoryRanges on completion.
+Explicit write sites (blits, passes, compute/render slots via
+shared_block().is_some(), use_resource with write access) record
+Shared writes, and shared_range/shared_block cover textures
+placed directly in a Shared heap block. CommandBuffer gains
+reads_unbound(), writes_unbound(), wrote_block(id) (tracked on
+coherent and non-coherent devices) and declare_read_block(id);
+the queries answer conservatively (true) while committed, while
+an encoder is open, or on unbound writes. Measured via
+reims-vgpu on a Pixel 10 Pro XL: read-only invalidations fell
+from 2,737 calls (13.4 GiB, 464.7 ms) to 3 calls (16 MiB,
+0.5 ms), and 99.93% of false-positive writable copy syncs were
+pruned with the queries.
+
+Our state: metal-compat BiplanarFormat covers only the 420v/x420
+video shapes; there is no RGB8_444_2P format, no render-target
+backing conversion, and no Load/Store conversion passes. Every
+allocation requests HOST_VISIBLE|HOST_COHERENT; there is no
+flush/invalidate range code and no written-block tracking, so
+non-coherent host-visible memory has no correct path and the
+naive invalidate-everything fix is the 464 ms shape above.
+
+Adopted: verify/rgb8444-render-target (RGB8_444_2P format +
+RGBA32F backing + Load/Store conversions with the (G, (B, R))
+channel mapping + in-pass plane-read typed refusal + read-only
+no-copy rule) and verify/shared-coherence-ranges (written-block
+tracking, flush/invalidate only written ranges, read-only
+sampled textures invalidate nothing, non-coherent allocation
+fallback).
