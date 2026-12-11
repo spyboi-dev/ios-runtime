@@ -1,0 +1,26 @@
+{
+  "scenario": "frame_width_only",
+  "tolerance": 0.5,
+  "notes": [
+    "Width-only frame: height comes from the content (19.7891 at 17pt); label centers horizontally.",
+    "Text(Wide) at 17pt = 42.7822 recorded constant."
+  ],
+  "known_deltas": [],
+  "root": {
+    "name": "Frame",
+    "x": 95.0,
+    "y": 418.6055,
+    "width": 200,
+    "height": 19.7891,
+    "children": [
+      {
+        "name": "Text(Wide)",
+        "x": 173.6089,
+        "y": 418.6055,
+        "width": 42.7822,
+        "height": 19.7891,
+        "children": []
+      }
+    ]
+  }
+}

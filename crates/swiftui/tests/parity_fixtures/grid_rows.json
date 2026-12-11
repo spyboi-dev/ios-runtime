@@ -1,0 +1,50 @@
+{
+  "scenario": "grid_rows",
+  "tolerance": 0.5,
+  "notes": [
+    "Column widths = widest cell per column (50, 60); row heights = tallest cell per row (30, 25); spacing 8.",
+    "Grid size = (50+8+60) x (30+8+25) = 118x63, centered in the safe area. Cells center in their column/row box."
+  ],
+  "known_deltas": [],
+  "root": {
+    "name": "Grid",
+    "x": 136.0,
+    "y": 397.0,
+    "width": 118,
+    "height": 63,
+    "children": [
+      {
+        "name": "UIImageView",
+        "x": 141.0,
+        "y": 402.0,
+        "width": 40,
+        "height": 20,
+        "children": []
+      },
+      {
+        "name": "UIImageView",
+        "x": 194.0,
+        "y": 397.0,
+        "width": 60,
+        "height": 30,
+        "children": []
+      },
+      {
+        "name": "UIImageView",
+        "x": 136.0,
+        "y": 435.0,
+        "width": 50,
+        "height": 25,
+        "children": []
+      },
+      {
+        "name": "UIImageView",
+        "x": 209.0,
+        "y": 437.5,
+        "width": 30,
+        "height": 20,
+        "children": []
+      }
+    ]
+  }
+}

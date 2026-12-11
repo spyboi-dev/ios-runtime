@@ -1,0 +1,42 @@
+{
+  "scenario": "spacer_distribution",
+  "tolerance": 0.5,
+  "notes": [
+    "A spacer makes the stack expand to the proposed height (763, the safe area).",
+    "Spacer height = 763 - 20 - 20 = 723 (spacing 0); spacer width = stack width (50, the widest sibling)."
+  ],
+  "known_deltas": [],
+  "root": {
+    "name": "VStack",
+    "x": 170,
+    "y": 47,
+    "width": 50,
+    "height": 763,
+    "children": [
+      {
+        "name": "UIImageView",
+        "x": 170,
+        "y": 47,
+        "width": 50,
+        "height": 20,
+        "children": []
+      },
+      {
+        "name": "Spacer",
+        "x": 170,
+        "y": 67,
+        "width": 50,
+        "height": 723,
+        "children": []
+      },
+      {
+        "name": "UIImageView",
+        "x": 170,
+        "y": 790,
+        "width": 50,
+        "height": 20,
+        "children": []
+      }
+    ]
+  }
+}

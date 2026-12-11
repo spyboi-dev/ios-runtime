@@ -1,0 +1,33 @@
+{
+  "scenario": "vstack_default_spacing",
+  "tolerance": 0.5,
+  "notes": [
+    "Builder default spacing is 8pt (SwiftUI system spacing): height = 10 + 8 + 10 = 28."
+  ],
+  "known_deltas": [],
+  "root": {
+    "name": "VStack",
+    "x": 190.0,
+    "y": 414.5,
+    "width": 10,
+    "height": 28,
+    "children": [
+      {
+        "name": "UIImageView",
+        "x": 190.0,
+        "y": 414.5,
+        "width": 10,
+        "height": 10,
+        "children": []
+      },
+      {
+        "name": "UIImageView",
+        "x": 190.0,
+        "y": 432.5,
+        "width": 10,
+        "height": 10,
+        "children": []
+      }
+    ]
+  }
+}

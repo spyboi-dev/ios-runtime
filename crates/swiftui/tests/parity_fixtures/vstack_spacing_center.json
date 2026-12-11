@@ -1,0 +1,35 @@
+{
+  "scenario": "vstack_spacing_center",
+  "tolerance": 0.5,
+  "notes": [
+    "VStack sizes to content: width = widest child (100), height = 40 + 12 spacing + 30 = 82.",
+    "Stack centered in the safe area (390x763 at y=47): x=(390-100)/2=145, y=47+(763-82)/2=387.5.",
+    "Second child centered horizontally (default .center alignment): x offset (100-60)/2=20."
+  ],
+  "known_deltas": [],
+  "root": {
+    "name": "VStack",
+    "x": 145.0,
+    "y": 387.5,
+    "width": 100,
+    "height": 82,
+    "children": [
+      {
+        "name": "UIImageView",
+        "x": 145.0,
+        "y": 387.5,
+        "width": 100,
+        "height": 40,
+        "children": []
+      },
+      {
+        "name": "UIImageView",
+        "x": 165.0,
+        "y": 439.5,
+        "width": 60,
+        "height": 30,
+        "children": []
+      }
+    ]
+  }
+}

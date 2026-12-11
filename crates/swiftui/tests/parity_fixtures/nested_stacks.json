@@ -1,0 +1,51 @@
+{
+  "scenario": "nested_stacks",
+  "tolerance": 0.5,
+  "notes": [
+    "Inner HStack: 40 + 6 + 40 = 86 wide, 20 tall. Outer width = max(86, text 59.9482) = 86.",
+    "Outer height = 20 + 8 + 19.7891 = 47.7891; text centered horizontally in the outer stack."
+  ],
+  "known_deltas": [],
+  "root": {
+    "name": "VStack",
+    "x": 152.0,
+    "y": 404.6055,
+    "width": 86,
+    "height": 47.7891,
+    "children": [
+      {
+        "name": "HStack",
+        "x": 152.0,
+        "y": 404.6055,
+        "width": 86,
+        "height": 20,
+        "children": [
+          {
+            "name": "UIImageView",
+            "x": 152.0,
+            "y": 404.6055,
+            "width": 40,
+            "height": 20,
+            "children": []
+          },
+          {
+            "name": "UIImageView",
+            "x": 198.0,
+            "y": 404.6055,
+            "width": 40,
+            "height": 20,
+            "children": []
+          }
+        ]
+      },
+      {
+        "name": "Text(Nested)",
+        "x": 165.0259,
+        "y": 432.6055,
+        "width": 59.9482,
+        "height": 19.7891,
+        "children": []
+      }
+    ]
+  }
+}

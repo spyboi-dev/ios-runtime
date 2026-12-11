@@ -1,0 +1,16 @@
+{
+  "scenario": "ignores_safe_area_root",
+  "tolerance": 0.5,
+  "notes": [
+    "ignoresSafeArea on the root: the greedy Color fills the full 390x844 screen."
+  ],
+  "known_deltas": [],
+  "root": {
+    "name": "Color",
+    "x": 0,
+    "y": 0,
+    "width": 390,
+    "height": 844,
+    "children": []
+  }
+}

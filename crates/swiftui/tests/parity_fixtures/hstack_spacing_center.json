@@ -1,0 +1,34 @@
+{
+  "scenario": "hstack_spacing_center",
+  "tolerance": 0.5,
+  "notes": [
+    "Width = 50 + 10 + 50 = 110, height = tallest child (50).",
+    "Shorter child centered vertically: y offset (50-30)/2=10."
+  ],
+  "known_deltas": [],
+  "root": {
+    "name": "HStack",
+    "x": 140.0,
+    "y": 403.5,
+    "width": 110,
+    "height": 50,
+    "children": [
+      {
+        "name": "UIImageView",
+        "x": 140.0,
+        "y": 413.5,
+        "width": 50,
+        "height": 30,
+        "children": []
+      },
+      {
+        "name": "UIImageView",
+        "x": 200.0,
+        "y": 403.5,
+        "width": 50,
+        "height": 50,
+        "children": []
+      }
+    ]
+  }
+}

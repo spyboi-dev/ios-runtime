@@ -1,0 +1,58 @@
+{
+  "scenario": "spacer_two_equal",
+  "tolerance": 0.5,
+  "notes": [
+    "Two spacers split the leftover equally: (390 - 90) / 2 = 150 each.",
+    "Stack height = tallest child (30), centered in safe area: y=47+(763-30)/2=413.5."
+  ],
+  "known_deltas": [],
+  "root": {
+    "name": "HStack",
+    "x": 0,
+    "y": 413.5,
+    "width": 390,
+    "height": 30,
+    "children": [
+      {
+        "name": "UIImageView",
+        "x": 0,
+        "y": 413.5,
+        "width": 30,
+        "height": 30,
+        "children": []
+      },
+      {
+        "name": "Spacer",
+        "x": 30,
+        "y": 413.5,
+        "width": 150,
+        "height": 30,
+        "children": []
+      },
+      {
+        "name": "UIImageView",
+        "x": 180,
+        "y": 413.5,
+        "width": 30,
+        "height": 30,
+        "children": []
+      },
+      {
+        "name": "Spacer",
+        "x": 210,
+        "y": 413.5,
+        "width": 150,
+        "height": 30,
+        "children": []
+      },
+      {
+        "name": "UIImageView",
+        "x": 360,
+        "y": 413.5,
+        "width": 30,
+        "height": 30,
+        "children": []
+      }
+    ]
+  }
+}

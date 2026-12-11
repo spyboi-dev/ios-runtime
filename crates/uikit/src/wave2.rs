@@ -4070,8 +4070,13 @@ impl UIKitRuntime {
         // Container layout (nav/tab/split/page/alert) sets
         // chrome and content frames.
         containers::layout_container(self, view, frame, frames);
-        // Stack layout for arranged subviews.
-        if self.stacks.contains_key(&view) {
+        // Stack layout for arranged subviews. SwiftUI-managed
+        // stacks carry final frames from the SwiftUI layout
+        // engine and are skipped.
+        if self.stacks.contains_key(&view)
+            && self.views.get(&view).map(|v| v.tag).unwrap_or(0)
+                != crate::SWIFTUI_MANAGED_STACK_TAG
+        {
             for (child, child_frame) in self.stack_layout_frames(view, frame) {
                 frames.insert(child, child_frame);
             }

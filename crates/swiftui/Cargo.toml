@@ -11,6 +11,7 @@ coregraphics = { path = "../coregraphics" }
 uikit = { path = "../uikit" }
 
 [dev-dependencies]
+serde_json = "1"
 guest-memory = { path = "../guest-memory" }
 health-ml = { path = "../health-ml" }
 native-executor = { path = "../native-executor" }

@@ -1,0 +1,35 @@
+{
+  "scenario": "text_metrics",
+  "tolerance": 0.5,
+  "notes": [
+    "Recorded 17pt constants: Hello=43.0894, World!=56.5283, line height 19.7891 (embedded DejaVu advances).",
+    "Stack width = widest line (56.5283); height = 19.7891*2 + 4 spacing = 43.5782.",
+    "Font-metric delta class: Apple SF advances differ; this pins our generated metrics."
+  ],
+  "known_deltas": [],
+  "root": {
+    "name": "VStack",
+    "x": 166.7358,
+    "y": 406.7109,
+    "width": 56.5283,
+    "height": 43.5782,
+    "children": [
+      {
+        "name": "Text(Hello)",
+        "x": 173.4553,
+        "y": 406.7109,
+        "width": 43.0894,
+        "height": 19.7891,
+        "children": []
+      },
+      {
+        "name": "Text(World!)",
+        "x": 166.7358,
+        "y": 430.5,
+        "width": 56.5283,
+        "height": 19.7891,
+        "children": []
+      }
+    ]
+  }
+}

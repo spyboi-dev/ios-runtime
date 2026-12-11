@@ -586,7 +586,7 @@ pub fn resolve_modifiers3(modifiers: &[Modifier]) -> ResolvedStyle3 {
                 style.offset_x += x;
                 style.offset_y += y;
             }
-            Modifier::Frame { width, height } => {
+            Modifier::Frame { width, height, .. } => {
                 if width.is_some() {
                     style.frame_width = *width;
                 }
@@ -770,10 +770,12 @@ mod tests {
             Modifier::Frame {
                 width: Some(100.0),
                 height: None,
+                alignment: crate::FrameAlignment::Center,
             },
             Modifier::Frame {
                 width: None,
                 height: Some(50.0),
+                alignment: crate::FrameAlignment::Center,
             },
             Modifier::Disabled(true),
             Modifier::Background(CGColor::new(1.0, 0.0, 0.0, 1.0)),

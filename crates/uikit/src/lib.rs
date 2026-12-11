@@ -213,6 +213,13 @@ impl RenderedFrame {
     }
 }
 
+/// Tag marking a `UIStackView` created by the SwiftUI
+/// renderer. SwiftUI stack placement is computed by the
+/// SwiftUI layout engine, so the UIKit layout pass must not
+/// re-lay these stacks out with `UIStackView` distribution
+/// rules; their arranged frames are already final.
+pub const SWIFTUI_MANAGED_STACK_TAG: i32 = 0x5357_4654;
+
 /// A view: frame, color, visibility, hierarchy, and its layer.
 #[derive(Debug, Clone)]
 pub struct UIView {

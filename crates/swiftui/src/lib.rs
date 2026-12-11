@@ -11,6 +11,8 @@
 //! Re-rendering rebuilds the UIKit tree from the current body, so a
 //! state change shows up after `update`.
 
+pub mod layout;
+pub mod parity;
 pub mod round2;
 pub mod round3;
 pub mod round4;
@@ -75,6 +77,33 @@ impl From<uikit::UIKitError> for SwiftUIError {
     }
 }
 
+/// Cross-axis alignment of a stack's children. For a
+/// `VStack` this is the horizontal alignment (`Leading` is
+/// the leading edge); for an `HStack` it is the vertical
+/// alignment (`Leading` is the top). SwiftUI's default is
+/// `.center` for both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackAlignment {
+    Leading,
+    Center,
+    Trailing,
+}
+
+/// Where a view sits inside its `.frame` box. SwiftUI's
+/// default is `.center`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameAlignment {
+    TopLeading,
+    Top,
+    TopTrailing,
+    Leading,
+    Center,
+    Trailing,
+    BottomLeading,
+    Bottom,
+    BottomTrailing,
+}
+
 /// A view modifier: one transform applied to a rendered view.
 /// Layout modifiers (`Frame`, `Offset`, `Position`) move or
 /// resize the real view; effect modifiers are recorded per view
@@ -86,10 +115,12 @@ pub enum Modifier {
     Background(CGColor),
     ForegroundColor(CGColor),
     Font(f32),
-    /// `.frame(width:height:)`: fix the view size.
+    /// `.frame(width:height:alignment:)`: fix the view size
+    /// and align the content inside the box.
     Frame {
         width: Option<f32>,
         height: Option<f32>,
+        alignment: FrameAlignment,
     },
     /// `.offset(x:y:)`: shift the view origin.
     Offset { x: f32, y: f32 },
@@ -314,10 +345,12 @@ pub enum ViewNode {
     },
     VStack {
         spacing: f32,
+        alignment: StackAlignment,
         children: Vec<ViewNode>,
     },
     HStack {
         spacing: f32,
+        alignment: StackAlignment,
         children: Vec<ViewNode>,
     },
     ZStack {
@@ -1109,6 +1142,19 @@ impl ViewNode {
     pub fn vstack(children: Vec<ViewNode>) -> Self {
         Self::VStack {
             spacing: 8.0,
+            alignment: StackAlignment::Center,
+            children,
+        }
+    }
+
+    pub fn vstack_aligned(
+        spacing: f32,
+        alignment: StackAlignment,
+        children: Vec<ViewNode>,
+    ) -> Self {
+        Self::VStack {
+            spacing,
+            alignment,
             children,
         }
     }
@@ -1116,6 +1162,19 @@ impl ViewNode {
     pub fn hstack(children: Vec<ViewNode>) -> Self {
         Self::HStack {
             spacing: 8.0,
+            alignment: StackAlignment::Center,
+            children,
+        }
+    }
+
+    pub fn hstack_aligned(
+        spacing: f32,
+        alignment: StackAlignment,
+        children: Vec<ViewNode>,
+    ) -> Self {
+        Self::HStack {
+            spacing,
+            alignment,
             children,
         }
     }
@@ -1871,6 +1930,33 @@ impl ViewNode {
         }
     }
 
+    pub fn frame(self, width: Option<f32>, height: Option<f32>) -> Self {
+        self.frame_aligned(width, height, FrameAlignment::Center)
+    }
+
+    pub fn frame_aligned(
+        self,
+        width: Option<f32>,
+        height: Option<f32>,
+        alignment: FrameAlignment,
+    ) -> Self {
+        Self::Modified {
+            child: Box::new(self),
+            modifier: Modifier::Frame {
+                width,
+                height,
+                alignment,
+            },
+        }
+    }
+
+    pub fn ignores_safe_area(self) -> Self {
+        Self::Modified {
+            child: Box::new(self),
+            modifier: Modifier::IgnoresSafeArea(true),
+        }
+    }
+
     pub fn background(self, color: CGColor) -> Self {
         Self::Modified {
             child: Box::new(self),
@@ -2173,6 +2259,9 @@ pub struct SwiftUIRuntime {
     root_view: Option<ViewId>,
     nav_controller: Option<NavigationControllerId>,
     render_count: u32,
+    /// Font size imposed by an enclosing `.font` modifier
+    /// while rendering its subtree.
+    render_font: Option<f32>,
     stack_paths: HashMap<NavigationControllerId, Vec<String>>,
     presented_sheet: Option<(ControllerId, ViewId)>,
     tab_view: Option<TabBarControllerId>,
@@ -2312,6 +2401,61 @@ fn screen_frame() -> CGRect {
     CGRect::new(0.0, 0.0, 390.0, 844.0)
 }
 
+/// The safe area of the screen: the root view is proposed
+/// this rect and centered in it, unless it ignores the safe
+/// area.
+fn safe_area_frame() -> CGRect {
+    CGRect::new(
+        0.0,
+        layout::SAFE_AREA_TOP,
+        390.0,
+        844.0 - layout::SAFE_AREA_TOP - layout::SAFE_AREA_BOTTOM,
+    )
+}
+
+/// Whether the root view ignores the safe area (an
+/// `.ignoresSafeArea` on the root's modifier chain).
+fn root_ignores_safe_area(node: &ViewNode) -> bool {
+    match node {
+        ViewNode::Modified { child, modifier } => {
+            matches!(modifier, Modifier::IgnoresSafeArea(true)) || root_ignores_safe_area(child)
+        }
+        _ => false,
+    }
+}
+
+/// The frame a root view renders into: proposed the safe
+/// area (or the full screen when it ignores the safe area),
+/// sized by its own measure, centered in the proposal rect.
+fn root_frame_for(node: &ViewNode) -> CGRect {
+    let proposal_rect = if root_ignores_safe_area(node) {
+        screen_frame()
+    } else {
+        safe_area_frame()
+    };
+    let size = layout::measure(
+        node,
+        layout::Proposal::new(proposal_rect.width(), proposal_rect.height()),
+    );
+    CGRect::new(
+        proposal_rect.x() + (proposal_rect.width() - size.width) / 2.0,
+        proposal_rect.y() + (proposal_rect.height() - size.height) / 2.0,
+        size.width,
+        size.height,
+    )
+}
+
+// View tags the renderer stamps on layout containers so the
+// parity harness (and any geometry reader) can name nodes
+// whose class alone is ambiguous.
+pub(crate) const TAG_SPACER: i32 = 0x5357_0101;
+pub(crate) const TAG_PADDING: i32 = 0x5357_0102;
+pub(crate) const TAG_FRAME: i32 = 0x5357_0103;
+pub(crate) const TAG_ZSTACK: i32 = 0x5357_0104;
+pub(crate) const TAG_GRID: i32 = 0x5357_0105;
+pub(crate) const TAG_COLOR: i32 = 0x5357_0106;
+pub(crate) const TAG_POSITION: i32 = 0x5357_0107;
+
 impl SwiftUIRuntime {
     pub fn new() -> Self {
         Self {
@@ -2321,6 +2465,7 @@ impl SwiftUIRuntime {
             root_view: None,
             nav_controller: None,
             render_count: 0,
+            render_font: None,
             stack_paths: HashMap::new(),
             presented_sheet: None,
             tab_view: None,
@@ -3818,7 +3963,10 @@ impl SwiftUIRuntime {
         self.context_menu_choices.clear();
         // `@State` survives a re-render: a value changed through
         // `set_state` must still be there after `update`.
-        let id = self.render_node(node, screen_frame())?;
+        // The root is proposed the safe area (or the full
+        // screen when it ignores the safe area), chooses its
+        // size from that proposal, and is centered in it.
+        let id = self.render_node(node, root_frame_for(node))?;
         self.root_view = Some(id);
         self.render_count += 1;
         Ok(id)
@@ -3855,7 +4003,7 @@ impl SwiftUIRuntime {
             (*nav, dest.clone_for_link())
         };
         let controller = self.ui.create_controller("SwiftUIDestinationController");
-        let view = self.render_node(&dest, screen_frame())?;
+        let view = self.render_node(&dest, root_frame_for(&dest))?;
         self.ui.controllers.get_mut(&controller).unwrap().load_view(view);
         self.ui.push_view_controller(nav, controller)?;
         Ok(())
@@ -3864,7 +4012,14 @@ impl SwiftUIRuntime {
     fn render_node(&mut self, node: &ViewNode, frame: CGRect) -> Result<ViewId, SwiftUIError> {
         match node {
             ViewNode::Text { text, font_size } => {
-                let id = self.ui.create_label(frame, text, *font_size)?;
+                let size = self.render_font.unwrap_or(*font_size);
+                let id = self.ui.create_label(frame, text, size)?;
+                // SwiftUI `Text` wraps by default; an unlimited
+                // line count makes the label wrap at its frame
+                // width the way the layout measure predicted.
+                if let Some(label) = self.ui.labels.get_mut(&id) {
+                    label.number_of_lines = 0;
+                }
                 Ok(id)
             }
             ViewNode::Image { name, width, height } => {
@@ -3878,16 +4033,32 @@ impl SwiftUIRuntime {
                 self.actions.insert(id, action.clone());
                 Ok(id)
             }
-            ViewNode::VStack { spacing, children } => {
-                self.render_stack(children, frame, StackAxis::Vertical, *spacing)
-            }
-            ViewNode::HStack { spacing, children } => {
-                self.render_stack(children, frame, StackAxis::Horizontal, *spacing)
-            }
+            ViewNode::VStack {
+                spacing,
+                alignment,
+                children,
+            } => self.render_stack(children, frame, StackAxis::Vertical, *spacing, *alignment),
+            ViewNode::HStack {
+                spacing,
+                alignment,
+                children,
+            } => self.render_stack(
+                children,
+                frame,
+                StackAxis::Horizontal,
+                *spacing,
+                *alignment,
+            ),
             ViewNode::ZStack { children } => {
                 let id = self.ui.create_view("UIView", frame)?;
-                for child in children {
-                    let child_id = self.render_node(child, frame)?;
+                self.ui.view_mut(id)?.tag = TAG_ZSTACK;
+                let layout = layout::layout_zstack_ctx(
+                    children,
+                    layout::Proposal::new(frame.width(), frame.height()),
+                    self.render_font,
+                );
+                for (child, child_frame) in children.iter().zip(layout.child_frames.iter()) {
+                    let child_id = self.render_node(child, *child_frame)?;
                     self.ui.add_subview(id, child_id)?;
                 }
                 Ok(id)
@@ -4086,7 +4257,21 @@ impl SwiftUIRuntime {
                 for (name, node) in tabs {
                     let controller =
                         self.ui.create_controller(&format!("SwiftUITabController:{name}"));
-                    let view = self.render_node(node, frame)?;
+                    // Tab content is placed like a root inside
+                    // the container: measured against the
+                    // container size and centered in it.
+                    let size = layout::measure_ctx(
+                        node,
+                        layout::Proposal::new(frame.width(), frame.height()),
+                        self.render_font,
+                    );
+                    let local = CGRect::new(
+                        (frame.width() - size.width) / 2.0,
+                        (frame.height() - size.height) / 2.0,
+                        size.width,
+                        size.height,
+                    );
+                    let view = self.render_node(node, local)?;
                     self.ui.controllers.get_mut(&controller).unwrap().load_view(view);
                     self.ui.add_subview(container, view)?;
                     controllers.push(controller);
@@ -4099,7 +4284,12 @@ impl SwiftUIRuntime {
                 content,
                 content_size,
             } => {
-                let content_view = self.render_node(content, frame)?;
+                // Content lives at the scroll view's origin at
+                // its full content size; the scroll view frame
+                // is the viewport.
+                let content_frame =
+                    CGRect::new(0.0, 0.0, content_size.width, content_size.height);
+                let content_view = self.render_node(content, content_frame)?;
                 let id = self.ui.create_scroll_view(frame, *content_size)?;
                 self.ui.add_subview(id, content_view)?;
                 Ok(id)
@@ -4126,7 +4316,20 @@ impl SwiftUIRuntime {
                 self.render_node(child, frame)
             }
             ViewNode::GeometryReader { size, child } => {
-                let child_frame = CGRect::new(frame.x(), frame.y(), size.width, size.height);
+                // The child is proposed the reader's size,
+                // chooses its own size, and sits at the
+                // reader's top-leading corner.
+                let child_size = layout::measure_ctx(
+                    child,
+                    layout::Proposal::new(size.width, size.height),
+                    self.render_font,
+                );
+                let child_frame = CGRect::new(
+                    frame.x(),
+                    frame.y(),
+                    child_size.width,
+                    child_size.height,
+                );
                 let id = self.render_node(child, child_frame)?;
                 self.geometry_sizes.insert(id, *size);
                 Ok(id)
@@ -4214,15 +4417,18 @@ impl SwiftUIRuntime {
             }
             ViewNode::ContentUnavailable { title, description } => {
                 let id = self.ui.create_view("ContentUnavailableView", frame)?;
-                let label = self.ui.create_label(frame, title, 17.0)?;
+                let label_frame = CGRect::new(0.0, 0.0, frame.width(), frame.height());
+                let label = self.ui.create_label(label_frame, title, 17.0)?;
                 self.ui.add_subview(id, label)?;
                 self.content_unavailable = Some((title.clone(), description.clone()));
                 Ok(id)
             }
             ViewNode::ScrollPosition { position, child } => {
-                let child_view = self.render_node(child, frame)?;
                 let content_size =
                     CGSize::new(frame.width(), frame.height() * 2.0);
+                let child_frame =
+                    CGRect::new(0.0, 0.0, content_size.width, content_size.height);
+                let child_view = self.render_node(child, child_frame)?;
                 let id = self.ui.create_scroll_view(frame, content_size)?;
                 self.ui.add_subview(id, child_view)?;
                 self.ui
@@ -4338,15 +4544,10 @@ impl SwiftUIRuntime {
                 Ok(id)
             }
             ViewNode::Form { children } => {
-                self.render_stack(children, frame, StackAxis::Vertical, 0.0)
+                self.render_stack(children, frame, StackAxis::Vertical, 0.0, StackAlignment::Center)
             }
             ViewNode::Group { children } => {
-                let id = self.ui.create_view("UIView", frame)?;
-                for child in children {
-                    let child_id = self.render_node(child, frame)?;
-                    self.ui.add_subview(id, child_id)?;
-                }
-                Ok(id)
+                self.render_stack(children, frame, StackAxis::Vertical, 8.0, StackAlignment::Center)
             }
             ViewNode::Section {
                 header,
@@ -4355,13 +4556,13 @@ impl SwiftUIRuntime {
             } => {
                 self.sections
                     .push((header.clone(), footer.clone()));
-                self.render_stack(children, frame, StackAxis::Vertical, 0.0)
+                self.render_stack(children, frame, StackAxis::Vertical, 0.0, StackAlignment::Center)
             }
             ViewNode::ForEach { items, content } => {
                 self.foreach_items = items.clone();
                 let built: Vec<ViewNode> =
                     items.iter().map(|item| content(item)).collect();
-                self.render_stack(&built, frame, StackAxis::Vertical, 8.0)
+                self.render_stack(&built, frame, StackAxis::Vertical, 8.0, StackAlignment::Center)
             }
             ViewNode::Divider => {
                 let thin = CGRect::new(frame.x(), frame.y(), frame.width(), 1.0);
@@ -4472,7 +4673,7 @@ impl SwiftUIRuntime {
                     .insert(id, (label.clone(), *is_expanded));
                 if *is_expanded {
                     let child_frame =
-                        CGRect::new(frame.x(), frame.y(), frame.width(), frame.height());
+                        CGRect::new(0.0, 0.0, frame.width(), frame.height());
                     for child in children {
                         let child_id = self.render_node(child, child_frame)?;
                         self.ui.add_subview(id, child_id)?;
@@ -4493,13 +4694,13 @@ impl SwiftUIRuntime {
                 Ok(id)
             }
             ViewNode::LazyVStack { spacing, children } => {
-                let id = self.render_stack(children, frame, StackAxis::Vertical, *spacing)?;
+                let id = self.render_stack(children, frame, StackAxis::Vertical, *spacing, StackAlignment::Center)?;
                 self.lazy_stacks.push(id);
                 Ok(id)
             }
             ViewNode::LazyHStack { spacing, children } => {
                 let id =
-                    self.render_stack(children, frame, StackAxis::Horizontal, *spacing)?;
+                    self.render_stack(children, frame, StackAxis::Horizontal, *spacing, StackAlignment::Center)?;
                 self.lazy_stacks.push(id);
                 Ok(id)
             }
@@ -4561,22 +4762,18 @@ impl SwiftUIRuntime {
             }
             ViewNode::Grid { rows } => {
                 let id = self.ui.create_view("UIView", frame)?;
+                self.ui.view_mut(id)?.tag = TAG_GRID;
                 let row_count = rows.len();
                 let col_count = rows.iter().map(|r| r.len()).max().unwrap_or(0);
                 self.grids.insert(id, (row_count, col_count));
-                for (row_index, row) in rows.iter().enumerate() {
-                    for (col_index, cell) in row.iter().enumerate() {
-                        let cell_frame = CGRect::new(
-                            frame.x()
-                                + col_index as f32 * frame.width()
-                                    / (col_count.max(1) as f32),
-                            frame.y()
-                                + row_index as f32 * frame.height()
-                                    / (row_count.max(1) as f32),
-                            frame.width() / (col_count.max(1) as f32),
-                            frame.height() / (row_count.max(1) as f32),
-                        );
-                        let child_id = self.render_node(cell, cell_frame)?;
+                let layout = layout::layout_grid_ctx(
+                    rows,
+                    layout::Proposal::new(frame.width(), frame.height()),
+                    self.render_font,
+                );
+                for (row, frames) in rows.iter().zip(layout.cell_frames.iter()) {
+                    for (cell, cell_frame) in row.iter().zip(frames.iter()) {
+                        let child_id = self.render_node(cell, *cell_frame)?;
                         self.ui.add_subview(id, child_id)?;
                     }
                 }
@@ -4584,12 +4781,12 @@ impl SwiftUIRuntime {
             }
             ViewNode::LabeledContent { label, content } => {
                 let id = self
-                    .render_stack(&[ViewNode::text(label), (**content).clone_for_link()], frame, StackAxis::Horizontal, 8.0)?;
+                    .render_stack(&[ViewNode::text(label), (**content).clone_for_link()], frame, StackAxis::Horizontal, 8.0, StackAlignment::Center)?;
                 self.labeled_contents.insert(id, label.clone());
                 Ok(id)
             }
             ViewNode::ControlGroup { children } => {
-                self.render_stack(children, frame, StackAxis::Horizontal, 0.0)
+                self.render_stack(children, frame, StackAxis::Horizontal, 0.0, StackAlignment::Center)
             }
             ViewNode::TimelineView {
                 interval_ms,
@@ -4623,6 +4820,7 @@ impl SwiftUIRuntime {
             }
             ViewNode::ColorView { color } => {
                 let id = self.ui.create_view("UIView", frame)?;
+                self.ui.view_mut(id)?.tag = TAG_COLOR;
                 self.ui.view_mut(id)?.background_color = Some(color.clone());
                 Ok(id)
             }
@@ -4651,12 +4849,11 @@ impl SwiftUIRuntime {
             }
             ViewNode::Spacer => {
                 let id = self.ui.create_view("UIView", frame)?;
+                self.ui.view_mut(id)?.tag = TAG_SPACER;
                 Ok(id)
             }
             ViewNode::Modified { child, modifier } => {
-                let id = self.render_node(child, frame)?;
-                self.apply_modifier(id, modifier)?;
-                Ok(id)
+                self.render_modified(child, modifier, frame)
             }
         }
     }
@@ -4667,30 +4864,119 @@ impl SwiftUIRuntime {
         frame: CGRect,
         axis: StackAxis,
         spacing: f32,
+        alignment: StackAlignment,
     ) -> Result<ViewId, SwiftUIError> {
         let stack = self.ui.create_stack_view(frame, axis, spacing)?;
-        // Give each child a slice of the stack frame along the axis.
-        let count = children.len().max(1) as f32;
-        for (index, child) in children.iter().enumerate() {
-            let child_frame = match axis {
-                StackAxis::Vertical => CGRect::new(
-                    frame.x(),
-                    frame.y() + index as f32 * (frame.height() / count),
-                    frame.width(),
-                    frame.height() / count,
-                ),
-                StackAxis::Horizontal => CGRect::new(
-                    frame.x() + index as f32 * (frame.width() / count),
-                    frame.y(),
-                    frame.width() / count,
-                    frame.height(),
-                ),
-            };
-            let child_id = self.render_node(child, child_frame)?;
+        // SwiftUI placement is final: tag the stack so the
+        // UIKit layout pass leaves these frames alone.
+        self.ui.view_mut(stack)?.tag = uikit::SWIFTUI_MANAGED_STACK_TAG;
+        let layout = layout::layout_stack_ctx(
+            children,
+            matches!(axis, StackAxis::Vertical),
+            spacing,
+            alignment,
+            layout::Proposal::new(frame.width(), frame.height()),
+            self.render_font,
+        );
+        for (child, child_frame) in children.iter().zip(layout.child_frames.iter()) {
+            let child_id = self.render_node(child, *child_frame)?;
             self.ui.add_arranged_subview(stack, child_id)?;
         }
-        self.ui.layout_stack(stack)?;
         Ok(stack)
+    }
+
+    /// Render a `Modified` node. Layout modifiers (`Padding`,
+    /// `Frame`, `Offset`, `Position`, `Font`) change how the
+    /// child is measured and placed; the rest render the
+    /// child in place and apply to the rendered view.
+    fn render_modified(
+        &mut self,
+        child: &ViewNode,
+        modifier: &Modifier,
+        frame: CGRect,
+    ) -> Result<ViewId, SwiftUIError> {
+        match modifier {
+            Modifier::Padding(amount) => {
+                let id = self.ui.create_view("UIView", frame)?;
+                self.ui.view_mut(id)?.tag = TAG_PADDING;
+                let inner = CGRect::new(
+                    *amount,
+                    *amount,
+                    (frame.width() - 2.0 * amount).max(0.0),
+                    (frame.height() - 2.0 * amount).max(0.0),
+                );
+                let child_id = self.render_node(child, inner)?;
+                self.ui.add_subview(id, child_id)?;
+                self.record_modifier(id, modifier);
+                Ok(id)
+            }
+            Modifier::Frame { alignment, .. } => {
+                let id = self.ui.create_view("UIView", frame)?;
+                self.ui.view_mut(id)?.tag = TAG_FRAME;
+                let child_frame = layout::frame_child_frame(
+                    child,
+                    CGSize::new(frame.width(), frame.height()),
+                    *alignment,
+                    self.render_font,
+                );
+                let child_id = self.render_node(child, child_frame)?;
+                self.ui.add_subview(id, child_id)?;
+                self.record_modifier(id, modifier);
+                Ok(id)
+            }
+            Modifier::Offset { x, y } => {
+                let shifted = CGRect::new(
+                    frame.x() + x,
+                    frame.y() + y,
+                    frame.width(),
+                    frame.height(),
+                );
+                let id = self.render_node(child, shifted)?;
+                self.record_modifier(id, modifier);
+                Ok(id)
+            }
+            Modifier::Position { x, y } => {
+                let id = self.ui.create_view("UIView", frame)?;
+                self.ui.view_mut(id)?.tag = TAG_POSITION;
+                let size = layout::measure_ctx(
+                    child,
+                    layout::Proposal::new(frame.width(), frame.height()),
+                    self.render_font,
+                );
+                // The point is in parent coordinates; the
+                // child's center lands on it.
+                let child_frame = CGRect::new(
+                    x - frame.x() - size.width / 2.0,
+                    y - frame.y() - size.height / 2.0,
+                    size.width,
+                    size.height,
+                );
+                let child_id = self.render_node(child, child_frame)?;
+                self.ui.add_subview(id, child_id)?;
+                self.record_modifier(id, modifier);
+                Ok(id)
+            }
+            Modifier::Font(size) => {
+                let previous = self.render_font.replace(*size);
+                let rendered = self.render_node(child, frame);
+                self.render_font = previous;
+                let id = rendered?;
+                self.apply_modifier(id, modifier)?;
+                Ok(id)
+            }
+            _ => {
+                let id = self.render_node(child, frame)?;
+                self.apply_modifier(id, modifier)?;
+                Ok(id)
+            }
+        }
+    }
+
+    fn record_modifier(&mut self, id: ViewId, modifier: &Modifier) {
+        self.applied_modifiers
+            .entry(id)
+            .or_default()
+            .push(modifier.clone());
     }
 
     fn apply_modifier(&mut self, id: ViewId, modifier: &Modifier) -> Result<(), SwiftUIError> {
@@ -4699,16 +4985,6 @@ impl SwiftUIRuntime {
             .or_default()
             .push(modifier.clone());
         match modifier {
-            Modifier::Padding(amount) => {
-                let frame = self.ui.view(id)?.frame;
-                let inset = CGRect::new(
-                    frame.x() + amount,
-                    frame.y() + amount,
-                    (frame.width() - 2.0 * amount).max(0.0),
-                    (frame.height() - 2.0 * amount).max(0.0),
-                );
-                self.ui.set_frame(id, inset)?;
-            }
             Modifier::Background(color) => {
                 self.ui.view_mut(id)?.background_color = Some(color.clone());
             }
@@ -4722,31 +4998,13 @@ impl SwiftUIRuntime {
                     label.font = coregraphics::CGFont::test_font(*size);
                 }
             }
-            Modifier::Frame { width, height } => {
-                let frame = self.ui.view(id)?.frame;
-                let sized = CGRect::new(
-                    frame.x(),
-                    frame.y(),
-                    width.unwrap_or(frame.width()).max(0.0),
-                    height.unwrap_or(frame.height()).max(0.0),
-                );
-                self.ui.set_frame(id, sized)?;
-            }
-            Modifier::Offset { x, y } => {
-                let frame = self.ui.view(id)?.frame;
-                let moved = CGRect::new(
-                    frame.x() + x,
-                    frame.y() + y,
-                    frame.width(),
-                    frame.height(),
-                );
-                self.ui.set_frame(id, moved)?;
-            }
-            Modifier::Position { x, y } => {
-                let frame = self.ui.view(id)?.frame;
-                let placed = CGRect::new(*x, *y, frame.width(), frame.height());
-                self.ui.set_frame(id, placed)?;
-            }
+            // Layout modifiers are handled by `render_modified`
+            // (they change measurement and placement); reaching
+            // `apply_modifier` with one only records it.
+            Modifier::Padding(_)
+            | Modifier::Frame { .. }
+            | Modifier::Offset { .. }
+            | Modifier::Position { .. } => {}
             Modifier::RotationEffect(degrees) => {
                 let radians = degrees.to_radians();
                 let (cos, sin) = (radians.cos(), radians.sin());
@@ -4832,12 +5090,14 @@ impl ViewNode {
                 title: title.clone(),
                 action: action.clone(),
             },
-            ViewNode::VStack { spacing, children } => ViewNode::VStack {
+            ViewNode::VStack { spacing, alignment, children } => ViewNode::VStack {
                 spacing: *spacing,
+                alignment: *alignment,
                 children: children.iter().map(|c| c.clone_for_link()).collect(),
             },
-            ViewNode::HStack { spacing, children } => ViewNode::HStack {
+            ViewNode::HStack { spacing, alignment, children } => ViewNode::HStack {
                 spacing: *spacing,
+                alignment: *alignment,
                 children: children.iter().map(|c| c.clone_for_link()).collect(),
             },
             ViewNode::ZStack { children } => ViewNode::ZStack {
@@ -6109,6 +6369,7 @@ mod tests {
                 Modifier::Frame {
                     width: Some(100.0),
                     height: Some(50.0),
+                    alignment: FrameAlignment::Center,
                 },
             ))
             .unwrap();

@@ -1,0 +1,26 @@
+{
+  "scenario": "text_wrap_in_frame",
+  "tolerance": 0.5,
+  "notes": [
+    "Word wrap at 80pt with 17pt constants (alpha 47.1235, beta 38.3330, gamma 64.7461, delta 43.0562, space 5.4038): one word per line, 4 lines.",
+    "Label width = widest line (gamma, 64.7461); height = 4 * 19.7891 = 79.1564. Frame height follows the content."
+  ],
+  "known_deltas": [],
+  "root": {
+    "name": "Frame",
+    "x": 155.0,
+    "y": 388.9218,
+    "width": 80,
+    "height": 79.1564,
+    "children": [
+      {
+        "name": "Text(alpha beta gamma delta)",
+        "x": 162.6269,
+        "y": 388.9218,
+        "width": 64.7461,
+        "height": 79.1564,
+        "children": []
+      }
+    ]
+  }
+}

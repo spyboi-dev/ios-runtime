@@ -1,0 +1,25 @@
+{
+  "scenario": "fixed_frame",
+  "tolerance": 0.5,
+  "notes": [
+    "Frame fixes the box at 120x80; content centers (default alignment): offsets (120-30)/2=45, (80-30)/2=25."
+  ],
+  "known_deltas": [],
+  "root": {
+    "name": "Frame",
+    "x": 135.0,
+    "y": 388.5,
+    "width": 120,
+    "height": 80,
+    "children": [
+      {
+        "name": "UIImageView",
+        "x": 180.0,
+        "y": 413.5,
+        "width": 30,
+        "height": 30,
+        "children": []
+      }
+    ]
+  }
+}

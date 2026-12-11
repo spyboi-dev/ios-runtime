@@ -1,0 +1,16 @@
+{
+  "scenario": "text_font_size",
+  "tolerance": 0.5,
+  "notes": [
+    "Font modifier at 24pt: Size=49.2656, line height 27.9375 recorded constants."
+  ],
+  "known_deltas": [],
+  "root": {
+    "name": "Text(Size)",
+    "x": 170.3672,
+    "y": 414.5312,
+    "width": 49.2656,
+    "height": 27.9375,
+    "children": []
+  }
+}
