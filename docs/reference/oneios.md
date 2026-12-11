@@ -130,3 +130,26 @@ surface textures, shared buffers), keep span, backing and
 requirement as three numbers, allocate the backing, and
 refuse typed with all four values named when the
 requirement does not fit.
+
+## Round 24 update (2026-12-11): idle cache checkpoint (#238), scanout ownership (#236), wake discipline (#235)
+
+- Idle pipeline-cache checkpoint (be6949f, #238): small cache growth
+  gets a delayed idle checkpoint without waiting for another pipeline
+  or guest shutdown; the delay scales with the full blob size; the
+  large-growth write, shutdown save, size cap, driver UUID, checksum,
+  quiet window and atomic write stay. Our cache writes at +25%
+  growth and the shared device never drops, so sub-threshold growth
+  can be lost on kill. Deferred to next round's slice.
+- Scanout ownership (8509cb8, #236): retire a slot only after a
+  matching KMS event or a successful sync-file status — a readable
+  canceled fence, a missed event or a timeout never releases it; a
+  lost completion freezes reuse and returns to host UI. Accepted
+  atomic commits drain before switching to legacy flips; legacy
+  EBUSY never releases a slot. Sharpens the panel-release rule:
+  fence readability is not completion. Folded into our
+  damage-present surface-wiring expectations.
+- Wake only the ready worker (13db8e9, #235): fast dependency
+  notifications split from slow work/turn notifications; signal the
+  fast worker only when its resource or FIFO cutoff is reached;
+  idle observers notified when queues drain; both workers woken on
+  shutdown. Folded into multiproc/GPU wake expectations.

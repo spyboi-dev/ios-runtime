@@ -199,3 +199,22 @@ to fix. Recorded as a SwiftUI rendering expectation: when
 text styles land in the SwiftUI surface, only headline is
 weighted, and the measuring and drawing tables are one
 table.
+
+## Round 24 update (2026-12-11): default stack spacing per neighbor pair (#410/#411)
+
+SwiftUI picks a stack's default gap for each pair of neighbors,
+measured on macOS (spacing-* fixtures, #409): text-like neighbors in
+a VStack touch (0); every other pair, and every pair in an HStack,
+is 8. Uniform 8 made a default VStack of Texts 16 px taller per line
+pair than macOS.
+
+Text-edge classification: a Text, a marked Image(systemName:), a
+stack whose child at that edge is text (a row: all of its children),
+and through .frame, .background, .border, .foregroundColor and a
+state host. .padding and everything else are .other. The rule is
+shared (StackSpacingEdge + defaultStackSpacing(between:and:axis:))
+and each backend applies it to its own tree; layout takes a gap per
+pair, the uniform version delegating to it.
+
+Our crates/swiftui defaults stack spacing to a uniform 8.0 with no
+per-neighbor rule. Adopted as verify/swiftui-default-spacing.

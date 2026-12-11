@@ -1011,3 +1011,31 @@ Folded into our iosurface-lossless and metal-depth
 expectations: typed refusals stay, bounded refusal logging
 is added with the separate linear-retry quota and the
 non-OK-status-only rule. No separate slice.
+
+## Round 24 update (2026-12-11): CNTPCT_EL0 emulation (#332), motion sensors (#205)
+
+- Counter reads at EL0 (35aa1b3, #332): CNTPCT_EL0 is readable at EL0
+  only where the host kernel enables it (CNTKCTL_EL1 PCTEN); Android
+  leaves the physical counter off, so a guest `mrs x0, CNTPCT_EL0`
+  takes SIGILL and dies (Genshin Impact 7.2.0 at startup). Both
+  counters tick at the same rate: the physical counter answers with
+  the host virtual counter, CNTFRQ_EL0 with the host rate. The check
+  sits before the feature-flag early return — a host with JSCVT,
+  PAuth and RCpc still traps these. Our runtime has no counter or
+  SIGILL emulation; adopted as verify/cntpct-emulation (SIGILL decode
+  of the two mrs forms, PC advance, chain non-counter SIGILL).
+- Motion sensors (#205, 7e59fc3): accel/gyro/compass as HID event
+  services (0xFF00 usages 3/9/0xA), device motion (usage 5),
+  orientation (sensor page 0x8A). ReportInterval drives host sensor
+  on/off; samples in iOS units as motion events 13/20/21. A HID queue
+  takes no event before its client gives a notification port
+  (empty-to-nonempty edge only). Per-service time floors so sensor
+  samples cannot pull touch times forward. FastPath latest sample in
+  shared memory, cleared when expired. Orientation usage =
+  100 + UIDeviceOrientation with a timestamp child (stale samples are
+  skipped). Deferred to a CoreMotion slice; HID queue and time-floor
+  rules recorded for our IOKit surface.
+- XML Info.plist (#336): refused as "no bundle identifier" when read
+  binary-only. Our foundation plist parser already detects
+  XML/binary/OpenStep; the transferable rule is surfacing the
+  parser's own error instead of blaming app keys.
