@@ -11,6 +11,8 @@
 //! and a WAV file sink for verification.
 
 pub mod audio_output;
+pub mod decode;
+pub mod mp4;
 pub mod engine;
 pub mod export;
 pub mod queue;

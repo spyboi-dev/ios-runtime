@@ -152,6 +152,7 @@ name = "avfoundation"
 version = "0.144.0"
 dependencies = [
  "foundation",
+ "libc",
 ]
 
 [[package]]
