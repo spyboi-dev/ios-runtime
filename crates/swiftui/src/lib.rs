@@ -4913,13 +4913,13 @@ impl SwiftUIRuntime {
                 Ok(id)
             }
             ViewNode::LazyVStack { spacing, children } => {
-                let id = self.render_stack(children, frame, StackAxis::Vertical, Some(*spacing), StackAlignment::Center)?;
+                let id = self.render_stack(children, frame, StackAxis::Vertical, *spacing, StackAlignment::Center)?;
                 self.lazy_stacks.push(id);
                 Ok(id)
             }
             ViewNode::LazyHStack { spacing, children } => {
                 let id =
-                    self.render_stack(children, frame, StackAxis::Horizontal, Some(*spacing), StackAlignment::Center)?;
+                    self.render_stack(children, frame, StackAxis::Horizontal, *spacing, StackAlignment::Center)?;
                 self.lazy_stacks.push(id);
                 Ok(id)
             }
