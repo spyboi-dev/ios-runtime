@@ -49,7 +49,8 @@ fn timebase_reports_24mhz() {
     // 125/3 ns per tick at 24 MHz is exactly one second.
     assert_eq!(mach_ns_from_ticks(MACH_TICKS_PER_SECOND), 1_000_000_000);
     assert_eq!(mach_ticks_from_ns(1_000_000_000), MACH_TICKS_PER_SECOND);
-    eprintln!("timebase {numer}/{denom}, tick {tick_ns:.4} ns");
+    let tick = tick_ns();
+    eprintln!("timebase {numer}/{denom}, tick {tick:.4} ns");
 }
 
 #[test]
