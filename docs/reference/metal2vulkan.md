@@ -242,3 +242,30 @@ moves the queue's latest end, and counts in stage metrics;
 zero only when no timestamp was read. Uncalibrated devices
 keep elapsed durations with zero host endpoints (round 11).
 Folded into metal-depth expectations.
+
+## Round 18 update (2026-12-11): reads through a function-constant-removed argument (2f150de, f348e98)
+
+MSL 5.8.1.2 defines no read of an argument a function
+constant removes from the signature, so such reads are
+undefined Metal behaviour; hardware answers differ
+(measured on an M3 Max under macOS 27.0.1: the texture
+member does not read as null, the sample leaves the
+output untouched, the nested buffer read does not land).
+The ruling there keeps the null reading and pins it with
+fixtures: a pointer member loaded through the removed
+argument is the null pointer, a texture or sampler member
+is the null handle (is_null_texture true, sample and read
+return 0, writes dropped), and a gated-off argument
+buffer's loads read no memory at all, checked by the
+plan's census. Failing the command buffer was considered
+and ruled out; the null reading keeps the program running
+where Metal completes the buffer.
+
+Our argument buffers are Tier 1: encoder layout,
+encoded length, and residency are implemented, but the
+shader path does not chase GPU pointers yet. Folded into
+the argument-buffers Tier 2 expectations: when descriptor
+wiring lands, a function-constant-removed argument reads
+as null in all three forms, gated-off loads touch no
+memory, and fixtures pin each form the way the census
+does there.

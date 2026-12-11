@@ -117,3 +117,45 @@ Adopted: verify/posix-semaphores slice — Darwin flag values,
 unlink/reopen semantics, name limit, overflow refusal, and a
 probe that a semaphore opened in one guest process is the same
 semaphore in another (named semaphores are cross-process sync).
+
+## Round 18 update (2026-12-11): system sounds and audio session answers (v0.5.34)
+
+v0.5.34 fixes app audio end to end (6f00a42, 566d64e,
+30100de). The failure mode is guest-visible and terminal:
+games whose audio engine could not open quit back to the
+Home screen. The semantics that fixed it:
+
+- Created system sounds play. `AudioServicesCreateSystemSoundID`
+  loads the app's own sound files (CAF, WAV, AIFF) and
+  `AudioServicesPlaySystemSound` plays them.
+- Completions are real. `AudioServicesAddSystemSoundCompletion`
+  is kept, and each play schedules a one-shot run-loop timer
+  on the run loop and mode the app gave (main run loop,
+  default mode otherwise) that calls the completion when the
+  sound ends. `RemoveSystemSoundCompletion` and
+  `DisposeSystemSoundID` forget it.
+- Route properties answer as a phone with nothing plugged
+  in: `AudioSessionGetProperty` returns "Speaker" for
+  AudioRoute ('rout') and an AudioRouteDescription ('crar')
+  listing the built-in microphone as input and the speaker
+  as output, built as CF objects on the caller's thread.
+- The OpenAL device is kept when the host has none (a
+  silent device that preserves timing) and the host device
+  is shared when present; an audio session setup no longer
+  stalls launch (about 9 s to about 2 s there).
+
+Our audit: the AudioToolbox system-sound entry points
+(`AudioServicesCreateSystemSoundID`, `...PlaySystemSound`,
+`...DisposeSystemSoundID`) exist only as api-registry
+entries. The avfoundation audio output is a PCM sink with
+no file decoding, no SystemSoundID table, no completion,
+and no route properties, so a guest that creates a system
+sound gets a stub answer and silence.
+
+Adopted: verify/system-sounds slice — WAV/AIFF/CAF PCM
+decoding into the existing audio sink, a SystemSoundID
+table (create, play, dispose), completion fired when the
+sound ends, and the two route properties. Probe: synthetic
+fixtures in each container measuring decoded sample count,
+rate, channels, and peak, plus completion timing at sound
+end and dispose/unknown-ID refusals.

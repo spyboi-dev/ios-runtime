@@ -515,3 +515,110 @@ The rect computation lands as a pure function so the
 200 dp cap, centering, density scaling, and clear-on-hide
 cases carry a JVM probe; the immersive wiring itself is
 device-verified only.
+
+## Round 18 update (2026-12-11): lossless IOSurface refusal, multi-attachment blending, panel release, wake fan-out
+
+### Refuse every Apple lossless IOSurface format (#155, 4842dcc)
+
+A lossless IOSurface format ('&w3r', '&b38', '&RhA' and the
+rest of the family) is a compressed format. Nothing in the
+runtime compresses or decompresses it, so an allocation
+that succeeds leaves its tiles blank. WebKit asks for two
+of them and retries with a linear surface when refused.
+SBRendererService asks for a third ('&RhA', 16-bit float
+RGBA); the allocation succeeded there, the texture built
+over the surface was then refused for its geometry, and
+the renderer went nowhere. The fix refuses the whole
+lossless family at allocation, so every caller takes the
+linear retry at the point where it can still choose.
+
+Our audit: darwin-kernel `iokit.rs` carries the IOSurface
+alignment helpers ({63, 63} masks, 64-byte aligned strides
+and offsets) but no allocation surface and no format
+classification. Nothing refuses a lossless format and
+nothing allocates a linear one, so the first guest that
+allocates a surface has no surface to retry from.
+
+Adopted: verify/iosurface-lossless slice — an allocation
+core that classifies formats, refuses the lossless family
+with a typed error at allocation time, and allocates
+linear formats with the aligned geometry the existing
+helpers compute. Probe: every lossless family member
+refused, linear allocation strides/offsets 64-byte
+aligned, unknown formats refused typed rather than
+allocated blank.
+
+### Multi-attachment blending ignores the dual-source report (#154, 6a92751)
+
+A driver may report dual-source blending for several
+attachments (Mali-G715: maxFragmentDualSrcAttachments = 8)
+and still crash compiling Core Animation's
+[BGR10_XR, RGBA16Float, R32Float] passes. The BGR10_XR
+blend takes the first-alpha path whenever the pipeline has
+more than one color attachment; its factors are exact
+without a second output. A single attachment keeps
+dual-source blending. Capability reports describe what the
+driver claims, not what its compiler survives.
+
+Our round13 `validate_blend13` takes a reported
+`dual_source_supported` bool at face value. Folded into
+metal-depth expectations: blend planning for the XR path
+keys on attachment count — first-alpha factors when more
+than one color attachment is present, dual-source only
+for a single attachment — with a probe that the
+first-alpha factors reproduce the dual-source result.
+
+### Panel release gates display-image reuse (#149, 4dd9653)
+
+A display image is not reused until the panel releases
+it. Early surface reuse is matched to the draw that read
+the surface by control-ring sequence number: the notice
+fires at scheduling for GPU-ordered writes and at
+successful completion for other sources, a timed-out
+waiter is removed before a late notice can be accepted,
+and panel release stays independent of ordinary vblank
+completion. A command retired as NotRun leaves the notice
+pending, so a retry of the same source still completes
+the handshake. Measured there: 62 of 62 early releases
+matched a notice, 60 stale notices discarded while a
+different present waited.
+
+Our damage-present path has completion-before-reuse for
+its own copies but no panel-release input. Folded into
+damage-present/surface-repaint expectations for the
+Android surface wiring stage: sequence-matched release,
+stale-notice discard, NotRun preserves the notice.
+
+### Wake fan-out is per waiter class (#110, 21965d8)
+
+One shared condition variable notified on every IPC call
+(~850/s while scrolling) woke every idle WaitCompletions
+thread on each frame; the woken threads contended on the
+host lock and polled peer_gone while holding it. The fix
+splits the variable per waiter class (per-client wakes,
+replies, queues, events), notifies a class only when its
+predicate advanced, and checks peer_gone only on timeout
+after unlocking. Measured −19–21% sys CPU and SubmitBatch
+latency ~145 µs to ~90 µs.
+
+Our condition variables are per-job (`JobDone`) and
+per-object (`DarwinCondvar`), and the multiproc XPC path
+is socketpair-based; there is no shared-CV fan-out to
+split. The principle is recorded for any future host wake
+path: notify the waiter class whose predicate changed,
+never all classes, and never poll a peer while holding
+the lock the waiters need.
+
+### Framebuffer fetch prefers the attachment shadow (#85, 7f3a2b1)
+
+Rounded-corner artifacts on the subpass path come from
+in-place framebuffer fetches. The fix prefers the
+existing attachment shadow for fetches when the target
+can be sampled, retains the in-place path only for
+targets that cannot use a shadow, and keeps split
+framebuffer fetches in place. Folded into metal-depth
+expectations alongside the round 5 XR10 notes.
+
+`pwritev` forwarding (#220, d3cdbfc) needs no adoption:
+darwin-kernel round4 already implements pwritev
+(syscall 541) with a round-trip probe.
