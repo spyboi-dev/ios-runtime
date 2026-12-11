@@ -3481,7 +3481,7 @@ mod tests {
                 }
             ),
             Err(DrawRefusal::MissingFeature {
-                feature: FloorFeature::ShaderOutputViewportIndex,
+                feature: crate::FloorFeature::ShaderOutputViewportIndex,
                 ..
             })
         ));

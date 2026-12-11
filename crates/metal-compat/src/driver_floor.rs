@@ -925,17 +925,29 @@ mod tests {
     fn layered_draws_refused_typed_under_small_floor() {
         let layered_shader = DrawRequirements {
             shader_output_layer: true,
-            layered_framebuffer: false,
+            ..DrawRequirements::BASE
         };
         let layered_framebuffer = DrawRequirements {
-            shader_output_layer: false,
             layered_framebuffer: true,
+            ..DrawRequirements::BASE
         };
+        let full = evaluate_floor(&DriverFeatures::full_floor());
+        let small = evaluate_floor(&DriverFeatures {
+            shader_output_layer: false,
+            ..DriverFeatures::full_floor()
+        });
+        assert_eq!(small.tier, FloorTier::Small);
+        let below = evaluate_floor(&DriverFeatures {
+            shader_int64: false,
+            shader_output_layer: false,
+            ..DriverFeatures::full_floor()
+        });
+        assert_eq!(below.tier, FloorTier::BelowFloor);
 
         // Small tier: layered work refused typed, naming the
         // missing feature and the need; non-layered proceeds.
         for requirements in [layered_shader, layered_framebuffer] {
-            let refusal = check_draw_requirements(FloorTier::Small, requirements)
+            let refusal = check_draw_requirements(&small, requirements)
                 .expect_err("layered draw under small floor must refuse");
             assert_eq!(
                 refusal,
@@ -950,23 +962,20 @@ mod tests {
             assert!(text.contains("small"), "{text}");
         }
         assert_eq!(
-            check_draw_requirements(FloorTier::Small, DrawRequirements::NON_LAYERED),
+            check_draw_requirements(&small, DrawRequirements::NON_LAYERED),
             Ok(())
         );
 
         // Full tier: layered work proceeds.
+        assert_eq!(check_draw_requirements(&full, layered_shader), Ok(()));
         assert_eq!(
-            check_draw_requirements(FloorTier::Full, layered_shader),
-            Ok(())
-        );
-        assert_eq!(
-            check_draw_requirements(FloorTier::Full, layered_framebuffer),
+            check_draw_requirements(&full, layered_framebuffer),
             Ok(())
         );
 
         // Below floor: layered work refuses typed as well;
         // the tier name keeps the verdict honest.
-        let refusal = check_draw_requirements(FloorTier::BelowFloor, layered_shader)
+        let refusal = check_draw_requirements(&below, layered_shader)
             .expect_err("layered draw below floor must refuse");
         assert!(refusal.to_string().contains("none"), "{refusal}");
     }
