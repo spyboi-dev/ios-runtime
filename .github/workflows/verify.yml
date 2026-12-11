@@ -66,6 +66,9 @@ jobs:
           - real_ipa_probe
           - commit_vsync_probe
           - arm64e_pac_probe
+          - lifeline_probe
+          - damage_tiles_probe
+          - surface_repaint_probe
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

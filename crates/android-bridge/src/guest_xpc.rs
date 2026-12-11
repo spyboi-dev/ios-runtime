@@ -53,6 +53,12 @@ pub fn xpc_fn_for_symbol(symbol: &str) -> Option<u32> {
 /// receive right), reply ports are allocated per call.
 pub struct XpcConn {
     stream: UnixStream,
+    /// Life line to the helper: held for the connection's
+    /// lifetime. Dropping the connection (or this process
+    /// dying) closes the write end and the helper stops,
+    /// even mid-guest-work. See `crate::lifeline`.
+    #[allow(dead_code)]
+    life: crate::lifeline::LifePipe,
     child_pid: u32,
     service_port: u32,
     next_reply_port: u32,
@@ -389,10 +395,14 @@ fn decode_reply(payload: &[u8]) -> Option<(MachHeader, bool, u64, String)> {
 // ---- helper process ----
 
 /// Spawn the helper for `name`: fork+exec this binary in
-/// helper mode with the socket on fd 3. Returns the client
-/// stream and child pid once the helper signals ready
-/// (its serve loop is listening: a zero-length frame).
-fn spawn_helper(name: &str) -> Result<(UnixStream, u32), BridgeError> {
+/// helper mode with the socket on fd 3 and the life line
+/// on fd 4. Returns the client stream, the life pipe's
+/// write end, and the child pid once the helper signals
+/// ready (its serve loop is listening: a zero-length
+/// frame).
+fn spawn_helper(
+    name: &str,
+) -> Result<(UnixStream, crate::lifeline::LifePipe, u32), BridgeError> {
     let Some((ipa_path, system_root)) = service_entry(name) else {
         eprintln!("xpc spawn_helper {name}: service not registered");
         return Err(BridgeError::Dispatch(format!("xpc unknown service {name}")));
@@ -400,6 +410,8 @@ fn spawn_helper(name: &str) -> Result<(UnixStream, u32), BridgeError> {
     let started = Instant::now();
     let (mut parent, child) =
         UnixStream::pair().map_err(|e| BridgeError::Dispatch(format!("xpc socketpair: {e}")))?;
+    let (life, life_read) = crate::lifeline::LifePipe::new()
+        .map_err(|e| BridgeError::Dispatch(format!("xpc life pipe: {e}")))?;
     let exe = std::env::current_exe()
         .map_err(|e| BridgeError::Dispatch(format!("xpc current_exe: {e}")))?;
     let helper_args = std::env::var("IOS_RUNTIME_XPC_HELPER_ARGS").unwrap_or_default();
@@ -407,6 +419,14 @@ fn spawn_helper(name: &str) -> Result<(UnixStream, u32), BridgeError> {
         use std::os::unix::io::AsRawFd;
         child.as_raw_fd()
     };
+    let life_read_fd = {
+        use std::os::unix::io::AsRawFd;
+        life_read.as_raw_fd()
+    };
+    let life_write_fd = life.write_fd();
+    // This process's own life descriptor when it is itself
+    // a helper: the grandchild must not keep a copy.
+    let inherited_life_fd = crate::lifeline::current_life_fd();
     let exe_display = exe.display().to_string();
     // Under qemu-user (CI probes), exec'ing the guest
     // binary directly fails with ENOENT: spawn through
@@ -429,6 +449,7 @@ fn spawn_helper(name: &str) -> Result<(UnixStream, u32), BridgeError> {
     }
     cmd.env("IOS_RUNTIME_XPC_HELPER", name)
         .env("IOS_RUNTIME_XPC_FD", "3")
+        .env(crate::lifeline::LIFE_FD_ENV, crate::lifeline::LIFE_FD.to_string())
         .env("IOS_RUNTIME_XPC_SERVICE_IPA", &ipa_path)
         .env(
             "IOS_RUNTIME_XPC_SYSTEM_ROOT",
@@ -437,15 +458,69 @@ fn spawn_helper(name: &str) -> Result<(UnixStream, u32), BridgeError> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
+    // A helper guest gets its own data directory under
+    // the parent's, so its data lock never contends with
+    // the parent session's lock on the parent directory.
+    if let Some(parent_data) = std::env::var_os(crate::lifeline::DATA_DIR_ENV)
+        .filter(|v| !v.is_empty())
+    {
+        let safe_name: String = name
+            .chars()
+            .map(|c| if c == '/' || c == '\\' { '_' } else { c })
+            .collect();
+        cmd.env(
+            crate::lifeline::DATA_DIR_ENV,
+            PathBuf::from(parent_data).join(format!("xpc-{safe_name}")),
+        );
+    }
     unsafe {
         use std::os::unix::process::CommandExt;
         cmd.pre_exec(move || {
-            if libc::dup2(child_fd, 3) < 0 {
+            // Stage both sources above the target range
+            // first: a source can itself sit on fd 3 or 4
+            // (few descriptors open), and dup2 onto 3/4
+            // would destroy the other source before its
+            // own dup2 ran.
+            let sock = libc::fcntl(child_fd, libc::F_DUPFD_CLOEXEC, 10);
+            if sock < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            let flags = libc::fcntl(3, libc::F_GETFD);
-            if flags >= 0 {
-                libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+            let life = libc::fcntl(life_read_fd, libc::F_DUPFD_CLOEXEC, 10);
+            if life < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::dup2(sock, 3) < 0 || libc::dup2(life, crate::lifeline::LIFE_FD) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            for fd in [3, crate::lifeline::LIFE_FD] {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                }
+            }
+            libc::close(sock);
+            libc::close(life);
+            // Child-copy close: the helper must not hold
+            // the life write end (it would keep its own
+            // line alive forever) nor a stray copy of this
+            // process's life read end. The write end is
+            // also CLOEXEC; close it here regardless so
+            // even a failed exec holds nothing. Originals
+            // on 3/4 were replaced by the dup2 targets
+            // and must not be closed again.
+            if life_write_fd != 3 && life_write_fd != crate::lifeline::LIFE_FD {
+                libc::close(life_write_fd);
+            }
+            if life_read_fd != 3 && life_read_fd != crate::lifeline::LIFE_FD {
+                libc::close(life_read_fd);
+            }
+            if child_fd != 3 && child_fd != crate::lifeline::LIFE_FD {
+                libc::close(child_fd);
+            }
+            if let Some(old) = inherited_life_fd {
+                if old != 3 && old != crate::lifeline::LIFE_FD {
+                    libc::close(old);
+                }
             }
             Ok(())
         });
@@ -458,6 +533,7 @@ fn spawn_helper(name: &str) -> Result<(UnixStream, u32), BridgeError> {
         }
     };
     drop(child);
+    drop(life_read);
     // Ready signal: the helper writes an empty frame once
     // its guest service main reaches the serve loop.
     let ready = read_frame(&mut parent);
@@ -466,10 +542,15 @@ fn spawn_helper(name: &str) -> Result<(UnixStream, u32), BridgeError> {
         eprintln!(
             "xpc spawn_helper {name}: helper never became ready, exit status {status:?}, exe {exe_display}"
         );
+        // Closing the life line stops a helper that is
+        // alive but stuck before its serve loop; kill
+        // covers one stuck before its watcher started.
+        life.close();
+        let _ = child_proc.kill();
         return Err(BridgeError::Dispatch("xpc helper never became ready".into()));
     }
     *SPAWN_READY_MS.lock().unwrap() = Some(started.elapsed().as_millis() as u64);
-    Ok((parent, child_proc.id()))
+    Ok((parent, life, child_proc.id()))
 }
 
 /// Helper-process entry: when `IOS_RUNTIME_XPC_HELPER` is
@@ -479,10 +560,24 @@ pub fn run_helper_if_requested() -> bool {
     let Ok(name) = std::env::var("IOS_RUNTIME_XPC_HELPER") else {
         return false;
     };
+    // Life line first: the watcher must be running before
+    // any guest work, so a parent death during launch is
+    // caught the same way as one mid-service.
+    match crate::lifeline::start_life_watcher_from_env() {
+        Ok(handle) => drop(handle),
+        Err(e) => {
+            eprintln!("xpc helper: {e}");
+            std::process::exit(2);
+        }
+    }
     let fd: i32 = std::env::var("IOS_RUNTIME_XPC_FD")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(3);
+    if !crate::lifeline::validate_life_fd(fd) {
+        eprintln!("xpc helper: IOS_RUNTIME_XPC_FD={fd} is not an open descriptor above stdio");
+        std::process::exit(2);
+    }
     let stream = unsafe { UnixStream::from_raw_fd(fd) };
     *PENDING_STREAM.lock().unwrap() = Some(stream);
     // The manager passes the service IPA and system image
@@ -592,7 +687,7 @@ fn ensure_conn(
     if let Some(&id) = cell.borrow().xpc.by_name.get(name) {
         return Ok(id);
     }
-    let (stream, pid) = spawn_helper(name)?;
+    let (stream, life, pid) = spawn_helper(name)?;
     let mut state = cell.borrow_mut();
     state.xpc.next_conn += 1;
     let id = state.xpc.next_conn;
@@ -601,6 +696,7 @@ fn ensure_conn(
         id,
         XpcConn {
             stream,
+            life,
             child_pid: pid,
             service_port: 1,
             next_reply_port: 2,
@@ -709,6 +805,40 @@ pub fn call_xpc_fn(
     Ok(())
 }
 
+/// Read one frame, waking periodically so a life-line
+/// stop ends the serve loop even when the parent closed
+/// only the life pipe and the socket stays open. Returns
+/// `None` on EOF, a poll error, or a life stop.
+fn read_frame_life_aware(stream: &mut UnixStream) -> Option<Vec<u8>> {
+    use std::os::unix::io::AsRawFd;
+    loop {
+        if crate::lifeline::life_stop_requested() {
+            return None;
+        }
+        let mut pfd = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, crate::lifeline::LIFE_POLL_MS) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return None;
+        }
+        if rc == 0 {
+            continue;
+        }
+        if pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            return read_frame(stream);
+        }
+        if pfd.revents & libc::POLLNVAL != 0 {
+            return None;
+        }
+    }
+}
+
 /// Service loop: signal ready, then dispatch each request
 /// onto the exported guest object until EOF.
 fn serve(
@@ -729,7 +859,7 @@ fn serve(
     write_frame(&mut stream, &[])
         .map_err(|e| BridgeError::Dispatch(format!("xpc ready: {e}")))?;
     let mut served = 0u64;
-    while let Some(payload) = read_frame(&mut stream) {
+    while let Some(payload) = read_frame_life_aware(&mut stream) {
         let Some(request) = decode_request(&payload) else {
             break;
         };
