@@ -583,7 +583,7 @@ mod tests {
             plan3,
             vec![
                 SharedRange::new(3, 64, 128),
-                SharedRange::new(3, 960, 128),
+                SharedRange::new(3, 960, 64),
             ]
         );
         // Coherent blocks never invalidate, even when written.

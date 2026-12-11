@@ -131,12 +131,12 @@ fn written_ranges_sync_exactly_and_read_back() {
         invalidate,
         vec![
             SharedRange::new(22, 64, 128),
-            SharedRange::new(22, 960, 128),
+            SharedRange::new(22, 960, 64),
         ]
     );
     let stats = stats_for(&invalidate, true);
     assert_eq!(stats.invalidate_calls, 1);
-    assert_eq!(stats.invalidate_bytes, 256);
+    assert_eq!(stats.invalidate_bytes, 192);
     // Coherent device: same record, no sync calls.
     assert!(cmd.invalidate_plan_for(22, ATOM, coherent(4096)).is_empty());
 
