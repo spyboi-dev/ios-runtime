@@ -456,3 +456,32 @@ clock's resolution. A span reaching past the clock's
 start forgets nothing (`Instant::checked_sub` is None).
 Binds the staging pool in verify/texture-storage-modes
 when it merges.
+
+### Round 37 update (2026-12-12): floor table checked against creation extensions
+
+Source: steelbrain/metal2vulkan e49db8f (GPL/LGPL, oracle only).
+
+The documented device floor is verified for exact completeness
+against what device creation may enable. The floor test builds
+its placed set from every extension array creation can take
+(required, optional, mesh stages, tile-image, the
+calibrated-timestamp pair) and asserts the placed device set
+equals creation_extensions() plus the calibration pair. An
+extension array added to creation without a floor placement
+fails the test instead of leaving the table short.
+
+The failure it closed: VK_EXT_shader_tile_image was added to
+the README floor table, but the test's hand-chained list never
+took TILE_IMAGE_EXTENSIONS — before the row, the test passed
+with the extension missing from the table; after the row, it
+failed on the row. A hand-maintained mirror of a set drifts in
+both directions; the set-equality assertion against the single
+creation source is the fix.
+
+Our adoption: verify/floor-table-completeness. One source list
+of extensions device creation may enable in metal-compat; the
+floor gate (turnip-fallback) and the capability report derive
+their placed set from it; a test asserts exact equality, so
+enabling a new extension (tile-image landed in
+verify/tile-image-fetch) without a floor placement fails.
+Stacked on verify/tile-image-fetch.
