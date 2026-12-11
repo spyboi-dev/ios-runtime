@@ -546,13 +546,14 @@ impl AudioQueueTable {
             queue.end_of_stream = true;
         }
         queue.last_timestamp = *timestamp;
+        let end_of_stream = queue.end_of_stream;
         if frames > 0 {
             self.played
                 .record_audible(AudioPath::OfflineRenders, rendered_audible);
         }
         Ok(OfflineRenderOutcome {
             frames_rendered: frames as u32,
-            end_of_stream: queue.end_of_stream,
+            end_of_stream,
         })
     }
 
