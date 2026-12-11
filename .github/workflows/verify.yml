@@ -65,11 +65,12 @@ jobs:
           - damage_present_probe
           - animation_identity_probe
           - shadow_layout_probe
+          - damage_tiles_probe
+          - parallel_damage_hash_probe
           - real_ipa_probe
           - commit_vsync_probe
           - arm64e_pac_probe
           - lifeline_probe
-          - damage_tiles_probe
           - surface_repaint_probe
           - audio_drift_probe
           - iosurface_rgba16f_probe
