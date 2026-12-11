@@ -459,8 +459,11 @@ pub mod libsys_fn {
     // dispatch checks first; swift_once sits past it so
     // the HLE path cannot misroute into a layer call.
     pub const SWIFT_ONCE: u32 = 1023;
+    /// `__tlv_get_addr` / `_tlv_bootstrap`: descriptor in
+    /// x0, returns the calling thread's variable address.
+    pub const TLV_GET_ADDR: u32 = 1024;
     pub const FIRST: u32 = 396;
-    pub const LAST: u32 = 1020;
+    pub const LAST: u32 = 1024;
 }
 
 /// Map a libSystem symbol to its bridge index. Math
@@ -977,6 +980,9 @@ pub fn libsys_fn_for_symbol(name: &str) -> Option<u32> {
         "___udivti3" => f::UDIVTI3,
         "___umodti3" => f::UMODTI3,
         "_swift_once" => f::SWIFT_ONCE,
+        "__tlv_get_addr" | "_tlv_get_addr" | "__tlv_bootstrap" | "_tlv_bootstrap" => {
+            f::TLV_GET_ADDR
+        }
         _ => return None,
     })
 }
@@ -7830,6 +7836,14 @@ fn call_libsys_fn_census(
             let addr = core.data_alloc(16, 1);
             write_cstr(core, addr, "std::exception", 16);
             ret(gate, addr);
+        }
+        f::TLV_GET_ADDR => {
+            // The descriptor's key was allocated by the
+            // loader at install time; the executor core
+            // resolves it to this thread's block. An unknown
+            // key returns 0 and the guest faults on use,
+            // the same failure shape as a missing descriptor.
+            ret(gate, native_executor::tlv_descriptors::tlv_get_addr(x[0]));
         }
         f::SWIFT_ONCE => {
             // swift_once(token, init): token 0 = not run,

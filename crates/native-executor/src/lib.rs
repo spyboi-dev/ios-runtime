@@ -21,6 +21,7 @@ pub mod setjmp;
 pub mod signals;
 pub mod symbols;
 pub mod tls;
+pub mod tlv_descriptors;
 
 use std::fmt;
 

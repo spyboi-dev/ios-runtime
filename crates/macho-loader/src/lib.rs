@@ -20,6 +20,12 @@ pub mod round12;
 pub mod round13;
 pub mod round14;
 pub mod round15;
+pub mod tlv;
+
+pub use tlv::{
+    decode_descriptor, encode_descriptor, install_tlv, plan_tlv, TlvDescriptorPlan,
+    TlvImagePlan, TlvKeyAllocator, TLV_DESCRIPTOR_SIZE,
+};
 
 pub use round2::{ExportResolver, FixupApplier, SegmentValidator};
 pub use round3::{

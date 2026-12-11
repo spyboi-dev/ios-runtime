@@ -19291,6 +19291,47 @@ pub fn launch_real_ipa_session_with_system(
         &mut initializers,
     );
 
+    // Install TLV descriptors before any initializer runs:
+    // guest initializers may touch thread-local variables.
+    // Descriptors get the executor thunk, a fresh key each,
+    // and their template offsets; the executor allocation
+    // core serves per-thread blocks from the registered
+    // templates. A malformed TLV layout is fatal the same
+    // way a bad initializer is: guest code would fault on
+    // its first TLS access with no diagnosable cause.
+    {
+        let mut tlv_keys = macho_loader::TlvKeyAllocator::new();
+        for shipped in &all_images {
+            match install_image_tlv(
+                &bridge.core,
+                &shipped.image,
+                shipped.slide,
+                &shipped.install_name,
+                &mut tlv_keys,
+            ) {
+                Ok(count) => {
+                    if count > 0 && std::env::var_os("IOS_RUNTIME_TRACE").is_some() {
+                        eprintln!(
+                            "trace: installed {count} TLV descriptors for {}",
+                            shipped.install_name
+                        );
+                    }
+                }
+                Err(e) => {
+                    bridge.core.fatal = Some(format!("TLV install: {e}"));
+                    break;
+                }
+            }
+        }
+        if bridge.core.fatal.is_none() {
+            if let Err(e) =
+                install_image_tlv(&bridge.core, image, slide, "main executable", &mut tlv_keys)
+            {
+                bridge.core.fatal = Some(format!("TLV install: {e}"));
+            }
+        }
+    }
+
     let stack = RealMapping::new_stack(4 * 1024 * 1024)?;
     let stack_base = stack.as_ptr() as u64;
     let stack_top = stack_base + stack.len() as u64;
@@ -19736,6 +19777,48 @@ fn deliver_action_to(
 }
 
 /// Run a guest block with one object argument (or none).
+/// Plan and install one image's TLV descriptors: encode
+/// each descriptor (executor thunk, fresh key, template
+/// offset, initRel, block size) into guest memory and
+/// register the image template with the executor allocation
+/// core. Returns the descriptor count (0 when the image has
+/// no thread-local variables).
+fn install_image_tlv(
+    core: &BridgeCore,
+    img: &macho_parser::MachOImage,
+    img_slide: u64,
+    name: &str,
+    keys: &mut macho_loader::TlvKeyAllocator,
+) -> Result<usize, BridgeError> {
+    let plan = macho_loader::plan_tlv(
+        img,
+        img_slide,
+        &|addr, len| core.read_bytes(addr, len).ok(),
+        keys,
+    )
+    .map_err(|e| BridgeError::InvalidState(format!("TLV plan for {name}: {e}")))?;
+    let Some(plan) = plan else {
+        return Ok(0);
+    };
+    let thunk_addr = native_executor::tlv_descriptors::tlv_thunk_addr();
+    for desc in &plan.descriptors {
+        core.write_bytes(
+            desc.desc_addr,
+            &macho_loader::encode_descriptor(thunk_addr, desc),
+        )?;
+    }
+    let count = plan.descriptors.len();
+    native_executor::tlv_descriptors::register_tlv_image(
+        plan.descriptors.iter().map(|d| d.key).collect(),
+        plan.template,
+        plan.block_size,
+        plan.init_fn_addrs,
+        vec![],
+    )
+    .map_err(|e| BridgeError::InvalidState(format!("TLV register for {name}: {e}")))?;
+    Ok(count)
+}
+
 fn run_guest_block(core: &mut BridgeCore, block: u64, arg: Option<u64>) -> Result<u64, BridgeError> {
     if block == 0 {
         return Ok(0);
