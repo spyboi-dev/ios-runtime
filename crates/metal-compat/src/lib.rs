@@ -43,10 +43,11 @@ pub use advanced::{
     MTLTessellationState, RayHit, TessellationPatchType,
 };
 pub use argument_encoder::{
-    gpu_address, layout_argument_buffer, ArgumentBufferLayout, ArgumentDataType,
+    gpu_address, layout_argument_buffer, layout_argument_buffer_with_gate,
+    reported_argument_buffers_tier, ArgumentBufferLayout, ArgumentDataType,
     ArgumentEncoderError, ArgumentEncoderResult, ArgumentResourceRef,
     MTLArgumentBuffersTier, MTLArgumentDescriptor, MTLArgumentEncoder,
-    MTLResourceUsage, ResidentResource, ARGUMENT_BUFFER_ALIGNMENT,
+    MTLResourceUsage, ResidentResource, TierReport, ARGUMENT_BUFFER_ALIGNMENT,
     ARGUMENT_BUFFER_OFFSET_ALIGNMENT, GPU_ADDRESS_SIZE,
 };
 pub use capture::{

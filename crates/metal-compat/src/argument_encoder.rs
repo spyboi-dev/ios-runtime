@@ -18,6 +18,17 @@
 //! - A buffer argument (`Pointer`) occupies one GPU-address
 //!   slot: 8 bytes holding the buffer's GPU address plus the
 //!   byte offset bound with it.
+//! - A physical-storage-buffer argument
+//!   (`PhysicalStorageBuffer`) occupies one GPU-address
+//!   slot: 8 bytes holding a real device address
+//!   (`vkGetBufferDeviceAddress` plus the bound offset)
+//!   that shader code dereferences through a
+//!   `PhysicalStorageBuffer` pointer. It needs tier 2 and
+//!   a green PSB capability gate
+//!   ([`crate::driver_floor::evaluate_psb_gate`]); encoding
+//!   one without either is a typed refusal. Residency
+//!   follows the same `use_resource` / `use_heap` path as
+//!   every other encoded buffer.
 //! - A nested argument buffer occupies one GPU-address slot:
 //!   8 bytes holding the nested buffer's GPU address. Nested
 //!   argument buffers are a tier 2 capability.
@@ -36,15 +47,15 @@
 //!   tier 2, stay per argument buffer (nested buffers carry
 //!   their own encoder).
 //!
-//! GPU addresses here are synthetic: this runtime renders in
-//! software and through Vulkan descriptor sets, so there is no
-//! real GPU virtual address space to point into. `gpu_address`
-//! maps a buffer id into a stable synthetic range so encoded
-//! bytes are deterministic and a reader can recover which
-//! buffer and offset a slot names. The byte layout, offsets,
-//! and refusal behavior are the real semantics; the address
-//! values become real when the Vulkan path binds argument
-//! buffers as descriptor sets.
+//! `Pointer` GPU addresses are synthetic: descriptor-set
+//! lowering needs no real GPU virtual address space, so
+//! `gpu_address` maps a buffer id into a stable synthetic
+//! range and encoded bytes stay deterministic.
+//! `PhysicalStorageBuffer` slots are the exception: they
+//! hold real device addresses supplied at encode time
+//! (`set_physical_storage_buffer`), because shader code
+//! dereferences the value. The byte layout, offsets, and
+//! refusal behavior are the same for both.
 //!
 //! Residency follows Metal's rule: encoding a resource into an
 //! argument buffer does not make it resident. The command
@@ -55,13 +66,13 @@
 //! buffer's residency set.
 //!
 //! Tier reporting is honest about the renderer: the device
-//! reports tier 1. The encoder implements the tier 2 layout
-//! (nested argument-buffer pointer slots) and can be created
-//! at tier 2 explicitly, but the shader path does not chase
-//! GPU-side pointers yet, so the device does not advertise
-//! tier 2. When the SPIR-V path dereferences argument-buffer
-//! pointers in shader code, the device tier can rise without
-//! encoder changes.
+//! reports tier 2 only when the PSB capability gate passes
+//! and SPIR-V physical-storage-buffer emission is available
+//! ([`reported_argument_buffers_tier`]); otherwise it stays
+//! at tier 1 with the named reason. The encoder implements
+//! the tier 2 layout (nested argument-buffer slots and PSB
+//! pointer slots) and can be created at tier 2 explicitly,
+//! but a PSB slot encodes only under a green gate.
 //!
 //! Oracle: `docs/reference/nullmoth-metal.md` (NullMoth's
 //! shipping Metal 3 driver; translator LGPL-3.0, semantics and
@@ -71,6 +82,7 @@
 //! reflection computed.
 
 use super::{MTLBuffer, MTLTexture};
+use crate::driver_floor::PsbGateVerdict;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -96,6 +108,50 @@ impl MTLArgumentBuffersTier {
     pub fn supports_nested_argument_buffers(&self) -> bool {
         matches!(self, MTLArgumentBuffersTier::Tier2)
     }
+
+    /// Physical-storage-buffer pointer slots need tier 2's
+    /// GPU-side pointer chasing (and a green PSB gate; the
+    /// gate is checked separately).
+    pub fn supports_physical_storage_buffers(&self) -> bool {
+        matches!(self, MTLArgumentBuffersTier::Tier2)
+    }
+}
+
+/// The argument-buffer tier a device reports, with the
+/// reason when it is not tier 2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TierReport {
+    pub tier: MTLArgumentBuffersTier,
+    /// Why tier 2 is not reported; `None` at tier 2.
+    pub reason: Option<String>,
+}
+
+/// The tier a device advertises (`argumentBuffersSupport`):
+/// tier 2 only when the PSB capability gate passes and
+/// SPIR-V physical-storage-buffer emission is available,
+/// so encoded GPU addresses are dereferenced for real.
+/// Otherwise tier 1, with every blocking cause named.
+pub fn reported_argument_buffers_tier(gate: &PsbGateVerdict, psb_emission: bool) -> TierReport {
+    if gate.supported() && psb_emission {
+        return TierReport {
+            tier: MTLArgumentBuffersTier::Tier2,
+            reason: None,
+        };
+    }
+    let mut causes = Vec::new();
+    if !gate.supported() {
+        causes.push(format!(
+            "physical storage buffer gate missing {}",
+            gate.missing_names()
+        ));
+    }
+    if !psb_emission {
+        causes.push("SPIR-V physical storage buffer emission unavailable".to_string());
+    }
+    TierReport {
+        tier: MTLArgumentBuffersTier::Tier1,
+        reason: Some(causes.join("; ")),
+    }
 }
 
 impl fmt::Display for MTLArgumentBuffersTier {
@@ -119,6 +175,11 @@ pub enum ArgumentDataType {
     Sampler,
     /// A nested argument buffer: one GPU-address slot, tier 2.
     ArgumentBuffer,
+    /// A physical-storage-buffer pointer: one 8-byte slot
+    /// holding a real device address the shader
+    /// dereferences. Tier 2, and only under a green PSB
+    /// capability gate.
+    PhysicalStorageBuffer,
     /// Inline constant data of `size` bytes (a struct member
     /// such as a float4).
     Constant { size: u32 },
@@ -131,7 +192,8 @@ impl ArgumentDataType {
             ArgumentDataType::Pointer
             | ArgumentDataType::Texture
             | ArgumentDataType::Sampler
-            | ArgumentDataType::ArgumentBuffer => GPU_ADDRESS_SIZE,
+            | ArgumentDataType::ArgumentBuffer
+            | ArgumentDataType::PhysicalStorageBuffer => GPU_ADDRESS_SIZE,
             ArgumentDataType::Constant { size } => {
                 align_up(*size as usize, self.alignment())
             }
@@ -144,7 +206,8 @@ impl ArgumentDataType {
             ArgumentDataType::Pointer
             | ArgumentDataType::Texture
             | ArgumentDataType::Sampler
-            | ArgumentDataType::ArgumentBuffer => GPU_ADDRESS_SIZE,
+            | ArgumentDataType::ArgumentBuffer
+            | ArgumentDataType::PhysicalStorageBuffer => GPU_ADDRESS_SIZE,
             ArgumentDataType::Constant { size } => {
                 // Natural alignment, capped at 16 (a float4).
                 (*size as usize).next_power_of_two().min(16).max(1)
@@ -158,6 +221,7 @@ impl ArgumentDataType {
             ArgumentDataType::Texture => "texture",
             ArgumentDataType::Sampler => "sampler",
             ArgumentDataType::ArgumentBuffer => "argument buffer",
+            ArgumentDataType::PhysicalStorageBuffer => "physical storage buffer pointer",
             ArgumentDataType::Constant { .. } => "constant data",
         }
     }
@@ -240,6 +304,14 @@ pub enum ArgumentEncoderError {
     ZeroArrayLength { index: u32 },
     ZeroConstantSize { index: u32 },
     NestedArgumentBufferOnTier1 { index: u32 },
+    PhysicalStorageBufferOnTier1 { index: u32 },
+    PhysicalStorageBufferUnsupported {
+        index: u32,
+        gate: PsbGateVerdict,
+    },
+    NullDeviceAddress { index: u32 },
+    DeviceAddressUnaligned { address: u64 },
+    DeviceAddressOverflow { index: u32 },
     TierLimitExceeded {
         kind: &'static str,
         count: usize,
@@ -276,6 +348,28 @@ impl fmt::Display for ArgumentEncoderError {
             Self::ZeroConstantSize { index } => write!(f, "argument {index} has zero constant size"),
             Self::NestedArgumentBufferOnTier1 { index } => {
                 write!(f, "argument {index} nests an argument buffer on tier 1")
+            }
+            Self::PhysicalStorageBufferOnTier1 { index } => {
+                write!(
+                    f,
+                    "argument {index} is a physical storage buffer pointer on tier 1"
+                )
+            }
+            Self::PhysicalStorageBufferUnsupported { index, gate } => {
+                write!(
+                    f,
+                    "argument {index} needs physical storage buffers; device gate missing {}",
+                    gate.missing_names()
+                )
+            }
+            Self::NullDeviceAddress { index } => {
+                write!(f, "argument {index} encodes a null device address")
+            }
+            Self::DeviceAddressUnaligned { address } => {
+                write!(f, "device address {address:#x} is not 8-byte aligned")
+            }
+            Self::DeviceAddressOverflow { index } => {
+                write!(f, "argument {index} device address plus offset overflows")
             }
             Self::TierLimitExceeded {
                 kind,
@@ -344,10 +438,27 @@ impl ArgumentBufferLayout {
 
 /// Compute the layout for a descriptor array at a tier,
 /// validating duplicates, array lengths, tier capabilities,
-/// and per-kind limits.
+/// and per-kind limits. Physical-storage-buffer descriptors
+/// refuse here: without a gate verdict the device is
+/// treated as PSB-unsupported. Use
+/// [`layout_argument_buffer_with_gate`] when a gate verdict
+/// is known.
 pub fn layout_argument_buffer(
     tier: MTLArgumentBuffersTier,
     descriptors: &[MTLArgumentDescriptor],
+) -> ArgumentEncoderResult<ArgumentBufferLayout> {
+    layout_argument_buffer_with_gate(tier, descriptors, &PsbGateVerdict::unsupported())
+}
+
+/// Compute the layout for a descriptor array at a tier
+/// under a PSB capability gate verdict. A
+/// physical-storage-buffer descriptor needs tier 2 and a
+/// supported gate; either missing is a typed refusal
+/// naming the cause.
+pub fn layout_argument_buffer_with_gate(
+    tier: MTLArgumentBuffersTier,
+    descriptors: &[MTLArgumentDescriptor],
+    gate: &PsbGateVerdict,
 ) -> ArgumentEncoderResult<ArgumentBufferLayout> {
     if descriptors.is_empty() {
         return Err(ArgumentEncoderError::EmptyDescriptors);
@@ -375,6 +486,20 @@ pub fn layout_argument_buffer(
                 if !tier.supports_nested_argument_buffers() {
                     return Err(ArgumentEncoderError::NestedArgumentBufferOnTier1 {
                         index: d.index,
+                    });
+                }
+                buffers += d.array_length as usize;
+            }
+            ArgumentDataType::PhysicalStorageBuffer => {
+                if !tier.supports_physical_storage_buffers() {
+                    return Err(ArgumentEncoderError::PhysicalStorageBufferOnTier1 {
+                        index: d.index,
+                    });
+                }
+                if !gate.supported() {
+                    return Err(ArgumentEncoderError::PhysicalStorageBufferUnsupported {
+                        index: d.index,
+                        gate: gate.clone(),
                     });
                 }
                 buffers += d.array_length as usize;
@@ -423,6 +548,7 @@ pub fn layout_argument_buffer(
 #[derive(Debug, Clone)]
 pub struct MTLArgumentEncoder {
     tier: MTLArgumentBuffersTier,
+    psb_gate: PsbGateVerdict,
     descriptors: Vec<MTLArgumentDescriptor>,
     layout: ArgumentBufferLayout,
     bytes: Vec<u8>,
@@ -434,15 +560,31 @@ impl MTLArgumentEncoder {
     /// Create an encoder for a descriptor array at a tier.
     /// The layout is computed and validated here, so an
     /// encoder that exists can encode every declared index.
+    /// Physical-storage-buffer descriptors refuse: no gate
+    /// verdict is known, so the device counts as
+    /// PSB-unsupported.
     pub fn new(
         tier: MTLArgumentBuffersTier,
         descriptors: &[MTLArgumentDescriptor],
     ) -> ArgumentEncoderResult<Self> {
-        let layout = layout_argument_buffer(tier, descriptors)?;
+        Self::new_with_psb_gate(tier, descriptors, PsbGateVerdict::unsupported())
+    }
+
+    /// Create an encoder for a descriptor array at a tier
+    /// under a PSB capability gate verdict. A
+    /// physical-storage-buffer descriptor is accepted only
+    /// at tier 2 with a supported gate.
+    pub fn new_with_psb_gate(
+        tier: MTLArgumentBuffersTier,
+        descriptors: &[MTLArgumentDescriptor],
+        psb_gate: PsbGateVerdict,
+    ) -> ArgumentEncoderResult<Self> {
+        let layout = layout_argument_buffer_with_gate(tier, descriptors, &psb_gate)?;
         let mut sorted = descriptors.to_vec();
         sorted.sort_by_key(|d| d.index);
         Ok(Self {
             tier,
+            psb_gate,
             descriptors: sorted,
             bytes: vec![0; layout.encoded_length],
             layout,
@@ -453,6 +595,12 @@ impl MTLArgumentEncoder {
 
     pub fn tier(&self) -> MTLArgumentBuffersTier {
         self.tier
+    }
+
+    /// The PSB capability gate verdict this encoder was
+    /// created under.
+    pub fn psb_gate(&self) -> &PsbGateVerdict {
+        &self.psb_gate
     }
 
     /// The descriptor array this encoder was created with, in
@@ -687,6 +835,64 @@ impl MTLArgumentEncoder {
             (index, element),
             ArgumentResourceRef::ArgumentBuffer {
                 id: nested.id,
+                offset,
+            },
+        );
+        Ok(())
+    }
+
+    /// Encode a physical-storage-buffer pointer at `index`:
+    /// writes `device_address + offset` (the buffer's real
+    /// `vkGetBufferDeviceAddress` value plus the bound byte
+    /// offset) into the 8-byte slot, for shader code to
+    /// dereference. The buffer is recorded for residency
+    /// exactly like a `Pointer` encode, so
+    /// `use_argument_buffer_resources` declares it. A null
+    /// or unaligned device address, an overflowing
+    /// address-plus-offset, or an unsupported gate refuses
+    /// typed and writes nothing.
+    pub fn set_physical_storage_buffer(
+        &mut self,
+        buffer: &MTLBuffer,
+        device_address: u64,
+        offset: usize,
+        index: u32,
+    ) -> ArgumentEncoderResult<()> {
+        self.set_physical_storage_buffer_element(buffer, device_address, offset, index, 0)
+    }
+
+    pub fn set_physical_storage_buffer_element(
+        &mut self,
+        buffer: &MTLBuffer,
+        device_address: u64,
+        offset: usize,
+        index: u32,
+        element: u32,
+    ) -> ArgumentEncoderResult<()> {
+        let slot = self.slot(index, element, ArgumentDataType::PhysicalStorageBuffer)?;
+        if !self.psb_gate.supported() {
+            return Err(ArgumentEncoderError::PhysicalStorageBufferUnsupported {
+                index,
+                gate: self.psb_gate.clone(),
+            });
+        }
+        if device_address == 0 {
+            return Err(ArgumentEncoderError::NullDeviceAddress { index });
+        }
+        if device_address % GPU_ADDRESS_SIZE as u64 != 0 {
+            return Err(ArgumentEncoderError::DeviceAddressUnaligned {
+                address: device_address,
+            });
+        }
+        self.check_buffer_offset(buffer, offset)?;
+        let value = device_address
+            .checked_add(offset as u64)
+            .ok_or(ArgumentEncoderError::DeviceAddressOverflow { index })?;
+        self.write_u64(slot, value);
+        self.bound.insert(
+            (index, element),
+            ArgumentResourceRef::Buffer {
+                id: buffer.id,
                 offset,
             },
         );
@@ -967,6 +1173,197 @@ mod tests {
         let encoder = device.new_argument_encoder(&flat).unwrap();
         assert_eq!(encoder.tier(), MTLArgumentBuffersTier::Tier1);
         assert_eq!(encoder.encoded_length(), 16);
+    }
+
+    fn psb_descriptors() -> Vec<MTLArgumentDescriptor> {
+        vec![
+            MTLArgumentDescriptor::new(0, ArgumentDataType::Pointer),
+            MTLArgumentDescriptor::new(1, ArgumentDataType::PhysicalStorageBuffer),
+            MTLArgumentDescriptor::array(2, ArgumentDataType::PhysicalStorageBuffer, 2),
+            MTLArgumentDescriptor::new(3, ArgumentDataType::Texture),
+        ]
+    }
+
+    #[test]
+    fn psb_slots_lay_out_as_8_byte_addresses() {
+        let gate = crate::driver_floor::evaluate_psb_gate(
+            &crate::driver_floor::DriverFeatures::full_psb(),
+        );
+        let layout = layout_argument_buffer_with_gate(
+            MTLArgumentBuffersTier::Tier2,
+            &psb_descriptors(),
+            &gate,
+        )
+        .unwrap();
+        // Pointer 0, PSB 8, PSB array 16+24, texture 32;
+        // total 40 rounds up to 48.
+        assert_eq!(layout.offset(0), Some(0));
+        assert_eq!(layout.offset(1), Some(8));
+        assert_eq!(layout.offset(2), Some(16));
+        assert_eq!(layout.offset(3), Some(32));
+        assert_eq!(layout.encoded_length, 48);
+        assert_eq!(layout.alignment, 16);
+
+        let device = MTLDevice::default_device();
+        let target = device.new_buffer(7, 256).unwrap();
+        let mut encoder = MTLArgumentEncoder::new_with_psb_gate(
+            MTLArgumentBuffersTier::Tier2,
+            &psb_descriptors(),
+            gate,
+        )
+        .unwrap();
+        assert_eq!(encoder.element_offset(2, 1).unwrap(), 24);
+        // Real device addresses land verbatim (+ offset).
+        encoder
+            .set_physical_storage_buffer(&target, 0x0000_7f00_0000_1000, 16, 1)
+            .unwrap();
+        encoder
+            .set_physical_storage_buffer_element(&target, 0x0000_7f00_0000_2000, 0, 2, 1)
+            .unwrap();
+        assert_eq!(read_u64(encoder.contents(), 8), 0x0000_7f00_0000_1010);
+        assert_eq!(read_u64(encoder.contents(), 24), 0x0000_7f00_0000_2000);
+        assert_eq!(read_u64(encoder.contents(), 16), 0);
+        // Residency records the PSB target like any buffer.
+        assert_eq!(
+            encoder.encoded_resources(),
+            vec![
+                ArgumentResourceRef::Buffer { id: 7, offset: 16 },
+                ArgumentResourceRef::Buffer { id: 7, offset: 0 },
+            ]
+        );
+    }
+
+    #[test]
+    fn psb_gate_refuses_on_device_without_buffer_device_address() {
+        // Device description with the floor met but no
+        // bufferDeviceAddress: the gate names it, layout
+        // refuses, and nothing encodes.
+        let features = crate::driver_floor::DriverFeatures {
+            physical_storage_buffer: true,
+            ..crate::driver_floor::DriverFeatures::full_floor()
+        };
+        let gate = crate::driver_floor::evaluate_psb_gate(&features);
+        assert_eq!(
+            gate.missing,
+            vec![crate::driver_floor::PsbFeature::BufferDeviceAddress]
+        );
+        assert_eq!(
+            MTLArgumentEncoder::new_with_psb_gate(
+                MTLArgumentBuffersTier::Tier2,
+                &psb_descriptors(),
+                gate.clone(),
+            )
+            .unwrap_err(),
+            ArgumentEncoderError::PhysicalStorageBufferUnsupported { index: 1, gate }
+        );
+        // The gateless constructor refuses too, naming both
+        // gate features.
+        assert_eq!(
+            MTLArgumentEncoder::new(MTLArgumentBuffersTier::Tier2, &psb_descriptors())
+                .unwrap_err(),
+            ArgumentEncoderError::PhysicalStorageBufferUnsupported {
+                index: 1,
+                gate: PsbGateVerdict::unsupported(),
+            }
+        );
+        // Tier 1 refuses before the gate is even read.
+        let full_gate = crate::driver_floor::evaluate_psb_gate(
+            &crate::driver_floor::DriverFeatures::full_psb(),
+        );
+        assert_eq!(
+            MTLArgumentEncoder::new_with_psb_gate(
+                MTLArgumentBuffersTier::Tier1,
+                &psb_descriptors(),
+                full_gate,
+            )
+            .unwrap_err(),
+            ArgumentEncoderError::PhysicalStorageBufferOnTier1 { index: 1 }
+        );
+    }
+
+    #[test]
+    fn psb_encode_refusals_write_nothing() {
+        let gate = crate::driver_floor::evaluate_psb_gate(
+            &crate::driver_floor::DriverFeatures::full_psb(),
+        );
+        let device = MTLDevice::default_device();
+        let target = device.new_buffer(7, 256).unwrap();
+        let mut encoder = MTLArgumentEncoder::new_with_psb_gate(
+            MTLArgumentBuffersTier::Tier2,
+            &psb_descriptors(),
+            gate,
+        )
+        .unwrap();
+        assert_eq!(
+            encoder.set_physical_storage_buffer(&target, 0, 0, 1),
+            Err(ArgumentEncoderError::NullDeviceAddress { index: 1 })
+        );
+        assert_eq!(
+            encoder.set_physical_storage_buffer(&target, 0x1004, 0, 1),
+            Err(ArgumentEncoderError::DeviceAddressUnaligned { address: 0x1004 })
+        );
+        assert_eq!(
+            encoder.set_physical_storage_buffer(&target, u64::MAX - 7, 16, 1),
+            Err(ArgumentEncoderError::DeviceAddressOverflow { index: 1 })
+        );
+        assert_eq!(
+            encoder.set_physical_storage_buffer(&target, 0x1000, 8, 1),
+            Err(ArgumentEncoderError::BufferOffsetUnaligned { offset: 8 })
+        );
+        // A PSB encode into a Pointer slot is a type mismatch.
+        assert_eq!(
+            encoder.set_physical_storage_buffer(&target, 0x1000, 0, 0),
+            Err(ArgumentEncoderError::TypeMismatch {
+                index: 0,
+                expected: "buffer pointer",
+                actual: "physical storage buffer pointer",
+            })
+        );
+        assert_eq!(encoder.contents(), &[0u8; 48]);
+        assert!(encoder.encoded_resources().is_empty());
+    }
+
+    #[test]
+    fn tier_reporting_needs_gate_and_emission() {
+        let green = crate::driver_floor::evaluate_psb_gate(
+            &crate::driver_floor::DriverFeatures::full_psb(),
+        );
+        let report = reported_argument_buffers_tier(&green, true);
+        assert_eq!(report.tier, MTLArgumentBuffersTier::Tier2);
+        assert_eq!(report.reason, None);
+
+        // Gate green, emission missing: tier 1, emission named.
+        let report = reported_argument_buffers_tier(&green, false);
+        assert_eq!(report.tier, MTLArgumentBuffersTier::Tier1);
+        assert_eq!(
+            report.reason.as_deref(),
+            Some("SPIR-V physical storage buffer emission unavailable")
+        );
+
+        // Gate missing bufferDeviceAddress: tier 1, gate named.
+        let features = crate::driver_floor::DriverFeatures {
+            physical_storage_buffer: true,
+            ..crate::driver_floor::DriverFeatures::full_floor()
+        };
+        let red = crate::driver_floor::evaluate_psb_gate(&features);
+        let report = reported_argument_buffers_tier(&red, true);
+        assert_eq!(report.tier, MTLArgumentBuffersTier::Tier1);
+        assert_eq!(
+            report.reason.as_deref(),
+            Some("physical storage buffer gate missing bufferDeviceAddress")
+        );
+
+        // Both missing: both causes named.
+        let report = reported_argument_buffers_tier(&PsbGateVerdict::unsupported(), false);
+        assert_eq!(report.tier, MTLArgumentBuffersTier::Tier1);
+        assert_eq!(
+            report.reason.as_deref(),
+            Some(
+                "physical storage buffer gate missing \
+                 bufferDeviceAddress,physicalStorageBuffer; \
+                 SPIR-V physical storage buffer emission unavailable"
+            )
+        );
     }
 
     #[test]
