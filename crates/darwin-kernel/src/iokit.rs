@@ -15,9 +15,13 @@
 //! also carries the IOSurface allocation core: format
 //! classification, lossless-format refusal, and the
 //! 64-byte aligned plane geometry a linear allocation
-//! reports.
+//! reports, plus the per-surface writer registry that
+//! orders shader-read-only imports against writes other
+//! contexts already submitted.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// IOKit class of the kernel network stack service. configd's
 /// InterfaceNamer waits for this service before it publishes
@@ -680,6 +684,613 @@ pub fn iosurface_convert_rgba16f_to_rgba8(
         }
     }
     Ok(())
+}
+
+/// How long a shader-read-only import waits for the
+/// writers in its snapshot before proceeding with a
+/// recorded timeout. The oracle bounds the wait at
+/// 500 ms (`docs/reference/idroid.md`, round 29): long
+/// enough for a submitted render pass to land, short
+/// enough that a writer that never completes cannot
+/// stall the importer.
+pub const IOSURFACE_IMPORT_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// A GPU context identity for writer registration and
+/// imports. Writers and importers name their context so
+/// an import can tell its own context's submissions
+/// (already ordered by that context's queue) from
+/// another context's (the ones an import must order
+/// against).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct IOSurfaceContextId(pub u64);
+
+/// One registered writer submission on a surface: the
+/// context that submitted it and its per-surface
+/// submission sequence. Sequences increase monotonically
+/// per surface and are never reused, so a reference
+/// names one submission for the surface's lifetime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct IOSurfaceWriterRef {
+    pub context: IOSurfaceContextId,
+    pub sequence: u64,
+}
+
+/// What an import will do with the surface. Only a
+/// shader-read-only import (sampling a view of the
+/// surface) orders against other contexts' writers: it
+/// reads contents another context may still be
+/// producing. A read-write import is itself a writer
+/// and is ordered by its own queue, so it does not
+/// wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IOSurfaceImportUsage {
+    ShaderReadOnly,
+    ReadWrite,
+}
+
+/// How a shader-read-only import's ordering wait
+/// resolved. The outcome is recorded on every import,
+/// including the timeout case, so a caller (and its
+/// log) can tell a view created over completed writes
+/// from one created after the bound expired with
+/// writers still pending.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IOSurfaceImportOutcome {
+    /// The snapshot held no pending writer from another
+    /// context; the import continued at once.
+    NoExternalWriters,
+    /// Every writer in the snapshot completed inside
+    /// the bound.
+    Waited { writers: usize, waited: Duration },
+    /// The bound expired with writers still pending.
+    /// The view is still created (the wait is bounded,
+    /// never a stall), and `pending` names the writers
+    /// that had not completed.
+    TimedOut {
+        writers: usize,
+        pending: Vec<IOSurfaceWriterRef>,
+        waited: Duration,
+    },
+    /// The import usage does not order against writers.
+    NotShaderReadOnly,
+}
+
+impl IOSurfaceImportOutcome {
+    /// True when the bound expired with writers pending.
+    pub fn timed_out(&self) -> bool {
+        matches!(self, Self::TimedOut { .. })
+    }
+
+    /// True when the import waited on a non-empty
+    /// snapshot, whether the writers completed or the
+    /// bound expired.
+    pub fn waited_for_writers(&self) -> bool {
+        matches!(self, Self::Waited { .. } | Self::TimedOut { .. })
+    }
+}
+
+/// A created import view: the token a shader-read-only
+/// (or read-write) import produces once its ordering
+/// wait resolves. It carries the importing context, the
+/// usage, a per-surface import sequence, and the
+/// surface geometry the view was created over. The GPU
+/// submission wiring that turns this token into a
+/// device view is the parent publish step; the ordering
+/// guarantee this slice makes is that the token exists
+/// only after the wait resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IOSurfaceImportView {
+    pub context: IOSurfaceContextId,
+    pub usage: IOSurfaceImportUsage,
+    pub import_sequence: u64,
+    pub width: usize,
+    pub height: usize,
+    pub pixel_format: u32,
+}
+
+/// One import: the created view and how its ordering
+/// wait resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IOSurfaceImport {
+    pub view: IOSurfaceImportView,
+    pub outcome: IOSurfaceImportOutcome,
+}
+
+/// Counters a surface's writer registry keeps over its
+/// lifetime: imports taken, imports that waited and
+/// completed, imports whose bound expired, and writer
+/// submissions registered and completed. The timeout
+/// count is the recorded timeout outcome at registry
+/// level; the per-import detail rides on
+/// [`IOSurfaceImportOutcome`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IOSurfaceImportStats {
+    pub imports: u64,
+    pub imports_waited: u64,
+    pub import_timeouts: u64,
+    pub writers_registered: u64,
+    pub writers_completed: u64,
+}
+
+/// Completion state of one writer submission, shared
+/// between the registry and any import snapshot that
+/// captured it. Completion is modeled abstractly: the
+/// registry signals the cell when the submission
+/// completes, so host tests drive completion without a
+/// GPU, and the GPU wiring signals the same cell from
+/// its queue-completion path.
+struct IOSurfaceWriterCompletion {
+    complete: Mutex<bool>,
+    signaled: Condvar,
+}
+
+impl IOSurfaceWriterCompletion {
+    fn new() -> Self {
+        Self {
+            complete: Mutex::new(false),
+            signaled: Condvar::new(),
+        }
+    }
+
+    fn signal(&self) {
+        let mut complete = self.complete.lock().unwrap();
+        *complete = true;
+        self.signaled.notify_all();
+    }
+
+    fn is_complete(&self) -> bool {
+        *self.complete.lock().unwrap()
+    }
+
+    /// Block until the submission completes or `deadline`
+    /// passes; returns whether it completed. The wait
+    /// holds only this cell's lock, never the registry
+    /// lock.
+    fn wait_until(&self, deadline: Instant) -> bool {
+        let mut complete = self.complete.lock().unwrap();
+        loop {
+            if *complete {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, _) = self
+                .signaled
+                .wait_timeout(complete, deadline - now)
+                .unwrap();
+            complete = guard;
+        }
+    }
+}
+
+struct IOSurfaceWriterRegistryInner {
+    next_writer_sequence: u64,
+    /// Pending submissions only: completing a writer
+    /// removes its entry, so the map is exactly the set
+    /// a new snapshot can wait on. A snapshot clones the
+    /// completion cells, so an entry removed after the
+    /// snapshot still resolves the snapshot's wait.
+    pending: HashMap<IOSurfaceWriterRef, Arc<IOSurfaceWriterCompletion>>,
+    next_import_sequence: u64,
+    imports_in_flight: usize,
+    stats: IOSurfaceImportStats,
+}
+
+/// The per-surface writer registry: which contexts have
+/// writer submissions outstanding on this surface, and
+/// whether each has completed. A shader-read-only
+/// import snapshots the pending writers of other
+/// contexts under the registry lock, releases the lock,
+/// and waits on the snapshot's completion cells; a
+/// writer registered after the snapshot is not in it
+/// and does not block the import.
+pub struct IOSurfaceWriterRegistry {
+    inner: Mutex<IOSurfaceWriterRegistryInner>,
+}
+
+impl Default for IOSurfaceWriterRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IOSurfaceWriterRegistry {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(IOSurfaceWriterRegistryInner {
+                next_writer_sequence: 0,
+                pending: HashMap::new(),
+                next_import_sequence: 0,
+                imports_in_flight: 0,
+                stats: IOSurfaceImportStats::default(),
+            }),
+        }
+    }
+
+    /// Register a writer submission from `context` and
+    /// return its reference. The submission is pending
+    /// until [`complete_writer`](Self::complete_writer)
+    /// signals it; imports that snapshot after this call
+    /// order against it, imports already waiting do not.
+    pub fn register_writer(&self, context: IOSurfaceContextId) -> IOSurfaceWriterRef {
+        let mut inner = self.inner.lock().unwrap();
+        let writer = IOSurfaceWriterRef {
+            context,
+            sequence: inner.next_writer_sequence,
+        };
+        inner.next_writer_sequence += 1;
+        inner
+            .pending
+            .insert(writer, Arc::new(IOSurfaceWriterCompletion::new()));
+        inner.stats.writers_registered += 1;
+        writer
+    }
+
+    /// Signal a writer submission complete: remove it
+    /// from the pending set and wake every import
+    /// waiting on it. Returns false when the reference
+    /// names no pending submission (unknown, or already
+    /// completed).
+    pub fn complete_writer(&self, writer: IOSurfaceWriterRef) -> bool {
+        let completion = {
+            let mut inner = self.inner.lock().unwrap();
+            let removed = inner.pending.remove(&writer);
+            if removed.is_some() {
+                inner.stats.writers_completed += 1;
+            }
+            removed
+        };
+        match completion {
+            Some(completion) => {
+                completion.signal();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The pending writer submissions, in submission
+    /// order.
+    pub fn pending_writers(&self) -> Vec<IOSurfaceWriterRef> {
+        let inner = self.inner.lock().unwrap();
+        let mut writers: Vec<IOSurfaceWriterRef> = inner.pending.keys().copied().collect();
+        writers.sort_by_key(|writer| writer.sequence);
+        writers
+    }
+
+    /// How many writer submissions are pending.
+    pub fn pending_writer_count(&self) -> usize {
+        self.inner.lock().unwrap().pending.len()
+    }
+
+    /// How many shader-read-only imports have taken
+    /// their snapshot and not yet finished waiting. An
+    /// import counts from the moment its snapshot is
+    /// taken, so a writer registered while this is
+    /// non-zero for that import is a late writer for it.
+    pub fn imports_in_flight(&self) -> usize {
+        self.inner.lock().unwrap().imports_in_flight
+    }
+
+    /// The registry's lifetime counters.
+    pub fn stats(&self) -> IOSurfaceImportStats {
+        self.inner.lock().unwrap().stats
+    }
+
+    /// Begin an import that does not wait: assign its
+    /// import sequence and count it.
+    fn begin_import(&self) -> u64 {
+        let mut inner = self.inner.lock().unwrap();
+        let sequence = inner.next_import_sequence;
+        inner.next_import_sequence += 1;
+        inner.stats.imports += 1;
+        sequence
+    }
+
+    /// Begin a shader-read-only import: assign its
+    /// import sequence, snapshot the pending writers of
+    /// contexts other than `importer` in submission
+    /// order, and mark the import in flight. The
+    /// registry lock is released when this returns; the
+    /// wait runs on the snapshot's completion cells.
+    fn begin_shader_read_import(
+        &self,
+        importer: IOSurfaceContextId,
+    ) -> (
+        u64,
+        Vec<(IOSurfaceWriterRef, Arc<IOSurfaceWriterCompletion>)>,
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        let sequence = inner.next_import_sequence;
+        inner.next_import_sequence += 1;
+        inner.stats.imports += 1;
+        inner.imports_in_flight += 1;
+        let mut snapshot: Vec<(IOSurfaceWriterRef, Arc<IOSurfaceWriterCompletion>)> = inner
+            .pending
+            .iter()
+            .filter(|(writer, _)| writer.context != importer)
+            .map(|(writer, completion)| (*writer, Arc::clone(completion)))
+            .collect();
+        snapshot.sort_by_key(|(writer, _)| writer.sequence);
+        (sequence, snapshot)
+    }
+
+    /// Finish a shader-read-only import: clear its
+    /// in-flight mark and record the outcome in the
+    /// lifetime counters.
+    fn finish_shader_read_import(&self, outcome: &IOSurfaceImportOutcome) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.imports_in_flight -= 1;
+        match outcome {
+            IOSurfaceImportOutcome::Waited { .. } => inner.stats.imports_waited += 1,
+            IOSurfaceImportOutcome::TimedOut { .. } => inner.stats.import_timeouts += 1,
+            IOSurfaceImportOutcome::NoExternalWriters
+            | IOSurfaceImportOutcome::NotShaderReadOnly => {}
+        }
+    }
+}
+
+/// A surface: its allocation geometry, its pixel
+/// storage, and its writer registry. Contexts share
+/// one `IOSurface` (typically behind an `Arc`): a
+/// writer context takes [`lock_for_write`](Self::lock_for_write),
+/// which records its submission in the registry, writes
+/// pixels through the lock, and unlocks to complete the
+/// submission; an importing context takes
+/// [`import_for_read`](Self::import_for_read), which
+/// orders its read against the writers other contexts
+/// had already submitted when the import started, then
+/// snapshots the pixels those writers produced.
+pub struct IOSurface {
+    allocation: IOSurfaceAllocation,
+    writers: IOSurfaceWriterRegistry,
+    /// Backing bytes, `allocation.total_size` long,
+    /// zero-filled at creation. The storage lock is
+    /// held only for the duration of one pixel copy, in
+    /// either direction: the ordering wait, not the
+    /// storage lock, is what keeps a reader from
+    /// sampling a surface mid-write, and a reader whose
+    /// wait timed out still snapshots current contents
+    /// instead of stalling behind an open write lock.
+    pixels: Mutex<Vec<u8>>,
+}
+
+impl IOSurface {
+    pub fn new(allocation: IOSurfaceAllocation) -> Self {
+        let pixels = vec![0u8; allocation.total_size];
+        Self {
+            allocation,
+            writers: IOSurfaceWriterRegistry::new(),
+            pixels: Mutex::new(pixels),
+        }
+    }
+
+    /// The surface's allocation geometry.
+    pub fn allocation(&self) -> &IOSurfaceAllocation {
+        &self.allocation
+    }
+
+    /// The surface's writer registry.
+    pub fn writer_registry(&self) -> &IOSurfaceWriterRegistry {
+        &self.writers
+    }
+
+    /// Register a writer submission from `context`; see
+    /// [`IOSurfaceWriterRegistry::register_writer`].
+    pub fn register_writer(&self, context: IOSurfaceContextId) -> IOSurfaceWriterRef {
+        self.writers.register_writer(context)
+    }
+
+    /// Signal a writer submission complete; see
+    /// [`IOSurfaceWriterRegistry::complete_writer`].
+    pub fn complete_writer(&self, writer: IOSurfaceWriterRef) -> bool {
+        self.writers.complete_writer(writer)
+    }
+
+    /// Lock the surface for writing from `context`:
+    /// record a writer submission in the registry and
+    /// return the lock that writes through it. This is
+    /// the surface write path the registry hooks:
+    /// writer begin is lock acquisition, writer end is
+    /// [`IOSurfaceWriteLock::unlock`] (dropping the
+    /// lock without unlocking also completes the
+    /// submission, so an abandoned lock cannot wedge
+    /// imports past their bound).
+    pub fn lock_for_write(&self, context: IOSurfaceContextId) -> IOSurfaceWriteLock<'_> {
+        IOSurfaceWriteLock {
+            surface: self,
+            writer: self.writers.register_writer(context),
+            finished: false,
+        }
+    }
+
+    /// Import the surface for reading by `context` with
+    /// the default bounded wait
+    /// ([`IOSURFACE_IMPORT_WAIT_TIMEOUT`]): order the
+    /// read against recorded external writers, then
+    /// snapshot the pixels.
+    pub fn import_for_read(&self, context: IOSurfaceContextId) -> IOSurfaceReadImport {
+        self.import_for_read_with_timeout(context, IOSURFACE_IMPORT_WAIT_TIMEOUT)
+    }
+
+    /// Import the surface for reading by `context`,
+    /// waiting at most `timeout` for ordering. The
+    /// snapshot is taken after the wait resolves, so on
+    /// a completed wait it holds the pixels the waited
+    /// writers wrote; on timeout it holds the surface's
+    /// current contents and the outcome records the
+    /// timeout.
+    pub fn import_for_read_with_timeout(
+        &self,
+        context: IOSurfaceContextId,
+        timeout: Duration,
+    ) -> IOSurfaceReadImport {
+        let import = self.import_with_timeout(context, IOSurfaceImportUsage::ShaderReadOnly, timeout);
+        let pixels = self.pixels.lock().unwrap().clone();
+        IOSurfaceReadImport { import, pixels }
+    }
+
+    /// Import the surface for `context` with the default
+    /// bounded wait ([`IOSURFACE_IMPORT_WAIT_TIMEOUT`]).
+    pub fn import(
+        &self,
+        context: IOSurfaceContextId,
+        usage: IOSurfaceImportUsage,
+    ) -> IOSurfaceImport {
+        self.import_with_timeout(context, usage, IOSURFACE_IMPORT_WAIT_TIMEOUT)
+    }
+
+    /// Import the surface shader-read-only for `context`
+    /// with the default bounded wait.
+    pub fn import_shader_read_only(&self, context: IOSurfaceContextId) -> IOSurfaceImport {
+        self.import(context, IOSurfaceImportUsage::ShaderReadOnly)
+    }
+
+    /// Import the surface for `context`, waiting at most
+    /// `timeout` for ordering.
+    ///
+    /// A shader-read-only import snapshots the writers
+    /// other contexts have already registered, releases
+    /// the registry lock, and waits for those
+    /// submissions before creating the view. With no
+    /// recorded external writer it continues at once. A
+    /// writer registered after the snapshot does not
+    /// block the import: ordering covers writes
+    /// submitted before the import, not writes submitted
+    /// after it. If the bound expires with writers
+    /// pending, the view is still created and the
+    /// outcome records the timeout and the pending
+    /// writers. A read-write import does not wait.
+    pub fn import_with_timeout(
+        &self,
+        context: IOSurfaceContextId,
+        usage: IOSurfaceImportUsage,
+        timeout: Duration,
+    ) -> IOSurfaceImport {
+        let started = Instant::now();
+        if usage != IOSurfaceImportUsage::ShaderReadOnly {
+            let import_sequence = self.writers.begin_import();
+            return IOSurfaceImport {
+                view: self.make_view(context, usage, import_sequence),
+                outcome: IOSurfaceImportOutcome::NotShaderReadOnly,
+            };
+        }
+        let (import_sequence, snapshot) = self.writers.begin_shader_read_import(context);
+        // The registry lock is released here: the wait
+        // below runs on the snapshot's completion cells,
+        // so registering or completing writers proceeds
+        // while this import waits.
+        let outcome = if snapshot.is_empty() {
+            IOSurfaceImportOutcome::NoExternalWriters
+        } else {
+            let deadline = started.checked_add(timeout).unwrap_or(started);
+            for (_, completion) in &snapshot {
+                completion.wait_until(deadline);
+            }
+            let pending: Vec<IOSurfaceWriterRef> = snapshot
+                .iter()
+                .filter(|(_, completion)| !completion.is_complete())
+                .map(|(writer, _)| *writer)
+                .collect();
+            let waited = started.elapsed();
+            if pending.is_empty() {
+                IOSurfaceImportOutcome::Waited {
+                    writers: snapshot.len(),
+                    waited,
+                }
+            } else {
+                IOSurfaceImportOutcome::TimedOut {
+                    writers: snapshot.len(),
+                    pending,
+                    waited,
+                }
+            }
+        };
+        self.writers.finish_shader_read_import(&outcome);
+        IOSurfaceImport {
+            view: self.make_view(context, usage, import_sequence),
+            outcome,
+        }
+    }
+
+    fn make_view(
+        &self,
+        context: IOSurfaceContextId,
+        usage: IOSurfaceImportUsage,
+        import_sequence: u64,
+    ) -> IOSurfaceImportView {
+        IOSurfaceImportView {
+            context,
+            usage,
+            import_sequence,
+            width: self.allocation.width,
+            height: self.allocation.height,
+            pixel_format: self.allocation.pixel_format,
+        }
+    }
+}
+
+/// A write lock on a surface, from
+/// [`IOSurface::lock_for_write`]. Holding the lock
+/// means the registry records this submission as a
+/// pending writer: shader-read-only imports from other
+/// contexts order against it until it completes.
+/// Pixel copies take the storage lock briefly per
+/// copy; the lock itself is the ordering record, not a
+/// held storage guard.
+pub struct IOSurfaceWriteLock<'a> {
+    surface: &'a IOSurface,
+    writer: IOSurfaceWriterRef,
+    finished: bool,
+}
+
+impl IOSurfaceWriteLock<'_> {
+    /// The recorded writer submission this lock holds.
+    pub fn writer(&self) -> IOSurfaceWriterRef {
+        self.writer
+    }
+
+    /// Copy `bytes` into the surface at `offset`.
+    /// Returns false, copying nothing, when the range
+    /// falls outside the allocation.
+    pub fn write(&self, offset: usize, bytes: &[u8]) -> bool {
+        let mut pixels = self.surface.pixels.lock().unwrap();
+        let Some(end) = offset.checked_add(bytes.len()) else {
+            return false;
+        };
+        if end > pixels.len() {
+            return false;
+        }
+        pixels[offset..end].copy_from_slice(bytes);
+        true
+    }
+
+    /// Unlock: complete the recorded submission and
+    /// wake imports waiting on it. Returns whether the
+    /// submission was still pending.
+    pub fn unlock(mut self) -> bool {
+        self.finished = true;
+        self.surface.complete_writer(self.writer)
+    }
+}
+
+impl Drop for IOSurfaceWriteLock<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.surface.complete_writer(self.writer);
+        }
+    }
+}
+
+/// One import for reading: the import (view token and
+/// ordering outcome) and the pixel snapshot taken
+/// after the wait resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IOSurfaceReadImport {
+    pub import: IOSurfaceImport,
+    pub pixels: Vec<u8>,
 }
 
 /// One registered device: name, IOKit class, string properties,
@@ -1455,5 +2066,464 @@ mod tests {
             iosurface_convert_rgba16f_to_rgba8(&src, 2, 2, 15, &mut dst3),
             Err(IOSurfaceFrontBufferError::RowTooNarrow { .. })
         ));
+    }
+
+    fn import_order_surface() -> IOSurface {
+        // The oracle's case is a shared FP16 surface, so
+        // the import-order probes run over an RGhA
+        // allocation.
+        IOSurface::new(iosurface_allocate(64, 64, IOSURFACE_FORMAT_RGHA, 8).unwrap())
+    }
+
+    fn wait_for_import_in_flight(surface: &IOSurface) {
+        // Poll until a spawned import has taken its
+        // snapshot, so registrations after this returns
+        // are late writers for that import. The deadline
+        // keeps a broken import from hanging the suite.
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while surface.writer_registry().imports_in_flight() == 0 {
+            assert!(Instant::now() < deadline, "import never took its snapshot");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn probe_iosurface_import_no_writers_returns_immediately() {
+        // Probe gate (verify/iosurface-import-order): a
+        // shader-read-only import with no recorded
+        // external writer continues at once and still
+        // creates its view.
+        use std::time::{Duration, Instant};
+        assert_eq!(IOSURFACE_IMPORT_WAIT_TIMEOUT, Duration::from_millis(500));
+        let surface = import_order_surface();
+        let started = Instant::now();
+        let import = surface.import_shader_read_only(IOSurfaceContextId(2));
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(import.outcome, IOSurfaceImportOutcome::NoExternalWriters);
+        assert!(!import.outcome.waited_for_writers());
+        assert!(!import.outcome.timed_out());
+        assert_eq!(import.view.context, IOSurfaceContextId(2));
+        assert_eq!(import.view.usage, IOSurfaceImportUsage::ShaderReadOnly);
+        assert_eq!(
+            (
+                import.view.width,
+                import.view.height,
+                import.view.pixel_format
+            ),
+            (64, 64, IOSURFACE_FORMAT_RGHA)
+        );
+        let stats = surface.writer_registry().stats();
+        assert_eq!(stats.imports, 1);
+        assert_eq!(stats.imports_waited, 0);
+        assert_eq!(stats.import_timeouts, 0);
+        assert_eq!(surface.writer_registry().imports_in_flight(), 0);
+
+        // A writer that already completed records no
+        // wait either: completion removes it from the
+        // pending set a snapshot can capture.
+        let writer = surface.register_writer(IOSurfaceContextId(1));
+        assert!(surface.complete_writer(writer));
+        let started = Instant::now();
+        let import = surface.import_shader_read_only(IOSurfaceContextId(2));
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(import.outcome, IOSurfaceImportOutcome::NoExternalWriters);
+        assert!(import.view.import_sequence > 0);
+    }
+
+    #[test]
+    fn probe_iosurface_import_waits_for_pending_writer() {
+        // Probe gate (verify/iosurface-import-order): a
+        // shader-read-only import with a pending external
+        // writer waits, and proceeds once the writer
+        // completes. The elapsed lower bound is the
+        // ordering evidence: the import cannot have
+        // returned before the completion it waited for.
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let surface = Arc::new(import_order_surface());
+        let writer = surface.register_writer(IOSurfaceContextId(1));
+        let completer = {
+            let surface = Arc::clone(&surface);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                assert!(surface.complete_writer(writer));
+            })
+        };
+        let started = Instant::now();
+        let import = surface.import_with_timeout(
+            IOSurfaceContextId(2),
+            IOSurfaceImportUsage::ShaderReadOnly,
+            Duration::from_secs(5),
+        );
+        let elapsed = started.elapsed();
+        completer.join().unwrap();
+        assert!(elapsed >= Duration::from_millis(50), "elapsed {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "elapsed {elapsed:?}");
+        match import.outcome {
+            IOSurfaceImportOutcome::Waited { writers, waited } => {
+                assert_eq!(writers, 1);
+                assert!(waited >= Duration::from_millis(50), "waited {waited:?}");
+            }
+            other => panic!("expected Waited, got {other:?}"),
+        }
+        assert_eq!(import.view.pixel_format, IOSURFACE_FORMAT_RGHA);
+        let stats = surface.writer_registry().stats();
+        assert_eq!(stats.imports_waited, 1);
+        assert_eq!(stats.import_timeouts, 0);
+        assert_eq!(stats.writers_completed, 1);
+    }
+
+    #[test]
+    fn probe_iosurface_import_waits_for_all_snapshot_writers() {
+        // Probe gate (verify/iosurface-import-order):
+        // the snapshot covers every pending external
+        // writer, and the import proceeds only after the
+        // last of them completes.
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let surface = Arc::new(import_order_surface());
+        let first = surface.register_writer(IOSurfaceContextId(1));
+        let second = surface.register_writer(IOSurfaceContextId(3));
+        assert!(second.sequence > first.sequence);
+        let completer = {
+            let surface = Arc::clone(&surface);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                assert!(surface.complete_writer(first));
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(surface.complete_writer(second));
+            })
+        };
+        let started = Instant::now();
+        let import = surface.import_with_timeout(
+            IOSurfaceContextId(2),
+            IOSurfaceImportUsage::ShaderReadOnly,
+            Duration::from_secs(5),
+        );
+        let elapsed = started.elapsed();
+        completer.join().unwrap();
+        // The first writer alone completing at ~30 ms
+        // must not release the import.
+        assert!(elapsed >= Duration::from_millis(70), "elapsed {elapsed:?}");
+        match import.outcome {
+            IOSurfaceImportOutcome::Waited { writers, .. } => assert_eq!(writers, 2),
+            other => panic!("expected Waited, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn probe_iosurface_import_own_context_writer_does_not_block() {
+        // Probe gate (verify/iosurface-import-order):
+        // the snapshot covers writers of other contexts
+        // only. The importer's own pending submission is
+        // ordered by its own queue and records no wait.
+        use std::time::{Duration, Instant};
+        let surface = import_order_surface();
+        let own = surface.register_writer(IOSurfaceContextId(2));
+        let started = Instant::now();
+        let import = surface.import_shader_read_only(IOSurfaceContextId(2));
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(import.outcome, IOSurfaceImportOutcome::NoExternalWriters);
+        // The own writer is still pending for a different
+        // importer, which does order against it.
+        assert_eq!(surface.writer_registry().pending_writers(), vec![own]);
+        assert!(surface.complete_writer(own));
+    }
+
+    #[test]
+    fn probe_iosurface_import_timeout_bounded() {
+        // Probe gate (verify/iosurface-import-order):
+        // the wait is bounded. A writer that never
+        // completes returns the recorded timeout outcome
+        // at the bound instead of hanging, the view is
+        // still created, and the registry counts the
+        // timeout.
+        use std::time::{Duration, Instant};
+        let surface = import_order_surface();
+        let writer = surface.register_writer(IOSurfaceContextId(1));
+        let started = Instant::now();
+        let import = surface.import_with_timeout(
+            IOSurfaceContextId(2),
+            IOSurfaceImportUsage::ShaderReadOnly,
+            Duration::from_millis(60),
+        );
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(60), "elapsed {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "elapsed {elapsed:?}");
+        assert!(import.outcome.timed_out());
+        match import.outcome {
+            IOSurfaceImportOutcome::TimedOut {
+                writers,
+                pending,
+                waited,
+            } => {
+                assert_eq!(writers, 1);
+                assert_eq!(pending, vec![writer]);
+                assert!(waited >= Duration::from_millis(60), "waited {waited:?}");
+            }
+            other => panic!("expected TimedOut, got {other:?}"),
+        }
+        assert_eq!(import.view.context, IOSurfaceContextId(2));
+        let stats = surface.writer_registry().stats();
+        assert_eq!(stats.import_timeouts, 1);
+        assert_eq!(stats.imports_waited, 0);
+        assert_eq!(surface.writer_registry().imports_in_flight(), 0);
+        // The writer is untouched by the timeout: it is
+        // still pending, and completing it clears the
+        // next import.
+        assert_eq!(surface.writer_registry().pending_writers(), vec![writer]);
+        assert!(surface.complete_writer(writer));
+        let import = surface.import_shader_read_only(IOSurfaceContextId(2));
+        assert_eq!(import.outcome, IOSurfaceImportOutcome::NoExternalWriters);
+    }
+
+    #[test]
+    fn probe_iosurface_import_late_writer_does_not_block() {
+        // Probe gate (verify/iosurface-import-order): a
+        // writer registered after the snapshot is out of
+        // scope. The import waits only for its snapshot
+        // and returns while the late writer is still
+        // pending.
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let surface = Arc::new(import_order_surface());
+        let snapshot_writer = surface.register_writer(IOSurfaceContextId(1));
+        let importer = {
+            let surface = Arc::clone(&surface);
+            std::thread::spawn(move || {
+                surface.import_with_timeout(
+                    IOSurfaceContextId(2),
+                    IOSurfaceImportUsage::ShaderReadOnly,
+                    Duration::from_secs(5),
+                )
+            })
+        };
+        wait_for_import_in_flight(&surface);
+        // Registered after the snapshot: not waited on.
+        let late_writer = surface.register_writer(IOSurfaceContextId(3));
+        let completed_at = Instant::now();
+        assert!(surface.complete_writer(snapshot_writer));
+        let import = importer.join().unwrap();
+        assert!(
+            completed_at.elapsed() < Duration::from_secs(1),
+            "import held by late writer for {:?}",
+            completed_at.elapsed()
+        );
+        match import.outcome {
+            IOSurfaceImportOutcome::Waited { writers, .. } => assert_eq!(writers, 1),
+            other => panic!("expected Waited, got {other:?}"),
+        }
+        assert_eq!(
+            surface.writer_registry().pending_writers(),
+            vec![late_writer]
+        );
+        assert!(surface.complete_writer(late_writer));
+    }
+
+    #[test]
+    fn probe_iosurface_import_lock_free_during_wait() {
+        // Probe gate (verify/iosurface-import-order):
+        // the registry lock is not held during the wait.
+        // While an import is blocked on its snapshot,
+        // registering a writer and reading the registry
+        // complete promptly on another thread; had the
+        // wait held the lock, both would block until the
+        // import's bound expired.
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let surface = Arc::new(import_order_surface());
+        let writer = surface.register_writer(IOSurfaceContextId(1));
+        let importer = {
+            let surface = Arc::clone(&surface);
+            std::thread::spawn(move || {
+                surface.import_with_timeout(
+                    IOSurfaceContextId(2),
+                    IOSurfaceImportUsage::ShaderReadOnly,
+                    Duration::from_secs(5),
+                )
+            })
+        };
+        wait_for_import_in_flight(&surface);
+        assert!(!importer.is_finished());
+        let started = Instant::now();
+        let late = surface.register_writer(IOSurfaceContextId(3));
+        assert_eq!(surface.writer_registry().pending_writer_count(), 2);
+        assert_eq!(surface.writer_registry().stats().writers_registered, 2);
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "registry access blocked for {:?}",
+            started.elapsed()
+        );
+        assert!(!importer.is_finished());
+        assert!(surface.complete_writer(writer));
+        let import = importer.join().unwrap();
+        match import.outcome {
+            IOSurfaceImportOutcome::Waited { writers, .. } => assert_eq!(writers, 1),
+            other => panic!("expected Waited, got {other:?}"),
+        }
+        assert!(surface.complete_writer(late));
+    }
+
+    #[test]
+    fn probe_iosurface_import_read_write_skips_wait() {
+        // Probe gate (verify/iosurface-import-order):
+        // only shader-read-only imports order against
+        // writers. A read-write import over a pending
+        // external writer continues at once.
+        use std::time::{Duration, Instant};
+        let surface = import_order_surface();
+        let writer = surface.register_writer(IOSurfaceContextId(1));
+        let started = Instant::now();
+        let import = surface.import(IOSurfaceContextId(2), IOSurfaceImportUsage::ReadWrite);
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(import.outcome, IOSurfaceImportOutcome::NotShaderReadOnly);
+        assert_eq!(import.view.usage, IOSurfaceImportUsage::ReadWrite);
+        assert_eq!(surface.writer_registry().imports_in_flight(), 0);
+        assert!(surface.complete_writer(writer));
+    }
+
+    #[test]
+    fn probe_iosurface_writer_registry_sequences() {
+        // Probe gate (verify/iosurface-import-order):
+        // submission sequences increase monotonically and
+        // are never reused, completion removes exactly
+        // the named submission, and completing an unknown
+        // or already-completed reference reports false.
+        let surface = import_order_surface();
+        let first = surface.register_writer(IOSurfaceContextId(1));
+        let second = surface.register_writer(IOSurfaceContextId(1));
+        let third = surface.register_writer(IOSurfaceContextId(2));
+        assert!(first.sequence < second.sequence);
+        assert!(second.sequence < third.sequence);
+        assert_eq!(
+            surface.writer_registry().pending_writers(),
+            vec![first, second, third]
+        );
+        assert!(surface.complete_writer(second));
+        assert!(!surface.complete_writer(second));
+        assert!(!surface.complete_writer(IOSurfaceWriterRef {
+            context: IOSurfaceContextId(9),
+            sequence: 99,
+        }));
+        assert_eq!(
+            surface.writer_registry().pending_writers(),
+            vec![first, third]
+        );
+        let fourth = surface.register_writer(IOSurfaceContextId(2));
+        assert!(fourth.sequence > third.sequence);
+        let stats = surface.writer_registry().stats();
+        assert_eq!(stats.writers_registered, 4);
+        assert_eq!(stats.writers_completed, 1);
+    }
+
+    #[test]
+    fn probe_iosurface_import_for_read_sees_writer_pixels() {
+        // Probe gate (verify/iosurface-import-order):
+        // the writer locks the surface, writes known
+        // pixels, and holds the lock; the reader's
+        // import blocks until the writer unlocks and
+        // then sees the writer's pixels, not the
+        // zero-filled surface it would have sampled
+        // mid-write.
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let surface = Arc::new(import_order_surface());
+        let bpr = surface.allocation().bytes_per_row();
+        // Two known RGhA pixels: (1.0, 0.5, 0.25, 1.0)
+        // and (0.0, 1.0, 0.5, 1.0) as little-endian
+        // halves.
+        let known: [u8; 16] = [
+            0x00, 0x3c, 0x00, 0x38, 0x00, 0x34, 0x00, 0x3c, //
+            0x00, 0x00, 0x00, 0x3c, 0x00, 0x38, 0x00, 0x3c,
+        ];
+        let writer_thread = {
+            let surface = Arc::clone(&surface);
+            std::thread::spawn(move || {
+                let lock = surface.lock_for_write(IOSurfaceContextId(1));
+                assert!(lock.write(0, &known));
+                // Hold the lock: the submission stays
+                // pending while the reader imports.
+                std::thread::sleep(Duration::from_millis(80));
+                assert!(lock.unlock());
+            })
+        };
+        // Let the writer take its lock before importing,
+        // so the import snapshots a pending writer.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while surface.writer_registry().pending_writer_count() == 0 {
+            assert!(Instant::now() < deadline, "writer never locked");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let started = Instant::now();
+        let read = surface.import_for_read_with_timeout(
+            IOSurfaceContextId(2),
+            Duration::from_secs(5),
+        );
+        let elapsed = started.elapsed();
+        writer_thread.join().unwrap();
+        assert!(elapsed >= Duration::from_millis(50), "elapsed {elapsed:?}");
+        match read.import.outcome {
+            IOSurfaceImportOutcome::Waited { writers, .. } => assert_eq!(writers, 1),
+            other => panic!("expected Waited, got {other:?}"),
+        }
+        assert_eq!(&read.pixels[0..16], &known);
+        assert!(read.pixels[bpr..bpr + 16].iter().all(|byte| *byte == 0));
+        assert_eq!(read.pixels.len(), surface.allocation().total_size);
+    }
+
+    #[test]
+    fn probe_iosurface_import_for_read_timeout_returns_current_pixels() {
+        // Probe gate (verify/iosurface-import-order):
+        // a writer that never unlocks yields the
+        // recorded timeout within the bound, and the
+        // read still returns the surface's current
+        // contents instead of hanging behind the open
+        // write lock.
+        use std::time::{Duration, Instant};
+        let surface = import_order_surface();
+        let lock = surface.lock_for_write(IOSurfaceContextId(1));
+        assert!(lock.write(0, &[0xab; 8]));
+        let started = Instant::now();
+        let read = surface.import_for_read_with_timeout(
+            IOSurfaceContextId(2),
+            Duration::from_millis(60),
+        );
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(60), "elapsed {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "elapsed {elapsed:?}");
+        assert!(read.import.outcome.timed_out());
+        assert_eq!(&read.pixels[0..8], &[0xab; 8]);
+        assert_eq!(surface.writer_registry().stats().import_timeouts, 1);
+        assert!(lock.unlock());
+        let read = surface.import_for_read(IOSurfaceContextId(2));
+        assert_eq!(read.import.outcome, IOSurfaceImportOutcome::NoExternalWriters);
+        assert_eq!(&read.pixels[0..8], &[0xab; 8]);
+    }
+
+    #[test]
+    fn probe_iosurface_write_lock_bounds_and_completion() {
+        // Probe gate (verify/iosurface-import-order):
+        // writes outside the allocation copy nothing,
+        // unlock completes exactly the lock's
+        // submission, and dropping a lock without
+        // unlocking completes it too.
+        let surface = import_order_surface();
+        let total = surface.allocation().total_size;
+        let lock = surface.lock_for_write(IOSurfaceContextId(1));
+        let writer = lock.writer();
+        assert_eq!(surface.writer_registry().pending_writers(), vec![writer]);
+        assert!(!lock.write(total, &[1]));
+        assert!(!lock.write(total - 2, &[1, 2, 3]));
+        assert!(lock.write(total - 2, &[1, 2]));
+        assert!(lock.unlock());
+        assert_eq!(surface.writer_registry().pending_writer_count(), 0);
+        let read = surface.import_for_read(IOSurfaceContextId(2));
+        assert_eq!(&read.pixels[total - 2..], &[1, 2]);
+        {
+            let _dropped = surface.lock_for_write(IOSurfaceContextId(1));
+            assert_eq!(surface.writer_registry().pending_writer_count(), 1);
+        }
+        assert_eq!(surface.writer_registry().pending_writer_count(), 0);
     }
 }
