@@ -1,0 +1,34 @@
+{
+  "scenario": "vstack_leading_alignment",
+  "tolerance": 0.5,
+  "notes": [
+    "Leading alignment: both children at the stack's leading edge.",
+    "Height = 20 + 8 + 20 = 48; centered in safe area: x=155, y=404.5."
+  ],
+  "known_deltas": [],
+  "root": {
+    "name": "VStack",
+    "x": 155.0,
+    "y": 404.5,
+    "width": 80,
+    "height": 48,
+    "children": [
+      {
+        "name": "UIImageView",
+        "x": 155.0,
+        "y": 404.5,
+        "width": 80,
+        "height": 20,
+        "children": []
+      },
+      {
+        "name": "UIImageView",
+        "x": 155.0,
+        "y": 432.5,
+        "width": 40,
+        "height": 20,
+        "children": []
+      }
+    ]
+  }
+}

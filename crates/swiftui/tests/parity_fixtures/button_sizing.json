@@ -1,0 +1,34 @@
+{
+  "scenario": "button_sizing",
+  "tolerance": 0.5,
+  "notes": [
+    "Button model constants: title at 17pt + 24 horizontal padding, height max(line height + 12, 30), rounded up: OK=ceil(24.5288+24)=49, Cancel=ceil(57.5908+24)=82, height=ceil(31.7891)=32.",
+    "Semantics delta: SwiftUI's plain button style sizes to the label alone; our button follows the UIKit button model (padded). Recorded as a finding, expected geometry uses the recorded model."
+  ],
+  "known_deltas": [],
+  "root": {
+    "name": "VStack",
+    "x": 154.0,
+    "y": 392.5,
+    "width": 82,
+    "height": 72,
+    "children": [
+      {
+        "name": "Button(OK)",
+        "x": 170.5,
+        "y": 392.5,
+        "width": 49,
+        "height": 32,
+        "children": []
+      },
+      {
+        "name": "Button(Cancel)",
+        "x": 154.0,
+        "y": 432.5,
+        "width": 82,
+        "height": 32,
+        "children": []
+      }
+    ]
+  }
+}

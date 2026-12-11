@@ -1,0 +1,33 @@
+{
+  "scenario": "hstack_bottom_alignment",
+  "tolerance": 0.5,
+  "notes": [
+    "Trailing alignment on an HStack is the bottom edge: shorter child y offset = 60-20=40."
+  ],
+  "known_deltas": [],
+  "root": {
+    "name": "HStack",
+    "x": 151.0,
+    "y": 398.5,
+    "width": 88,
+    "height": 60,
+    "children": [
+      {
+        "name": "UIImageView",
+        "x": 151.0,
+        "y": 438.5,
+        "width": 40,
+        "height": 20,
+        "children": []
+      },
+      {
+        "name": "UIImageView",
+        "x": 199.0,
+        "y": 398.5,
+        "width": 40,
+        "height": 60,
+        "children": []
+      }
+    ]
+  }
+}

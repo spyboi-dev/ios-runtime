@@ -1,0 +1,26 @@
+{
+  "scenario": "padding",
+  "tolerance": 0.5,
+  "notes": [
+    "Padding grows the view: container = text size + 16 on every side (63.46x51.7891).",
+    "Text(Pad) at 17pt = 31.46x19.7891 recorded constants; label inset by 16."
+  ],
+  "known_deltas": [],
+  "root": {
+    "name": "Padding",
+    "x": 163.27,
+    "y": 402.6055,
+    "width": 63.46,
+    "height": 51.7891,
+    "children": [
+      {
+        "name": "Text(Pad)",
+        "x": 179.27,
+        "y": 418.6055,
+        "width": 31.46,
+        "height": 19.7891,
+        "children": []
+      }
+    ]
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "scenario": "zstack_overlay",
+  "tolerance": 0.5,
+  "notes": [
+    "Color is greedy: the ZStack takes the full safe-area proposal (390x763 at y=47).",
+    "Text(Hi) at 17pt measures 17.5063x19.7891 (recorded DejaVu constants) and centers in the ZStack.",
+    "Font-metric delta class: Apple SF advances differ from the embedded DejaVu advances; geometry here pins our generated metrics."
+  ],
+  "known_deltas": [],
+  "root": {
+    "name": "ZStack",
+    "x": 0,
+    "y": 47,
+    "width": 390,
+    "height": 763,
+    "children": [
+      {
+        "name": "Color",
+        "x": 0,
+        "y": 47,
+        "width": 390,
+        "height": 763,
+        "children": []
+      },
+      {
+        "name": "Text(Hi)",
+        "x": 186.2468,
+        "y": 418.6055,
+        "width": 17.5063,
+        "height": 19.7891,
+        "children": []
+      }
+    ]
+  }
+}

@@ -1,0 +1,52 @@
+{
+  "scenario": "scrollview_content_sizing",
+  "tolerance": 0.5,
+  "notes": [
+    "ScrollView frame is the viewport: the safe-area proposal (390x763).",
+    "Content keeps its full content size (390x900) at the scroll origin; rows stack from the top at spacing 0.",
+    "API delta: our ScrollView node carries an explicit content_size; SwiftUI derives it from the content's measured size. Geometry matches for the given content size."
+  ],
+  "known_deltas": [],
+  "root": {
+    "name": "ScrollView",
+    "x": 0,
+    "y": 47,
+    "width": 390,
+    "height": 763,
+    "children": [
+      {
+        "name": "VStack",
+        "x": 0,
+        "y": 47,
+        "width": 390,
+        "height": 900,
+        "children": [
+          {
+            "name": "UIImageView",
+            "x": 0,
+            "y": 47,
+            "width": 390,
+            "height": 100,
+            "children": []
+          },
+          {
+            "name": "UIImageView",
+            "x": 0,
+            "y": 147,
+            "width": 390,
+            "height": 100,
+            "children": []
+          },
+          {
+            "name": "UIImageView",
+            "x": 0,
+            "y": 247,
+            "width": 390,
+            "height": 100,
+            "children": []
+          }
+        ]
+      }
+    ]
+  }
+}

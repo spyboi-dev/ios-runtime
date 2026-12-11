@@ -1,0 +1,25 @@
+{
+  "scenario": "frame_alignment_bottom_trailing",
+  "tolerance": 0.5,
+  "notes": [
+    "BottomTrailing alignment: content offset = box - content = (80,80)."
+  ],
+  "known_deltas": [],
+  "root": {
+    "name": "Frame",
+    "x": 145.0,
+    "y": 378.5,
+    "width": 100,
+    "height": 100,
+    "children": [
+      {
+        "name": "UIImageView",
+        "x": 225.0,
+        "y": 458.5,
+        "width": 20,
+        "height": 20,
+        "children": []
+      }
+    ]
+  }
+}

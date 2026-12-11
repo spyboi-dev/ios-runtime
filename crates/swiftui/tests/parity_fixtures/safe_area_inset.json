@@ -1,0 +1,17 @@
+{
+  "scenario": "safe_area_inset",
+  "tolerance": 0.5,
+  "notes": [
+    "Root text centers in the safe area (763 tall at y=47), not the full screen: y=418.6055 vs 412.1055 for full-screen centering.",
+    "Safe-area insets 47 top / 34 bottom are the values for the 390x844 screen this runtime models."
+  ],
+  "known_deltas": [],
+  "root": {
+    "name": "Text(Safe)",
+    "x": 176.1739,
+    "y": 418.6055,
+    "width": 37.6523,
+    "height": 19.7891,
+    "children": []
+  }
+}
