@@ -28,6 +28,7 @@ pub mod round12;
 pub mod round13;
 pub mod round14;
 pub mod round15;
+pub mod teardown_timing;
 
 pub const PROT_READ: u32 = 0x1;
 pub const PROT_WRITE: u32 = 0x2;
@@ -1403,6 +1404,9 @@ impl RealMapping {
             let errno = std::io::Error::last_os_error()
                 .raw_os_error()
                 .unwrap_or(-1);
+            // Setup-abort cleanup: this mapping never became
+            // guest-visible, so the unmap is not a teardown and
+            // stays untimed (see `teardown_timing`).
             unsafe {
                 libc::munmap(ptr as *mut libc::c_void, len);
             }
@@ -1472,6 +1476,9 @@ impl RealMapping {
         let rc = unsafe { libc::mprotect(ptr as *mut libc::c_void, len, host_prot) };
         if rc != 0 {
             let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+            // Setup-abort cleanup: this mapping never became
+            // guest-visible, so the unmap is not a teardown and
+            // stays untimed (see `teardown_timing`).
             unsafe {
                 libc::munmap(ptr as *mut libc::c_void, len);
             }
@@ -1690,9 +1697,13 @@ impl RealMapping {
 impl Drop for RealMapping {
     fn drop(&mut self) {
         if !self.ptr.is_null() && self.len > 0 {
-            unsafe {
+            // One run of `len` bytes. The unmap is timed so a
+            // slow teardown is attributable instead of stalling
+            // invisibly on the calling guest thread; see
+            // `teardown_timing`.
+            teardown_timing::time_teardown(self.len as u64, 1, || unsafe {
                 libc::munmap(self.ptr as *mut libc::c_void, self.len);
-            }
+            });
         }
     }
 }
