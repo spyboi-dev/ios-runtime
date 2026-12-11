@@ -905,6 +905,19 @@ pub extern "C" fn Java_dev_spyboy_iosruntime_GpuCheck_nativeGpuCapability<'local
 /// (the launcher's files dir), so app state persists
 /// across processes and can be snapshotted. An empty path
 /// restores the default sandbox resolution.
+/// Host (Android) time zone for the guest, e.g.
+/// `Asia/Kolkata`. Stored where foundation's system-zone
+/// resolution reads it and applied immediately; an unusable
+/// name leaves the guest zone untouched.
+pub fn set_time_zone(name: &str) {
+    if name.is_empty() {
+        std::env::remove_var("IOS_RUNTIME_TIME_ZONE");
+    } else {
+        std::env::set_var("IOS_RUNTIME_TIME_ZONE", name);
+    }
+    foundation::locale::NSTimeZone::reset_system_time_zone();
+}
+
 pub fn set_sandbox_dir(path: &str) {
     if path.is_empty() {
         guest_libsystem::set_sandbox_override(None);
@@ -996,6 +1009,21 @@ pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeSetSandboxDir<'
     match jni_string(&mut env, &path) {
         Some(path) => {
             set_sandbox_dir(&path);
+            0
+        }
+        None => ERR_INVALID_ARG,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeSetTimeZone<'local>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+    zone: jni::objects::JString<'local>,
+) -> jni::sys::jint {
+    match jni_string(&mut env, &zone) {
+        Some(zone) => {
+            set_time_zone(&zone);
             0
         }
         None => ERR_INVALID_ARG,

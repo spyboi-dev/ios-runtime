@@ -1377,6 +1377,7 @@ public class MainActivity extends AppCompatActivity {
                 return;
             }
             bridge.nativeSetSandboxDir(entry.sandboxDir().getAbsolutePath());
+            bridge.nativeSetTimeZone(java.util.TimeZone.getDefault().getID());
             loadAndShow(bytes, entry.name);
         });
     }

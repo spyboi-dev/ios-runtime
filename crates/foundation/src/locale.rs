@@ -206,6 +206,15 @@ enum DstRule {
     /// EU: last Sunday of March to last Sunday of October,
     /// transitions at 01:00 UTC.
     Eu,
+    /// Australia: first Sunday of October (02:00 standard)
+    /// to first Sunday of April (03:00 daylight).
+    Au,
+    /// New Zealand: last Sunday of September (02:00 standard)
+    /// to first Sunday of April (03:00 daylight).
+    Nz,
+    /// Egypt (since 2023): last Friday of April (00:00
+    /// standard) to last Thursday of October (24:00 daylight).
+    Eg,
     /// No daylight time.
     None,
 }
@@ -277,6 +286,521 @@ const ZONES: &[ZoneDef] = &[
         std_abbr: "JST",
         dst_abbr: "JST",
     },
+    ZoneDef {
+        name: "GMT",
+        std_offset: 0,
+        dst_offset: 0,
+        rule: DstRule::None,
+        std_abbr: "GMT",
+        dst_abbr: "GMT",
+    },
+    ZoneDef {
+        name: "America/Chicago",
+        std_offset: -6 * 3600,
+        dst_offset: -5 * 3600,
+        rule: DstRule::Us,
+        std_abbr: "CST",
+        dst_abbr: "CDT",
+    },
+    ZoneDef {
+        name: "America/Denver",
+        std_offset: -7 * 3600,
+        dst_offset: -6 * 3600,
+        rule: DstRule::Us,
+        std_abbr: "MST",
+        dst_abbr: "MDT",
+    },
+    ZoneDef {
+        name: "America/Toronto",
+        std_offset: -5 * 3600,
+        dst_offset: -4 * 3600,
+        rule: DstRule::Us,
+        std_abbr: "EST",
+        dst_abbr: "EDT",
+    },
+    ZoneDef {
+        name: "America/Anchorage",
+        std_offset: -9 * 3600,
+        dst_offset: -8 * 3600,
+        rule: DstRule::Us,
+        std_abbr: "AKST",
+        dst_abbr: "AKDT",
+    },
+    ZoneDef {
+        name: "America/St_Johns",
+        std_offset: -3 * 3600 - 1800,
+        dst_offset: -2 * 3600 - 1800,
+        rule: DstRule::Us,
+        std_abbr: "NST",
+        dst_abbr: "NDT",
+    },
+    // Brazil abolished daylight time in 2019: standard only.
+    ZoneDef {
+        name: "America/Sao_Paulo",
+        std_offset: -3 * 3600,
+        dst_offset: -3 * 3600,
+        rule: DstRule::None,
+        std_abbr: "-03",
+        dst_abbr: "-03",
+    },
+    // Mexico abolished daylight time in 2022 (US-border
+    // municipalities excepted; not modeled): standard only.
+    ZoneDef {
+        name: "America/Mexico_City",
+        std_offset: -6 * 3600,
+        dst_offset: -6 * 3600,
+        rule: DstRule::None,
+        std_abbr: "-06",
+        dst_abbr: "-06",
+    },
+    ZoneDef {
+        name: "Pacific/Honolulu",
+        std_offset: -10 * 3600,
+        dst_offset: -10 * 3600,
+        rule: DstRule::None,
+        std_abbr: "HST",
+        dst_abbr: "HST",
+    },
+    ZoneDef {
+        name: "Atlantic/Reykjavik",
+        std_offset: 0,
+        dst_offset: 0,
+        rule: DstRule::None,
+        std_abbr: "GMT",
+        dst_abbr: "GMT",
+    },
+    ZoneDef {
+        name: "Europe/Berlin",
+        std_offset: 3600,
+        dst_offset: 2 * 3600,
+        rule: DstRule::Eu,
+        std_abbr: "CET",
+        dst_abbr: "CEST",
+    },
+    ZoneDef {
+        name: "Europe/Madrid",
+        std_offset: 3600,
+        dst_offset: 2 * 3600,
+        rule: DstRule::Eu,
+        std_abbr: "CET",
+        dst_abbr: "CEST",
+    },
+    ZoneDef {
+        name: "Europe/Rome",
+        std_offset: 3600,
+        dst_offset: 2 * 3600,
+        rule: DstRule::Eu,
+        std_abbr: "CET",
+        dst_abbr: "CEST",
+    },
+    ZoneDef {
+        name: "Europe/Moscow",
+        std_offset: 3 * 3600,
+        dst_offset: 3 * 3600,
+        rule: DstRule::None,
+        std_abbr: "MSK",
+        dst_abbr: "MSK",
+    },
+    ZoneDef {
+        name: "Africa/Cairo",
+        std_offset: 2 * 3600,
+        dst_offset: 3 * 3600,
+        rule: DstRule::Eg,
+        std_abbr: "EET",
+        dst_abbr: "EEST",
+    },
+    ZoneDef {
+        name: "Asia/Dubai",
+        std_offset: 4 * 3600,
+        dst_offset: 4 * 3600,
+        rule: DstRule::None,
+        std_abbr: "GST",
+        dst_abbr: "GST",
+    },
+    ZoneDef {
+        name: "Asia/Karachi",
+        std_offset: 5 * 3600,
+        dst_offset: 5 * 3600,
+        rule: DstRule::None,
+        std_abbr: "PKT",
+        dst_abbr: "PKT",
+    },
+    ZoneDef {
+        name: "Asia/Dhaka",
+        std_offset: 6 * 3600,
+        dst_offset: 6 * 3600,
+        rule: DstRule::None,
+        std_abbr: "+06",
+        dst_abbr: "+06",
+    },
+    ZoneDef {
+        name: "Asia/Bangkok",
+        std_offset: 7 * 3600,
+        dst_offset: 7 * 3600,
+        rule: DstRule::None,
+        std_abbr: "ICT",
+        dst_abbr: "ICT",
+    },
+    ZoneDef {
+        name: "Asia/Jakarta",
+        std_offset: 7 * 3600,
+        dst_offset: 7 * 3600,
+        rule: DstRule::None,
+        std_abbr: "WIB",
+        dst_abbr: "WIB",
+    },
+    ZoneDef {
+        name: "Asia/Shanghai",
+        std_offset: 8 * 3600,
+        dst_offset: 8 * 3600,
+        rule: DstRule::None,
+        std_abbr: "CST",
+        dst_abbr: "CST",
+    },
+    ZoneDef {
+        name: "Asia/Singapore",
+        std_offset: 8 * 3600,
+        dst_offset: 8 * 3600,
+        rule: DstRule::None,
+        std_abbr: "SGT",
+        dst_abbr: "SGT",
+    },
+    ZoneDef {
+        name: "Asia/Hong_Kong",
+        std_offset: 8 * 3600,
+        dst_offset: 8 * 3600,
+        rule: DstRule::None,
+        std_abbr: "HKT",
+        dst_abbr: "HKT",
+    },
+    ZoneDef {
+        name: "Asia/Taipei",
+        std_offset: 8 * 3600,
+        dst_offset: 8 * 3600,
+        rule: DstRule::None,
+        std_abbr: "CST",
+        dst_abbr: "CST",
+    },
+    ZoneDef {
+        name: "Asia/Seoul",
+        std_offset: 9 * 3600,
+        dst_offset: 9 * 3600,
+        rule: DstRule::None,
+        std_abbr: "KST",
+        dst_abbr: "KST",
+    },
+    ZoneDef {
+        name: "Asia/Colombo",
+        std_offset: 5 * 3600 + 1800,
+        dst_offset: 5 * 3600 + 1800,
+        rule: DstRule::None,
+        std_abbr: "+0530",
+        dst_abbr: "+0530",
+    },
+    ZoneDef {
+        name: "Asia/Kathmandu",
+        std_offset: 5 * 3600 + 2700,
+        dst_offset: 5 * 3600 + 2700,
+        rule: DstRule::None,
+        std_abbr: "+0545",
+        dst_abbr: "+0545",
+    },
+    ZoneDef {
+        name: "Australia/Sydney",
+        std_offset: 10 * 3600,
+        dst_offset: 11 * 3600,
+        rule: DstRule::Au,
+        std_abbr: "AEST",
+        dst_abbr: "AEDT",
+    },
+    ZoneDef {
+        name: "Pacific/Auckland",
+        std_offset: 12 * 3600,
+        dst_offset: 13 * 3600,
+        rule: DstRule::Nz,
+        std_abbr: "NZST",
+        dst_abbr: "NZDT",
+    },
+    ZoneDef {
+        name: "Etc/GMT-14",
+        std_offset: 50400,
+        dst_offset: 50400,
+        rule: DstRule::None,
+        std_abbr: "+14",
+        dst_abbr: "+14",
+    },
+    ZoneDef {
+        name: "Etc/GMT-13",
+        std_offset: 46800,
+        dst_offset: 46800,
+        rule: DstRule::None,
+        std_abbr: "+13",
+        dst_abbr: "+13",
+    },
+    ZoneDef {
+        name: "Etc/GMT-12",
+        std_offset: 43200,
+        dst_offset: 43200,
+        rule: DstRule::None,
+        std_abbr: "+12",
+        dst_abbr: "+12",
+    },
+    ZoneDef {
+        name: "Etc/GMT-11",
+        std_offset: 39600,
+        dst_offset: 39600,
+        rule: DstRule::None,
+        std_abbr: "+11",
+        dst_abbr: "+11",
+    },
+    ZoneDef {
+        name: "Etc/GMT-10",
+        std_offset: 36000,
+        dst_offset: 36000,
+        rule: DstRule::None,
+        std_abbr: "+10",
+        dst_abbr: "+10",
+    },
+    ZoneDef {
+        name: "Etc/GMT-9",
+        std_offset: 32400,
+        dst_offset: 32400,
+        rule: DstRule::None,
+        std_abbr: "+09",
+        dst_abbr: "+09",
+    },
+    ZoneDef {
+        name: "Etc/GMT-8",
+        std_offset: 28800,
+        dst_offset: 28800,
+        rule: DstRule::None,
+        std_abbr: "+08",
+        dst_abbr: "+08",
+    },
+    ZoneDef {
+        name: "Etc/GMT-7",
+        std_offset: 25200,
+        dst_offset: 25200,
+        rule: DstRule::None,
+        std_abbr: "+07",
+        dst_abbr: "+07",
+    },
+    ZoneDef {
+        name: "Etc/GMT-6",
+        std_offset: 21600,
+        dst_offset: 21600,
+        rule: DstRule::None,
+        std_abbr: "+06",
+        dst_abbr: "+06",
+    },
+    ZoneDef {
+        name: "Etc/GMT-5",
+        std_offset: 18000,
+        dst_offset: 18000,
+        rule: DstRule::None,
+        std_abbr: "+05",
+        dst_abbr: "+05",
+    },
+    ZoneDef {
+        name: "Etc/GMT-4",
+        std_offset: 14400,
+        dst_offset: 14400,
+        rule: DstRule::None,
+        std_abbr: "+04",
+        dst_abbr: "+04",
+    },
+    ZoneDef {
+        name: "Etc/GMT-3",
+        std_offset: 10800,
+        dst_offset: 10800,
+        rule: DstRule::None,
+        std_abbr: "+03",
+        dst_abbr: "+03",
+    },
+    ZoneDef {
+        name: "Etc/GMT-2",
+        std_offset: 7200,
+        dst_offset: 7200,
+        rule: DstRule::None,
+        std_abbr: "+02",
+        dst_abbr: "+02",
+    },
+    ZoneDef {
+        name: "Etc/GMT-1",
+        std_offset: 3600,
+        dst_offset: 3600,
+        rule: DstRule::None,
+        std_abbr: "+01",
+        dst_abbr: "+01",
+    },
+    ZoneDef {
+        name: "Etc/GMT+1",
+        std_offset: -3600,
+        dst_offset: -3600,
+        rule: DstRule::None,
+        std_abbr: "-01",
+        dst_abbr: "-01",
+    },
+    ZoneDef {
+        name: "Etc/GMT+2",
+        std_offset: -7200,
+        dst_offset: -7200,
+        rule: DstRule::None,
+        std_abbr: "-02",
+        dst_abbr: "-02",
+    },
+    ZoneDef {
+        name: "Etc/GMT+3",
+        std_offset: -10800,
+        dst_offset: -10800,
+        rule: DstRule::None,
+        std_abbr: "-03",
+        dst_abbr: "-03",
+    },
+    ZoneDef {
+        name: "Etc/GMT+4",
+        std_offset: -14400,
+        dst_offset: -14400,
+        rule: DstRule::None,
+        std_abbr: "-04",
+        dst_abbr: "-04",
+    },
+    ZoneDef {
+        name: "Etc/GMT+5",
+        std_offset: -18000,
+        dst_offset: -18000,
+        rule: DstRule::None,
+        std_abbr: "-05",
+        dst_abbr: "-05",
+    },
+    ZoneDef {
+        name: "Etc/GMT+6",
+        std_offset: -21600,
+        dst_offset: -21600,
+        rule: DstRule::None,
+        std_abbr: "-06",
+        dst_abbr: "-06",
+    },
+    ZoneDef {
+        name: "Etc/GMT+7",
+        std_offset: -25200,
+        dst_offset: -25200,
+        rule: DstRule::None,
+        std_abbr: "-07",
+        dst_abbr: "-07",
+    },
+    ZoneDef {
+        name: "Etc/GMT+8",
+        std_offset: -28800,
+        dst_offset: -28800,
+        rule: DstRule::None,
+        std_abbr: "-08",
+        dst_abbr: "-08",
+    },
+    ZoneDef {
+        name: "Etc/GMT+9",
+        std_offset: -32400,
+        dst_offset: -32400,
+        rule: DstRule::None,
+        std_abbr: "-09",
+        dst_abbr: "-09",
+    },
+    ZoneDef {
+        name: "Etc/GMT+10",
+        std_offset: -36000,
+        dst_offset: -36000,
+        rule: DstRule::None,
+        std_abbr: "-10",
+        dst_abbr: "-10",
+    },
+    ZoneDef {
+        name: "Etc/GMT+11",
+        std_offset: -39600,
+        dst_offset: -39600,
+        rule: DstRule::None,
+        std_abbr: "-11",
+        dst_abbr: "-11",
+    },
+    ZoneDef {
+        name: "Etc/GMT+12",
+        std_offset: -43200,
+        dst_offset: -43200,
+        rule: DstRule::None,
+        std_abbr: "-12",
+        dst_abbr: "-12",
+    },
+    ZoneDef {
+        name: "GMT+03:30",
+        std_offset: 12600,
+        dst_offset: 12600,
+        rule: DstRule::None,
+        std_abbr: "GMT+03:30",
+        dst_abbr: "GMT+03:30",
+    },
+    ZoneDef {
+        name: "GMT+04:30",
+        std_offset: 16200,
+        dst_offset: 16200,
+        rule: DstRule::None,
+        std_abbr: "GMT+04:30",
+        dst_abbr: "GMT+04:30",
+    },
+    ZoneDef {
+        name: "GMT+05:30",
+        std_offset: 19800,
+        dst_offset: 19800,
+        rule: DstRule::None,
+        std_abbr: "GMT+05:30",
+        dst_abbr: "GMT+05:30",
+    },
+    ZoneDef {
+        name: "GMT+05:45",
+        std_offset: 20700,
+        dst_offset: 20700,
+        rule: DstRule::None,
+        std_abbr: "GMT+05:45",
+        dst_abbr: "GMT+05:45",
+    },
+    ZoneDef {
+        name: "GMT+06:30",
+        std_offset: 23400,
+        dst_offset: 23400,
+        rule: DstRule::None,
+        std_abbr: "GMT+06:30",
+        dst_abbr: "GMT+06:30",
+    },
+    ZoneDef {
+        name: "GMT+08:45",
+        std_offset: 31500,
+        dst_offset: 31500,
+        rule: DstRule::None,
+        std_abbr: "GMT+08:45",
+        dst_abbr: "GMT+08:45",
+    },
+    ZoneDef {
+        name: "GMT+09:30",
+        std_offset: 34200,
+        dst_offset: 34200,
+        rule: DstRule::None,
+        std_abbr: "GMT+09:30",
+        dst_abbr: "GMT+09:30",
+    },
+    ZoneDef {
+        name: "GMT+10:30",
+        std_offset: 37800,
+        dst_offset: 37800,
+        rule: DstRule::None,
+        std_abbr: "GMT+10:30",
+        dst_abbr: "GMT+10:30",
+    },
+    ZoneDef {
+        name: "GMT-03:30",
+        std_offset: -12600,
+        dst_offset: -12600,
+        rule: DstRule::None,
+        std_abbr: "GMT-03:30",
+        dst_abbr: "GMT-03:30",
+    },
 ];
 
 /// A fixed time zone with DST rules.
@@ -294,10 +818,38 @@ impl NSTimeZone {
             .ok_or_else(|| LocaleError::UnknownTimeZone(name.to_string()))
     }
 
-    pub fn local_time_zone() -> Self {
-        Self {
-            def: ZONES[0],
+    /// The zone the host reports for this device. Cached after
+    /// the first resolution; `reset_system_time_zone` re-reads
+    /// the sources.
+    pub fn system_time_zone() -> Self {
+        let mut slot = SYSTEM_ZONE.lock().unwrap();
+        if let Some(zone) = *slot {
+            return zone;
         }
+        let zone = resolve_from_host().unwrap_or_else(Self::utc);
+        *slot = Some(zone);
+        zone
+    }
+
+    /// Re-read the host sources. A source set that yields no
+    /// usable zone leaves the previously resolved zone in
+    /// place (UTC before the first successful resolution),
+    /// matching the host-zone rule that a bad name changes
+    /// nothing.
+    pub fn reset_system_time_zone() -> Self {
+        let mut slot = SYSTEM_ZONE.lock().unwrap();
+        if let Some(zone) = resolve_from_host() {
+            *slot = Some(zone);
+        }
+        slot.unwrap_or_else(Self::utc)
+    }
+
+    pub fn local_time_zone() -> Self {
+        Self::system_time_zone()
+    }
+
+    fn utc() -> Self {
+        Self { def: ZONES[0] }
     }
 
     pub fn name(&self) -> &'static str {
@@ -335,6 +887,43 @@ impl NSTimeZone {
                 let end = days_from_civil(year, 10, end_day) as f64 * 86_400.0 + 1.0 * 3600.0;
                 date >= start && date < end
             }
+            DstRule::Au => {
+                // Southern hemisphere: daylight spans the year
+                // boundary, so the test is outside the interval.
+                let year = civil_from_days((date.floor() as i64).div_euclid(86_400)).0;
+                let start_day = nth_weekday(year, 10, 0, 1);
+                let end_day = nth_weekday(year, 4, 0, 1);
+                let start = days_from_civil(year, 10, start_day) as f64 * 86_400.0
+                    + 2.0 * 3600.0
+                    - self.def.std_offset as f64;
+                let end = days_from_civil(year, 4, end_day) as f64 * 86_400.0
+                    + 3.0 * 3600.0
+                    - self.def.dst_offset as f64;
+                date >= start || date < end
+            }
+            DstRule::Nz => {
+                let year = civil_from_days((date.floor() as i64).div_euclid(86_400)).0;
+                let start_day = last_weekday(year, 9, 0);
+                let end_day = nth_weekday(year, 4, 0, 1);
+                let start = days_from_civil(year, 9, start_day) as f64 * 86_400.0
+                    + 2.0 * 3600.0
+                    - self.def.std_offset as f64;
+                let end = days_from_civil(year, 4, end_day) as f64 * 86_400.0
+                    + 3.0 * 3600.0
+                    - self.def.dst_offset as f64;
+                date >= start || date < end
+            }
+            DstRule::Eg => {
+                let year = civil_from_days((date.floor() as i64).div_euclid(86_400)).0;
+                let start_day = last_weekday(year, 4, 5);
+                let end_day = last_weekday(year, 10, 4);
+                let start = days_from_civil(year, 4, start_day) as f64 * 86_400.0
+                    - self.def.std_offset as f64;
+                let end = days_from_civil(year, 10, end_day) as f64 * 86_400.0
+                    + 24.0 * 3600.0
+                    - self.def.dst_offset as f64;
+                date >= start && date < end
+            }
         }
     }
 
@@ -345,6 +934,127 @@ impl NSTimeZone {
             self.def.std_abbr
         }
     }
+}
+
+// ---------------------------------------------------------------
+// System zone resolution
+// ---------------------------------------------------------------
+
+static SYSTEM_ZONE: std::sync::Mutex<Option<NSTimeZone>> = std::sync::Mutex::new(None);
+
+/// Serializes tests that mutate the zone environment.
+#[cfg(test)]
+pub(crate) static TZ_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A plain zone path: `/`-separated segments of
+/// `[A-Za-z0-9._+-]`, no leading `/`, no backslash, no `.` or
+/// `..` segment. Anything else is not a zone name we follow.
+pub(crate) fn is_plain_zone_path(name: &str) -> bool {
+    if name.is_empty() || name.starts_with('/') || name.contains('\\') {
+        return false;
+    }
+    name.split('/').all(|seg| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+    })
+}
+
+/// Parse a GMT-offset form: `GMT`, `GMT+5`, `GMT+05`,
+/// `GMT+05:30`, `GMT+0530` (and the `UTC` spellings).
+fn parse_gmt_offset(name: &str) -> Option<i64> {
+    let rest = name
+        .strip_prefix("GMT")
+        .or_else(|| name.strip_prefix("UTC"))?;
+    if rest.is_empty() {
+        return Some(0);
+    }
+    let (sign, digits) = match rest.strip_prefix('+') {
+        Some(d) => (1i64, d),
+        None => (-1i64, rest.strip_prefix('-')?),
+    };
+    let (hours, minutes) = match digits.split_once(':') {
+        Some((h, m)) => (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?),
+        None if digits.len() <= 2 => (digits.parse::<i64>().ok()?, 0),
+        None if digits.len() == 4 => (
+            digits[..2].parse::<i64>().ok()?,
+            digits[2..].parse::<i64>().ok()?,
+        ),
+        None => return None,
+    };
+    if !(0..=14).contains(&hours) || !(0..60).contains(&minutes) {
+        return None;
+    }
+    Some(sign * (hours * 3600 + minutes * 60))
+}
+
+fn fixed_offset_zone(offset: i64) -> Option<NSTimeZone> {
+    ZONES
+        .iter()
+        .find(|z| {
+            z.rule == DstRule::None
+                && z.std_offset == offset
+                && (z.name == "GMT" || z.name.starts_with("Etc/") || z.name.starts_with("GMT"))
+        })
+        .map(|def| NSTimeZone { def: *def })
+}
+
+/// One candidate name from a host source. A leading `:` (the
+/// POSIX TZ marker) is stripped. Plain paths must name a zone
+/// in the table; GMT-offset forms map to a fixed zone.
+pub(crate) fn zone_for_candidate(raw: &str) -> Option<NSTimeZone> {
+    let name = raw.trim().strip_prefix(':').unwrap_or(raw.trim());
+    if is_plain_zone_path(name) {
+        if let Ok(zone) = NSTimeZone::with_name(name) {
+            return Some(zone);
+        }
+    }
+    // GMT-offset forms (GMT+05:30) carry a colon, so they are
+    // tried after the plain-path lookup, not gated by it.
+    parse_gmt_offset(name).and_then(fixed_offset_zone)
+}
+
+/// The zone named by an `/etc/localtime` symlink target: the
+/// part after the last `zoneinfo/`, or the target itself when
+/// it is already a plain zone path.
+pub(crate) fn zone_for_localtime_target(target: &str) -> Option<NSTimeZone> {
+    let candidate = match target.rsplit_once("zoneinfo/") {
+        Some((_, rest)) => rest,
+        None => target,
+    };
+    zone_for_candidate(candidate)
+}
+
+/// First usable zone among the host sources, in order: the
+/// bridge-provided Android zone, `TZ`, `/etc/localtime`. A
+/// source holding an unusable name is skipped; when no source
+/// yields a zone the result is `None` and the caller keeps
+/// the previous zone.
+pub(crate) fn resolve_from_sources(
+    bridge_zone: Option<&str>,
+    tz_env: Option<&str>,
+    localtime_target: Option<&str>,
+) -> Option<NSTimeZone> {
+    bridge_zone
+        .and_then(zone_for_candidate)
+        .or_else(|| tz_env.and_then(zone_for_candidate))
+        .or_else(|| localtime_target.and_then(zone_for_localtime_target))
+}
+
+fn resolve_from_host() -> Option<NSTimeZone> {
+    let bridge = std::env::var("IOS_RUNTIME_TIME_ZONE").ok();
+    let tz = std::env::var("TZ").ok();
+    let localtime = std::fs::read_link("/etc/localtime")
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    resolve_from_sources(
+        bridge.as_deref(),
+        tz.as_deref(),
+        localtime.as_deref(),
+    )
 }
 
 // ---------------------------------------------------------------
@@ -652,6 +1362,137 @@ mod tests {
         );
         assert!(!kolkata.is_daylight_saving_time(date(2026, 7, 1, 12, 0, 0)));
         assert!(NSTimeZone::with_name("Mars/Olympus").is_err());
+    }
+
+
+    #[test]
+    fn berlin_winter_and_summer_offsets() {
+        let berlin = NSTimeZone::with_name("Europe/Berlin").unwrap();
+        assert_eq!(berlin.seconds_from_gmt(date(2026, 1, 15, 12, 0, 0)), 3600);
+        assert_eq!(berlin.seconds_from_gmt(date(2026, 7, 15, 12, 0, 0)), 2 * 3600);
+        assert_eq!(berlin.abbreviation(date(2026, 1, 15, 12, 0, 0)), "CET");
+        assert_eq!(berlin.abbreviation(date(2026, 7, 15, 12, 0, 0)), "CEST");
+    }
+
+    #[test]
+    fn sydney_southern_dst() {
+        let sydney = NSTimeZone::with_name("Australia/Sydney").unwrap();
+        // January is daylight (AEDT, +11), July is standard (+10).
+        assert_eq!(sydney.seconds_from_gmt(date(2026, 1, 15, 12, 0, 0)), 11 * 3600);
+        assert_eq!(sydney.seconds_from_gmt(date(2026, 7, 15, 12, 0, 0)), 10 * 3600);
+        // DST 2026 ends Sun Apr 5 03:00 AEDT (= Apr 4 16:00 UTC)
+        // and starts Sun Oct 4 02:00 AEST (= Oct 3 16:00 UTC).
+        assert!(sydney.is_daylight_saving_time(date(2026, 4, 4, 15, 59, 0)));
+        assert!(!sydney.is_daylight_saving_time(date(2026, 4, 4, 16, 0, 0)));
+        assert!(!sydney.is_daylight_saving_time(date(2026, 10, 3, 15, 59, 0)));
+        assert!(sydney.is_daylight_saving_time(date(2026, 10, 3, 16, 0, 0)));
+        let auckland = NSTimeZone::with_name("Pacific/Auckland").unwrap();
+        assert_eq!(auckland.seconds_from_gmt(date(2026, 1, 15, 12, 0, 0)), 13 * 3600);
+        assert_eq!(auckland.seconds_from_gmt(date(2026, 7, 15, 12, 0, 0)), 12 * 3600);
+    }
+
+    #[test]
+    fn expanded_zone_table_offsets() {
+        let cases = [
+            ("America/Chicago", -6 * 3600, -5 * 3600),
+            ("America/Denver", -7 * 3600, -6 * 3600),
+            ("America/Sao_Paulo", -3 * 3600, -3 * 3600),
+            ("America/Mexico_City", -6 * 3600, -6 * 3600),
+            ("Europe/Moscow", 3 * 3600, 3 * 3600),
+            ("Asia/Dubai", 4 * 3600, 4 * 3600),
+            ("Asia/Shanghai", 8 * 3600, 8 * 3600),
+            ("Asia/Singapore", 8 * 3600, 8 * 3600),
+            ("Asia/Seoul", 9 * 3600, 9 * 3600),
+            ("Asia/Karachi", 5 * 3600, 5 * 3600),
+            ("Asia/Dhaka", 6 * 3600, 6 * 3600),
+            ("Asia/Bangkok", 7 * 3600, 7 * 3600),
+            ("Asia/Jakarta", 7 * 3600, 7 * 3600),
+            ("Africa/Cairo", 2 * 3600, 3 * 3600),
+        ];
+        for (name, winter, summer) in cases {
+            let zone = NSTimeZone::with_name(name).unwrap();
+            assert_eq!(zone.seconds_from_gmt(date(2026, 1, 15, 12, 0, 0)), winter, "{name} winter");
+            assert_eq!(zone.seconds_from_gmt(date(2026, 7, 15, 12, 0, 0)), summer, "{name} summer");
+        }
+    }
+
+    #[test]
+    fn resolution_order_and_validation() {
+        // Bridge zone wins over TZ and localtime.
+        let zone = resolve_from_sources(
+            Some("Asia/Kolkata"),
+            Some("America/New_York"),
+            Some("/usr/share/zoneinfo/Europe/London"),
+        )
+        .unwrap();
+        assert_eq!(zone.name(), "Asia/Kolkata");
+        // TZ wins over localtime.
+        let zone = resolve_from_sources(None, Some("America/New_York"), Some("Europe/London"))
+            .unwrap();
+        assert_eq!(zone.name(), "America/New_York");
+        // Localtime target: zoneinfo prefix stripped.
+        let zone = resolve_from_sources(None, None, Some("../usr/share/zoneinfo/Asia/Tokyo"))
+            .unwrap();
+        assert_eq!(zone.name(), "Asia/Tokyo");
+        // A leading POSIX colon is stripped.
+        let zone = resolve_from_sources(None, Some(":Europe/Berlin"), None).unwrap();
+        assert_eq!(zone.name(), "Europe/Berlin");
+        // GMT-offset forms resolve to fixed zones.
+        let zone = resolve_from_sources(None, Some("GMT+05:30"), None).unwrap();
+        assert_eq!(zone.seconds_from_gmt(0.0), 5 * 3600 + 1800);
+        let zone = resolve_from_sources(None, Some("Etc/GMT-5"), None).unwrap();
+        assert_eq!(zone.seconds_from_gmt(0.0), 5 * 3600);
+    }
+
+    #[test]
+    fn resolution_rejects_bad_names() {
+        for bad in [
+            "../etc/passwd",
+            "Asia/../Europe/London",
+            "/Asia/Kolkata",
+            "Asia\\Kolkata",
+            "Asia//Kolkata",
+            "Mars/Olympus",
+            "EST5EDT,M3.2.0/2,M11.1.0",
+            "",
+        ] {
+            assert!(zone_for_candidate(bad).is_none(), "{bad:?} must not resolve");
+            assert!(resolve_from_sources(Some(bad), None, None).is_none());
+        }
+        // An unusable bridge name falls through to a usable TZ.
+        let zone = resolve_from_sources(Some("Mars/Olympus"), Some("Asia/Tokyo"), None).unwrap();
+        assert_eq!(zone.name(), "Asia/Tokyo");
+        // No usable source at all: None, caller keeps previous.
+        assert!(resolve_from_sources(Some("../x"), Some("Nope/Zone"), Some("/etc/passwd")).is_none());
+    }
+
+    #[test]
+    fn system_zone_follows_env_and_reset_keeps_previous() {
+        let _guard = TZ_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_bridge = std::env::var("IOS_RUNTIME_TIME_ZONE").ok();
+        let saved_tz = std::env::var("TZ").ok();
+        std::env::set_var("IOS_RUNTIME_TIME_ZONE", "Asia/Kolkata");
+        std::env::remove_var("TZ");
+        let zone = NSTimeZone::reset_system_time_zone();
+        assert_eq!(zone.name(), "Asia/Kolkata");
+        assert_eq!(NSTimeZone::system_time_zone().name(), "Asia/Kolkata");
+        assert_eq!(NSTimeZone::local_time_zone().name(), "Asia/Kolkata");
+        // A changed env is picked up only on reset.
+        std::env::set_var("IOS_RUNTIME_TIME_ZONE", "Europe/Berlin");
+        assert_eq!(NSTimeZone::system_time_zone().name(), "Asia/Kolkata");
+        assert_eq!(NSTimeZone::reset_system_time_zone().name(), "Europe/Berlin");
+        // An unusable name leaves the previous zone untouched.
+        std::env::set_var("IOS_RUNTIME_TIME_ZONE", "../etc/passwd");
+        assert_eq!(NSTimeZone::reset_system_time_zone().name(), "Europe/Berlin");
+        match saved_bridge {
+            Some(v) => std::env::set_var("IOS_RUNTIME_TIME_ZONE", v),
+            None => std::env::remove_var("IOS_RUNTIME_TIME_ZONE"),
+        }
+        match saved_tz {
+            Some(v) => std::env::set_var("TZ", v),
+            None => std::env::remove_var("TZ"),
+        }
+        NSTimeZone::reset_system_time_zone();
     }
 
     #[test]

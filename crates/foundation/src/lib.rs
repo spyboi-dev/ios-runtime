@@ -3072,6 +3072,113 @@ impl Default for FoundationRuntime {
 mod tests {
     use super::*;
 
+
+    fn tz_name(rt: &mut FoundationRuntime, selector: &str) -> String {
+        let zone = rt
+            .send_class_message("NSTimeZone", selector, &[])
+            .unwrap()
+            .as_object()
+            .unwrap();
+        let name = rt
+            .send_message("NSTimeZone", "name", zone, &[])
+            .unwrap()
+            .as_object()
+            .unwrap();
+        rt.nsstring_value(name).unwrap()
+    }
+
+    #[test]
+    fn system_and_default_time_zones_are_split() {
+        let _guard = crate::locale::TZ_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var("IOS_RUNTIME_TIME_ZONE").ok();
+        std::env::set_var("IOS_RUNTIME_TIME_ZONE", "Asia/Kolkata");
+        let mut rt = FoundationRuntime::new();
+        rt.send_class_message("NSTimeZone", "resetSystemTimeZone", &[])
+            .unwrap();
+        assert_eq!(tz_name(&mut rt, "systemTimeZone"), "Asia/Kolkata");
+        assert_eq!(tz_name(&mut rt, "localTimeZone"), "Asia/Kolkata");
+        assert_eq!(tz_name(&mut rt, "defaultTimeZone"), "Asia/Kolkata");
+        // setDefaultTimeZone: moves default and local, not system.
+        let berlin_name = rt.nsstring("Europe/Berlin");
+        let berlin = rt
+            .send_class_message(
+                "NSTimeZone",
+                "timeZoneWithName:",
+                &[FoundationValue::Object(berlin_name)],
+            )
+            .unwrap()
+            .as_object()
+            .unwrap();
+        rt.send_class_message(
+            "NSTimeZone",
+            "setDefaultTimeZone:",
+            &[FoundationValue::Object(berlin)],
+        )
+        .unwrap();
+        assert_eq!(tz_name(&mut rt, "defaultTimeZone"), "Europe/Berlin");
+        assert_eq!(tz_name(&mut rt, "localTimeZone"), "Europe/Berlin");
+        assert_eq!(tz_name(&mut rt, "systemTimeZone"), "Asia/Kolkata");
+        // resetSystemTimeZone picks up a changed host zone and
+        // leaves the default alone.
+        std::env::set_var("IOS_RUNTIME_TIME_ZONE", "Australia/Sydney");
+        rt.send_class_message("NSTimeZone", "resetSystemTimeZone", &[])
+            .unwrap();
+        assert_eq!(tz_name(&mut rt, "systemTimeZone"), "Australia/Sydney");
+        assert_eq!(tz_name(&mut rt, "defaultTimeZone"), "Europe/Berlin");
+        // A bad host name keeps the previous system zone.
+        std::env::set_var("IOS_RUNTIME_TIME_ZONE", "../etc/passwd");
+        rt.send_class_message("NSTimeZone", "resetSystemTimeZone", &[])
+            .unwrap();
+        assert_eq!(tz_name(&mut rt, "systemTimeZone"), "Australia/Sydney");
+        match saved {
+            Some(v) => std::env::set_var("IOS_RUNTIME_TIME_ZONE", v),
+            None => std::env::remove_var("IOS_RUNTIME_TIME_ZONE"),
+        }
+        crate::locale::NSTimeZone::reset_system_time_zone();
+    }
+
+    #[test]
+    fn formatter_and_calendar_default_to_system_zone() {
+        let _guard = crate::locale::TZ_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var("IOS_RUNTIME_TIME_ZONE").ok();
+        std::env::set_var("IOS_RUNTIME_TIME_ZONE", "Asia/Kolkata");
+        crate::locale::NSTimeZone::reset_system_time_zone();
+        let mut rt = FoundationRuntime::new();
+        let formatter = rt.alloc_default("NSDateFormatter").unwrap();
+        let zone = rt
+            .send_message("NSDateFormatter", "timeZone", formatter, &[])
+            .unwrap()
+            .as_object()
+            .unwrap();
+        let name = rt
+            .send_message("NSTimeZone", "name", zone, &[])
+            .unwrap()
+            .as_object()
+            .unwrap();
+        assert_eq!(rt.nsstring_value(name).unwrap(), "Asia/Kolkata");
+        let calendar = rt
+            .send_class_message("NSCalendar", "currentCalendar", &[])
+            .unwrap()
+            .as_object()
+            .unwrap();
+        let zone = rt
+            .send_message("NSCalendar", "timeZone", calendar, &[])
+            .unwrap()
+            .as_object()
+            .unwrap();
+        let name = rt
+            .send_message("NSTimeZone", "name", zone, &[])
+            .unwrap()
+            .as_object()
+            .unwrap();
+        assert_eq!(rt.nsstring_value(name).unwrap(), "Asia/Kolkata");
+        match saved {
+            Some(v) => std::env::set_var("IOS_RUNTIME_TIME_ZONE", v),
+            None => std::env::remove_var("IOS_RUNTIME_TIME_ZONE"),
+        }
+        crate::locale::NSTimeZone::reset_system_time_zone();
+    }
+
     #[test]
     fn nsstring_length_counts_utf16_units() {
         let mut rt = FoundationRuntime::new();
