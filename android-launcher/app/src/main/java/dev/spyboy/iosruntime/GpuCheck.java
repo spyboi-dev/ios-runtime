@@ -211,11 +211,18 @@ public final class GpuCheck {
         ServiceConnection connection = new ServiceConnection() {
             @Override
             public void onServiceConnected(ComponentName name, IBinder service) {
+                if (service == null) {
+                    // No binder to query: same verdict as a
+                    // missing native library.
+                    answer.set("");
+                    done.countDown();
+                    return;
+                }
                 Message query = Message.obtain(null, GpuCheckService.MSG_QUERY);
                 query.replyTo = replyTo;
                 try {
                     new Messenger(service).send(query);
-                } catch (RemoteException e) {
+                } catch (RemoteException | RuntimeException e) {
                     done.countDown();
                 }
             }
