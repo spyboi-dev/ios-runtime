@@ -64,6 +64,7 @@ jobs:
           - real_ipa_probe
           - commit_vsync_probe
           - arm64e_pac_probe
+          - pipe2_dup3_probe
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
