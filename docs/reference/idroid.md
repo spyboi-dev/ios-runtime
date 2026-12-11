@@ -1104,3 +1104,40 @@ non-OK-status-only rule. No separate slice.
   (registry entries only; audio_output has no sample/host time
   pair). Deferred: zero-timestamp slice when the audio device
   clock lands (compute-from-anchor, never advance-one-per-call).
+
+## Round 28 update (2026-12-11): mach clock rate, fork test, statfs
+
+- Mach clock at the guest's rate (9dd2581, #447): every iPhone
+  counter runs at 24 MHz, and Apple's audio libraries convert
+  mach_absolute_time with a hardcoded 1/24000000 constant where
+  other code asks mach_timebase_info. On a host counter at another
+  rate (13 MHz on the device found) the two conversions disagree:
+  the haptic synthesizer's "now" sat behind every event and none
+  played. iDroid rewrites the 22 constant literals at cache map
+  time (or gives the guest a 24 MHz clock outright, #158; the two
+  must agree on commpage frequency). Our gap: guest_libsystem
+  returns elapsed nanoseconds from MACH_ABSOLUTE_TIME and reports
+  timebase 1/1, so guest code using the 24 MHz constant
+  misconverts by 41.67x while timebase-based code is correct.
+  Adopted as verify/mach-clock-24mhz: present a virtual 24 MHz
+  counter (ticks = elapsed_ns x 24/1000) with timebase numer 125 /
+  denom 3, monotonic, so both conversion styles agree. This also
+  lands the consistent host-time source the deferred
+  zero-timestamp slice (#407) needs.
+- Fork test values (7c95c03, #438, folded): their fork test
+  printed the children's answers but passed on "done" alone, so a
+  fork sharing parent memory, a child failing its checks, or a
+  failed exec all passed. Folded into probe expectations: process
+  probes assert child values (exit statuses, parent value after
+  child increment), never completion strings alone.
+- statfs from host storage (a374cc2, #384, adopted from the round
+  26 deferral): Settings computes used space as disk size minus
+  statfs free space; a fixed 128 GB registry disk against a phone
+  statfs with more free gave negative used space. Fix: one source
+  for total and free. Our gap: guest_libsystem fill_statfs is
+  fully fixed (1,000,000 blocks x 4096, free 500,000) and
+  darwin-kernel GuestStatfs geometry is fixed with free from
+  registered bytes only. Adopted as verify/statfs-host-storage:
+  host statvfs of the guest data directory as the single source
+  for total and free, free clamped to total, fixed-geometry
+  fallback when host statvfs is unavailable.
