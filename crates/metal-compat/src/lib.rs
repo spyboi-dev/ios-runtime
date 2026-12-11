@@ -99,8 +99,8 @@ pub use pipeline_cache::{
     DEFAULT_QUIESCE_BUDGET, LEGACY_GENERATION_KEY,
 };
 pub use spirv::{
-    compile_msl_to_spirv, push_constant_bytes, validate_spirv, CompiledShaders,
-    SpirvError, PUSH_CONSTANT_SIZE,
+    compile_msl_to_spirv, compile_psb_probe, psb_emission_supported, push_constant_bytes,
+    validate_spirv, CompiledShaders, SpirvError, PSB_PROBE_LOCAL_SIZE, PUSH_CONSTANT_SIZE,
 };
 pub use states::{
     make_render_pipeline_state, MTLCompareFunction, MTLDepthStencilDescriptor,
