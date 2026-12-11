@@ -65,7 +65,11 @@
 //! or more exits the bypass and the next present hashes
 //! again (rehashing the retained frame once, since
 //! bypass copies leave its hashes stale). Bypass state
-//! is reported in `PresentStats`.
+//! is reported in `PresentStats`. The trigger reads the
+//! clipped changed-tile area first: when twice the area
+//! is under the frame size the exact changed count
+//! cannot reach half and no per-pixel scan runs;
+//! otherwise the exact count runs and stops at half.
 
 use std::cell::Cell;
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -754,15 +758,48 @@ fn refined_rects(
     rects
 }
 
-/// Exact count of pixels that differ between two
-/// same-size frames, scanning only changed tiles
-/// (unchanged tiles contribute zero by hash equality).
-/// The motion-bypass trigger reads this as a fraction
-/// of `w * h`.
-fn changed_pixel_count(fresh: &[u8], retained: &[u8], w: u32, h: u32, changed: &[bool]) -> u64 {
+/// Clipped area of the changed tiles: the sum of
+/// `tile_rect` areas over the changed-tile mask, at
+/// O(tiles) cost. Every changed pixel lies inside a
+/// changed tile, so this area bounds the exact changed
+/// count from above.
+fn changed_tile_area(w: u32, h: u32, changed: &[bool]) -> u64 {
+    let (tiles_x, tiles_y) = tile_grid(w, h);
+    let mut area: u64 = 0;
+    for ty in 0..tiles_y {
+        for tx in 0..tiles_x {
+            if changed
+                .get((ty * tiles_x + tx) as usize)
+                .copied()
+                .unwrap_or(true)
+            {
+                area += tile_rect(tx, ty, w, h).area();
+            }
+        }
+    }
+    area
+}
+
+/// Count of pixels that differ between two same-size
+/// frames, scanning only changed tiles (unchanged tiles
+/// contribute zero by hash equality), stopping as soon
+/// as the count reaches `cap`. Returns the count (never
+/// above `cap`) and the pixels compared one by one;
+/// tile rows the row compare proves equal are skipped
+/// without per-pixel comparisons and are not counted
+/// as scanned.
+fn changed_pixel_count_capped(
+    fresh: &[u8],
+    retained: &[u8],
+    w: u32,
+    h: u32,
+    changed: &[bool],
+    cap: u64,
+) -> (u64, u64) {
     let (tiles_x, tiles_y) = tile_grid(w, h);
     let row_bytes = (w * 4) as usize;
     let mut count: u64 = 0;
+    let mut scanned: u64 = 0;
     for ty in 0..tiles_y {
         for tx in 0..tiles_x {
             if !changed
@@ -781,14 +818,77 @@ fn changed_pixel_count(fresh: &[u8], retained: &[u8], w: u32, h: u32, changed: &
                     continue;
                 }
                 for x in 0..rect.w as usize {
+                    scanned += 1;
                     if f[x * 4..x * 4 + 4] != r[x * 4..x * 4 + 4] {
                         count += 1;
+                        if count >= cap {
+                            return (count, scanned);
+                        }
                     }
                 }
             }
         }
     }
-    count
+    (count, scanned)
+}
+
+/// Outcome of one motion-trigger evaluation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MotionTrigger {
+    /// The exact changed count reached half the frame.
+    armed: bool,
+    /// Clipped changed-tile area the pre-filter read.
+    changed_tile_area: u64,
+    /// Pixels the exact count compared one by one; 0
+    /// when the pre-filter settled the outcome.
+    scanned_pixels: u64,
+    /// Exact changed count, capped at half the frame;
+    /// 0 when the pre-filter settled the outcome (the
+    /// exact count was not measured).
+    changed_pixels: u64,
+    /// The changed-tile area alone proved the count
+    /// cannot reach half, so no per-pixel scan ran.
+    prefiltered: bool,
+}
+
+/// Evaluate the motion-bypass trigger for one hashed
+/// present. The changed-tile area is an upper bound on
+/// the exact changed count: when twice the area is
+/// under the frame size, the count cannot reach half
+/// and the per-pixel scan is skipped. Otherwise the
+/// exact count runs with an early exit at half the
+/// frame. The armed outcome matches the uncapped
+/// `count * 2 >= w * h` test in every case: broad
+/// motion arms, and sparse pixels spread over many
+/// tiles (area at least half, exact count under half)
+/// do not.
+fn motion_trigger(
+    fresh: &[u8],
+    retained: &[u8],
+    w: u32,
+    h: u32,
+    changed: &[bool],
+) -> MotionTrigger {
+    let total = w as u64 * h as u64;
+    let changed_tile_area = changed_tile_area(w, h, changed);
+    if changed_tile_area * 2 < total {
+        return MotionTrigger {
+            changed_tile_area,
+            prefiltered: true,
+            ..MotionTrigger::default()
+        };
+    }
+    // Smallest count with count * 2 >= total.
+    let cap = total.div_ceil(2);
+    let (changed_pixels, scanned_pixels) =
+        changed_pixel_count_capped(fresh, retained, w, h, changed, cap);
+    MotionTrigger {
+        armed: changed_pixels * 2 >= total,
+        changed_tile_area,
+        scanned_pixels,
+        changed_pixels,
+        prefiltered: false,
+    }
 }
 
 /// Monotonic damage epoch. Bumped on any noted damage,
@@ -938,6 +1038,17 @@ pub struct PresentStats {
     pub bypass_presents: u64,
     /// Times a motion trigger entered the bypass.
     pub bypass_entries: u64,
+    /// Pixels the motion trigger's exact count compared
+    /// one by one, summed over in-motion presents. A
+    /// present the changed-tile-area pre-filter settles
+    /// adds zero; a present that arms stops at half the
+    /// frame.
+    pub motion_trigger_scanned_pixels: u64,
+    /// In-motion presents where the changed-tile area
+    /// alone proved the exact count cannot reach half
+    /// the frame, so the per-pixel trigger scan was
+    /// skipped.
+    pub motion_trigger_prefilter_skips: u64,
     /// Whether the bypass is holding right now: the next
     /// present inside the motion gap skips hashing.
     pub bypass_active: bool,
@@ -1218,10 +1329,21 @@ impl PresentCanvas {
         // next MOTION_BYPASS_FRAMES presents to bypass
         // copies. This frame still diffs and blits
         // normally; the count reads the pre-blit retained
-        // frame.
-        let trigger = in_motion
-            && changed_pixel_count(fresh, &self.frame, frame_w, frame_h, &changed) * 2
-                >= frame_w as u64 * frame_h as u64;
+        // frame. The trigger runs only after the epoch
+        // recheck above, so a stale-epoch present repairs
+        // in full and never arms. The changed-tile area
+        // pre-filter skips the per-pixel count when the
+        // area alone cannot reach half the frame.
+        let trigger = if in_motion {
+            let outcome = motion_trigger(fresh, &self.frame, frame_w, frame_h, &changed);
+            self.stats.motion_trigger_scanned_pixels += outcome.scanned_pixels;
+            if outcome.prefiltered {
+                self.stats.motion_trigger_prefilter_skips += 1;
+            }
+            outcome.armed
+        } else {
+            false
+        };
         let mut damage = DamageSet::new();
         for rect in noted {
             damage.add_clipped(*rect, frame_w, frame_h);
@@ -2251,6 +2373,288 @@ mod tests {
         );
         assert!(canvas.stats().bypass_active);
         assert_eq!(canvas.stats().bypass_entries, 1);
+    }
+
+    #[test]
+    fn motion_prefilter_skips_pixel_scan_below_half_tile_area() {
+        let (w, h) = (320, 240);
+        let total = w as u64 * h as u64;
+        let mut canvas = PresentCanvas::default();
+        let t0 = Instant::now();
+        let f1 = frame(w, h, [10, 10, 10, 255]);
+        canvas.present_at(&f1, w, h, w, h, 0, 0, &[], false, t0);
+        // In motion (8 ms), one 32x32 patch inside a
+        // single tile: changed-tile area 64x64, twice the
+        // area is under the frame size, so the exact
+        // count cannot reach half and must not run.
+        let mut f2 = f1.clone();
+        paint(
+            &mut f2,
+            w,
+            DamageRect {
+                x: 8,
+                y: 8,
+                w: 32,
+                h: 32,
+            },
+            [220, 0, 0, 255],
+        );
+        let changed = changed_tiles(&tile_hashes(&f2, w, h), &tile_hashes(&f1, w, h));
+        assert_eq!(changed_tile_area(w, h, &changed), 64 * 64);
+        assert!(64 * 64 * 2 < total);
+        let scanned_before = canvas.stats().motion_trigger_scanned_pixels;
+        let skips_before = canvas.stats().motion_trigger_prefilter_skips;
+        let out = canvas.present_at(
+            &f2,
+            w,
+            h,
+            w,
+            h,
+            0,
+            0,
+            &[],
+            false,
+            t0 + Duration::from_millis(8),
+        );
+        assert_eq!(out, present_full_copy(&f2, w, h, w, h, 0, 0));
+        assert_eq!(
+            canvas.stats().motion_trigger_scanned_pixels,
+            scanned_before,
+            "pre-filtered present performs no per-pixel trigger scan"
+        );
+        assert_eq!(canvas.stats().motion_trigger_prefilter_skips, skips_before + 1);
+        assert!(!canvas.stats().bypass_active);
+        assert_eq!(canvas.stats().bypass_entries, 0);
+    }
+
+    #[test]
+    fn sparse_pixels_over_many_tiles_do_not_arm() {
+        let (w, h) = (320, 240);
+        let total = w as u64 * h as u64;
+        let mut canvas = PresentCanvas::default();
+        let t0 = Instant::now();
+        let f1 = frame(w, h, [10, 10, 10, 255]);
+        canvas.present_at(&f1, w, h, w, h, 0, 0, &[], false, t0);
+        // One changed pixel in every tile: the
+        // changed-tile area is the whole frame (at least
+        // half, so the exact count runs) but the exact
+        // changed count is 20 pixels, under half.
+        let mut f2 = f1.clone();
+        let (tiles_x, tiles_y) = tile_grid(w, h);
+        for ty in 0..tiles_y {
+            for tx in 0..tiles_x {
+                paint(
+                    &mut f2,
+                    w,
+                    DamageRect {
+                        x: tx * TILE_SIZE,
+                        y: ty * TILE_SIZE,
+                        w: 1,
+                        h: 1,
+                    },
+                    [220, 0, 0, 255],
+                );
+            }
+        }
+        let changed = changed_tiles(&tile_hashes(&f2, w, h), &tile_hashes(&f1, w, h));
+        assert_eq!(changed_tile_area(w, h, &changed), total);
+        let outcome = motion_trigger(&f2, &f1, w, h, &changed);
+        assert!(!outcome.prefiltered, "tile area at half runs the exact count");
+        assert_eq!(outcome.changed_pixels, (tiles_x * tiles_y) as u64);
+        assert!(outcome.scanned_pixels > 0);
+        assert!(!outcome.armed);
+        let scanned_before = canvas.stats().motion_trigger_scanned_pixels;
+        let out = canvas.present_at(
+            &f2,
+            w,
+            h,
+            w,
+            h,
+            0,
+            0,
+            &[],
+            false,
+            t0 + Duration::from_millis(8),
+        );
+        assert_eq!(out, present_full_copy(&f2, w, h, w, h, 0, 0));
+        assert!(
+            canvas.stats().motion_trigger_scanned_pixels > scanned_before,
+            "exact count ran: tile area cleared the pre-filter"
+        );
+        assert_eq!(canvas.stats().motion_trigger_prefilter_skips, 0);
+        assert!(!canvas.stats().bypass_active);
+        assert_eq!(canvas.stats().bypass_entries, 0);
+    }
+
+    #[test]
+    fn motion_trigger_scan_stops_at_half_the_frame() {
+        let (w, h) = (320, 240);
+        let total = w as u64 * h as u64;
+        let half = total / 2;
+        let mut canvas = PresentCanvas::default();
+        let t0 = Instant::now();
+        let f1 = frame(w, h, [10, 10, 10, 255]);
+        canvas.present_at(&f1, w, h, w, h, 0, 0, &[], false, t0);
+        // 75% of pixels change, top rows first in scan
+        // order: the count reaches half at row 120 and
+        // the scan stops there instead of walking the
+        // whole changed-tile area.
+        let mut f2 = f1.clone();
+        paint(
+            &mut f2,
+            w,
+            DamageRect {
+                x: 0,
+                y: 0,
+                w,
+                h: h * 3 / 4,
+            },
+            [220, 0, 0, 255],
+        );
+        let changed = changed_tiles(&tile_hashes(&f2, w, h), &tile_hashes(&f1, w, h));
+        let outcome = motion_trigger(&f2, &f1, w, h, &changed);
+        assert!(outcome.armed);
+        assert_eq!(outcome.changed_pixels, half, "count caps at half");
+        assert_eq!(outcome.scanned_pixels, half, "every scanned pixel changed");
+        assert!(
+            outcome.scanned_pixels < outcome.changed_tile_area,
+            "scan stopped before the changed-tile area ran out: {outcome:?}"
+        );
+        let scanned_before = canvas.stats().motion_trigger_scanned_pixels;
+        let out = canvas.present_at(
+            &f2,
+            w,
+            h,
+            w,
+            h,
+            0,
+            0,
+            &[],
+            false,
+            t0 + Duration::from_millis(8),
+        );
+        assert_eq!(out, present_full_copy(&f2, w, h, w, h, 0, 0));
+        assert_eq!(
+            canvas.stats().motion_trigger_scanned_pixels - scanned_before,
+            half,
+            "present-level scan stops at half"
+        );
+        assert!(canvas.stats().bypass_active);
+        assert_eq!(canvas.bypass_remaining(), MOTION_BYPASS_FRAMES);
+        assert_eq!(canvas.stats().bypass_entries, 1);
+    }
+
+    #[test]
+    fn stale_epoch_present_never_arms_motion_bypass() {
+        let (w, h) = (320, 240);
+        let mut canvas = PresentCanvas::default();
+        let t0 = Instant::now();
+        let f1 = frame(w, h, [10, 10, 10, 255]);
+        canvas.present_at(&f1, w, h, w, h, 0, 0, &[], false, t0);
+        // Broad change inside the motion gap, but the
+        // epoch moves mid-diff: the present repairs in
+        // full and the trigger is never evaluated.
+        let mut f2 = f1.clone();
+        paint(
+            &mut f2,
+            w,
+            DamageRect {
+                x: 0,
+                y: 0,
+                w,
+                h: h * 3 / 4,
+            },
+            [220, 0, 0, 255],
+        );
+        let full_before = canvas.stats().full_presents;
+        let scanned_before = canvas.stats().motion_trigger_scanned_pixels;
+        let out = canvas.present_timed(
+            &f2,
+            w,
+            h,
+            w,
+            h,
+            0,
+            0,
+            &[],
+            false,
+            t0 + Duration::from_millis(8),
+            &|epoch| epoch.bump(),
+        );
+        assert_eq!(out, present_full_copy(&f2, w, h, w, h, 0, 0));
+        assert_eq!(canvas.stats().full_presents, full_before + 1);
+        assert_eq!(canvas.stats().motion_trigger_scanned_pixels, scanned_before);
+        assert!(!canvas.stats().bypass_active);
+        assert_eq!(canvas.stats().bypass_entries, 0);
+    }
+
+    #[test]
+    fn changed_tile_area_clips_edge_tiles() {
+        // 100x70: tiles are 64/36 across, 64/6 down.
+        let (w, h) = (100, 70);
+        let (tiles_x, tiles_y) = tile_grid(w, h);
+        assert_eq!((tiles_x, tiles_y), (2, 2));
+        let mut changed = vec![false; (tiles_x * tiles_y) as usize];
+        changed[(tiles_y - 1) as usize * tiles_x as usize + (tiles_x - 1) as usize] = true;
+        assert_eq!(changed_tile_area(w, h, &changed), 36 * 6);
+        let all = vec![true; (tiles_x * tiles_y) as usize];
+        assert_eq!(changed_tile_area(w, h, &all), w as u64 * h as u64);
+        let none = vec![false; (tiles_x * tiles_y) as usize];
+        assert_eq!(changed_tile_area(w, h, &none), 0);
+    }
+
+    #[test]
+    fn motion_trigger_odd_frame_threshold() {
+        // 5x5 = 25 pixels: count * 2 >= 25 first holds
+        // at 13, so the cap is 13, not 12.
+        let (w, h) = (5, 5);
+        let f1 = frame(w, h, [10, 10, 10, 255]);
+        let mut f2 = f1.clone();
+        paint(
+            &mut f2,
+            w,
+            DamageRect {
+                x: 0,
+                y: 0,
+                w,
+                h: 2,
+            },
+            [220, 0, 0, 255],
+        );
+        paint(
+            &mut f2,
+            w,
+            DamageRect {
+                x: 0,
+                y: 2,
+                w: 2,
+                h: 1,
+            },
+            [220, 0, 0, 255],
+        );
+        // 12 changed pixels: under the bar.
+        let changed = changed_tiles(&tile_hashes(&f2, w, h), &tile_hashes(&f1, w, h));
+        let outcome = motion_trigger(&f2, &f1, w, h, &changed);
+        assert_eq!(outcome.changed_pixels, 12);
+        assert!(!outcome.armed);
+        // One more changed pixel reaches 13 and arms;
+        // the scan stops at the cap.
+        paint(
+            &mut f2,
+            w,
+            DamageRect {
+                x: 2,
+                y: 2,
+                w: 1,
+                h: 1,
+            },
+            [220, 0, 0, 255],
+        );
+        let changed = changed_tiles(&tile_hashes(&f2, w, h), &tile_hashes(&f1, w, h));
+        let outcome = motion_trigger(&f2, &f1, w, h, &changed);
+        assert_eq!(outcome.changed_pixels, 13);
+        assert!(outcome.armed);
+        assert_eq!(outcome.scanned_pixels, 13);
     }
 
     #[test]
