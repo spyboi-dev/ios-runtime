@@ -145,3 +145,33 @@ swiftui-shadow-layout expectations: a parity scenario
 with VStack { VStack { ... } } must keep the inner
 stack as one child carrying its own spacing, distinct
 from list content (ForEach/Group) which does split.
+
+## Round 22 update (2026-12-11): flexible Slider, Divider color, Stepper label
+
+Source: codelynx/SwiftOpenUI PR #405 (11bf578). MIT; method
+and measured values only.
+
+From a Win32/macOS/Web comparison of shared layout scenarios:
+
+- Slider is flexible. In `HStack { Slider; Text("50").frame(width: 32) }`
+  SwiftUI's slider takes the row's remaining width (measured
+  >500 of a 600 px row beside the 32 pt text). 200 pt is
+  only its width where nothing offers one. A fixed-width
+  slider in a stack is a layout bug, not a style choice.
+- Divider is black at 10% over the inherited background
+  (measured 214 on a 237 background), not a fixed gray: the
+  same divider reads differently on different surfaces.
+- Stepper's label inherits the background around it; a
+  control that paints its own dialog-gray box behind its
+  label fails parity on any colored surface (their probe:
+  label takes the brush of a red .background around it).
+
+Our state: crates/swiftui has Slider and Divider nodes, but
+the layout-parity scenario set has no flexible-slider row
+case, no divider separator-color case, and no
+stepper-label-background case. Adoption:
+verify/swiftui-flex-controls — parity scenarios for the
+600-row slider case (slider >500 beside a 32 pt text,
+200 unconstrained), divider rendered as 10% black over the
+inherited background, and stepper label background
+inheritance, stacked on verify/swiftui-layout-parity.

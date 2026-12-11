@@ -99,3 +99,34 @@ site. Folded into multiproc/network expectations: any
 future guest-frame or message drain loop caps one batch
 per turn, then rechecks stop and queued sends before
 reading again.
+
+## Round 22 update (2026-12-11): Vulkan copy span vs backing allocation
+
+Source: akshaynexus/OneiOS commit 971cff6 (#232). MIT;
+semantics only.
+
+Their Vulkan DMA-BUF blit previously conflated three sizes.
+The fix keeps them distinct:
+
+- Logical span: the last visible pixel bounds each storage
+  view; the Vulkan buffer is created for the span the copy
+  actually touches.
+- Backing allocation: the real DMA-BUF length, queried via
+  lseek(SEEK_END), is what gets allocated and bound.
+- Vulkan requirement: get_buffer_memory_requirements may
+  ask for more than the span (alignment). If the
+  requirement exceeds the backing, the import is refused
+  with the slot (source/destination), span, actual
+  allocation, required bytes and alignment all named, and
+  the CPU path takes over. A zero span, a span larger than
+  the backing, or a backing over the wire cap are refused
+  the same way.
+
+Our state: metal-compat allocates its own Vulkan memory;
+there is no external DMA-BUF import surface yet, so there
+is no import site to guard today. Folded into metal-depth
+expectations: at any future external-memory import (guest
+surface textures, shared buffers), keep span, backing and
+requirement as three numbers, allocate the backing, and
+refuse typed with all four values named when the
+requirement does not fit.

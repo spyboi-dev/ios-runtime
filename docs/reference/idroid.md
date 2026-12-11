@@ -872,3 +872,38 @@ release awaited briefly on close so quick stop/start
 does not hit CAMERA_IN_USE; SO_PEERCRED validated before
 writing the stream byte. Deferred until AVFoundation
 capture is the active gap.
+
+## Round 22 update (2026-12-11): Darwin 27 pipe2 + dup3
+
+Source: tiann/iDroid commit c49ed00 (#301). GPL-3.0, oracle
+only; semantics below, no code copied.
+
+Darwin 27 added SYS_pipe2 (148) and SYS_dup3 (149) in
+previously unused BSD syscall slots. Libraries built with the
+iOS 27 SDK (libcurl 8.23.0-DEV is the observed case) call
+pipe2(fds, O_CLOEXEC | O_NONBLOCK) during multi-handle wakeup
+setup. ENOSYS there made curl_multi_init() fail with
+CURLE_OUT_OF_MEMORY (27) before any network socket opened:
+a missing syscall surfaces as a bogus allocation failure,
+not as an obvious unsupported-call error.
+
+Arm64 ABI, per the oracle:
+
+- pipe2(fildes, flags): flags in a[1]; accepted bits are
+  O_NONBLOCK, O_CLOEXEC, O_CLOFORK; unknown bits are EINVAL.
+  The fd pair returns in x0/x1 like pipe(2); libsystem_kernel
+  writes fildes[] in user space.
+- dup3(from, to, flags): flags limited to O_CLOEXEC and
+  O_CLOFORK; from == to is EINVAL (unlike dup2, which is a
+  no-op there). Replacing a descriptor notifies kevent/net
+  watchers of the old descriptor.
+
+Our state: darwin-kernel implements pipe only; pipe2 and dup3
+do not exist on origin/main. Adoption: verify/pipe2-dup3 —
+syscall entries 148/149 with the flag validation above,
+O_NONBLOCK/O_CLOEXEC applied to both ends atomically (no
+window where a concurrent fork/exec sees a plain pipe),
+dup3 close-on-replace semantics with watcher notification,
+and a probe covering unknown-flag EINVAL, dup3 from==to
+EINVAL, and a pipe2(O_CLOEXEC|O_NONBLOCK) wakeup-pair round
+trip.
