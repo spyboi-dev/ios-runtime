@@ -75,12 +75,14 @@ pub use framebuffer_fetch::{
 pub use mps::{gaussian_blur_rgba, histogram_rgba, sobel_rgba, MpsHistogram};
 pub use msl::{MslError, MslKernel, MslProgram, Uniforms};
 pub use driver_floor::{
-    apply_turnip_env_defaults, attempt_order, decide_driver, default_driver_record_path,
-    evaluate_floor, read_driver_selection, resolve_tu_debug, resolve_turnip_loader,
-    timing_mode, turnip_loader_path, write_driver_selection, DriverChoice, DriverDecision,
-    DriverFeatures, EffectiveDriver, FloorEvaluation, FloorFeature, TimingMode,
-    ADRENOTOOLS_FILE_NAME, FLOOR_FEATURES, TURNIP_DEBUG_DEFAULT, TURNIP_DRIVER_FILE_NAME,
-    TURNIP_SHIM_FILE_NAME,
+    apply_turnip_env_defaults, attempt_order, check_floor_table, decide_driver,
+    default_driver_record_path, evaluate_floor, extension_placement, floor_table_check,
+    placed_extensions, read_driver_selection, resolve_tu_debug, resolve_turnip_loader,
+    timing_mode, turnip_loader_path, write_driver_selection, CreationExtension, DriverChoice,
+    DriverDecision, DriverFeatures, EffectiveDriver, ExtensionPlacement, FloorEvaluation,
+    FloorFeature, FloorTableCheck, FloorTableEntry, TimingMode, ADRENOTOOLS_FILE_NAME,
+    CREATION_EXTENSIONS, FLOOR_FEATURES, FLOOR_TABLE, TURNIP_DEBUG_DEFAULT,
+    TURNIP_DRIVER_FILE_NAME, TURNIP_SHIM_FILE_NAME,
 };
 pub use pipeline_cache::{
     default_cache_path, PersistentPipelineCache, QuiesceOutcome, DEFAULT_QUIESCE_BUDGET,
