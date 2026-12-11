@@ -253,6 +253,12 @@ pub static SYSCALL_TABLE: &[(u32, &str)] = &[
     (140, "adjtime"),
     (142, "gethostuuid"),
     (147, "setsid"),
+    // Darwin 27 filled the two unused slots after setsid:
+    // pipe2 148, dup3 149 (round 22 reference). They have
+    // no entry in the xnu-8796 master file this table was
+    // checked against; the numbers are Darwin 27's.
+    (148, "pipe2"),
+    (149, "dup3"),
     (151, "getpgid"),
     (152, "setprivexec"),
     (153, "pread"),
@@ -915,6 +921,9 @@ mod tests {
         assert_eq!(syscall_name(69), Some("sbrk"));
         assert_eq!(syscall_name(78), Some("mincore"));
         assert_eq!(syscall_name(90), Some("dup2"));
+        // Darwin 27 slots, not in the xnu-8796 master file.
+        assert_eq!(syscall_name(148), Some("pipe2"));
+        assert_eq!(syscall_name(149), Some("dup3"));
         assert_eq!(syscall_name(95), Some("fsync"));
         assert_eq!(syscall_name(188), Some("stat"));
         assert_eq!(syscall_name(189), Some("fstat"));

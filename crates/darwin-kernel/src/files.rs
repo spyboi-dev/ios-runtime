@@ -8,7 +8,10 @@
 //! (offset included), the way the real call does; `pipe` hands
 //! out a read end and a write end over one shared in-memory
 //! buffer. Reads from an empty pipe return 0 rather than
-//! blocking: there is no blocking in this model.
+//! blocking: there is no blocking in this model. A
+//! nonblocking pipe read is the one exception: it fails
+//! EAGAIN while a writer remains, and returns 0 (EOF) once
+//! the last write end closes.
 //!
 //! Flag and seek constants are the Darwin values from
 //! `sys/fcntl.h` and `sys/unistd.h`.
@@ -22,11 +25,46 @@ use std::rc::Rc;
 pub const O_RDONLY: i32 = 0x0000;
 pub const O_WRONLY: i32 = 0x0001;
 pub const O_RDWR: i32 = 0x0002;
+pub const O_ACCMODE: i32 = 0x0003;
 pub const O_NONBLOCK: i32 = 0x0004;
 pub const O_APPEND: i32 = 0x0008;
 pub const O_CREAT: i32 = 0x0200;
 pub const O_TRUNC: i32 = 0x0400;
 pub const O_EXCL: i32 = 0x0800;
+/// Close-on-exec at `open`/`pipe2`/`dup3` time: the new
+/// descriptor carries `FD_CLOEXEC` from birth, with no window
+/// where a concurrent exec could inherit it.
+pub const O_CLOEXEC: i32 = 0x0100_0000;
+/// Close-on-fork, the `FD_CLOFORK` counterpart of `O_CLOEXEC`.
+pub const O_CLOFORK: i32 = 0x0800_0000;
+
+/// `fcntl` descriptor flags (`sys/fcntl.h`), the values
+/// `F_GETFD` returns and `F_SETFD` takes.
+pub const FD_CLOEXEC: i32 = 1;
+pub const FD_CLOFORK: i32 = 2;
+
+/// `fcntl` commands this table implements (`sys/fcntl.h`).
+pub const F_GETFD: i32 = 1;
+pub const F_SETFD: i32 = 2;
+pub const F_GETFL: i32 = 3;
+pub const F_SETFL: i32 = 4;
+
+/// Highest guest descriptor number `dup3` accepts. The table
+/// itself allocates without a hard cap, but a `dup3` target at
+/// or past the descriptor-set size the layer's `select`
+/// handles (1024) is out of range, as a target past
+/// `getdtablesize` is on Darwin.
+pub const MAX_GUEST_FD: i32 = 1024;
+
+/// Darwin errnos the descriptor calls below report.
+pub const EBADF: i32 = 9;
+pub const EAGAIN: i32 = 35;
+pub const EINVAL: i32 = 22;
+pub const EPIPE: i32 = 32;
+
+fn errno(call: &'static str, errno: i32) -> DarwinError {
+    DarwinError::SystemCall { call, errno }
+}
 
 /// `lseek` whence values.
 pub const SEEK_SET: i32 = 0;
@@ -70,13 +108,25 @@ pub struct FileState {
     pub offset: u64,
 }
 
+/// One pipe: the byte queue plus how many descriptors hold
+/// each end. The counts are what make EOF and EPIPE real: a
+/// read end sees EOF only once the last write end closes, and
+/// a write end gets EPIPE once the last read end closes. A
+/// `dup` alias counts as another holder of its end.
+#[derive(Debug)]
+pub struct PipeState {
+    buf: VecDeque<u8>,
+    readers: usize,
+    writers: usize,
+}
+
 /// What a guest file descriptor points at. A regular file is
 /// shared by reference, so `dup` aliases share one offset.
 #[derive(Debug, Clone)]
 pub enum FdTarget {
     File(Rc<RefCell<FileState>>),
-    PipeRead(Rc<RefCell<VecDeque<u8>>>),
-    PipeWrite(Rc<RefCell<VecDeque<u8>>>),
+    PipeRead(Rc<RefCell<PipeState>>),
+    PipeWrite(Rc<RefCell<PipeState>>),
     /// `/dev/null`: reads give EOF, writes are discarded.
     Null,
     /// A registered directory: readable only through
@@ -88,6 +138,75 @@ pub enum FdTarget {
 struct FdEntry {
     target: FdTarget,
     append: bool,
+    /// `FD_CLOEXEC`: close this descriptor on exec. Per
+    /// descriptor, as on Darwin: `dup`/`dup2` clear it on the
+    /// new descriptor, `dup3` sets it only from its flags.
+    cloexec: bool,
+    /// `FD_CLOFORK`: close this descriptor in a fork child.
+    /// Recorded and reported through `fcntl`; the table has
+    /// no fork of its own, so nothing here acts on it yet.
+    clofork: bool,
+    /// `O_NONBLOCK` status: an empty pipe read fails with
+    /// EAGAIN instead of returning 0. Kept per descriptor and
+    /// copied by `dup`, the way `append` already was; a
+    /// `F_SETFL` after a `dup` therefore moves only the
+    /// descriptor it names, where Darwin would move the
+    /// shared description.
+    nonblock: bool,
+    /// Access mode (`O_RDONLY`/`O_WRONLY`/`O_RDWR`) the
+    /// descriptor was created with, for `F_GETFL`.
+    accmode: i32,
+}
+
+impl FdEntry {
+    fn new(target: FdTarget) -> Self {
+        Self {
+            target,
+            append: false,
+            cloexec: false,
+            clofork: false,
+            nonblock: false,
+            accmode: O_RDONLY,
+        }
+    }
+
+    /// The entry an `open` with `flags` produces.
+    fn from_open(target: FdTarget, flags: i32) -> Self {
+        Self {
+            target,
+            append: flags & O_APPEND != 0,
+            cloexec: flags & O_CLOEXEC != 0,
+            clofork: flags & O_CLOFORK != 0,
+            nonblock: flags & O_NONBLOCK != 0,
+            accmode: flags & O_ACCMODE,
+        }
+    }
+}
+
+/// Count one more holder of a pipe end. Other targets hold no
+/// per-holder state to count.
+fn retain_target(target: &FdTarget) {
+    match target {
+        FdTarget::PipeRead(pipe) => pipe.borrow_mut().readers += 1,
+        FdTarget::PipeWrite(pipe) => pipe.borrow_mut().writers += 1,
+        _ => {}
+    }
+}
+
+/// Drop one holder of a pipe end: a close, or the descriptor
+/// a `dup2`/`dup3` replaced.
+fn release_target(target: &FdTarget) {
+    match target {
+        FdTarget::PipeRead(pipe) => {
+            let mut state = pipe.borrow_mut();
+            state.readers = state.readers.saturating_sub(1);
+        }
+        FdTarget::PipeWrite(pipe) => {
+            let mut state = pipe.borrow_mut();
+            state.writers = state.writers.saturating_sub(1);
+        }
+        _ => {}
+    }
 }
 
 /// A guest file's `stat` result: size and mode only. The mode
@@ -183,7 +302,7 @@ impl GuestFdTable {
     pub fn is_readable(&self, fd: i32) -> bool {
         match self.fds.get(&fd).map(|e| &e.target) {
             Some(FdTarget::File(_)) => true,
-            Some(FdTarget::PipeRead(buffer)) => !buffer.borrow().is_empty(),
+            Some(FdTarget::PipeRead(pipe)) => !pipe.borrow().buf.is_empty(),
             Some(FdTarget::PipeWrite(_)) => false,
             Some(FdTarget::Null) => true,
             Some(FdTarget::Dir(_)) => false,
@@ -210,6 +329,12 @@ impl GuestFdTable {
     }
 
     fn alloc_fd(&mut self, entry: FdEntry) -> i32 {
+        // Skip numbers a `dup2`/`dup3` already claimed ahead
+        // of the counter, so an allocation can never overwrite
+        // a live descriptor.
+        while self.fds.contains_key(&self.next_fd) {
+            self.next_fd += 1;
+        }
         let fd = self.next_fd;
         self.next_fd += 1;
         self.fds.insert(fd, entry);
@@ -229,20 +354,17 @@ impl GuestFdTable {
     /// missing is an error (ENOENT is 2).
     pub fn open(&mut self, path: &str, flags: i32) -> Result<i32, DarwinError> {
         if path == "/dev/null" {
-            return Ok(self.alloc_fd(FdEntry {
-                target: FdTarget::Null,
-                append: false,
-            }));
+            return Ok(self.alloc_fd(FdEntry::from_open(FdTarget::Null, flags)));
         }
         if let Some(entries) = self.dirs.get(path) {
-            return Ok(self.alloc_fd(FdEntry {
-                target: FdTarget::Dir(Rc::new(RefCell::new(DirState {
+            return Ok(self.alloc_fd(FdEntry::from_open(
+                FdTarget::Dir(Rc::new(RefCell::new(DirState {
                     path: path.to_string(),
                     entries: entries.clone(),
                     offset: 0,
                 }))),
-                append: false,
-            }));
+                flags,
+            )));
         }
         if let Some(file) = self.files.get(path) {
             if flags & O_EXCL != 0 && flags & O_CREAT != 0 {
@@ -256,10 +378,10 @@ impl GuestFdTable {
                 state.data.clear();
                 state.offset = 0;
             }
-            return Ok(self.alloc_fd(FdEntry {
-                target: FdTarget::File(Rc::clone(file)),
-                append: flags & O_APPEND != 0,
-            }));
+            return Ok(self.alloc_fd(FdEntry::from_open(
+                FdTarget::File(Rc::clone(file)),
+                flags,
+            )));
         }
         if flags & O_CREAT != 0 {
             let file = Rc::new(RefCell::new(FileState {
@@ -267,10 +389,10 @@ impl GuestFdTable {
                 offset: 0,
             }));
             self.files.insert(path.to_string(), Rc::clone(&file));
-            return Ok(self.alloc_fd(FdEntry {
-                target: FdTarget::File(file),
-                append: flags & O_APPEND != 0,
-            }));
+            return Ok(self.alloc_fd(FdEntry::from_open(
+                FdTarget::File(file),
+                flags,
+            )));
         }
         Err(DarwinError::InvalidArgument {
             call: "open unknown path",
@@ -341,10 +463,24 @@ impl GuestFdTable {
                 state.offset += n as u64;
                 Ok(out)
             }
-            FdTarget::PipeRead(buffer) => {
-                let mut buffer = buffer.borrow_mut();
-                let n = len.min(buffer.len());
-                Ok(buffer.drain(..n).collect())
+            FdTarget::PipeRead(pipe) => {
+                let mut state = pipe.borrow_mut();
+                if state.buf.is_empty() && len > 0 {
+                    // EOF once the last write end is gone,
+                    // whatever the blocking mode. With a
+                    // writer still open, a nonblocking read
+                    // fails EAGAIN; a blocking one keeps this
+                    // model's no-wait rule and returns 0.
+                    if state.writers == 0 {
+                        return Ok(Vec::new());
+                    }
+                    if entry.nonblock {
+                        return Err(errno("read", EAGAIN));
+                    }
+                    return Ok(Vec::new());
+                }
+                let n = len.min(state.buf.len());
+                Ok(state.buf.drain(..n).collect())
             }
             FdTarget::PipeWrite(_) => Err(DarwinError::InvalidArgument {
                 call: "read from a pipe write end",
@@ -463,8 +599,15 @@ impl GuestFdTable {
                 state.offset += bytes.len() as u64;
                 Ok(bytes.len())
             }
-            FdTarget::PipeWrite(buffer) => {
-                buffer.borrow_mut().extend(bytes.iter().copied());
+            FdTarget::PipeWrite(pipe) => {
+                let mut state = pipe.borrow_mut();
+                if state.readers == 0 && !bytes.is_empty() {
+                    // No read end remains: EPIPE, as a write
+                    // to a readerless pipe fails on Darwin
+                    // (the SIGPIPE half is the signal layer's).
+                    return Err(errno("write", EPIPE));
+                }
+                state.buf.extend(bytes.iter().copied());
                 Ok(bytes.len())
             }
             FdTarget::PipeRead(_) => Err(DarwinError::InvalidArgument {
@@ -479,16 +622,20 @@ impl GuestFdTable {
         }
     }
 
-    /// `close(fd)`: drops the descriptor. Closing an unknown
-    /// descriptor is an error.
+    /// `close(fd)`: drops the descriptor, releasing its hold
+    /// on a pipe end. Closing an unknown descriptor is an
+    /// error.
     pub fn close(&mut self, fd: i32) -> Result<(), DarwinError> {
-        if self.fds.remove(&fd).is_none() {
-            return Err(DarwinError::InvalidArgument {
+        match self.fds.remove(&fd) {
+            Some(entry) => {
+                release_target(&entry.target);
+                Ok(())
+            }
+            None => Err(DarwinError::InvalidArgument {
                 call: "close unknown guest fd",
                 value: fd as u64,
-            });
+            }),
         }
-        Ok(())
     }
 
     /// `lseek(fd, offset, whence)`: moves a regular file's
@@ -575,14 +722,27 @@ impl GuestFdTable {
         Ok(())
     }
 
+    /// The alias entry a `dup`/`dup2` installs: same target
+    /// and status flags as the source, descriptor flags
+    /// cleared, as Darwin clears `FD_CLOEXEC` on the new
+    /// descriptor. The caller retains the target for the new
+    /// holder.
+    fn alias_entry(source: &FdEntry) -> FdEntry {
+        FdEntry {
+            target: source.target.clone(),
+            append: source.append,
+            cloexec: false,
+            clofork: false,
+            nonblock: source.nonblock,
+            accmode: source.accmode,
+        }
+    }
+
     /// `dup(fd)`: a new descriptor sharing the same file
     /// description, offset included.
     pub fn dup(&mut self, fd: i32) -> Result<i32, DarwinError> {
-        let entry = self.entry(fd)?;
-        let cloned = FdEntry {
-            target: entry.target.clone(),
-            append: entry.append,
-        };
+        let cloned = Self::alias_entry(self.entry(fd)?);
+        retain_target(&cloned.target);
         Ok(self.alloc_fd(cloned))
     }
 
@@ -594,12 +754,49 @@ impl GuestFdTable {
             self.entry(from)?;
             return Ok(to);
         }
-        let entry = self.entry(from)?;
-        let cloned = FdEntry {
-            target: entry.target.clone(),
-            append: entry.append,
-        };
-        self.fds.remove(&to);
+        let cloned = Self::alias_entry(self.entry(from)?);
+        retain_target(&cloned.target);
+        if let Some(replaced) = self.fds.remove(&to) {
+            release_target(&replaced.target);
+        }
+        self.fds.insert(to, cloned);
+        Ok(to)
+    }
+
+    /// `dup3(from, to, flags)` (Darwin 27): `dup2` with
+    /// descriptor flags. Only `O_CLOEXEC` and `O_CLOFORK` are
+    /// accepted, `from == to` is EINVAL where `dup2` treats
+    /// it as a no-op, an unopened `from` or an out-of-range
+    /// `to` is EBADF, and an open `to` is closed first, so
+    /// its hold on a pipe end drops before the alias lands.
+    /// The new descriptor's close-on-exec/close-on-fork state
+    /// comes from `flags` alone; the status flags (nonblock,
+    /// append, access mode) carry over from `from`.
+    pub fn dup3(
+        &mut self,
+        from: i32,
+        to: i32,
+        flags: i32,
+    ) -> Result<i32, DarwinError> {
+        if flags & !(O_CLOEXEC | O_CLOFORK) != 0 {
+            return Err(errno("dup3", EINVAL));
+        }
+        if from == to {
+            return Err(errno("dup3", EINVAL));
+        }
+        if !self.fds.contains_key(&from) {
+            return Err(errno("dup3", EBADF));
+        }
+        if !(0..MAX_GUEST_FD).contains(&to) {
+            return Err(errno("dup3", EBADF));
+        }
+        let mut cloned = Self::alias_entry(self.entry(from)?);
+        cloned.cloexec = flags & O_CLOEXEC != 0;
+        cloned.clofork = flags & O_CLOFORK != 0;
+        retain_target(&cloned.target);
+        if let Some(replaced) = self.fds.remove(&to) {
+            release_target(&replaced.target);
+        }
         self.fds.insert(to, cloned);
         Ok(to)
     }
@@ -607,17 +804,71 @@ impl GuestFdTable {
     /// `pipe()`: a read end and a write end over one shared
     /// buffer, in that order.
     pub fn pipe(&mut self) -> (i32, i32) {
-        let buffer: Rc<RefCell<VecDeque<u8>>> =
-            Rc::new(RefCell::new(VecDeque::new()));
-        let read = self.alloc_fd(FdEntry {
-            target: FdTarget::PipeRead(Rc::clone(&buffer)),
-            append: false,
-        });
-        let write = self.alloc_fd(FdEntry {
-            target: FdTarget::PipeWrite(buffer),
-            append: false,
-        });
-        (read, write)
+        // Flags 0 always validate, so the fallible form
+        // cannot fail here.
+        self.pipe2(0).expect("pipe2(0) validates")
+    }
+
+    /// `pipe2(flags)` (Darwin 27): `pipe` with the ends born
+    /// carrying `flags`. Only `O_NONBLOCK`, `O_CLOEXEC`, and
+    /// `O_CLOFORK` are accepted; any other bit is EINVAL and
+    /// no descriptor is allocated. Both ends are created with
+    /// the flags already applied, so no fork or exec can
+    /// observe a plain pipe in between.
+    pub fn pipe2(&mut self, flags: i32) -> Result<(i32, i32), DarwinError> {
+        if flags & !(O_NONBLOCK | O_CLOEXEC | O_CLOFORK) != 0 {
+            return Err(errno("pipe2", EINVAL));
+        }
+        let pipe: Rc<RefCell<PipeState>> = Rc::new(RefCell::new(PipeState {
+            buf: VecDeque::new(),
+            readers: 1,
+            writers: 1,
+        }));
+        let mut read_entry = FdEntry::new(FdTarget::PipeRead(Rc::clone(&pipe)));
+        read_entry.nonblock = flags & O_NONBLOCK != 0;
+        read_entry.cloexec = flags & O_CLOEXEC != 0;
+        read_entry.clofork = flags & O_CLOFORK != 0;
+        read_entry.accmode = O_RDONLY;
+        let mut write_entry = FdEntry::new(FdTarget::PipeWrite(pipe));
+        write_entry.nonblock = flags & O_NONBLOCK != 0;
+        write_entry.cloexec = flags & O_CLOEXEC != 0;
+        write_entry.clofork = flags & O_CLOFORK != 0;
+        write_entry.accmode = O_WRONLY;
+        let read = self.alloc_fd(read_entry);
+        let write = self.alloc_fd(write_entry);
+        Ok((read, write))
+    }
+
+    /// `fcntl(fd, cmd, arg)`: the descriptor-flag and
+    /// status-flag commands. `F_GETFD` reports `FD_CLOEXEC` /
+    /// `FD_CLOFORK`, `F_SETFD` sets them, `F_GETFL` reports
+    /// the access mode plus `O_NONBLOCK`/`O_APPEND`, and
+    /// `F_SETFL` moves those two status bits. An unopened
+    /// descriptor is EBADF; any other command is EINVAL, the
+    /// same refusal Darwin gives a command it does not know.
+    pub fn fcntl(&mut self, fd: i32, cmd: i32, arg: i32) -> Result<i32, DarwinError> {
+        if !self.fds.contains_key(&fd) {
+            return Err(errno("fcntl", EBADF));
+        }
+        let entry = self.fds.get_mut(&fd).expect("checked above");
+        match cmd {
+            F_GETFD => Ok((if entry.cloexec { FD_CLOEXEC } else { 0 })
+                | (if entry.clofork { FD_CLOFORK } else { 0 })),
+            F_SETFD => {
+                entry.cloexec = arg & FD_CLOEXEC != 0;
+                entry.clofork = arg & FD_CLOFORK != 0;
+                Ok(0)
+            }
+            F_GETFL => Ok(entry.accmode
+                | if entry.nonblock { O_NONBLOCK } else { 0 }
+                | if entry.append { O_APPEND } else { 0 }),
+            F_SETFL => {
+                entry.nonblock = arg & O_NONBLOCK != 0;
+                entry.append = arg & O_APPEND != 0;
+                Ok(0)
+            }
+            _ => Err(errno("fcntl", EINVAL)),
+        }
     }
 
     /// `fstat(fd)`: size and mode of the descriptor's file.
@@ -628,9 +879,9 @@ impl GuestFdTable {
                 size: file.borrow().data.len() as u64,
                 mode: REGULAR_FILE_MODE,
             }),
-            FdTarget::PipeRead(buffer) | FdTarget::PipeWrite(buffer) => {
+            FdTarget::PipeRead(pipe) | FdTarget::PipeWrite(pipe) => {
                 Ok(GuestStat {
-                    size: buffer.borrow().len() as u64,
+                    size: pipe.borrow().buf.len() as u64,
                     mode: 0o010644, // S_IFIFO | 0644
                 })
             }
@@ -857,6 +1108,150 @@ mod tests {
         table.close(fd).unwrap();
         table.close(fd2).unwrap();
         table.close(filefd).unwrap();
+    }
+
+    fn errno_of<T: std::fmt::Debug>(result: Result<T, DarwinError>) -> i32 {
+        match result {
+            Err(DarwinError::SystemCall { errno, .. }) => errno,
+            other => panic!("expected an errno error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pipe2_rejects_unknown_flags_without_allocating() {
+        let mut table = GuestFdTable::new();
+        assert_eq!(errno_of(table.pipe2(O_APPEND)), EINVAL);
+        assert_eq!(errno_of(table.pipe2(0x1)), EINVAL);
+        assert_eq!(table.open_count(), 0);
+        // Every accepted bit together is fine.
+        let (read, write) = table
+            .pipe2(O_NONBLOCK | O_CLOEXEC | O_CLOFORK)
+            .unwrap();
+        assert_eq!(table.open_count(), 2);
+        table.close(read).unwrap();
+        table.close(write).unwrap();
+    }
+
+    #[test]
+    fn pipe2_cloexec_nonblock_wakeup_pair_round_trip() {
+        let mut table = GuestFdTable::new();
+        let (read, write) = table.pipe2(O_CLOEXEC | O_NONBLOCK).unwrap();
+        // Both ends are born close-on-exec and nonblocking.
+        for fd in [read, write] {
+            assert_eq!(table.fcntl(fd, F_GETFD, 0).unwrap(), FD_CLOEXEC);
+            assert_eq!(
+                table.fcntl(fd, F_GETFL, 0).unwrap() & O_NONBLOCK,
+                O_NONBLOCK
+            );
+        }
+        // The wakeup-pair shape: an empty nonblocking read
+        // would block, so it fails EAGAIN; after the write
+        // end signals, the byte is there to drain.
+        assert_eq!(errno_of(table.read(read, 1)), EAGAIN);
+        assert_eq!(table.write(write, b"w").unwrap(), 1);
+        assert_eq!(table.read(read, 1).unwrap(), b"w");
+        assert_eq!(errno_of(table.read(read, 1)), EAGAIN);
+        // Once the last writer closes, the same read is EOF.
+        table.close(write).unwrap();
+        assert_eq!(table.read(read, 1).unwrap(), b"");
+        table.close(read).unwrap();
+    }
+
+    #[test]
+    fn pipe_write_without_readers_is_epipe() {
+        let mut table = GuestFdTable::new();
+        let (read, write) = table.pipe();
+        table.close(read).unwrap();
+        assert_eq!(errno_of(table.write(write, b"x")), EPIPE);
+        table.close(write).unwrap();
+    }
+
+    #[test]
+    fn dup3_validates_flags_identity_and_range() {
+        let mut table = table_with_file();
+        let fd = table.open("/test.txt", O_RDONLY).unwrap();
+        assert_eq!(errno_of(table.dup3(fd, fd, 0)), EINVAL);
+        assert_eq!(errno_of(table.dup3(fd, 9, O_NONBLOCK)), EINVAL);
+        assert_eq!(errno_of(table.dup3(fd, 9, O_APPEND)), EINVAL);
+        assert_eq!(errno_of(table.dup3(99, 9, 0)), EBADF);
+        assert_eq!(errno_of(table.dup3(fd, -1, 0)), EBADF);
+        assert_eq!(errno_of(table.dup3(fd, MAX_GUEST_FD, 0)), EBADF);
+        // None of the failures installed anything.
+        assert!(!table.is_open(9));
+        table.close(fd).unwrap();
+    }
+
+    #[test]
+    fn dup3_replaces_target_and_sets_descriptor_flags() {
+        let mut table = table_with_file();
+        let (pipe_read, pipe_write) = table.pipe();
+        let file = table.open("/test.txt", O_RDONLY).unwrap();
+        // Replace the pipe write end with the file: the pipe
+        // loses its only writer, so its read end drains to
+        // EOF, and writes to the replaced number now land on
+        // the file description instead.
+        table.dup3(file, pipe_write, O_CLOEXEC | O_CLOFORK).unwrap();
+        assert_eq!(
+            table.fcntl(pipe_write, F_GETFD, 0).unwrap(),
+            FD_CLOEXEC | FD_CLOFORK
+        );
+        assert_eq!(table.read(pipe_read, 4).unwrap(), b"");
+        assert_eq!(table.read(pipe_write, 3).unwrap(), b"012");
+        // A dup3 without the flags clears both bits, and a
+        // plain dup clears them too.
+        table.dup3(file, pipe_write, 0).unwrap();
+        assert_eq!(table.fcntl(pipe_write, F_GETFD, 0).unwrap(), 0);
+        let alias = table.dup(pipe_write).unwrap();
+        assert_eq!(table.fcntl(alias, F_GETFD, 0).unwrap(), 0);
+        table.close(pipe_read).unwrap();
+        table.close(pipe_write).unwrap();
+        table.close(file).unwrap();
+        table.close(alias).unwrap();
+    }
+
+    #[test]
+    fn dup3_onto_a_pipe_read_end_moves_the_reader() {
+        let mut table = GuestFdTable::new();
+        let (read_a, write_a) = table.pipe();
+        let (read_b, write_b) = table.pipe();
+        table.write(write_b, b"bee").unwrap();
+        // Replace pipe A's read end with pipe B's: reads on
+        // the number now drain B, and A's write end has no
+        // readers left.
+        table.dup3(read_b, read_a, 0).unwrap();
+        assert_eq!(table.read(read_a, 3).unwrap(), b"bee");
+        assert_eq!(errno_of(table.write(write_a, b"x")), EPIPE);
+        table.close(read_a).unwrap();
+        table.close(write_a).unwrap();
+        table.close(read_b).unwrap();
+        table.close(write_b).unwrap();
+    }
+
+    #[test]
+    fn fcntl_moves_descriptor_and_status_flags() {
+        let mut table = GuestFdTable::new();
+        let (read, _write) = table.pipe2(O_NONBLOCK).unwrap();
+        assert_eq!(table.fcntl(read, F_GETFD, 0).unwrap(), 0);
+        table.fcntl(read, F_SETFD, FD_CLOEXEC).unwrap();
+        assert_eq!(table.fcntl(read, F_GETFD, 0).unwrap(), FD_CLOEXEC);
+        // Clearing O_NONBLOCK returns the empty read to the
+        // model's blocking answer of 0.
+        table.fcntl(read, F_SETFL, 0).unwrap();
+        assert_eq!(table.read(read, 1).unwrap(), b"");
+        table.fcntl(read, F_SETFL, O_NONBLOCK).unwrap();
+        assert_eq!(errno_of(table.read(read, 1)), EAGAIN);
+        assert_eq!(errno_of(table.fcntl(99, F_GETFD, 0)), EBADF);
+        assert_eq!(errno_of(table.fcntl(read, 77, 0)), EINVAL);
+        table.close(read).unwrap();
+        table.close(_write).unwrap();
+    }
+
+    #[test]
+    fn open_cloexec_flag_is_visible_through_fcntl() {
+        let mut table = table_with_file();
+        let fd = table.open("/test.txt", O_RDONLY | O_CLOEXEC).unwrap();
+        assert_eq!(table.fcntl(fd, F_GETFD, 0).unwrap(), FD_CLOEXEC);
+        table.close(fd).unwrap();
     }
 
     #[test]

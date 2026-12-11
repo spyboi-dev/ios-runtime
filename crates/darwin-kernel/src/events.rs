@@ -201,6 +201,23 @@ impl Kqueue {
         }
     }
 
+    /// Drop every registration watching descriptor `fd`, and
+    /// return how many went. This is the watcher half of a
+    /// close: when a descriptor closes (directly, or because
+    /// `dup2`/`dup3` replaced it), Darwin removes the kevents
+    /// that reference it, so the number must not keep
+    /// reporting readiness for whatever description lands on
+    /// it next. Only the descriptor filters go; timers, user
+    /// events, and signal watches key on other idents.
+    pub fn forget_fd(&mut self, fd: u64) -> usize {
+        let before = self.registrations.len();
+        self.registrations.retain(|r| {
+            !(r.ident == fd
+                && matches!(r.filter, EVFILT_READ | EVFILT_WRITE | EVFILT_VNODE))
+        });
+        before - self.registrations.len()
+    }
+
     /// Latch a user event: the next `pending` call reports it.
     pub fn trigger_user(&mut self, ident: u64, data: i64) {
         if let Some(reg) = self.find(ident, EVFILT_USER) {
@@ -393,5 +410,27 @@ mod tests {
         let fired = kq.pending(0, &readable, &writable);
         assert_eq!(fired.len(), 1);
         assert_eq!(fired[0].ident, 3);
+    }
+
+    #[test]
+    fn forget_fd_drops_only_descriptor_watches() {
+        let mut kq = Kqueue::new();
+        kq.register(
+            &[
+                Kevent::new(3, EVFILT_READ, EV_ADD),
+                Kevent::new(3, EVFILT_WRITE, EV_ADD),
+                Kevent::new(4, EVFILT_READ, EV_ADD),
+                Kevent::new(3, EVFILT_USER, EV_ADD),
+            ],
+            0,
+        );
+        assert_eq!(kq.forget_fd(3), 2);
+        assert_eq!(kq.registration_count(), 2);
+        // The other descriptor and the user event survive.
+        let readable = |_: u64| true;
+        let fired = kq.pending(0, &readable, &readable);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].ident, 4);
+        assert_eq!(kq.forget_fd(99), 0);
     }
 }
