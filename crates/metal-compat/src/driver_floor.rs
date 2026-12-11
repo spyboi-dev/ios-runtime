@@ -272,6 +272,10 @@ impl OptionalFeature {
             }
             Self::MultiViewport => features.multi_viewport,
             Self::VertexPipelineStoresAndAtomics => features.vertex_pipeline_stores_and_atomics,
+        }
+    }
+}
+
 /// One Vulkan device extension device creation may enable.
 /// `vulkan.rs` builds its `enabled_extension_names` from
 /// [`CREATION_EXTENSIONS`] only, so an extension that is
@@ -329,6 +333,7 @@ pub const OPTIONAL_FEATURES: [OptionalFeature; 5] = [
 /// split by tier: missing-required gates the device,
 /// missing-optional travels with the capability report and
 /// refuses individual pipelines.
+
 /// Every extension device creation may enable, in enable
 /// order. This is the single creation-extensions source
 /// list: required, optional, tile-image, and calibrated
