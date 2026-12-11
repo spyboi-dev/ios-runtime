@@ -5104,10 +5104,14 @@ impl SwiftUIRuntime {
                 Ok(id)
             }
             ViewNode::EmptyView => {
-                // `create_view` rejects a zero-size frame, so an
-                // empty view is the smallest frame it accepts.
+                // `create_view` rejects a zero-size frame, so
+                // create at the smallest accepted size, then
+                // restore the laid-out frame: an empty view
+                // occupies no space in its stack, and the 1x1
+                // placeholder would overlap the next neighbor.
                 let tiny = CGRect::new(frame.x(), frame.y(), 1.0, 1.0);
                 let id = self.ui.create_view("UIView", tiny)?;
+                self.ui.view_mut(id)?.frame = frame;
                 Ok(id)
             }
             ViewNode::ColorView { color } => {
