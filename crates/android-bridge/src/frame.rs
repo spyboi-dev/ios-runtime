@@ -6,6 +6,22 @@
 //! each frame as it renders. The launcher can also pull the latest
 //! frame into its own buffer. The bytes are row-major, top to
 //! bottom, four bytes per pixel, `stride` bytes per row.
+//!
+//! IOSurface front buffers enter through the same sink: a
+//! surface is validated as a scanout front buffer (non-planar,
+//! 1×1 element, row bounds checked against the allocation) and
+//! converted to the RGBA8 frame the launcher consumes. `RGhA`
+//! (RGBA16F) half-float rows convert to opaque RGBA8 with
+//! unaligned-safe reads; the `BGRA` path converts by channel
+//! order; `RGBA` copies its visible rows. A refused front
+//! buffer delivers nothing, so the retained frame stays the
+//! last good one.
+
+use darwin_kernel::iokit::{
+    iosurface_convert_rgba16f_to_rgba8, iosurface_validate_allocation_front_buffer,
+    IOSurfaceAllocation, IOSurfaceFrontBufferError, IOSURFACE_FORMAT_BGRA,
+    IOSURFACE_FORMAT_RGHA, IOSURFACE_FORMAT_RGBA,
+};
 
 /// Push callback: RGBA bytes, width, height, stride in bytes.
 /// The bytes are valid only for the call.
@@ -35,6 +51,91 @@ impl Frame {
     }
 }
 
+/// Why an IOSurface front buffer was refused at scanout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IOSurfaceScanoutError {
+    /// The surface failed front-buffer validation (planar,
+    /// narrow rows, truncated final row, overflow).
+    FrontBuffer(IOSurfaceFrontBufferError),
+    /// The surface validated but its pixel format has no
+    /// scanout conversion (the biplanar video formats are
+    /// refused earlier, as planar).
+    UnsupportedFormat { pixel_format: u32 },
+}
+
+impl From<IOSurfaceFrontBufferError> for IOSurfaceScanoutError {
+    fn from(err: IOSurfaceFrontBufferError) -> Self {
+        Self::FrontBuffer(err)
+    }
+}
+
+impl std::fmt::Display for IOSurfaceScanoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FrontBuffer(err) => write!(f, "{}", err),
+            Self::UnsupportedFormat { pixel_format } => write!(
+                f,
+                "IOSurface format {:#010x} has no scanout conversion",
+                pixel_format
+            ),
+        }
+    }
+}
+
+impl std::error::Error for IOSurfaceScanoutError {}
+
+/// Convert an IOSurface front buffer to the tightly packed
+/// RGBA8 frame the launcher consumes. The surface is
+/// validated first (non-planar, 1×1 element, rows covering
+/// the visible width, final visible row inside `pixels`),
+/// so no conversion reads past the allocation. `RGhA`
+/// half-float rows convert to opaque RGBA8; `BGRA` swaps
+/// to RGBA channel order; `RGBA` copies its visible rows.
+pub fn iosurface_scanout_frame(
+    allocation: &IOSurfaceAllocation,
+    pixels: &[u8],
+) -> Result<Frame, IOSurfaceScanoutError> {
+    let front = iosurface_validate_allocation_front_buffer(allocation, pixels.len())?;
+    let width = front.width as u32;
+    let height = front.height as u32;
+    let stride = width * 4;
+    let mut rgba = vec![0u8; front.width * front.height * 4];
+    match allocation.pixel_format {
+        IOSURFACE_FORMAT_RGHA => {
+            iosurface_convert_rgba16f_to_rgba8(
+                pixels,
+                front.width,
+                front.height,
+                front.bytes_per_row,
+                &mut rgba,
+            )?;
+        }
+        IOSURFACE_FORMAT_RGBA | IOSURFACE_FORMAT_BGRA => {
+            let swap = allocation.pixel_format == IOSURFACE_FORMAT_BGRA;
+            for y in 0..front.height {
+                let src = y * front.bytes_per_row;
+                let dst = y * front.visible_row_bytes;
+                rgba[dst..dst + front.visible_row_bytes]
+                    .copy_from_slice(&pixels[src..src + front.visible_row_bytes]);
+                if swap {
+                    for pixel in rgba[dst..dst + front.visible_row_bytes].chunks_exact_mut(4) {
+                        pixel.swap(0, 2);
+                    }
+                }
+            }
+        }
+        pixel_format => {
+            return Err(IOSurfaceScanoutError::UnsupportedFormat { pixel_format });
+        }
+    }
+    Ok(Frame {
+        width,
+        height,
+        stride,
+        rgba,
+    })
+}
+
 /// Holds the latest frame and the push callback.
 #[derive(Debug, Default)]
 pub struct FrameSink {
@@ -54,6 +155,20 @@ impl FrameSink {
     /// latest frame is not re-sent on registration.
     pub fn register_callback(&mut self, cb: Option<FrameCallback>) {
         self.callback = cb;
+    }
+
+    /// Present an IOSurface front buffer: validate it,
+    /// convert it to an RGBA8 frame, and deliver that
+    /// frame. A refused front buffer delivers nothing;
+    /// the retained frame stays the last good one.
+    pub fn deliver_iosurface(
+        &mut self,
+        allocation: &IOSurfaceAllocation,
+        pixels: &[u8],
+    ) -> Result<(), IOSurfaceScanoutError> {
+        let frame = iosurface_scanout_frame(allocation, pixels)?;
+        self.deliver(frame);
+        Ok(())
     }
 
     /// Store a frame as latest and push it to the callback.
