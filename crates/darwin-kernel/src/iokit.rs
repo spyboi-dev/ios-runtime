@@ -96,11 +96,20 @@ pub const IOSURFACE_LOSSLESS_FORMATS: [u32; 3] = [
 /// (`kCVPixelFormatType_32BGRA` / `32RGBA`); metal-compat
 /// names the same byte orders `BGRA8Unorm` / `RGBA8Unorm`.
 /// `420v` and `x420` are the biplanar video formats
-/// metal-compat's `BiplanarFormat` names.
+/// metal-compat's `BiplanarFormat` names. `RGhA` is the
+/// RGBA16F format (`kCVPixelFormatType_64RGBAHalf`): four
+/// IEEE half-float channels, eight bytes per pixel, the
+/// wide-gamut/EDR surface `kCAContentsFormatRGBA16Float`
+/// contents allocate.
 pub const IOSURFACE_FORMAT_BGRA: u32 = iosurface_fourcc(*b"BGRA");
 pub const IOSURFACE_FORMAT_RGBA: u32 = iosurface_fourcc(*b"RGBA");
+pub const IOSURFACE_FORMAT_RGHA: u32 = iosurface_fourcc(*b"RGhA");
 pub const IOSURFACE_FORMAT_420V: u32 = iosurface_fourcc(*b"420v");
 pub const IOSURFACE_FORMAT_X420: u32 = iosurface_fourcc(*b"x420");
+
+/// Bytes per pixel of an `RGhA` surface: four half-float
+/// channels.
+pub const IOSURFACE_RGHA_BYTES_PER_PIXEL: usize = 8;
 
 /// `kIOReturnUnsupported` (`IOKit/IOReturn.h`): the refusal
 /// a user-client caller surfaces for a format it cannot
@@ -137,6 +146,7 @@ pub fn classify_iosurface_format(pixel_format: u32) -> IOSurfaceFormatClass {
     match pixel_format {
         IOSURFACE_FORMAT_BGRA
         | IOSURFACE_FORMAT_RGBA
+        | IOSURFACE_FORMAT_RGHA
         | IOSURFACE_FORMAT_420V
         | IOSURFACE_FORMAT_X420 => IOSurfaceFormatClass::Linear,
         _ => IOSurfaceFormatClass::Unknown,
@@ -285,6 +295,7 @@ fn iosurface_plane_specs(
 ) -> Vec<(usize, usize, usize)> {
     match pixel_format {
         IOSURFACE_FORMAT_BGRA | IOSURFACE_FORMAT_RGBA => vec![(width, height, 4)],
+        IOSURFACE_FORMAT_RGHA => vec![(width, height, IOSURFACE_RGHA_BYTES_PER_PIXEL)],
         IOSURFACE_FORMAT_420V => vec![
             (width, height, 1),
             (width.div_ceil(2), height.div_ceil(2), 2),
@@ -377,6 +388,298 @@ pub fn iosurface_allocate(
         planes,
         total_size: offset,
     })
+}
+
+/// Why a front buffer was refused at scanout. Each refusal
+/// is typed so the present path can drop the frame and keep
+/// the previous one instead of reading past the allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IOSurfaceFrontBufferError {
+    /// Zero width or height.
+    InvalidGeometry { width: usize, height: usize },
+    /// The surface is planar; scanout takes one plane.
+    Planar { plane_count: usize },
+    /// The surface element is not 1×1 (a blocked or
+    /// subsampled element layout scanout does not walk).
+    ElementNot1x1 {
+        element_width: usize,
+        element_height: usize,
+    },
+    /// `bytes_per_row` does not cover one visible row.
+    RowTooNarrow {
+        bytes_per_row: usize,
+        required: usize,
+    },
+    /// The final visible row runs past `alloc_size`.
+    Truncated { needed: usize, alloc_size: usize },
+    /// The geometry's byte size overflows `usize`.
+    Overflow {
+        width: usize,
+        height: usize,
+        bytes_per_element: usize,
+        bytes_per_row: usize,
+    },
+}
+
+impl IOSurfaceFrontBufferError {
+    /// The `IOReturn` a user-client caller surfaces for
+    /// this refusal.
+    pub fn io_return(&self) -> i32 {
+        match self {
+            Self::Overflow { .. } => IO_RETURN_NO_MEMORY,
+            _ => IO_RETURN_BAD_ARGUMENT,
+        }
+    }
+}
+
+impl std::fmt::Display for IOSurfaceFrontBufferError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidGeometry { width, height } => {
+                write!(f, "invalid front-buffer geometry {}x{}", width, height)
+            }
+            Self::Planar { plane_count } => {
+                write!(f, "front buffer has {} planes; scanout takes one", plane_count)
+            }
+            Self::ElementNot1x1 {
+                element_width,
+                element_height,
+            } => write!(
+                f,
+                "front-buffer element is {}x{}; scanout takes 1x1",
+                element_width, element_height
+            ),
+            Self::RowTooNarrow {
+                bytes_per_row,
+                required,
+            } => write!(
+                f,
+                "front-buffer bytes_per_row {} does not cover a {}-byte row",
+                bytes_per_row, required
+            ),
+            Self::Truncated { needed, alloc_size } => write!(
+                f,
+                "front buffer needs {} bytes for its final row; allocation is {}",
+                needed, alloc_size
+            ),
+            Self::Overflow {
+                width,
+                height,
+                bytes_per_element,
+                bytes_per_row,
+            } => write!(
+                f,
+                "front-buffer geometry {}x{} at {} bytes per element, {} per row, overflows",
+                width, height, bytes_per_element, bytes_per_row
+            ),
+        }
+    }
+}
+
+impl std::error::Error for IOSurfaceFrontBufferError {}
+
+/// A front buffer that passed scanout validation: the
+/// visible-row geometry the present path may read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IOSurfaceFrontBuffer {
+    pub width: usize,
+    pub height: usize,
+    pub bytes_per_element: usize,
+    pub bytes_per_row: usize,
+    /// Bytes of one visible row: `width * bytes_per_element`.
+    pub visible_row_bytes: usize,
+    /// Bytes through the end of the final visible row:
+    /// `(height - 1) * bytes_per_row + visible_row_bytes`.
+    /// This is the extent scanout reads; row padding after
+    /// the final row is not required to exist.
+    pub visible_bytes: usize,
+}
+
+/// Validate a surface as a scanout front buffer: non-planar,
+/// 1×1 element, `bytes_per_row` covers `width *
+/// bytes_per_element`, and the final visible row fits
+/// within `alloc_size`. All arithmetic is checked, so a
+/// geometry whose byte size overflows is refused typed
+/// rather than wrapping into a small in-bounds extent.
+#[allow(clippy::too_many_arguments)]
+pub fn iosurface_validate_front_buffer(
+    width: usize,
+    height: usize,
+    plane_count: usize,
+    element_width: usize,
+    element_height: usize,
+    bytes_per_element: usize,
+    bytes_per_row: usize,
+    alloc_size: usize,
+) -> Result<IOSurfaceFrontBuffer, IOSurfaceFrontBufferError> {
+    if width == 0 || height == 0 {
+        return Err(IOSurfaceFrontBufferError::InvalidGeometry { width, height });
+    }
+    if plane_count != 1 {
+        return Err(IOSurfaceFrontBufferError::Planar { plane_count });
+    }
+    if element_width != 1 || element_height != 1 {
+        return Err(IOSurfaceFrontBufferError::ElementNot1x1 {
+            element_width,
+            element_height,
+        });
+    }
+    let overflow = IOSurfaceFrontBufferError::Overflow {
+        width,
+        height,
+        bytes_per_element,
+        bytes_per_row,
+    };
+    let visible_row_bytes = width.checked_mul(bytes_per_element).ok_or(overflow)?;
+    if bytes_per_row < visible_row_bytes {
+        return Err(IOSurfaceFrontBufferError::RowTooNarrow {
+            bytes_per_row,
+            required: visible_row_bytes,
+        });
+    }
+    let visible_bytes = (height - 1)
+        .checked_mul(bytes_per_row)
+        .and_then(|rows| rows.checked_add(visible_row_bytes))
+        .ok_or(overflow)?;
+    if visible_bytes > alloc_size {
+        return Err(IOSurfaceFrontBufferError::Truncated {
+            needed: visible_bytes,
+            alloc_size,
+        });
+    }
+    Ok(IOSurfaceFrontBuffer {
+        width,
+        height,
+        bytes_per_element,
+        bytes_per_row,
+        visible_row_bytes,
+        visible_bytes,
+    })
+}
+
+/// Validate an allocated surface as a scanout front buffer
+/// against the `alloc_size` bytes backing it. Allocations
+/// from [`iosurface_allocate`] carry 1×1 elements, so the
+/// element check is structural here; the plane, row, and
+/// final-row checks are the live ones.
+pub fn iosurface_validate_allocation_front_buffer(
+    allocation: &IOSurfaceAllocation,
+    alloc_size: usize,
+) -> Result<IOSurfaceFrontBuffer, IOSurfaceFrontBufferError> {
+    let plane = allocation.plane(0);
+    iosurface_validate_front_buffer(
+        allocation.width,
+        allocation.height,
+        allocation.plane_count(),
+        1,
+        1,
+        plane.map_or(0, |p| p.bytes_per_element),
+        plane.map_or(0, |p| p.bytes_per_row),
+        alloc_size,
+    )
+}
+
+/// Decode one IEEE 754 half-float bit pattern to `f32`.
+/// Subnormals, infinities, and NaNs decode per the format;
+/// the conversion to a display byte decides their fate.
+pub fn iosurface_half_to_f32(bits: u16) -> f32 {
+    let sign = (bits >> 15) & 1;
+    let exponent = (bits >> 10) & 0x1f;
+    let mantissa = bits & 0x3ff;
+    let value = if exponent == 0x1f {
+        if mantissa == 0 {
+            f32::INFINITY
+        } else {
+            f32::NAN
+        }
+    } else if exponent == 0 {
+        // Subnormal (or zero): mantissa / 1024 * 2^-14.
+        (mantissa as f32) * (1.0 / 16_777_216.0)
+    } else {
+        (1.0 + mantissa as f32 / 1024.0) * f32::powi(2.0, exponent as i32 - 15)
+    };
+    if sign == 1 {
+        -value
+    } else {
+        value
+    }
+}
+
+/// One half-float channel as an opaque-display byte: NaN
+/// reads as 0, values clamp to [0, 1] (HDR headroom above
+/// 1.0 saturates, negatives floor), and the clamped value
+/// scales by 255 rounded to nearest.
+pub fn iosurface_half_to_unorm8(bits: u16) -> u8 {
+    let value = iosurface_half_to_f32(bits);
+    if value.is_nan() || value <= 0.0 {
+        return 0;
+    }
+    if value >= 1.0 {
+        return 255;
+    }
+    (value * 255.0 + 0.5) as u8
+}
+
+/// Read one half-float channel from `bytes` at `offset`.
+/// The two bytes are copied out before decoding, so the
+/// read is safe at any alignment: scanout rows are not
+/// guaranteed half-aligned, and an unaligned `__fp16` load
+/// is exactly what this avoids. Callers pass offsets the
+/// front-buffer validation already proved in bounds.
+fn iosurface_read_half(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+/// Convert one `RGhA` pixel (four little-endian halves,
+/// R, G, B, A) to an opaque RGBA8 pixel. The panel link
+/// is opaque, so alpha is forced to 255 whatever the
+/// surface stored.
+pub fn iosurface_rgba16f_pixel_to_rgba8(pixel: &[u8; IOSURFACE_RGHA_BYTES_PER_PIXEL]) -> [u8; 4] {
+    [
+        iosurface_half_to_unorm8(iosurface_read_half(pixel, 0)),
+        iosurface_half_to_unorm8(iosurface_read_half(pixel, 2)),
+        iosurface_half_to_unorm8(iosurface_read_half(pixel, 4)),
+        255,
+    ]
+}
+
+/// Convert a validated `RGhA` front buffer to tightly
+/// packed RGBA8 rows in `dst` (`width * height * 4`
+/// bytes). The source is validated first, against its own
+/// length as the allocation size, so a truncated or
+/// narrow-row buffer is refused typed and `dst` is left
+/// untouched. Source reads go through byte copies, never
+/// aligned half loads.
+pub fn iosurface_convert_rgba16f_to_rgba8(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    bytes_per_row: usize,
+    dst: &mut [u8],
+) -> Result<(), IOSurfaceFrontBufferError> {
+    let front = iosurface_validate_front_buffer(
+        width,
+        height,
+        1,
+        1,
+        1,
+        IOSURFACE_RGHA_BYTES_PER_PIXEL,
+        bytes_per_row,
+        src.len(),
+    )?;
+    let dst_row = front.width * 4;
+    debug_assert!(dst.len() >= dst_row * front.height);
+    for y in 0..front.height {
+        let src_row = y * front.bytes_per_row;
+        for x in 0..front.width {
+            let at = src_row + x * IOSURFACE_RGHA_BYTES_PER_PIXEL;
+            let mut pixel = [0u8; IOSURFACE_RGHA_BYTES_PER_PIXEL];
+            pixel.copy_from_slice(&src[at..at + IOSURFACE_RGHA_BYTES_PER_PIXEL]);
+            let out = y * dst_row + x * 4;
+            dst[out..out + 4].copy_from_slice(&iosurface_rgba16f_pixel_to_rgba8(&pixel));
+        }
+    }
+    Ok(())
 }
 
 /// One registered device: name, IOKit class, string properties,
@@ -873,5 +1176,284 @@ mod tests {
         let surface = iosurface_allocate(1280, 720, IOSURFACE_FORMAT_420V, 1).unwrap();
         assert_eq!(surface.plane_count(), 2);
         assert_eq!((surface.width, surface.height), (1280, 720));
+    }
+
+    #[test]
+    fn probe_iosurface_rgba16f_geometry_aligned() {
+        // Probe gate (verify/iosurface-rgba16f): RGhA
+        // allocates as a single-plane linear format at
+        // eight bytes per pixel, with the same 64-byte
+        // aligned geometry as the 8-bit formats.
+        assert_eq!(
+            classify_iosurface_format(IOSURFACE_FORMAT_RGHA),
+            IOSurfaceFormatClass::Linear
+        );
+        let surface = iosurface_allocate(100, 50, IOSURFACE_FORMAT_RGHA, 8).unwrap();
+        assert_eq!(surface.plane_count(), 1);
+        let plane = surface.plane(0).unwrap();
+        assert_eq!(plane.bytes_per_element, 8);
+        // 100 * 8 = 800, aligned up to a multiple of 64.
+        assert_eq!(surface.bytes_per_row(), 832);
+        assert_eq!(plane.offset, 0);
+        assert_eq!(surface.total_size, 832 * 50);
+
+        let surface = iosurface_allocate(1920, 1080, IOSURFACE_FORMAT_RGHA, 8).unwrap();
+        assert_eq!(surface.bytes_per_row(), 15360);
+        assert_eq!(surface.total_size, 15360 * 1080);
+
+        for (width, height) in [(1usize, 1usize), (3, 7), (333, 111), (1024, 768)] {
+            let surface = iosurface_allocate(width, height, IOSURFACE_FORMAT_RGHA, 8).unwrap();
+            assert_eq!(surface.pixel_format, IOSURFACE_FORMAT_RGHA);
+            let plane = surface.plane(0).unwrap();
+            assert_eq!(plane.bytes_per_row % 64, 0);
+            assert_eq!(plane.offset % 64, 0);
+            assert_eq!(
+                plane.bytes_per_row,
+                iosurface_bytes_per_row(width, IOSURFACE_RGHA_BYTES_PER_PIXEL)
+            );
+            assert!(plane.bytes_per_row >= width * IOSURFACE_RGHA_BYTES_PER_PIXEL);
+            assert_eq!(surface.total_size, plane.bytes_per_row * height);
+        }
+
+        // The 8-bit bytes-per-element does not satisfy the
+        // half-float format.
+        assert_eq!(
+            iosurface_allocate(64, 64, IOSURFACE_FORMAT_RGHA, 4).unwrap_err(),
+            IOSurfaceAllocError::BytesPerElementMismatch {
+                pixel_format: IOSURFACE_FORMAT_RGHA,
+                expected: 8,
+                got: 4
+            }
+        );
+        // RGhA allocating does not open the lossless family:
+        // `&RhA` is still refused typed, before geometry.
+        assert_eq!(
+            classify_iosurface_format(IOSURFACE_FORMAT_LOSSLESS_RHA),
+            IOSurfaceFormatClass::Lossless
+        );
+        assert!(
+            iosurface_allocate(64, 64, IOSURFACE_FORMAT_LOSSLESS_RHA, 8)
+                .unwrap_err()
+                .is_lossless_refusal()
+        );
+    }
+
+    #[test]
+    fn probe_iosurface_front_buffer_validation() {
+        // Probe gate (verify/iosurface-rgba16f): a front
+        // buffer validates when it is non-planar, 1x1
+        // element, its rows cover the visible width, and
+        // its final visible row fits the allocation; each
+        // violation is refused typed.
+        // 100x50 RGhA: rows of 832, visible row 800 bytes.
+        let front = iosurface_validate_front_buffer(100, 50, 1, 1, 1, 8, 832, 832 * 50).unwrap();
+        assert_eq!(front.visible_row_bytes, 800);
+        assert_eq!(front.visible_bytes, 49 * 832 + 800);
+        // The final row needs no padding after it: an
+        // allocation ending exactly at the final visible
+        // byte still validates.
+        let exact = 49 * 832 + 800;
+        assert_eq!(
+            iosurface_validate_front_buffer(100, 50, 1, 1, 1, 8, 832, exact)
+                .unwrap()
+                .visible_bytes,
+            exact
+        );
+        // One byte short of the final visible row refuses.
+        assert_eq!(
+            iosurface_validate_front_buffer(100, 50, 1, 1, 1, 8, 832, exact - 1).unwrap_err(),
+            IOSurfaceFrontBufferError::Truncated {
+                needed: exact,
+                alloc_size: exact - 1
+            }
+        );
+        // A row narrower than the visible row refuses even
+        // with a large allocation behind it.
+        assert_eq!(
+            iosurface_validate_front_buffer(100, 50, 1, 1, 1, 8, 799, usize::MAX / 2)
+                .unwrap_err(),
+            IOSurfaceFrontBufferError::RowTooNarrow {
+                bytes_per_row: 799,
+                required: 800
+            }
+        );
+        // Planar and blocked-element surfaces refuse.
+        assert_eq!(
+            iosurface_validate_front_buffer(100, 50, 2, 1, 1, 8, 832, 832 * 50).unwrap_err(),
+            IOSurfaceFrontBufferError::Planar { plane_count: 2 }
+        );
+        assert_eq!(
+            iosurface_validate_front_buffer(100, 50, 0, 1, 1, 8, 832, 832 * 50).unwrap_err(),
+            IOSurfaceFrontBufferError::Planar { plane_count: 0 }
+        );
+        assert_eq!(
+            iosurface_validate_front_buffer(100, 50, 1, 2, 1, 8, 832, 832 * 50).unwrap_err(),
+            IOSurfaceFrontBufferError::ElementNot1x1 {
+                element_width: 2,
+                element_height: 1
+            }
+        );
+        assert_eq!(
+            iosurface_validate_front_buffer(100, 50, 1, 1, 2, 8, 832, 832 * 50).unwrap_err(),
+            IOSurfaceFrontBufferError::ElementNot1x1 {
+                element_width: 1,
+                element_height: 2
+            }
+        );
+        for (width, height) in [(0usize, 50usize), (100, 0)] {
+            assert_eq!(
+                iosurface_validate_front_buffer(width, height, 1, 1, 1, 8, 832, 832 * 50)
+                    .unwrap_err(),
+                IOSurfaceFrontBufferError::InvalidGeometry { width, height }
+            );
+        }
+        // Refusals surface as kIOReturnBadArgument.
+        assert_eq!(
+            iosurface_validate_front_buffer(100, 50, 2, 1, 1, 8, 832, 0)
+                .unwrap_err()
+                .io_return(),
+            IO_RETURN_BAD_ARGUMENT
+        );
+
+        // An allocation validates against its own total
+        // size, and a biplanar allocation refuses as a
+        // front buffer.
+        let surface = iosurface_allocate(64, 32, IOSURFACE_FORMAT_RGHA, 8).unwrap();
+        let front =
+            iosurface_validate_allocation_front_buffer(&surface, surface.total_size).unwrap();
+        assert_eq!(front.bytes_per_row, surface.bytes_per_row());
+        assert!(matches!(
+            iosurface_validate_allocation_front_buffer(&surface, surface.total_size - 64),
+            Err(IOSurfaceFrontBufferError::Truncated { .. })
+        ));
+        let biplanar = iosurface_allocate(64, 32, IOSURFACE_FORMAT_420V, 1).unwrap();
+        assert_eq!(
+            iosurface_validate_allocation_front_buffer(&biplanar, biplanar.total_size)
+                .unwrap_err(),
+            IOSurfaceFrontBufferError::Planar { plane_count: 2 }
+        );
+    }
+
+    #[test]
+    fn probe_iosurface_front_buffer_overflow_refused() {
+        // Probe gate (verify/iosurface-rgba16f): geometry
+        // whose byte size overflows usize is refused typed
+        // instead of wrapping into a small in-bounds
+        // extent.
+        // Visible row width overflows.
+        assert!(matches!(
+            iosurface_validate_front_buffer(usize::MAX / 4, 2, 1, 1, 1, 8, usize::MAX, usize::MAX),
+            Err(IOSurfaceFrontBufferError::Overflow { .. })
+        ));
+        // Row fits; the final-row extent overflows.
+        assert!(matches!(
+            iosurface_validate_front_buffer(1 << 32, 1 << 32, 1, 1, 1, 8, 1 << 36, usize::MAX),
+            Err(IOSurfaceFrontBufferError::Overflow { .. })
+        ));
+        assert_eq!(
+            iosurface_validate_front_buffer(usize::MAX / 4, 2, 1, 1, 1, 8, usize::MAX, usize::MAX)
+                .unwrap_err()
+                .io_return(),
+            IO_RETURN_NO_MEMORY
+        );
+    }
+
+    #[test]
+    fn probe_iosurface_half_conversion_values() {
+        // Probe gate (verify/iosurface-rgba16f): known
+        // half values convert to the expected opaque
+        // RGBA8 bytes, with clamping at both ends.
+        // 0.0, 0.25, 0.5, 1.0 decode exactly.
+        assert_eq!(iosurface_half_to_f32(0x0000), 0.0);
+        assert_eq!(iosurface_half_to_f32(0x3400), 0.25);
+        assert_eq!(iosurface_half_to_f32(0x3800), 0.5);
+        assert_eq!(iosurface_half_to_f32(0x3c00), 1.0);
+        assert_eq!(iosurface_half_to_f32(0x4000), 2.0);
+        assert_eq!(iosurface_half_to_f32(0xbc00), -1.0);
+        assert_eq!(iosurface_half_to_f32(0x7c00), f32::INFINITY);
+        assert!(iosurface_half_to_f32(0x7e00).is_nan());
+        // Smallest subnormal: 2^-24.
+        assert_eq!(iosurface_half_to_f32(0x0001), 1.0 / 16_777_216.0);
+
+        assert_eq!(iosurface_half_to_unorm8(0x0000), 0);
+        assert_eq!(iosurface_half_to_unorm8(0x3400), 64);
+        assert_eq!(iosurface_half_to_unorm8(0x3800), 128);
+        assert_eq!(iosurface_half_to_unorm8(0x3c00), 255);
+        // Above 1.0 saturates; below 0.0 floors; NaN is 0.
+        assert_eq!(iosurface_half_to_unorm8(0x4000), 255);
+        assert_eq!(iosurface_half_to_unorm8(0x7c00), 255);
+        assert_eq!(iosurface_half_to_unorm8(0xbc00), 0);
+        assert_eq!(iosurface_half_to_unorm8(0xfc00), 0);
+        assert_eq!(iosurface_half_to_unorm8(0x7e00), 0);
+        assert_eq!(iosurface_half_to_unorm8(0x8000), 0);
+        assert_eq!(iosurface_half_to_unorm8(0x0001), 0);
+
+        // A full pixel: alpha is forced opaque whatever
+        // the stored alpha half says.
+        let mut pixel = [0u8; 8];
+        pixel[0..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // R 1.0
+        pixel[2..4].copy_from_slice(&0x3800u16.to_le_bytes()); // G 0.5
+        pixel[4..6].copy_from_slice(&0x0000u16.to_le_bytes()); // B 0.0
+        pixel[6..8].copy_from_slice(&0x0000u16.to_le_bytes()); // A 0.0
+        assert_eq!(iosurface_rgba16f_pixel_to_rgba8(&pixel), [255, 128, 0, 255]);
+    }
+
+    #[test]
+    fn probe_iosurface_rgba16f_convert_rows() {
+        // Probe gate (verify/iosurface-rgba16f): row
+        // conversion honours the source stride, reads
+        // unaligned sources safely, and refuses a
+        // truncated buffer without touching the output.
+        // 2x2 RGhA at a padded stride of 32 bytes per row.
+        let mut src = vec![0xeeu8; 32 * 2];
+        let put = |src: &mut [u8], x: usize, y: usize, rgba: [u16; 4]| {
+            let at = y * 32 + x * 8;
+            for (i, channel) in rgba.iter().enumerate() {
+                src[at + i * 2..at + i * 2 + 2].copy_from_slice(&channel.to_le_bytes());
+            }
+        };
+        put(&mut src, 0, 0, [0x3c00, 0x0000, 0x0000, 0x3c00]);
+        put(&mut src, 1, 0, [0x0000, 0x3800, 0x0000, 0x3c00]);
+        put(&mut src, 0, 1, [0x0000, 0x0000, 0x3400, 0x3c00]);
+        put(&mut src, 1, 1, [0x4000, 0xbc00, 0x7e00, 0x0000]);
+        let mut dst = vec![0u8; 2 * 2 * 4];
+        iosurface_convert_rgba16f_to_rgba8(&src, 2, 2, 32, &mut dst).unwrap();
+        assert_eq!(
+            dst,
+            vec![
+                255, 0, 0, 255, // (1.0, 0, 0)
+                0, 128, 0, 255, // (0, 0.5, 0)
+                0, 0, 64, 255, // (0, 0, 0.25)
+                255, 0, 0, 255, // (2.0 clamp, -1.0 clamp, NaN)
+            ]
+        );
+
+        // The same pixels at an odd byte offset convert
+        // identically: reads copy bytes out, so no
+        // half-aligned load is involved.
+        let mut shifted = vec![0xaau8];
+        shifted.extend_from_slice(&src);
+        let mut dst2 = vec![0u8; 2 * 2 * 4];
+        iosurface_convert_rgba16f_to_rgba8(&shifted[1..], 2, 2, 32, &mut dst2).unwrap();
+        assert_eq!(dst2, dst);
+
+        // A buffer cut inside the final visible row is
+        // refused, and the output keeps its old bytes.
+        let mut dst3 = vec![0x5au8; 2 * 2 * 4];
+        let needed = 32 + 16;
+        assert_eq!(
+            iosurface_convert_rgba16f_to_rgba8(&src[..needed - 1], 2, 2, 32, &mut dst3)
+                .unwrap_err(),
+            IOSurfaceFrontBufferError::Truncated {
+                needed,
+                alloc_size: needed - 1
+            }
+        );
+        assert!(dst3.iter().all(|&b| b == 0x5a));
+        // A narrow row stride refuses too.
+        assert!(matches!(
+            iosurface_convert_rgba16f_to_rgba8(&src, 2, 2, 15, &mut dst3),
+            Err(IOSurfaceFrontBufferError::RowTooNarrow { .. })
+        ));
     }
 }
