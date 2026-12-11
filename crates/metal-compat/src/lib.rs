@@ -14,6 +14,7 @@ pub mod encoders;
 pub mod mps;
 pub mod msl;
 pub mod pipeline_cache;
+pub mod render_pass;
 pub mod rasterizer;
 pub mod round2;
 pub mod round3;
@@ -63,13 +64,16 @@ pub use encoders::{
 pub use mps::{gaussian_blur_rgba, histogram_rgba, sobel_rgba, MpsHistogram};
 pub use msl::{MslError, MslKernel, MslProgram, Uniforms};
 pub use driver_floor::{
-    apply_turnip_env_defaults, attempt_order, decide_driver, default_driver_record_path,
-    evaluate_floor, read_driver_selection, resolve_ca_async_env, resolve_tu_debug,
-    resolve_turnip_loader, timing_mode, turnip_loader_path, write_driver_selection,
-    DriverChoice, DriverDecision, DriverFeatures, EffectiveDriver, FloorEvaluation,
-    FloorFeature, TimingMode, ADRENOTOOLS_FILE_NAME, CA_DISABLE_ASYNCHRONOUS, FLOOR_FEATURES,
-    TURNIP_DEBUG_DEFAULT, TURNIP_DRIVER_FILE_NAME, TURNIP_SHIM_FILE_NAME,
+    active_workarounds, apply_turnip_env_defaults, attempt_order, decide_driver,
+    default_driver_record_path, evaluate_floor, read_driver_selection, resolve_ca_async_env,
+    resolve_tu_debug, resolve_turnip_loader, timing_mode, turnip_loader_path,
+    write_driver_selection, DriverChoice, DriverDecision, DriverFeatures, DriverId,
+    DriverIdentity, EffectiveDriver, FloorEvaluation, FloorFeature, OptionalFeature,
+    PipelineRefusal, PipelineRequirements, TimingMode, VendorWorkaround,
+    ADRENOTOOLS_FILE_NAME, CA_DISABLE_ASYNCHRONOUS, FLOOR_FEATURES, OPTIONAL_FEATURES,
+    TURNIP_DEBUG_DEFAULT, TURNIP_DRIVER_FILE_NAME, TURNIP_SHIM_FILE_NAME, VENDOR_WORKAROUNDS,
 };
+pub use render_pass::InPlaceAttachmentReadGate;
 
 /// The process-wide driver verdict. On targets with the
 /// Vulkan module this is the floor-gate outcome for the

@@ -28,10 +28,12 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::driver_floor::{
-    apply_turnip_env_defaults, attempt_order, default_driver_record_path, evaluate_floor,
-    read_driver_selection, timing_mode, turnip_loader_path, write_driver_selection,
-    DriverChoice, DriverFeatures, EffectiveDriver, FloorEvaluation, TimingMode,
+    active_workarounds, apply_turnip_env_defaults, attempt_order, default_driver_record_path,
+    evaluate_floor, read_driver_selection, timing_mode, turnip_loader_path,
+    write_driver_selection, DriverChoice, DriverFeatures, DriverId, DriverIdentity,
+    EffectiveDriver, FloorEvaluation, PipelineRefusal, PipelineRequirements, TimingMode,
 };
+use crate::render_pass::InPlaceAttachmentReadGate;
 use crate::pipeline_cache::{
     default_cache_path, DriverFingerprint, GenerationInfo, PersistentPipelineCache,
     QuiesceOutcome, DEFAULT_QUIESCE_BUDGET,
@@ -47,6 +49,10 @@ pub enum VulkanError {
     NoDevice,
     NoGraphicsQueue,
     NoMemoryType,
+    /// One pipeline needs an optional floor feature the
+    /// device lacks. The device stays usable; only this
+    /// pipeline is refused.
+    PipelineRefused(PipelineRefusal),
     Vulkan(vk::Result),
 }
 
@@ -57,8 +63,15 @@ impl fmt::Display for VulkanError {
             Self::NoDevice => write!(f, "no Vulkan physical device found"),
             Self::NoGraphicsQueue => write!(f, "no graphics queue family found"),
             Self::NoMemoryType => write!(f, "no suitable Vulkan memory type found"),
+            Self::PipelineRefused(refusal) => write!(f, "{refusal}"),
             Self::Vulkan(r) => write!(f, "Vulkan error: {r:?}"),
         }
+    }
+}
+
+impl From<PipelineRefusal> for VulkanError {
+    fn from(refusal: PipelineRefusal) -> Self {
+        Self::PipelineRefused(refusal)
     }
 }
 
@@ -270,8 +283,14 @@ pub struct GpuCapabilityReport {
     /// driver (the winning attempt, or the system attempt
     /// when no driver cleared the floor).
     pub features: DriverFeatures,
-    /// Floor evaluation of `features`.
+    /// Floor evaluation of `features`: missing-required
+    /// gates the device, missing-optional refuses only
+    /// pipelines that need those features.
     pub floor: FloorEvaluation,
+    /// Driver identity from
+    /// `VkPhysicalDeviceDriverProperties`. Vendor
+    /// workarounds key on `driver_id` alone.
+    pub driver_identity: DriverIdentity,
     /// The driver selection outcome: which driver renders,
     /// or `CpuFallback` when none cleared the floor.
     pub driver: EffectiveDriver,
@@ -291,6 +310,7 @@ impl GpuCapabilityReport {
             depth_format: None,
             floor: evaluate_floor(&features),
             features,
+            driver_identity: DriverIdentity::default(),
             driver: EffectiveDriver::CpuFallback,
             timing: TimingMode::Untimed,
             verdict: GpuVerdict::Unavailable,
@@ -302,10 +322,22 @@ impl GpuCapabilityReport {
         api_version: (u32, u32),
         depth_support: DepthFormatSupport,
         features: DriverFeatures,
+        driver_identity: DriverIdentity,
         driver: EffectiveDriver,
     ) -> Self {
         let depth_format = select_depth_format(depth_support);
         let floor = evaluate_floor(&features);
+        // Missing optional features never gate the device,
+        // but the report names them distinctly from required
+        // misses: pipelines needing them are refused.
+        let optional_note = if floor.missing_optional.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; optional Vulkan features absent ({}), pipelines needing them are refused",
+                floor.optional_missing_names()
+            )
+        };
         let verdict = if driver == EffectiveDriver::CpuFallback {
             GpuVerdict::Limited(format!(
                 "below Vulkan floor (missing {}); CPU rendering",
@@ -313,13 +345,20 @@ impl GpuCapabilityReport {
             ))
         } else {
             match depth_format {
-                Some(f) if f.full_precision() => GpuVerdict::Full,
-                Some(f) => {
-                    GpuVerdict::Limited(format!("depth precision reduced ({})", f.name()))
-                }
-                None => GpuVerdict::Limited(
-                    "no depth attachment format; depth passes use CPU".to_string(),
-                ),
+                Some(f) if f.full_precision() && optional_note.is_empty() => GpuVerdict::Full,
+                Some(f) if f.full_precision() => GpuVerdict::Limited(format!(
+                    "optional Vulkan features absent ({}); pipelines needing them are refused",
+                    floor.optional_missing_names()
+                )),
+                Some(f) => GpuVerdict::Limited(format!(
+                    "depth precision reduced ({}){}",
+                    f.name(),
+                    optional_note
+                )),
+                None => GpuVerdict::Limited(format!(
+                    "no depth attachment format; depth passes use CPU{}",
+                    optional_note
+                )),
             }
         };
         Self {
@@ -328,6 +367,7 @@ impl GpuCapabilityReport {
             depth_support,
             depth_format,
             floor,
+            driver_identity,
             timing: timing_mode(&features),
             features,
             driver,
@@ -368,11 +408,30 @@ impl GpuCapabilityReport {
         } else {
             format!("fail:{}", self.floor.missing_names())
         };
+        // Optional misses ride in their own field, distinct
+        // from the required-miss `floor=fail:` list: the
+        // device renders, individual pipelines refuse.
+        let optional = if self.floor.missing_optional.is_empty() {
+            "none".to_string()
+        } else {
+            format!("missing:{}", self.floor.optional_missing_names())
+        };
+        let workarounds = active_workarounds(&self.driver_identity);
+        let workarounds = if workarounds.is_empty() {
+            "none".to_string()
+        } else {
+            workarounds
+                .iter()
+                .map(|w| w.name())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         format!(
-            "device={name};vulkan={vulkan};d32={};verdict={verdict};depth={format};detail={};floor={floor};driver={};timing={}",
+            "device={name};vulkan={vulkan};d32={};verdict={verdict};depth={format};detail={};floor={floor};optional={optional};driver={};driverid={};workarounds={workarounds};timing={}",
             u8::from(d32),
             self.verdict.detail(),
             self.driver.name(),
+            self.driver_identity.driver_id.name(),
             self.timing.name()
         )
     }
@@ -419,6 +478,23 @@ fn query_depth_support(
     }
 }
 
+/// Whether an enumerated device-extension list offers
+/// `name`.
+fn extension_offered(extensions: &[vk::ExtensionProperties], name: &std::ffi::CStr) -> bool {
+    extensions.iter().any(|ext| {
+        ext.extension_name_as_c_str()
+            .map(|n| n.to_bytes() == name.to_bytes())
+            .unwrap_or(false)
+    })
+}
+
+fn device_extensions(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+) -> Vec<vk::ExtensionProperties> {
+    unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default()
+}
+
 /// Which calibrated-timestamps extension the device offers:
 /// the EXT original or its KHR promotion. `None` means
 /// command buffers run untimed (see `TimingMode::Untimed`).
@@ -426,33 +502,33 @@ fn calibrated_timestamps_extension(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
 ) -> Option<&'static std::ffi::CStr> {
-    let extensions =
-        unsafe { instance.enumerate_device_extension_properties(physical) }.ok()?;
-    let offered = |name: &std::ffi::CStr| {
-        extensions.iter().any(|ext| {
-            ext.extension_name_as_c_str()
-                .map(|n| n.to_bytes() == name.to_bytes())
-                .unwrap_or(false)
-        })
-    };
-    if offered(vk::EXT_CALIBRATED_TIMESTAMPS_NAME) {
+    let extensions = device_extensions(instance, physical);
+    if extension_offered(&extensions, vk::EXT_CALIBRATED_TIMESTAMPS_NAME) {
         Some(vk::EXT_CALIBRATED_TIMESTAMPS_NAME)
-    } else if offered(vk::KHR_CALIBRATED_TIMESTAMPS_NAME) {
+    } else if extension_offered(&extensions, vk::KHR_CALIBRATED_TIMESTAMPS_NAME) {
         Some(vk::KHR_CALIBRATED_TIMESTAMPS_NAME)
     } else {
         None
     }
 }
 
-/// Read the floor features from a physical device.
-/// `shaderInt64` and `largePoints` come from the core
-/// feature set; `shaderOutputLayer` and
-/// `shaderOutputViewportIndex` from the Vulkan 1.2 feature
-/// struct, read only on 1.2+ devices through a 1.1+ instance
-/// (`vkGetPhysicalDeviceFeatures2`). Older devices read the
-/// output features as absent and fail the floor, which is
-/// the conservative verdict: the translation cannot rely on
-/// outputs the driver never advertised.
+/// Read the floor features from a physical device. The
+/// core feature set carries `shaderInt64`, `largePoints`,
+/// and the four core optional features
+/// (`shaderClipDistance`,
+/// `shaderTessellationAndGeometryPointSize`,
+/// `multiViewport`, `vertexPipelineStoresAndAtomics`).
+/// `shaderOutputLayer` and `shaderOutputViewportIndex` come
+/// from the Vulkan 1.2 feature struct, read only on 1.2+
+/// devices through a 1.1+ instance
+/// (`vkGetPhysicalDeviceFeatures2`); older devices read
+/// them absent and fail the floor, the conservative
+/// verdict. `robustImageAccess2` and `nullDescriptor` come
+/// from `VkPhysicalDeviceRobustness2FeaturesEXT`, chained
+/// only when `VK_EXT_robustness2` is offered; without the
+/// extension both read absent, so `nullDescriptor` fails
+/// the required tier. Rasterization-order color access is
+/// chained the same way when its extension is offered.
 fn query_driver_features(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
@@ -460,22 +536,94 @@ fn query_driver_features(
     device_api_version: u32,
 ) -> DriverFeatures {
     let core = unsafe { instance.get_physical_device_features(physical) };
+    let extensions = device_extensions(instance, physical);
     let mut features = DriverFeatures {
         shader_int64: core.shader_int64 != vk::FALSE,
         large_points: core.large_points != vk::FALSE,
-        calibrated_timestamps: calibrated_timestamps_extension(instance, physical).is_some(),
+        shader_clip_distance: core.shader_clip_distance != vk::FALSE,
+        shader_tessellation_and_geometry_point_size: core
+            .shader_tessellation_and_geometry_point_size
+            != vk::FALSE,
+        multi_viewport: core.multi_viewport != vk::FALSE,
+        vertex_pipeline_stores_and_atomics: core.vertex_pipeline_stores_and_atomics
+            != vk::FALSE,
+        calibrated_timestamps: extension_offered(
+            &extensions,
+            vk::EXT_CALIBRATED_TIMESTAMPS_NAME,
+        ) || extension_offered(&extensions, vk::KHR_CALIBRATED_TIMESTAMPS_NAME),
         ..DriverFeatures::default()
     };
-    if instance_api_version >= vk::make_api_version(0, 1, 1, 0)
-        && device_api_version >= vk::make_api_version(0, 1, 2, 0)
-    {
+    if instance_api_version >= vk::make_api_version(0, 1, 1, 0) {
+        let read_v12 = device_api_version >= vk::make_api_version(0, 1, 2, 0);
+        let read_robustness2 = extension_offered(&extensions, vk::EXT_ROBUSTNESS2_NAME);
+        let read_raster_order = extension_offered(
+            &extensions,
+            vk::EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_NAME,
+        );
         let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
-        let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut v12);
+        let mut robustness2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+        let mut raster_order =
+            vk::PhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT::default();
+        let mut features2 = vk::PhysicalDeviceFeatures2::default();
+        if read_v12 {
+            features2 = features2.push_next(&mut v12);
+        }
+        if read_robustness2 {
+            features2 = features2.push_next(&mut robustness2);
+        }
+        if read_raster_order {
+            features2 = features2.push_next(&mut raster_order);
+        }
         unsafe { instance.get_physical_device_features2(physical, &mut features2) };
-        features.shader_output_layer = v12.shader_output_layer != vk::FALSE;
-        features.shader_output_viewport_index = v12.shader_output_viewport_index != vk::FALSE;
+        if read_v12 {
+            features.shader_output_layer = v12.shader_output_layer != vk::FALSE;
+            features.shader_output_viewport_index = v12.shader_output_viewport_index != vk::FALSE;
+        }
+        if read_robustness2 {
+            features.robust_image_access2 = robustness2.robust_image_access2 != vk::FALSE;
+            features.null_descriptor = robustness2.null_descriptor != vk::FALSE;
+        }
+        if read_raster_order {
+            features.rasterization_order_color_attachment_access =
+                raster_order.rasterization_order_color_attachment_access != vk::FALSE;
+        }
     }
     features
+}
+
+/// Read the driver identity from
+/// `VkPhysicalDeviceDriverProperties` (core in Vulkan 1.2,
+/// `VK_KHR_driver_properties` before it) through a 1.1+
+/// instance. Devices where the properties are not readable
+/// report [`DriverId::UNKNOWN`], which matches no vendor
+/// workaround.
+fn query_driver_identity(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    instance_api_version: u32,
+    device_api_version: u32,
+) -> DriverIdentity {
+    if instance_api_version < vk::make_api_version(0, 1, 1, 0) {
+        return DriverIdentity::default();
+    }
+    let readable = device_api_version >= vk::make_api_version(0, 1, 2, 0)
+        || extension_offered(
+            &device_extensions(instance, physical),
+            vk::KHR_DRIVER_PROPERTIES_NAME,
+        );
+    if !readable {
+        return DriverIdentity::default();
+    }
+    let mut driver_props = vk::PhysicalDeviceDriverProperties::default();
+    let mut properties2 = vk::PhysicalDeviceProperties2::default().push_next(&mut driver_props);
+    unsafe { instance.get_physical_device_properties2(physical, &mut properties2) };
+    DriverIdentity {
+        driver_id: DriverId(driver_props.driver_id.as_raw() as u32),
+        driver_name: driver_props
+            .driver_name_as_c_str()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    }
 }
 
 /// A Vulkan device on the platform driver. Picks a real GPU
@@ -504,6 +652,11 @@ pub struct VulkanSoftwareDevice {
     /// stop, stale generations pruned (see
     /// `pipeline_cache.rs`).
     persistent_cache: Mutex<PersistentPipelineCache>,
+    /// In-place attachment-read barrier gate (see
+    /// `render_pass.rs`). Reset at every render-pass begin
+    /// and at teardown; the framebuffer-fetch barrier site
+    /// will consult it when that path lands.
+    in_place_gate: Mutex<InPlaceAttachmentReadGate>,
 }
 
 /// The process-wide Vulkan device, created on first use
@@ -639,19 +792,56 @@ impl VulkanSoftwareDevice {
             instance_api_version,
             props.api_version,
         );
+        let driver_identity = query_driver_identity(
+            &instance,
+            physical,
+            instance_api_version,
+            props.api_version,
+        );
         let floor = evaluate_floor(&features);
         // Enable exactly the floor features the device
-        // reports; requesting an absent feature fails device
-        // creation, and shaders may only use what is enabled.
+        // reports, required and optional alike; requesting
+        // an absent feature fails device creation, and
+        // shaders may only use what is enabled. Absent
+        // optional features stay disabled and refuse only
+        // the pipelines that need them.
         let enabled_features = vk::PhysicalDeviceFeatures::default()
             .shader_int64(features.shader_int64)
-            .large_points(features.large_points);
+            .large_points(features.large_points)
+            .shader_clip_distance(features.shader_clip_distance)
+            .shader_tessellation_and_geometry_point_size(
+                features.shader_tessellation_and_geometry_point_size,
+            )
+            .multi_viewport(features.multi_viewport)
+            .vertex_pipeline_stores_and_atomics(
+                features.vertex_pipeline_stores_and_atomics,
+            );
         let mut enabled_v12 = vk::PhysicalDeviceVulkan12Features::default()
             .shader_output_layer(features.shader_output_layer)
             .shader_output_viewport_index(features.shader_output_viewport_index);
+        let extensions = device_extensions(&instance, physical);
+        let robustness2_offered = extension_offered(&extensions, vk::EXT_ROBUSTNESS2_NAME);
+        let mut enabled_robustness2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default()
+            .robust_image_access2(features.robust_image_access2)
+            .null_descriptor(features.null_descriptor);
+        let raster_order_offered = extension_offered(
+            &extensions,
+            vk::EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_NAME,
+        );
+        let mut enabled_raster_order =
+            vk::PhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT::default()
+                .rasterization_order_color_attachment_access(
+                    features.rasterization_order_color_attachment_access,
+                );
         let calibrated = calibrated_timestamps_extension(&instance, physical);
-        let extension_names: Vec<*const std::ffi::c_char> =
+        let mut extension_names: Vec<*const std::ffi::c_char> =
             calibrated.iter().map(|name| name.as_ptr()).collect();
+        if robustness2_offered {
+            extension_names.push(vk::EXT_ROBUSTNESS2_NAME.as_ptr());
+        }
+        if raster_order_offered {
+            extension_names.push(vk::EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_NAME.as_ptr());
+        }
         let priorities = [1.0f32];
         let queue_info = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
@@ -662,6 +852,12 @@ impl VulkanSoftwareDevice {
             .enabled_extension_names(&extension_names);
         if props.api_version >= vk::make_api_version(0, 1, 2, 0) {
             device_info = device_info.push_next(&mut enabled_v12);
+        }
+        if robustness2_offered {
+            device_info = device_info.push_next(&mut enabled_robustness2);
+        }
+        if raster_order_offered {
+            device_info = device_info.push_next(&mut enabled_raster_order);
         }
         let device = unsafe { instance.create_device(physical, &device_info, None) }?;
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
@@ -678,6 +874,7 @@ impl VulkanSoftwareDevice {
             ),
             query_depth_support(&instance, physical),
             features,
+            driver_identity,
             driver,
         );
         // Seed a real pipeline cache from the persisted blob
@@ -715,6 +912,9 @@ impl VulkanSoftwareDevice {
             submit_lock: Mutex::new(()),
             pipeline_cache,
             persistent_cache: Mutex::new(persistent_cache),
+            in_place_gate: Mutex::new(InPlaceAttachmentReadGate::new(
+                features.rasterization_order_color_attachment_access,
+            )),
         })
     }
 
@@ -735,6 +935,43 @@ impl VulkanSoftwareDevice {
     /// The driver selection outcome for this device.
     pub fn effective_driver(&self) -> EffectiveDriver {
         self.capability.driver
+    }
+
+    /// Refuse a graphics pipeline whose shader modules or
+    /// viewport count need an optional floor feature this
+    /// device lacks. Called at every graphics pipeline
+    /// creation entry point before any Vulkan object is
+    /// created, so a refused pipeline costs no device work
+    /// and the device stays usable for other pipelines.
+    fn check_pipeline_requirements(
+        &self,
+        vert_spv: &[u32],
+        frag_spv: &[u32],
+        viewport_count: u32,
+    ) -> Result<(), VulkanError> {
+        PipelineRequirements::from_spirv(vert_spv, frag_spv, viewport_count)
+            .check(&self.capability.features)?;
+        Ok(())
+    }
+
+    /// Mark a render pass beginning: the in-place
+    /// attachment-read gate owes its load-to-first-read
+    /// barrier again.
+    fn note_render_pass_begin(&self) {
+        if let Ok(mut gate) = self.in_place_gate.lock() {
+            gate.begin_pass();
+        }
+    }
+
+    /// Whether the next in-place attachment read must emit
+    /// its in-pass barrier. The renderer has no in-place
+    /// read path yet; framebuffer-fetch work calls this at
+    /// its barrier site (see `render_pass.rs`).
+    pub fn in_place_read_barrier_needed(&self) -> bool {
+        self.in_place_gate
+            .lock()
+            .map(|mut gate| gate.should_emit_barrier())
+            .unwrap_or(true)
     }
 
     /// Timestamp handling on this device: calibrated when
@@ -851,6 +1088,14 @@ impl VulkanSoftwareDevice {
                 "push constants must be a multiple of 4 bytes".to_string(),
             ));
         }
+        // Per-pipeline optional-feature gate: a caller
+        // module using clip distance, tessellation/geometry
+        // point size, or vertex storage writes is refused
+        // here on a device lacking that optional feature,
+        // instead of the device being rejected wholesale.
+        // This pipeline uses one viewport, so multiViewport
+        // is never required.
+        self.check_pipeline_requirements(vert_spv, frag_spv, 1)?;
         let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let device = &self.device;
         let format = vk::Format::R8G8B8A8_UNORM;
@@ -1087,6 +1332,7 @@ impl VulkanSoftwareDevice {
             .framebuffer(framebuffer)
             .render_area(vk::Rect2D::default().extent(vk::Extent2D { width, height }))
             .clear_values(std::slice::from_ref(&clear_value));
+        self.note_render_pass_begin();
         unsafe {
             device.cmd_begin_render_pass(cmd, &pass_info, vk::SubpassContents::INLINE);
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
@@ -1703,6 +1949,14 @@ impl VulkanSoftwareDevice {
         // Depth format: the best the device supports (see
         // select_depth_format). With none, the scene falls
         // back to the CPU rasterizer for this draw.
+        // Per-pipeline optional-feature gate, as in
+        // render_with_spirv: the scene pipeline uses one
+        // viewport, no tessellation or geometry stage, and
+        // samples its texture in-bounds with clamp-to-edge,
+        // so only shader-declared needs (clip distance,
+        // point-size capabilities, vertex storage writes)
+        // can refuse it.
+        self.check_pipeline_requirements(scene.vert_spv, scene.frag_spv, 1)?;
         let depth_format = self.capability.depth_format.ok_or_else(|| {
             VulkanError::LoadFailed(
                 "no Vulkan depth attachment format supported".to_string(),
@@ -2297,6 +2551,7 @@ impl VulkanSoftwareDevice {
                     },
                 },
             ];
+            self.note_render_pass_begin();
             device.cmd_begin_render_pass(
                 cmd,
                 &vk::RenderPassBeginInfo::default()
@@ -2433,6 +2688,11 @@ impl VulkanSoftwareDevice {
 
 impl Drop for VulkanSoftwareDevice {
     fn drop(&mut self) {
+        // Teardown resets the in-place barrier gate, so no
+        // skipped barrier state outlives the device.
+        if let Ok(mut gate) = self.in_place_gate.lock() {
+            gate.teardown();
+        }
         unsafe {
             self.device.device_wait_idle().ok();
         }
@@ -3090,12 +3350,16 @@ mod tests {
                 ..DepthFormatSupport::default()
             },
             above_floor,
+            DriverIdentity {
+                driver_id: DriverId::QUALCOMM_PROPRIETARY,
+                driver_name: "Qualcomm".to_string(),
+            },
             EffectiveDriver::System,
         );
         assert_eq!(full.verdict, GpuVerdict::Full);
         assert_eq!(
             full.compact(),
-            "device=Test GPU;vulkan=1.3;d32=1;verdict=ready;depth=D32_SFLOAT;detail=full;floor=pass;driver=system;timing=calibrated"
+            "device=Test GPU;vulkan=1.3;d32=1;verdict=ready;depth=D32_SFLOAT;detail=full;floor=pass;optional=none;driver=system;driverid=qualcomm-proprietary;workarounds=adreno840-flexrender-two-subpass;timing=calibrated"
         );
 
         let packed = GpuCapabilityReport::from_device(
@@ -3106,6 +3370,7 @@ mod tests {
                 ..DepthFormatSupport::default()
             },
             DriverFeatures::full_floor(),
+            DriverIdentity::default(),
             EffectiveDriver::System,
         );
         assert!(matches!(packed.verdict, GpuVerdict::Limited(_)));
@@ -3116,13 +3381,15 @@ mod tests {
         assert!(packed_compact.contains("vulkan=1.1;d32=0;verdict=ready;"));
         assert!(packed_compact.contains("depth=D24_UNORM_S8_UINT;"));
         assert!(packed_compact.contains("detail=limited:depth precision reduced"));
-        assert!(packed_compact.contains("floor=pass;driver=system;timing=untimed"));
+        assert!(packed_compact
+            .contains("floor=pass;optional=none;driver=system;driverid=unknown;workarounds=none;timing=untimed"));
 
         let none = GpuCapabilityReport::from_device(
             "Test GPU".to_string(),
             (1, 0),
             DepthFormatSupport::default(),
             DriverFeatures::full_floor(),
+            DriverIdentity::default(),
             EffectiveDriver::System,
         );
         assert_eq!(none.depth_format, None);
@@ -3154,19 +3421,20 @@ mod tests {
                 ..DepthFormatSupport::default()
             },
             below_floor,
+            DriverIdentity::default(),
             EffectiveDriver::CpuFallback,
         );
         assert!(!report.floor.meets_floor());
         assert_eq!(
             report.floor.missing_names(),
-            "shaderInt64,shaderOutputLayer,shaderOutputViewportIndex,largePoints"
+            "shaderInt64,shaderOutputLayer,shaderOutputViewportIndex,largePoints,nullDescriptor"
         );
         assert!(matches!(report.verdict, GpuVerdict::Limited(_)));
         let compact = report.compact();
         assert!(compact.contains("verdict=limited;"));
         assert!(compact.contains("detail=limited:below Vulkan floor (missing shaderInt64"));
         assert!(compact.contains(
-            "floor=fail:shaderInt64,shaderOutputLayer,shaderOutputViewportIndex,largePoints;driver=cpu;timing=calibrated"
+            "floor=fail:shaderInt64,shaderOutputLayer,shaderOutputViewportIndex,largePoints,nullDescriptor;optional=missing:robustImageAccess2,shaderClipDistance,shaderTessellationAndGeometryPointSize,multiViewport,vertexPipelineStoresAndAtomics;driver=cpu;driverid=unknown;workarounds=none;timing=calibrated"
         ));
 
         // The same device through Turnip (floor cleared,
@@ -3180,12 +3448,53 @@ mod tests {
                 ..DepthFormatSupport::default()
             },
             DriverFeatures::full_floor(),
+            DriverIdentity {
+                driver_id: DriverId::MESA_TURNIP,
+                driver_name: "turnip".to_string(),
+            },
             EffectiveDriver::Turnip,
         );
         assert_eq!(turnip.verdict, GpuVerdict::Full);
-        assert!(turnip
-            .compact()
-            .contains("verdict=ready;depth=D32_SFLOAT;detail=full;floor=pass;driver=turnip;timing=untimed"));
+        assert!(turnip.compact().contains(
+            "verdict=ready;depth=D32_SFLOAT;detail=full;floor=pass;optional=none;driver=turnip;driverid=mesa-turnip;workarounds=none;timing=untimed"
+        ));
+    }
+
+    #[test]
+    fn mali_report_renders_with_optional_misses_named() {
+        // The Mali shape: required tier complete, optional
+        // tier absent. The device renders on GPU (verdict
+        // ready), the floor passes, and the optional misses
+        // are named in their own field and in the detail.
+        let mali = DriverFeatures {
+            robust_image_access2: false,
+            shader_clip_distance: false,
+            shader_tessellation_and_geometry_point_size: false,
+            multi_viewport: false,
+            vertex_pipeline_stores_and_atomics: false,
+            ..DriverFeatures::full_floor()
+        };
+        let report = GpuCapabilityReport::from_device(
+            "Mali-G715".to_string(),
+            (1, 3),
+            DepthFormatSupport {
+                d32_sfloat: true,
+                ..DepthFormatSupport::default()
+            },
+            mali,
+            DriverIdentity {
+                driver_id: DriverId::ARM_PROPRIETARY,
+                driver_name: "ARM".to_string(),
+            },
+            EffectiveDriver::System,
+        );
+        assert!(report.floor.meets_floor());
+        assert!(matches!(report.verdict, GpuVerdict::Limited(_)));
+        let compact = report.compact();
+        assert!(compact.contains("verdict=ready;"), "{compact}");
+        assert!(compact.contains("floor=pass;optional=missing:robustImageAccess2,shaderClipDistance,shaderTessellationAndGeometryPointSize,multiViewport,vertexPipelineStoresAndAtomics;"), "{compact}");
+        assert!(compact.contains("detail=limited:optional Vulkan features absent (robustImageAccess2"), "{compact}");
+        assert!(compact.contains("driverid=arm-proprietary;workarounds=none;"), "{compact}");
     }
 
     #[test]
@@ -3195,7 +3504,14 @@ mod tests {
         assert!(!report.device_name.is_empty());
         assert!(report.api_version.0 >= 1);
         assert_eq!(report.depth_format, Some(DepthFormat::D32Sfloat));
-        assert_eq!(report.verdict, GpuVerdict::Full);
+        // Full when lavapipe also carries the optional tier;
+        // otherwise the limited verdict names the optional
+        // misses while the required floor still passes.
+        if report.floor.missing_optional.is_empty() {
+            assert_eq!(report.verdict, GpuVerdict::Full);
+        } else {
+            assert!(matches!(report.verdict, GpuVerdict::Limited(_)));
+        }
         // Lavapipe clears the translation floor on the system
         // driver; the timing mode follows the extension.
         assert!(
