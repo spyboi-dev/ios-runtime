@@ -388,6 +388,15 @@ pub struct Rgb8444Pass<'a> {
     executor: ConversionExecutor,
 }
 
+impl fmt::Debug for Rgb8444Pass<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rgb8444Pass")
+            .field("region", &self.region)
+            .field("executor", &self.executor)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Rgb8444Pass<'_> {
     /// Which executor ran this pass's Load conversion.
     pub fn executor(&self) -> &ConversionExecutor {
@@ -908,7 +917,7 @@ mod tests {
         // Load -> Store round-trip: planes must come back
         // byte-identical, per pixel, against the CPU
         // reference.
-        let mut pass = tex
+        let pass = tex
             .begin_pass(LoadAction::Load, [0.0; 4], MTLRegion::full(w, h))
             .unwrap();
         let executor = pass.executor().clone();
