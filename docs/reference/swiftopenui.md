@@ -218,3 +218,30 @@ pair, the uniform version delegating to it.
 
 Our crates/swiftui defaults stack spacing to a uniform 8.0 with no
 per-neighbor rule. Adopted as verify/swiftui-default-spacing.
+
+## Round 25 update (2026-12-11): SF Symbol sizing
+
+Source: SwiftOpenUI PR #412 (87ebaf5, MIT).
+
+- macOS measures a default star symbol at 14.5x14 pt. Symbol ink
+  is about 1.1x the font size; a box of font-height-plus-padding
+  (their Win32 backend drew 24x24 around 16x14 of ink) makes
+  symbols take far more room than SwiftUI and sit apart from
+  neighbouring text.
+- The box fits the glyph: smallest box around the point where
+  the glyph centers that still holds all ink, so an off-center
+  glyph stays whole. Applied at creation and when .font()
+  resizes the symbol.
+- .font(.body) gives the same symbol as no font. Under .font(),
+  symbol em = font size x 20/14 (their font's ink is ~0.7 of
+  em; SF Symbol ink ~1.1x font size); at body size the default
+  em was already right. .imageScale scales relative to that em.
+- The symbol font loads at first symbol creation, not at
+  backend run: a symbol rendered before run() (tests, embedding
+  hosts) must get its font, or parity results depend on test
+  order.
+- Our state: UIKit render_symbol sizes point_size x per-name
+  aspect (1.0 default); the host SwiftUI model has no symbol
+  measure rule. Deferred slice: swiftui-symbol-sizing (ink-fit
+  box, body=default, imageScale relative, parity scenario for
+  spacing-text-image).

@@ -68,3 +68,36 @@ no code copied).
    the re-arm silently and keep the send-once right for the
    next job-state report. Folded into the same slice's probe
    expectations.
+
+## Round 25 update (2026-12-11): extension endpoint ports go to the manager only
+
+Source: ipswrun 27a6d68 + ee47b95 (MIT, oracle).
+
+- launchd routine 712 (a job's attributes by pid) answers an
+  extension's endpoints as dictionaries: XPCServiceEndpointName,
+  XPCServiceEndpointActive (the service's provider is the target
+  and active), XPCServiceEndpointNeedsActivation true,
+  XPCServiceEndpointNonLaunching false, XPCServiceEndpointEvent
+  false. Event streams the target asked for appear as separate
+  endpoint entries.
+- XPCServiceEndpointPort (a send right to the service) is added
+  only when the asker is the extension's manager: entitlement
+  com.apple.private.xpc.launchd.job-manager equal to the
+  _ManagedBy name (com.apple.runningboard for every extension
+  taken). Routine 1009 (attributes by handle) passes no asker
+  and never carries ports.
+- Why it matters: runningboardd builds its launch answer from
+  the named endpoints that have a port
+  (-[RBLaunchdProperties _parseEndpoints:withAdditionalProperties:]
+  leaves out a portless endpoint), and the host creates its
+  connection from that port (xpc_endpoint_create_bs_from_port).
+  A portless answer made every host report "Failed to get XPC
+  endpoint" for an extension that was running.
+- Evidence level: non-manager portlessness measured natively
+  (macOS 27.2, wallpaper extension); the manager-side answer is
+  read from runningboardd's handling code, not measured. Treat
+  the manager rule as code-read, the non-manager rule as
+  measured.
+- Our gap: darwin-kernel launchd.rs has the service registry
+  and job monitors (1001/1002) but no extension endpoint model
+  and no manager gating. Adoption: verify/extension-endpoints.
