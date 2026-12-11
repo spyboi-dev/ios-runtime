@@ -15,6 +15,7 @@
 //! write it); TLS setup is later work.
 
 pub mod context;
+pub mod counter_emulation;
 pub mod exceptions;
 pub mod round2;
 pub mod setjmp;
@@ -764,6 +765,11 @@ pub fn enter_guest(state: &mut GuestState) -> Result<u64, ExecutorError> {
     state.validate_entry()?;
     #[cfg(target_arch = "aarch64")]
     {
+        // Guest CNTPCT_EL0 reads trap where the host kernel
+        // leaves the physical counter off at EL0 (Android);
+        // the SIGILL handler answers them with CNTVCT_EL0.
+        // Installed once, before the first trampoline entry.
+        counter_emulation::install_counter_emulation();
         let _guard = EnterGuard::acquire()?;
         // Preserve the outer entry's saved host SP across this
         // entry: the trampoline overwrites the global at entry
