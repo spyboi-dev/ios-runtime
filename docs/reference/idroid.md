@@ -1225,3 +1225,56 @@ non-OK-status-only rule. No separate slice.
   Android Normal maps to ring, silent/vibrate to silent.
   Folded into audio expectations for when our HID surface
   lands.
+
+## Round 31 update (2026-12-11)
+
+GPL-3.0, oracle only. Commits 7aedff3 (#281), e86ae74
+(#495), eb82e48 (#497), a229e02 (#511).
+
+- Android back to Home (7aedff3, #281): back splits by
+  origin. A completed back without a left-edge swipe
+  (right-edge gesture or navigation button) sends a
+  consumer Menu/Home press+release to the guest, returning
+  to SpringBoard; the left-edge gesture keeps interactive
+  back behavior; a back on an empty panel backgrounds the
+  host. Our gap: MainActivity has one back callback that
+  calls leaveApp() for every back, and leaveApp() only
+  hides the runner view — no Home press reaches the guest,
+  no resign-active/enter-background lifecycle fires, and
+  guest navigation back is never delivered. Adopted as
+  verify/back-home-lifecycle (back classification, Home
+  lifecycle events with guest state preserved, foreground
+  events on return).
+- Special-file xattr EPERM (e86ae74, #495): Linux returns
+  EPERM, not ENOTSUP, for user.* xattrs on sockets, FIFOs,
+  symlinks and device nodes. Helpers behind setattrlist
+  (ATTR_CMN_OWNERID/GRPID/FLAGS) and chflags/fchflags must
+  ignore that EPERM only when the node is neither a
+  regular file nor a directory; genuine EPERM on regular
+  files still propagates, and ENOENT/EBADF are preserved.
+  Our gap: chflags/fchflags return success without storing
+  flags, stat carries no st_flags, setattrlist is
+  registry-only, and fsetxattr keys storage by the
+  caller-supplied path instead of the fd's own file.
+  Folded into verify/setattrlist-xnu expectations:
+  special-file success table, flag persistence readable
+  via stat, fd-keyed xattrs.
+- Vendor haptics tier (eb82e48, #497, deferred): above the
+  Vibrator ladder, OPPO linear-motor clicks serve taps
+  when the vendor feature is present, then RichTap gated
+  on HE 1 support (engine >= 1.6 numeric, or a string
+  version verified with HE 1). Vendor adapters serve taps
+  only; sustained vibration stays on Android because the
+  RichTap player can miss a stop sent before its worker
+  starts, and the vendor player is released before a
+  sustained effect so the motor returns to Android.
+  Measured: RichTap tap 12 ms vs EFFECT_CLICK 15 ms;
+  OPPO vendor click 2.0 vs 0.5 m/s^2. Lands after
+  verify/haptics publishes and gets device proof.
+- Relaxed diagnostic atomics (a229e02, #511, folded):
+  a diagnostic-only lock-owner field stored with seq_cst
+  puts a full fence on every acquisition on the hottest
+  path; relaxed ordering suffices where nothing
+  synchronizes on the value. Ours has no diagnostic owner
+  atomic today; the rule binds future hot-path
+  diagnostics: Relaxed, never SeqCst.
