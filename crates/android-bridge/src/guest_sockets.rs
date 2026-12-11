@@ -1308,6 +1308,13 @@ pub fn resolve(
         Some(name) => {
             if let Ok(ip) = name.parse::<IpAddr>() {
                 addrs.push(SocketAddr::new(ip, port));
+            } else if name.eq_ignore_ascii_case("localhost") {
+                // Every platform's hosts table maps localhost
+                // to loopback; answer directly so resolution
+                // does not depend on the host resolver's
+                // hosts file being reachable.
+                addrs.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+                addrs.push(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port));
             } else if flags & AI_NUMERICHOST != 0 {
                 return Err(EAI_NONAME);
             } else {
