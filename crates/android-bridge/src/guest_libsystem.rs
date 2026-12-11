@@ -2861,6 +2861,7 @@ pub fn call_libsys_fn(
         f::WRITE => {
             let bytes = guest_bytes(core, x[1], x[2] as usize);
             let mut state = cell.borrow_mut();
+            state.libsys.ensure_files(core);
             state.libsys.fd_errno = EBADF;
             let HleState { libsys, log_lines, .. } = &mut *state;
             let n = libsys.fd_write(log_lines, x[0] as i32, &bytes);
@@ -2873,6 +2874,7 @@ pub fn call_libsys_fn(
         f::READ => {
             let mut buf = vec![0u8; x[2] as usize];
             let mut state = cell.borrow_mut();
+            state.libsys.ensure_files(core);
             state.libsys.fd_errno = EBADF;
             let n = state.libsys.fd_read(x[0] as i32, &mut buf);
             if n < 0 {
@@ -3185,9 +3187,11 @@ pub fn call_libsys_fn(
                 }
                 4 => {
                     // F_SETFL: O_NONBLOCK for sockets.
+                    eprintln!("FCNTL SETFL fd={fd} arg={:#x}", x[2]);
                     if let Some(Fd::Socket(sock)) = state.libsys.fds.get(&fd) {
                         let sock = Rc::clone(sock);
                         sock.borrow_mut().set_nonblock(x[2] & 0x4 != 0);
+                        eprintln!("FCNTL SETFL nonblock now {}", sock.borrow().nonblock());
                     }
                     ret(gate, 0);
                 }
