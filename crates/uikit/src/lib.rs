@@ -7574,6 +7574,39 @@ impl UIKitRuntime {
         Ok(())
     }
 
+    /// Set the spacing after one arranged subview, overriding
+    /// the stack's uniform spacing for that pair. The SwiftUI
+    /// layer uses this for its per-neighbor default gaps.
+    pub fn set_custom_spacing(
+        &mut self,
+        stack: ViewId,
+        after: ViewId,
+        spacing: f32,
+    ) -> Result<(), UIKitError> {
+        if !self.stacks.contains_key(&stack) {
+            return Err(UIKitError::UnknownView(stack.0));
+        }
+        if !self.views.contains_key(&after) {
+            return Err(UIKitError::UnknownView(after.0));
+        }
+        self.wave2
+            .stack_ext
+            .entry(stack)
+            .or_default()
+            .custom_spacing
+            .insert(after, spacing);
+        Ok(())
+    }
+
+    /// The custom spacing set after `after`, if any. `None`
+    /// means the pair uses the stack's uniform spacing.
+    pub fn custom_spacing_after(&self, stack: ViewId, after: ViewId) -> Option<f32> {
+        self.wave2
+            .stack_ext
+            .get(&stack)
+            .and_then(|ext| ext.custom_spacing.get(&after).copied())
+    }
+
     // ------------------------------------------------ alert
 
     pub fn create_alert(

@@ -307,17 +307,26 @@ pub enum ViewNode {
         name: String,
         width: f32,
         height: f32,
+        /// True for `Image(systemName:)`: a symbol image. A
+        /// symbol presents a text edge for default stack
+        /// spacing; a plain image does not.
+        system: bool,
     },
     Button {
         title: String,
         action: Rc<dyn Fn()>,
     },
     VStack {
-        spacing: f32,
+        /// `None` is SwiftUI's default: the gap is picked per
+        /// neighbor pair (see `stack_gaps`). `Some` is an
+        /// explicit spacing and wins for every pair.
+        spacing: Option<f32>,
         children: Vec<ViewNode>,
     },
     HStack {
-        spacing: f32,
+        /// `None` is SwiftUI's default (see `stack_gaps`);
+        /// `Some` is an explicit spacing.
+        spacing: Option<f32>,
         children: Vec<ViewNode>,
     },
     ZStack {
@@ -874,13 +883,17 @@ pub enum ViewNode {
     /// lazy. Rendering lays it out like a `VStack`: the views
     /// are real, the laziness is the declaration.
     LazyVStack {
-        spacing: f32,
+        /// `None` is SwiftUI's default (see `stack_gaps`);
+        /// `Some` is an explicit spacing.
+        spacing: Option<f32>,
         children: Vec<ViewNode>,
     },
     /// `LazyHStack`: a horizontal stack that records itself as
     /// lazy. Rendering lays it out like an `HStack`.
     LazyHStack {
-        spacing: f32,
+        /// `None` is SwiftUI's default (see `stack_gaps`);
+        /// `Some` is an explicit spacing.
+        spacing: Option<f32>,
         children: Vec<ViewNode>,
     },
     /// `LazyHGrid`: items laid out in `rows` rows through a
@@ -1096,6 +1109,18 @@ impl ViewNode {
             name: name.to_string(),
             width,
             height,
+            system: false,
+        }
+    }
+
+    /// `Image(systemName:)`: a symbol image, text-like for
+    /// default stack spacing.
+    pub fn system_image(name: &str, width: f32, height: f32) -> Self {
+        Self::Image {
+            name: name.to_string(),
+            width,
+            height,
+            system: true,
         }
     }
 
@@ -1106,16 +1131,38 @@ impl ViewNode {
         }
     }
 
+    /// A `VStack` with SwiftUI's default spacing: the gap is
+    /// picked per neighbor pair (see `stack_gaps`).
     pub fn vstack(children: Vec<ViewNode>) -> Self {
         Self::VStack {
-            spacing: 8.0,
+            spacing: None,
             children,
         }
     }
 
+    /// A `VStack` with an explicit spacing, used for every
+    /// pair.
+    pub fn vstack_with_spacing(children: Vec<ViewNode>, spacing: f32) -> Self {
+        Self::VStack {
+            spacing: Some(spacing),
+            children,
+        }
+    }
+
+    /// An `HStack` with SwiftUI's default spacing (see
+    /// `stack_gaps`).
     pub fn hstack(children: Vec<ViewNode>) -> Self {
         Self::HStack {
-            spacing: 8.0,
+            spacing: None,
+            children,
+        }
+    }
+
+    /// An `HStack` with an explicit spacing, used for every
+    /// pair.
+    pub fn hstack_with_spacing(children: Vec<ViewNode>, spacing: f32) -> Self {
+        Self::HStack {
+            spacing: Some(spacing),
             children,
         }
     }
@@ -1838,14 +1885,28 @@ impl ViewNode {
 
     pub fn lazy_vstack(children: Vec<ViewNode>) -> Self {
         Self::LazyVStack {
-            spacing: 8.0,
+            spacing: None,
+            children,
+        }
+    }
+
+    pub fn lazy_vstack_with_spacing(children: Vec<ViewNode>, spacing: f32) -> Self {
+        Self::LazyVStack {
+            spacing: Some(spacing),
             children,
         }
     }
 
     pub fn lazy_hstack(children: Vec<ViewNode>) -> Self {
         Self::LazyHStack {
-            spacing: 8.0,
+            spacing: None,
+            children,
+        }
+    }
+
+    pub fn lazy_hstack_with_spacing(children: Vec<ViewNode>, spacing: f32) -> Self {
+        Self::LazyHStack {
+            spacing: Some(spacing),
             children,
         }
     }
@@ -1885,12 +1946,148 @@ impl ViewNode {
         }
     }
 
+    pub fn frame(self, width: Option<f32>, height: Option<f32>) -> Self {
+        Self::Modified {
+            child: Box::new(self),
+            modifier: Modifier::Frame { width, height },
+        }
+    }
+
+    pub fn border(self, color: CGColor, width: f32) -> Self {
+        Self::Modified {
+            child: Box::new(self),
+            modifier: Modifier::Border { color, width },
+        }
+    }
+
     pub fn font(self, size: f32) -> Self {
         Self::Modified {
             child: Box::new(self),
             modifier: Modifier::Font(size),
         }
     }
+}
+
+/// SwiftUI's default stack gap where the per-neighbor rule
+/// does not make neighbors touch.
+pub const DEFAULT_STACK_SPACING: f32 = 8.0;
+
+/// What a view presents at one edge, for default stack
+/// spacing. SwiftUI picks a stack's default gap per neighbor
+/// pair: text-like neighbors in a `VStack` touch (0); every
+/// other pair, and every pair in an `HStack`, is
+/// `DEFAULT_STACK_SPACING`. Measured against macOS SwiftUI
+/// (SwiftOpenUI spacing fixtures, MIT; semantics only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackSpacingEdge {
+    Text,
+    Other,
+}
+
+/// Which end of a view along a stack axis an edge query asks
+/// about: the start edge faces the previous neighbor, the end
+/// edge faces the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackEdgeSide {
+    Start,
+    End,
+}
+
+/// Classify the edge `node` presents on `side` along `axis`.
+///
+/// A text edge is: a `Text`; a symbol image
+/// (`Image(systemName:)`); a stack whose child at that edge
+/// is text (a cross-axis stack — a row in a column — needs
+/// every child text at that edge); and a text edge seen
+/// through `.frame`, `.background`, `.border`,
+/// `.foregroundColor`, or a state host (`StateView`).
+/// `.padding` and everything else are `Other`.
+pub fn stack_spacing_edge(
+    node: &ViewNode,
+    axis: StackAxis,
+    side: StackEdgeSide,
+) -> StackSpacingEdge {
+    match node {
+        ViewNode::Text { .. } => StackSpacingEdge::Text,
+        ViewNode::Image { system, .. } => {
+            if *system {
+                StackSpacingEdge::Text
+            } else {
+                StackSpacingEdge::Other
+            }
+        }
+        ViewNode::VStack { children, .. } | ViewNode::LazyVStack { children, .. } => {
+            stack_children_edge(children, StackAxis::Vertical, axis, side)
+        }
+        ViewNode::HStack { children, .. } | ViewNode::LazyHStack { children, .. } => {
+            stack_children_edge(children, StackAxis::Horizontal, axis, side)
+        }
+        ViewNode::StateView { child, .. } => stack_spacing_edge(child, axis, side),
+        ViewNode::Modified { child, modifier } => match modifier {
+            Modifier::Frame { .. }
+            | Modifier::Background(_)
+            | Modifier::Border { .. }
+            | Modifier::ForegroundColor(_) => stack_spacing_edge(child, axis, side),
+            _ => StackSpacingEdge::Other,
+        },
+        _ => StackSpacingEdge::Other,
+    }
+}
+
+/// The edge a stack presents: along its own axis, the child
+/// at that edge decides; across its axis (a row in a column,
+/// a column in a row), every child must present text at that
+/// edge. An empty stack presents no text.
+fn stack_children_edge(
+    children: &[ViewNode],
+    stack_axis: StackAxis,
+    axis: StackAxis,
+    side: StackEdgeSide,
+) -> StackSpacingEdge {
+    if children.is_empty() {
+        return StackSpacingEdge::Other;
+    }
+    if stack_axis == axis {
+        let child = match side {
+            StackEdgeSide::Start => &children[0],
+            StackEdgeSide::End => &children[children.len() - 1],
+        };
+        stack_spacing_edge(child, axis, side)
+    } else if children
+        .iter()
+        .all(|child| stack_spacing_edge(child, axis, side) == StackSpacingEdge::Text)
+    {
+        StackSpacingEdge::Text
+    } else {
+        StackSpacingEdge::Other
+    }
+}
+
+/// The default gap between two neighbors in a stack on
+/// `axis`: 0 when both present text at the facing edges of a
+/// vertical stack, `DEFAULT_STACK_SPACING` otherwise.
+pub fn default_stack_spacing(first: &ViewNode, second: &ViewNode, axis: StackAxis) -> f32 {
+    if axis == StackAxis::Vertical
+        && stack_spacing_edge(first, axis, StackEdgeSide::End) == StackSpacingEdge::Text
+        && stack_spacing_edge(second, axis, StackEdgeSide::Start) == StackSpacingEdge::Text
+    {
+        0.0
+    } else {
+        DEFAULT_STACK_SPACING
+    }
+}
+
+/// The gap after each child but the last. An explicit
+/// `spacing` is used for every pair; `None` applies the
+/// per-neighbor default rule.
+pub fn stack_gaps(children: &[ViewNode], axis: StackAxis, spacing: Option<f32>) -> Vec<f32> {
+    children
+        .windows(2)
+        .map(|pair| match spacing {
+            Some(explicit) => explicit,
+            None => default_stack_spacing(&pair[0], &pair[1], axis),
+        })
+        .collect()
 }
 
 /// `@State`: a value that notifies listeners when it changes.
@@ -3867,7 +4064,12 @@ impl SwiftUIRuntime {
                 let id = self.ui.create_label(frame, text, *font_size)?;
                 Ok(id)
             }
-            ViewNode::Image { name, width, height } => {
+            ViewNode::Image {
+                name,
+                width,
+                height,
+                ..
+            } => {
                 let _ = name;
                 let frame = CGRect::new(frame.x(), frame.y(), *width, *height);
                 let id = self.ui.create_view("UIImageView", frame)?;
@@ -4338,7 +4540,7 @@ impl SwiftUIRuntime {
                 Ok(id)
             }
             ViewNode::Form { children } => {
-                self.render_stack(children, frame, StackAxis::Vertical, 0.0)
+                self.render_stack(children, frame, StackAxis::Vertical, Some(0.0))
             }
             ViewNode::Group { children } => {
                 let id = self.ui.create_view("UIView", frame)?;
@@ -4355,13 +4557,13 @@ impl SwiftUIRuntime {
             } => {
                 self.sections
                     .push((header.clone(), footer.clone()));
-                self.render_stack(children, frame, StackAxis::Vertical, 0.0)
+                self.render_stack(children, frame, StackAxis::Vertical, Some(0.0))
             }
             ViewNode::ForEach { items, content } => {
                 self.foreach_items = items.clone();
                 let built: Vec<ViewNode> =
                     items.iter().map(|item| content(item)).collect();
-                self.render_stack(&built, frame, StackAxis::Vertical, 8.0)
+                self.render_stack(&built, frame, StackAxis::Vertical, Some(8.0))
             }
             ViewNode::Divider => {
                 let thin = CGRect::new(frame.x(), frame.y(), frame.width(), 1.0);
@@ -4584,12 +4786,12 @@ impl SwiftUIRuntime {
             }
             ViewNode::LabeledContent { label, content } => {
                 let id = self
-                    .render_stack(&[ViewNode::text(label), (**content).clone_for_link()], frame, StackAxis::Horizontal, 8.0)?;
+                    .render_stack(&[ViewNode::text(label), (**content).clone_for_link()], frame, StackAxis::Horizontal, Some(8.0))?;
                 self.labeled_contents.insert(id, label.clone());
                 Ok(id)
             }
             ViewNode::ControlGroup { children } => {
-                self.render_stack(children, frame, StackAxis::Horizontal, 0.0)
+                self.render_stack(children, frame, StackAxis::Horizontal, Some(0.0))
             }
             ViewNode::TimelineView {
                 interval_ms,
@@ -4666,11 +4868,15 @@ impl SwiftUIRuntime {
         children: &[ViewNode],
         frame: CGRect,
         axis: StackAxis,
-        spacing: f32,
+        spacing: Option<f32>,
     ) -> Result<ViewId, SwiftUIError> {
-        let stack = self.ui.create_stack_view(frame, axis, spacing)?;
+        let gaps = stack_gaps(children, axis, spacing);
+        let stack = self
+            .ui
+            .create_stack_view(frame, axis, spacing.unwrap_or(DEFAULT_STACK_SPACING))?;
         // Give each child a slice of the stack frame along the axis.
         let count = children.len().max(1) as f32;
+        let mut child_ids = Vec::with_capacity(children.len());
         for (index, child) in children.iter().enumerate() {
             let child_frame = match axis {
                 StackAxis::Vertical => CGRect::new(
@@ -4688,6 +4894,16 @@ impl SwiftUIRuntime {
             };
             let child_id = self.render_node(child, child_frame)?;
             self.ui.add_arranged_subview(stack, child_id)?;
+            child_ids.push(child_id);
+        }
+        // Default spacing is per neighbor pair; record each
+        // pair's gap as the custom spacing after its first
+        // child. An explicit spacing needs none: the stack's
+        // uniform spacing already carries it.
+        if spacing.is_none() {
+            for (child_id, gap) in child_ids.iter().zip(gaps.iter()) {
+                self.ui.set_custom_spacing(stack, *child_id, *gap)?;
+            }
         }
         self.ui.layout_stack(stack)?;
         Ok(stack)
@@ -4823,10 +5039,16 @@ impl ViewNode {
                 text: text.clone(),
                 font_size: *font_size,
             },
-            ViewNode::Image { name, width, height } => ViewNode::Image {
+            ViewNode::Image {
+                name,
+                width,
+                height,
+                system,
+            } => ViewNode::Image {
                 name: name.clone(),
                 width: *width,
                 height: *height,
+                system: *system,
             },
             ViewNode::Button { title, action } => ViewNode::Button {
                 title: title.clone(),
@@ -5409,6 +5631,261 @@ mod tests {
         let first = stack.arranged_subviews[0];
         let second = stack.arranged_subviews[1];
         assert!(rt.ui.view(first).unwrap().frame.x() < rt.ui.view(second).unwrap().frame.x());
+    }
+
+    // Default stack spacing parity scenarios. Expected
+    // geometry is hand-derived from the macOS-measured rule:
+    // text-like neighbors in a VStack touch, every other
+    // pair (and every HStack pair) gaps 8, explicit spacing
+    // wins for every pair.
+
+    fn arranged_frames(rt: &SwiftUIRuntime, root: ViewId) -> Vec<CGRect> {
+        rt.ui
+            .stacks
+            .get(&root)
+            .expect("root is a stack")
+            .arranged_subviews
+            .iter()
+            .map(|id| rt.ui.view(*id).unwrap().frame)
+            .collect()
+    }
+
+    fn vertical_gap(first: CGRect, second: CGRect) -> f32 {
+        second.y() - (first.y() + first.height())
+    }
+
+    fn horizontal_gap(first: CGRect, second: CGRect) -> f32 {
+        second.x() - (first.x() + first.width())
+    }
+
+    #[test]
+    fn default_spacing_gaps_are_per_neighbor_pair() {
+        let text = || ViewNode::text("Line");
+        let image = || ViewNode::image("photo", 40.0, 40.0);
+        // Two Texts in a VStack touch.
+        assert_eq!(
+            stack_gaps(&[text(), text()], StackAxis::Vertical, None),
+            vec![0.0]
+        );
+        // Three Texts: both pairs touch.
+        assert_eq!(
+            stack_gaps(&[text(), text(), text()], StackAxis::Vertical, None),
+            vec![0.0, 0.0]
+        );
+        // Text next to a non-text gaps 8, in either order.
+        assert_eq!(
+            stack_gaps(&[text(), image()], StackAxis::Vertical, None),
+            vec![8.0]
+        );
+        assert_eq!(
+            stack_gaps(&[image(), text()], StackAxis::Vertical, None),
+            vec![8.0]
+        );
+        // Mixed column: only the text-text pair touches.
+        assert_eq!(
+            stack_gaps(&[text(), text(), image(), text()], StackAxis::Vertical, None),
+            vec![0.0, 8.0, 8.0]
+        );
+        // An HStack gaps 8 even between Texts.
+        assert_eq!(
+            stack_gaps(&[text(), text()], StackAxis::Horizontal, None),
+            vec![8.0]
+        );
+        // Explicit spacing wins for every pair, including an
+        // explicit 8 between Texts and an explicit 0 next to
+        // a non-text.
+        assert_eq!(
+            stack_gaps(&[text(), text()], StackAxis::Vertical, Some(8.0)),
+            vec![8.0]
+        );
+        assert_eq!(
+            stack_gaps(&[text(), image()], StackAxis::Vertical, Some(0.0)),
+            vec![0.0]
+        );
+        assert_eq!(
+            stack_gaps(&[text(), image(), text()], StackAxis::Vertical, Some(20.0)),
+            vec![20.0, 20.0]
+        );
+        // Fewer than two children: no pairs, no gaps.
+        assert!(stack_gaps(&[text()], StackAxis::Vertical, None).is_empty());
+        assert!(stack_gaps(&[], StackAxis::Vertical, None).is_empty());
+    }
+
+    #[test]
+    fn text_edge_classification_follows_the_measured_rule() {
+        let edge = |node: &ViewNode| {
+            stack_spacing_edge(node, StackAxis::Vertical, StackEdgeSide::Start)
+        };
+        let text = ViewNode::text("Line");
+        assert_eq!(edge(&text), StackSpacingEdge::Text);
+        // A symbol image is text-like; a plain image is not.
+        assert_eq!(
+            edge(&ViewNode::system_image("star.fill", 16.0, 16.0)),
+            StackSpacingEdge::Text
+        );
+        assert_eq!(
+            edge(&ViewNode::image("photo", 40.0, 40.0)),
+            StackSpacingEdge::Other
+        );
+        // Buttons and shapes are not text.
+        assert_eq!(
+            edge(&ViewNode::button("Tap", || {})),
+            StackSpacingEdge::Other
+        );
+        // Seen through .frame, .background, .border and
+        // .foregroundColor.
+        assert_eq!(
+            edge(&ViewNode::text("Line").frame(Some(80.0), None)),
+            StackSpacingEdge::Text
+        );
+        assert_eq!(
+            edge(&ViewNode::text("Line").background(CGColor::rgb(1.0, 0.0, 0.0))),
+            StackSpacingEdge::Text
+        );
+        assert_eq!(
+            edge(&ViewNode::text("Line").border(CGColor::rgb(0.0, 0.0, 1.0), 1.0)),
+            StackSpacingEdge::Text
+        );
+        assert_eq!(
+            edge(&ViewNode::text("Line").foreground_color(CGColor::rgb(0.0, 0.5, 0.0))),
+            StackSpacingEdge::Text
+        );
+        // Stacked see-through modifiers still see through.
+        assert_eq!(
+            edge(
+                &ViewNode::text("Line")
+                    .frame(None, Some(24.0))
+                    .background(CGColor::rgb(1.0, 1.0, 0.0))
+            ),
+            StackSpacingEdge::Text
+        );
+        // .padding breaks the text edge, as does any other
+        // modifier.
+        assert_eq!(
+            edge(&ViewNode::text("Line").padding(8.0)),
+            StackSpacingEdge::Other
+        );
+        assert_eq!(
+            edge(&ViewNode::text("Line").font(20.0)),
+            StackSpacingEdge::Other
+        );
+        // A state host passes the edge through.
+        assert_eq!(
+            edge(&ViewNode::state_view("count", "1", ViewNode::text("Line"))),
+            StackSpacingEdge::Text
+        );
+        // A nested column presents the child at that edge: a
+        // column starting with text, ending with an image.
+        let column = ViewNode::vstack(vec![
+            ViewNode::text("Head"),
+            ViewNode::image("photo", 40.0, 40.0),
+        ]);
+        assert_eq!(
+            stack_spacing_edge(&column, StackAxis::Vertical, StackEdgeSide::Start),
+            StackSpacingEdge::Text
+        );
+        assert_eq!(
+            stack_spacing_edge(&column, StackAxis::Vertical, StackEdgeSide::End),
+            StackSpacingEdge::Other
+        );
+        // A row in a column needs every child text at the
+        // edge.
+        let text_row = ViewNode::hstack(vec![ViewNode::text("A"), ViewNode::text("B")]);
+        assert_eq!(edge(&text_row), StackSpacingEdge::Text);
+        let mixed_row = ViewNode::hstack(vec![
+            ViewNode::text("A"),
+            ViewNode::image("photo", 40.0, 40.0),
+        ]);
+        assert_eq!(edge(&mixed_row), StackSpacingEdge::Other);
+        // An empty stack presents no text.
+        assert_eq!(
+            edge(&ViewNode::vstack(vec![])),
+            StackSpacingEdge::Other
+        );
+    }
+
+    #[test]
+    fn default_vstack_of_two_texts_touches() {
+        let mut rt = SwiftUIRuntime::new();
+        let node = ViewNode::vstack(vec![ViewNode::text("One"), ViewNode::text("Two")]);
+        let root = rt.render(&node).unwrap();
+        let frames = arranged_frames(&rt, root);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(vertical_gap(frames[0], frames[1]), 0.0);
+        // The pair gap is recorded as custom spacing after
+        // the first child.
+        let stack = rt.ui.stacks.get(&root).unwrap();
+        assert_eq!(
+            rt.ui.custom_spacing_after(root, stack.arranged_subviews[0]),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn default_vstack_text_and_non_text_gap_eight() {
+        let mut rt = SwiftUIRuntime::new();
+        let node = ViewNode::vstack(vec![
+            ViewNode::text("One"),
+            ViewNode::button("Tap", || {}),
+            ViewNode::text("Two"),
+        ]);
+        let root = rt.render(&node).unwrap();
+        let frames = arranged_frames(&rt, root);
+        assert_eq!(vertical_gap(frames[0], frames[1]), 8.0);
+        assert_eq!(vertical_gap(frames[1], frames[2]), 8.0);
+    }
+
+    #[test]
+    fn default_hstack_of_two_texts_gaps_eight() {
+        let mut rt = SwiftUIRuntime::new();
+        let node = ViewNode::hstack(vec![ViewNode::text("A"), ViewNode::text("B")]);
+        let root = rt.render(&node).unwrap();
+        let frames = arranged_frames(&rt, root);
+        assert_eq!(horizontal_gap(frames[0], frames[1]), 8.0);
+    }
+
+    #[test]
+    fn explicit_spacing_wins_over_the_default_rule() {
+        let mut rt = SwiftUIRuntime::new();
+        let node = ViewNode::vstack_with_spacing(
+            vec![ViewNode::text("One"), ViewNode::text("Two")],
+            20.0,
+        );
+        let root = rt.render(&node).unwrap();
+        let frames = arranged_frames(&rt, root);
+        assert_eq!(vertical_gap(frames[0], frames[1]), 20.0);
+        // Explicit spacing rides the stack's uniform spacing;
+        // no custom spacing is recorded.
+        let stack = rt.ui.stacks.get(&root).unwrap();
+        assert_eq!(stack.spacing, 20.0);
+        assert_eq!(
+            rt.ui.custom_spacing_after(root, stack.arranged_subviews[0]),
+            None
+        );
+    }
+
+    #[test]
+    fn frame_wrapped_text_keeps_the_text_edge() {
+        let mut rt = SwiftUIRuntime::new();
+        let node = ViewNode::vstack(vec![
+            ViewNode::text("One").frame(Some(120.0), None),
+            ViewNode::text("Two"),
+        ]);
+        let root = rt.render(&node).unwrap();
+        let frames = arranged_frames(&rt, root);
+        assert_eq!(vertical_gap(frames[0], frames[1]), 0.0);
+    }
+
+    #[test]
+    fn padded_text_breaks_the_text_edge() {
+        let mut rt = SwiftUIRuntime::new();
+        let node = ViewNode::vstack(vec![
+            ViewNode::text("One").padding(8.0),
+            ViewNode::text("Two"),
+        ]);
+        let root = rt.render(&node).unwrap();
+        let frames = arranged_frames(&rt, root);
+        assert_eq!(vertical_gap(frames[0], frames[1]), 8.0);
     }
 
     #[test]
