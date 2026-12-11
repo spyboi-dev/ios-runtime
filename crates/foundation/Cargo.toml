@@ -8,6 +8,7 @@ description = "Foundation-compatible collections, strings, dates, and URLs backe
 [dependencies]
 libc = "0.2"
 objc-runtime = { path = "../objc-runtime" }
+darwin-kernel = { path = "../darwin-kernel" }
 
 [dev-dependencies]
 test-fixtures = { path = "../test-fixtures" }

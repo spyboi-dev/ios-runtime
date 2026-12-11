@@ -735,6 +735,7 @@ dependencies = [
 name = "foundation"
 version = "0.144.0"
 dependencies = [
+ "darwin-kernel",
  "libc",
  "objc-runtime",
  "test-fixtures",
