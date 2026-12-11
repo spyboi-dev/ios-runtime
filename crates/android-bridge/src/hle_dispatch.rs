@@ -17264,6 +17264,13 @@ fn bridge_touch(
             presses += drain_uikit_pending(cell, core);
         }
         TouchPhase::Move => {
+            // Buttonless-move rule (SwiftOpenUI PR #397): a
+            // move with no active touch-down produces no
+            // drag step and no touchesMoved; the next move
+            // with a touch down still steps. The host drag
+            // state machine (coreanimation::DragTracker,
+            // wired in TouchInjector) encodes the same
+            // guard where drag steps are computed.
             let Some(touch) = cell.borrow_mut().touch_state.take() else {
                 return Ok(0);
             };
