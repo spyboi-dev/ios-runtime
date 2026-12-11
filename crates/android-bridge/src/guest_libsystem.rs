@@ -6905,14 +6905,31 @@ fn cxx_string_write(state: &mut HleState, core: &mut BridgeCore, addr: u64, text
 }
 
 fn fill_statfs(core: &mut BridgeCore, addr: u64) {
+    // One source for total and free: the host filesystem
+    // holding the guest sandbox, so used = total - free is
+    // always >= 0 and matches the kernel statfs surface.
+    // Sandbox files already live on that filesystem, so
+    // host free accounts for them. Fallback is the prior
+    // fixed geometry (1,000,000 x 4096, half free), never
+    // zeros.
+    let fs = darwin_kernel::round4::host_statfs(&sandbox_base()).unwrap_or(
+        darwin_kernel::round4::GuestStatfs {
+            block_size: 4096,
+            total_blocks: 1_000_000,
+            free_blocks: 500_000,
+            available_blocks: 500_000,
+            total_files: 100_000,
+            free_files: 50_000,
+        },
+    );
     let mut b = vec![0u8; 2168];
-    b[0..4].copy_from_slice(&4096u32.to_le_bytes());
-    b[4..8].copy_from_slice(&4096i32.to_le_bytes());
-    b[8..16].copy_from_slice(&1_000_000u64.to_le_bytes());
-    b[16..24].copy_from_slice(&500_000u64.to_le_bytes());
-    b[24..32].copy_from_slice(&500_000u64.to_le_bytes());
-    b[32..40].copy_from_slice(&100_000u64.to_le_bytes());
-    b[40..48].copy_from_slice(&50_000u64.to_le_bytes());
+    b[0..4].copy_from_slice(&(fs.block_size as u32).to_le_bytes());
+    b[4..8].copy_from_slice(&(fs.block_size as i32).to_le_bytes());
+    b[8..16].copy_from_slice(&fs.total_blocks.to_le_bytes());
+    b[16..24].copy_from_slice(&fs.free_blocks.to_le_bytes());
+    b[24..32].copy_from_slice(&fs.available_blocks.to_le_bytes());
+    b[32..40].copy_from_slice(&fs.total_files.to_le_bytes());
+    b[40..48].copy_from_slice(&fs.free_files.to_le_bytes());
     b[64..69].copy_from_slice(b"apfs\0");
     b[80..82].copy_from_slice(b"/\0");
     b[1104..1115].copy_from_slice(b"/dev/disk0s1");
