@@ -5,9 +5,16 @@
 // queue, an MSL library compiled from source, a render
 // pipeline, and a vertex buffer, presenting each
 // frame. The Move button rewrites the vertex buffer
-// (triangle shifted right) and redraws. With no Metal
-// device the app shows "No Metal device" and keeps
-// running (the clean fallback).
+// (triangle shifted right) and redraws. The PSB button
+// encodes a physical-storage-buffer pointer slot into
+// an argument buffer and commits it with a compute
+// dispatch: on a tier 2 host the slot reads back as the
+// target's device address plus 16; on a tier 1 host the
+// commit refuses typed and the slot stays zero. A
+// second, malformed encode (unaligned target offset)
+// must refuse on every host. With no Metal device the
+// app shows "No Metal device" and keeps running (the
+// clean fallback).
 #import "GuestMetal.h"
 #import "GuestQuartzCore.h"
 
@@ -84,6 +91,7 @@ static NSString *kComputeSource =
     CAMetalLayer *_metalLayer;
     UILabel *_statusLabel;
     UILabel *_resultLabel;
+    UILabel *_psbLabel;
     BOOL _moved;
 }
 @end
@@ -302,6 +310,99 @@ static NSString *kComputeSource =
     [self drawFrame];
 }
 
+- (void)psbTapped:(id)sender {
+    if (!_device) {
+        return;
+    }
+    NSError *error = nil;
+    MTLLibrary *library = [_device newLibraryWithSource:kComputeSource options:nil error:&error];
+    if (!library) {
+        _psbLabel.text = @"PSB: library";
+        return;
+    }
+    MTLComputePipelineState *pipeline = [_device
+        newComputePipelineStateWithFunction:[library newFunctionWithName:@"add_kernel"]
+                                      error:&error];
+    if (!pipeline) {
+        _psbLabel.text = @"PSB: pipeline";
+        return;
+    }
+    NSUInteger tier = [_device argumentBuffersSupport];
+    // Target: 16 guard bytes, then 60 u32 values.
+    unsigned int targetData[64];
+    for (int i = 0; i < 64; i++) {
+        targetData[i] = 0xDEADBEEF;
+    }
+    for (int i = 0; i < 60; i++) {
+        targetData[4 + i] = (unsigned int)(i * 7 + 3);
+    }
+    MTLBuffer *target = [_device newBufferWithBytes:targetData
+                                             length:sizeof(targetData)
+                                            options:MTLStorageModeShared];
+    MTLBuffer *argbuf = [_device newBufferWithLength:16 options:MTLStorageModeShared];
+    float b[4] = {10.0f, 20.0f, 30.0f, 40.0f};
+    MTLBuffer *bbuf = [_device newBufferWithBytes:b length:sizeof(b) options:MTLStorageModeShared];
+    MTLBuffer *outbuf = [_device newBufferWithLength:16 options:MTLStorageModeShared];
+
+    MTLArgumentDescriptor *desc = [MTLArgumentDescriptor argumentDescriptor];
+    desc.index = 0;
+    desc.dataType = MTLDataTypePointer;
+    desc.arrayLength = 1;
+    MTLArgumentEncoder *encoder =
+        [_device newArgumentEncoderWithArguments:[NSArray arrayWithObject:desc]];
+    if (!encoder || [encoder encodedLength] != 16) {
+        _psbLabel.text = @"PSB: encoder";
+        return;
+    }
+    [encoder setArgumentBuffer:argbuf offset:0];
+    [encoder setBuffer:target offset:16 atIndex:0];
+
+    MTLCommandBuffer *cb = [_queue commandBuffer];
+    MTLComputeCommandEncoder *enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pipeline];
+    [enc setBuffer:argbuf offset:0 atIndex:0];
+    [enc setBuffer:bbuf offset:0 atIndex:1];
+    [enc setBuffer:outbuf offset:0 atIndex:2];
+    [enc useResource:target usage:MTLResourceUsageRead];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    unsigned long long slot = *(unsigned long long *)[argbuf contents];
+    NSString *good;
+    if ([cb status] == MTLCommandBufferStatusCompleted) {
+        unsigned long long addr = [target gpuAddress];
+        good = (slot != 0 && slot == addr + 16) ? @"ok" : @"badslot";
+    } else {
+        good = (slot == 0) ? @"refused" : @"partial";
+    }
+
+    // Malformed encode: an unaligned target offset must
+    // refuse typed and leave the slot untouched.
+    [encoder setBuffer:target offset:8 atIndex:0];
+    MTLCommandBuffer *cb2 = [_queue commandBuffer];
+    MTLComputeCommandEncoder *enc2 = [cb2 computeCommandEncoder];
+    [enc2 setComputePipelineState:pipeline];
+    [enc2 setBuffer:argbuf offset:0 atIndex:0];
+    [enc2 setBuffer:bbuf offset:0 atIndex:1];
+    [enc2 setBuffer:outbuf offset:0 atIndex:2];
+    [enc2 useResource:target usage:MTLResourceUsageRead];
+    [enc2 dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+    [enc2 endEncoding];
+    [cb2 commit];
+    [cb2 waitUntilCompleted];
+    unsigned long long slot2 = *(unsigned long long *)[argbuf contents];
+    NSString *bad = ([cb2 status] == MTLCommandBufferStatusError && slot2 == slot)
+        ? @"refused" : @"accepted";
+    _psbLabel.text = [NSString stringWithFormat:@"PSB tier: %lu good: %@ bad: %@",
+                                                (unsigned long)tier, good, bad];
+    _statusLabel.text = [NSString stringWithFormat:@"Status: %lu",
+                                                   (unsigned long)[cb2 status]];
+    [self drawFrame];
+}
+
 - (void)blendTapped:(id)sender {
     if (!_device) {
         return;
@@ -397,15 +498,17 @@ static NSString *kComputeSource =
         {@"Compute", @selector(computeTapped:), 670},
         {@"Blend", @selector(blendTapped:), 710},
         {@"Depth", @selector(depthTapped:), 750},
+        {@"PSB", @selector(psbTapped:), 790},
     };
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
         button.frame = CGRectMake(20, stages[i].y, 140, 36);
         [button setTitle:stages[i].title forState:UIControlStateNormal];
         [button addTarget:self action:stages[i].action forControlEvents:UIControlEventTouchUpInside];
         [self.view addSubview:button];
     }
-    _resultLabel = [self labelAt:CGRectMake(20, 795, 340, 24) text:@"Result: -"];
+    _resultLabel = [self labelAt:CGRectMake(20, 830, 340, 24) text:@"Result: -"];
+    _psbLabel = [self labelAt:CGRectMake(170, 795, 220, 24) text:@"PSB: -"];
 
     _device = MTLCreateSystemDefaultDevice();
     if (!_device) {
