@@ -16,11 +16,10 @@
 //!   features and produces a typed verdict naming every
 //!   missing feature. Nothing is inferred from the device
 //!   name.
-//! - The floor has two tiers (iDroid #163 semantics, round
-//!   19). Required features gate device creation: a driver
-//!   missing one cannot render and falls back as before.
-//!   Optional features (`robustImageAccess2`,
-//!   `shaderClipDistance`,
+//! - The floor splits required from optional features
+//!   (iDroid #163 semantics, round 19). Required features
+//!   gate device creation; optional features
+//!   (`robustImageAccess2`, `shaderClipDistance`,
 //!   `shaderTessellationAndGeometryPointSize`,
 //!   `multiViewport`, `vertexPipelineStoresAndAtomics`) do
 //!   not gate the device: a Mali-class part missing some of
@@ -29,6 +28,20 @@
 //!   pipeline with a typed error naming the feature (see
 //!   [`PipelineRequirements`]). `VK_EXT_robustness2`
 //!   `nullDescriptor` stays required.
+//! - Required-feature misses split into two tiers. The full
+//!   tier requires every required feature plus at least
+//!   [`MIN_WORKGROUP_INVOCATIONS`] compute workgroup
+//!   invocations. The small tier drops `shaderOutputLayer`
+//!   and keeps the same workgroup minimum: a device missing
+//!   only layer output (the Mali-G78 / Pixel 6 shape) still
+//!   GPU-renders every non-layered draw, while draws and
+//!   pipelines that need layered rendering are refused typed
+//!   ([`check_draw_requirements`]) instead of silently
+//!   mis-rendering. Any other required miss, or a workgroup
+//!   limit under the minimum, is below both tiers and falls
+//!   back to the CPU rasterizer. (iDroid 4d6d72d, #346,
+//!   GPL-3.0 oracle only; see `docs/reference/idroid.md`,
+//!   round 26.)
 //! - Vendor workarounds key on the
 //!   `VkPhysicalDeviceDriverProperties` driver id alone
 //!   (see [`VendorWorkaround`]), never on device name or
@@ -86,13 +99,18 @@ pub const ADRENOTOOLS_FILE_NAME: &str = "libadrenotools.so";
 /// environment does not already carry one.
 pub const TURNIP_DEBUG_DEFAULT: &str = "noubwc";
 
+/// Minimum `maxComputeWorkGroupInvocations` both floor
+/// tiers require. The Mali-G78 reports exactly 512; 511 or
+/// fewer is below the small floor too.
+pub const MIN_WORKGROUP_INVOCATIONS: u32 = 512;
+
 /// Device features the floor gate reads. `vulkan.rs` fills
 /// this from `VkPhysicalDeviceFeatures`,
 /// `VkPhysicalDeviceVulkan12Features` (or the
 /// `VK_EXT_shader_viewport_index_layer` feature struct on
 /// pre-1.2 devices), `VkPhysicalDeviceRobustness2FeaturesEXT`
-/// when `VK_EXT_robustness2` is offered, and the device
-/// extension list.
+/// when `VK_EXT_robustness2` is offered,
+/// `VkPhysicalDeviceLimits`, and the device extension list.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DriverFeatures {
     /// `VkPhysicalDeviceFeatures.shaderInt64`. Required.
@@ -130,13 +148,19 @@ pub struct DriverFeatures {
     /// way; it drives the in-place attachment-read barrier
     /// gate in `render_pass.rs`.
     pub rasterization_order_color_attachment_access: bool,
+    /// `VkPhysicalDeviceLimits.maxComputeWorkGroupInvocations`.
+    /// Zero (the default) means unqueried and counts as a
+    /// shortfall: the gate never assumes a limit the driver
+    /// did not report.
+    pub max_compute_workgroup_invocations: u32,
     /// `VK_EXT_calibrated_timestamps` (or its KHR promotion)
     /// is present. Optional; see [`TimingMode`].
     pub calibrated_timestamps: bool,
 }
 
 impl DriverFeatures {
-    /// Every required and optional floor feature present.
+    /// Every required and optional floor feature present,
+    /// workgroup limit exactly at the floor minimum.
     /// Calibrated timestamps and rasterization-order access
     /// are not part of the floor and stay false here.
     pub fn full_floor() -> Self {
@@ -152,6 +176,7 @@ impl DriverFeatures {
             multi_viewport: true,
             vertex_pipeline_stores_and_atomics: true,
             rasterization_order_color_attachment_access: false,
+            max_compute_workgroup_invocations: MIN_WORKGROUP_INVOCATIONS,
             calibrated_timestamps: false,
         }
     }
@@ -263,21 +288,86 @@ pub struct FloorEvaluation {
     /// Optional features the driver lacks, in report order.
     /// Never gates the device.
     pub missing_optional: Vec<OptionalFeature>,
+    /// The tier the driver clears.
+    pub tier: FloorTier,
+    /// The workgroup limit the evaluation read, echoed so
+    /// reports can name a shortfall without re-querying.
+    pub max_compute_workgroup_invocations: u32,
+}
+
+/// Which floor tier a driver clears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloorTier {
+    /// Every floor feature present and the workgroup limit
+    /// at or above [`MIN_WORKGROUP_INVOCATIONS`]: all GPU
+    /// rendering, layered included, is available.
+    Full,
+    /// Everything but `shaderOutputLayer`, workgroup limit
+    /// at or above the minimum: non-layered GPU rendering
+    /// proceeds; layered draws and pipelines are refused
+    /// typed (see [`check_draw_requirements`]).
+    Small,
+    /// Some other floor feature is missing, or the workgroup
+    /// limit is under the minimum: no GPU rendering, the CPU
+    /// rasterizer takes over.
+    BelowFloor,
+}
+
+impl FloorTier {
+    /// Tier name for logs and the capability line.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Small => "small",
+            Self::BelowFloor => "none",
+        }
+    }
+
+    /// True when the GPU renders at all (full or small).
+    pub fn gpu_usable(self) -> bool {
+        self != Self::BelowFloor
+    }
 }
 
 impl FloorEvaluation {
+    /// True only on the full tier.
     pub fn meets_floor(&self) -> bool {
-        self.missing_required.is_empty()
+        self.tier == FloorTier::Full
     }
 
-    /// Comma-joined missing-required names for logs and the
-    /// capability line; empty when the floor is met.
+    /// True when the driver clears either tier and the GPU
+    /// renders (layered work still refused on the small
+    /// tier).
+    pub fn gpu_usable(&self) -> bool {
+        self.tier.gpu_usable()
+    }
+
+    /// `(have, need)` when the workgroup limit is under the
+    /// floor minimum, else `None`.
+    pub fn workgroup_shortfall(&self) -> Option<(u32, u32)> {
+        (self.max_compute_workgroup_invocations < MIN_WORKGROUP_INVOCATIONS).then_some((
+            self.max_compute_workgroup_invocations,
+            MIN_WORKGROUP_INVOCATIONS,
+        ))
+    }
+
+    /// Comma-joined missing item names for logs and the
+    /// capability line: the missing required features, plus
+    /// `maxComputeWorkGroupInvocations<512` when the
+    /// workgroup limit falls short. Empty only on the full
+    /// tier.
     pub fn missing_names(&self) -> String {
-        self.missing_required
+        let mut names: Vec<String> = self
+            .missing_required
             .iter()
-            .map(|f| f.name())
-            .collect::<Vec<_>>()
-            .join(",")
+            .map(|f| f.name().to_string())
+            .collect();
+        if self.workgroup_shortfall().is_some() {
+            names.push(format!(
+                "maxComputeWorkGroupInvocations<{MIN_WORKGROUP_INVOCATIONS}"
+            ));
+        }
+        names.join(",")
     }
 
     /// Comma-joined missing-optional names, named distinctly
@@ -296,17 +386,29 @@ impl FloorEvaluation {
 /// Calibrated timestamps and rasterization-order access
 /// never affect the outcome.
 pub fn evaluate_floor(features: &DriverFeatures) -> FloorEvaluation {
+    let missing_required: Vec<FloorFeature> = FLOOR_FEATURES
+        .iter()
+        .copied()
+        .filter(|f| !f.present(features))
+        .collect();
+    let missing_optional: Vec<OptionalFeature> = OPTIONAL_FEATURES
+        .iter()
+        .copied()
+        .filter(|f| !f.present(features))
+        .collect();
+    let workgroups_ok = features.max_compute_workgroup_invocations >= MIN_WORKGROUP_INVOCATIONS;
+    let tier = if missing_required.is_empty() && workgroups_ok {
+        FloorTier::Full
+    } else if missing_required == [FloorFeature::ShaderOutputLayer] && workgroups_ok {
+        FloorTier::Small
+    } else {
+        FloorTier::BelowFloor
+    };
     FloorEvaluation {
-        missing_required: FLOOR_FEATURES
-            .iter()
-            .copied()
-            .filter(|f| !f.present(features))
-            .collect(),
-        missing_optional: OPTIONAL_FEATURES
-            .iter()
-            .copied()
-            .filter(|f| !f.present(features))
-            .collect(),
+        missing_required,
+        missing_optional,
+        tier,
+        max_compute_workgroup_invocations: features.max_compute_workgroup_invocations,
     }
 }
 
@@ -605,6 +707,98 @@ pub fn active_workarounds(identity: &DriverIdentity) -> Vec<VendorWorkaround> {
         .collect()
 }
 
+/// What one draw or pipeline needs from the floor. The
+/// current GPU paths render single-layer framebuffers with
+/// shaders that never write the layer output, so they pass
+/// [`DrawRequirements::NON_LAYERED`]; a future layered path
+/// declares its need here and the small tier refuses it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DrawRequirements {
+    /// The shader writes the layer output
+    /// (`shaderOutputLayer`, SPIR-V `Layer` built-in).
+    pub shader_output_layer: bool,
+    /// The framebuffer binds layered attachments (image
+    /// array layers above 1, or a framebuffer layer count
+    /// above 1).
+    pub layered_framebuffer: bool,
+}
+
+impl DrawRequirements {
+    /// Single-layer rendering: available on both tiers.
+    pub const NON_LAYERED: Self = Self {
+        shader_output_layer: false,
+        layered_framebuffer: false,
+    };
+
+    /// True when the draw needs layered rendering support.
+    pub fn needs_layered_rendering(&self) -> bool {
+        self.shader_output_layer || self.layered_framebuffer
+    }
+}
+
+/// Typed refusal of a draw the selected tier cannot render.
+/// The caller falls back (CPU rasterizer for that work, or
+/// a named guest error) instead of the draw silently
+/// mis-rendering without layer output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawRefusal {
+    /// Layered rendering was requested on a tier without
+    /// `shaderOutputLayer` (small tier, or below floor).
+    LayeredRendering {
+        tier: FloorTier,
+        shader_output_layer: bool,
+        layered_framebuffer: bool,
+    },
+}
+
+impl std::fmt::Display for DrawRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LayeredRendering {
+                tier,
+                shader_output_layer,
+                layered_framebuffer,
+            } => {
+                let mut needs = Vec::new();
+                if *shader_output_layer {
+                    needs.push("shader output layer");
+                }
+                if *layered_framebuffer {
+                    needs.push("layered framebuffer attachments");
+                }
+                write!(
+                    f,
+                    "layered rendering refused on {} GPU floor (missing shaderOutputLayer; draw needs {})",
+                    tier.name(),
+                    needs.join(" and ")
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for DrawRefusal {}
+
+/// Gate one draw or pipeline on the selected tier. The full
+/// tier allows everything; the small tier allows only
+/// non-layered work; below floor nothing GPU-renders, so a
+/// layered request refuses here too (callers on that tier
+/// never reach the GPU path, and the refusal keeps the
+/// verdict typed if one does).
+pub fn check_draw_requirements(
+    tier: FloorTier,
+    requirements: DrawRequirements,
+) -> Result<(), DrawRefusal> {
+    if tier == FloorTier::Full || !requirements.needs_layered_rendering() {
+        return Ok(());
+    }
+    Err(DrawRefusal::LayeredRendering {
+        tier,
+        shader_output_layer: requirements.shader_output_layer,
+        layered_framebuffer: requirements.layered_framebuffer,
+    })
+}
+
 /// How GPU timestamps are handled on the selected driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimingMode {
@@ -675,9 +869,11 @@ impl DriverChoice {
 pub enum EffectiveDriver {
     System,
     Turnip,
-    /// No attempted driver cleared the floor (below-floor
-    /// system driver and Turnip absent or also below the
-    /// floor): rendering falls back to the CPU rasterizer.
+    /// No attempted driver cleared either floor tier
+    /// (below-floor system driver and Turnip absent or also
+    /// below the floor): rendering falls back to the CPU
+    /// rasterizer. A small-tier driver is not a CPU
+    /// fallback: it renders non-layered work on the GPU.
     CpuFallback,
 }
 
@@ -717,37 +913,56 @@ pub fn attempt_order(persisted: Option<DriverChoice>) -> [DriverChoice; 2] {
     }
 }
 
-/// Outcome of the driver selection: what renders, and what
-/// the selection record should hold afterwards.
+/// Outcome of the driver selection: what renders, at which
+/// tier, and what the selection record should hold
+/// afterwards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DriverDecision {
     pub effective: EffectiveDriver,
+    /// Floor tier of the winning driver; `BelowFloor` on a
+    /// CPU fallback.
+    pub tier: FloorTier,
     /// The driver to persist as the working choice. `None`
-    /// when no driver passed: a failing driver is never
-    /// recorded, and an older record stays untouched so a
-    /// later boot (new firmware, Turnip packaged) retries
-    /// the same order.
+    /// when no driver cleared either tier: a failing driver
+    /// is never recorded, and an older record stays
+    /// untouched so a later boot (new firmware, Turnip
+    /// packaged) retries the same order.
     pub persist: Option<DriverChoice>,
 }
 
 /// Decide the effective driver from both evaluations,
 /// honoring [`attempt_order`]: the first attempted driver
-/// that clears the floor wins. `turnip` is `None` when the
-/// Turnip binaries are not packaged or failed to load.
+/// on the full tier wins; when no attempt reaches the full
+/// tier, the first attempted small-tier driver wins (it
+/// GPU-renders non-layered work, with layered draws refused
+/// typed). `turnip` is `None` when the Turnip binaries are
+/// not packaged or failed to load.
 pub fn decide_driver(
     persisted: Option<DriverChoice>,
     system: &FloorEvaluation,
     turnip: Option<&FloorEvaluation>,
 ) -> DriverDecision {
+    let evaluation = |choice: DriverChoice| match choice {
+        DriverChoice::System => Some(system),
+        DriverChoice::Turnip => turnip,
+    };
     for choice in attempt_order(persisted) {
-        let evaluation = match choice {
-            DriverChoice::System => Some(system),
-            DriverChoice::Turnip => turnip,
-        };
-        if let Some(evaluation) = evaluation {
-            if evaluation.meets_floor() {
+        if let Some(evaluation) = evaluation(choice) {
+            if evaluation.tier == FloorTier::Full {
                 return DriverDecision {
                     effective: choice.into(),
+                    tier: FloorTier::Full,
+                    persist: Some(choice),
+                };
+            }
+        }
+    }
+    for choice in attempt_order(persisted) {
+        if let Some(evaluation) = evaluation(choice) {
+            if evaluation.tier == FloorTier::Small {
+                return DriverDecision {
+                    effective: choice.into(),
+                    tier: FloorTier::Small,
                     persist: Some(choice),
                 };
             }
@@ -755,6 +970,7 @@ pub fn decide_driver(
     }
     DriverDecision {
         effective: EffectiveDriver::CpuFallback,
+        tier: FloorTier::BelowFloor,
         persist: None,
     }
 }
@@ -1188,6 +1404,132 @@ mod tests {
         assert!(!workaround.applies_to(&DriverIdentity::default()));
         assert_eq!(DriverId::UNKNOWN.name(), "unknown");
         assert_eq!(DriverId(99).name(), "driver-id-99");
+    }
+
+    #[test]
+    fn small_floor_tier_matrix() {
+        let full = DriverFeatures::full_floor();
+        let full_eval = evaluate_floor(&full);
+        assert_eq!(full_eval.tier, FloorTier::Full);
+        assert!(full_eval.meets_floor());
+        assert!(full_eval.gpu_usable());
+        assert_eq!(full_eval.workgroup_shortfall(), None);
+        assert_eq!(full_eval.missing_names(), "");
+
+        // The Mali-G78 shape: layer output missing, exactly
+        // 512 workgroup invocations. Small tier: GPU renders
+        // non-layered work, full floor not met.
+        let mali = DriverFeatures {
+            shader_output_layer: false,
+            max_compute_workgroup_invocations: 512,
+            ..full
+        };
+        let mali_eval = evaluate_floor(&mali);
+        assert_eq!(mali_eval.tier, FloorTier::Small);
+        assert!(!mali_eval.meets_floor());
+        assert!(mali_eval.gpu_usable());
+        assert_eq!(mali_eval.missing, vec![FloorFeature::ShaderOutputLayer]);
+        assert_eq!(mali_eval.missing_names(), "shaderOutputLayer");
+        assert_eq!(mali_eval.workgroup_shortfall(), None);
+
+        // 511 invocations is under the small floor too, with
+        // or without layer output, and the shortfall is named.
+        for layer in [false, true] {
+            let short = DriverFeatures {
+                shader_output_layer: layer,
+                max_compute_workgroup_invocations: 511,
+                ..full
+            };
+            let eval = evaluate_floor(&short);
+            assert_eq!(eval.tier, FloorTier::BelowFloor);
+            assert!(!eval.gpu_usable());
+            assert_eq!(eval.workgroup_shortfall(), Some((511, 512)));
+            assert!(eval
+                .missing_names()
+                .contains("maxComputeWorkGroupInvocations<512"));
+        }
+
+        // Any other missing feature is below the small floor
+        // even at 512 invocations with layer output present.
+        let no_int64 = DriverFeatures {
+            shader_int64: false,
+            max_compute_workgroup_invocations: 512,
+            ..full
+        };
+        let eval = evaluate_floor(&no_int64);
+        assert_eq!(eval.tier, FloorTier::BelowFloor);
+        assert_eq!(eval.missing, vec![FloorFeature::ShaderInt64]);
+        assert_eq!(eval.missing_names(), "shaderInt64");
+
+        // Layer missing plus one more feature: below, both
+        // named.
+        let two_missing = DriverFeatures {
+            shader_output_layer: false,
+            large_points: false,
+            max_compute_workgroup_invocations: 1024,
+            ..full
+        };
+        let eval = evaluate_floor(&two_missing);
+        assert_eq!(eval.tier, FloorTier::BelowFloor);
+        assert_eq!(eval.missing_names(), "shaderOutputLayer,largePoints");
+
+        // Unqueried workgroup limit (default 0) never clears
+        // a tier.
+        let unqueried = DriverFeatures {
+            max_compute_workgroup_invocations: 0,
+            ..full
+        };
+        assert_eq!(evaluate_floor(&unqueried).tier, FloorTier::BelowFloor);
+    }
+
+    #[test]
+    fn layered_draws_refused_typed_under_small_floor() {
+        let layered_shader = DrawRequirements {
+            shader_output_layer: true,
+            layered_framebuffer: false,
+        };
+        let layered_framebuffer = DrawRequirements {
+            shader_output_layer: false,
+            layered_framebuffer: true,
+        };
+
+        // Small tier: layered work refused typed, naming the
+        // missing feature and the need; non-layered proceeds.
+        for requirements in [layered_shader, layered_framebuffer] {
+            let refusal = check_draw_requirements(FloorTier::Small, requirements)
+                .expect_err("layered draw under small floor must refuse");
+            assert_eq!(
+                refusal,
+                DrawRefusal::LayeredRendering {
+                    tier: FloorTier::Small,
+                    shader_output_layer: requirements.shader_output_layer,
+                    layered_framebuffer: requirements.layered_framebuffer,
+                }
+            );
+            let text = refusal.to_string();
+            assert!(text.contains("shaderOutputLayer"), "{text}");
+            assert!(text.contains("small"), "{text}");
+        }
+        assert_eq!(
+            check_draw_requirements(FloorTier::Small, DrawRequirements::NON_LAYERED),
+            Ok(())
+        );
+
+        // Full tier: layered work proceeds.
+        assert_eq!(
+            check_draw_requirements(FloorTier::Full, layered_shader),
+            Ok(())
+        );
+        assert_eq!(
+            check_draw_requirements(FloorTier::Full, layered_framebuffer),
+            Ok(())
+        );
+
+        // Below floor: layered work refuses typed as well;
+        // the tier name keeps the verdict honest.
+        let refusal = check_draw_requirements(FloorTier::BelowFloor, layered_shader)
+            .expect_err("layered draw below floor must refuse");
+        assert!(refusal.to_string().contains("none"), "{refusal}");
     }
 
     #[test]

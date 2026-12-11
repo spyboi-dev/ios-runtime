@@ -35,6 +35,9 @@ fn adreno740_vendor_features() -> DriverFeatures {
         shader_output_layer: false,
         shader_output_viewport_index: false,
         large_points: false,
+        // Adreno 740 clears the workgroup minimum; its floor
+        // misses are the four features above.
+        max_compute_workgroup_invocations: 1024,
         calibrated_timestamps: true,
         ..DriverFeatures::default()
     }

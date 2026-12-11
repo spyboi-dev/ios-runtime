@@ -72,13 +72,14 @@ pub use framebuffer_fetch::{
 pub use mps::{gaussian_blur_rgba, histogram_rgba, sobel_rgba, MpsHistogram};
 pub use msl::{MslError, MslKernel, MslProgram, Uniforms};
 pub use driver_floor::{
-    active_workarounds, apply_turnip_env_defaults, attempt_order, decide_driver,
-    default_driver_record_path, evaluate_floor, read_driver_selection, resolve_ca_async_env,
-    resolve_tu_debug, resolve_turnip_loader, timing_mode, turnip_loader_path,
-    write_driver_selection, DriverChoice, DriverDecision, DriverFeatures, DriverId,
-    DriverIdentity, EffectiveDriver, FloorEvaluation, FloorFeature, OptionalFeature,
-    PipelineRefusal, PipelineRequirements, TimingMode, VendorWorkaround,
-    ADRENOTOOLS_FILE_NAME, CA_DISABLE_ASYNCHRONOUS, FLOOR_FEATURES, OPTIONAL_FEATURES,
+    active_workarounds, apply_turnip_env_defaults, attempt_order, check_draw_requirements,
+    decide_driver, default_driver_record_path, evaluate_floor, read_driver_selection,
+    resolve_ca_async_env, resolve_tu_debug, resolve_turnip_loader, timing_mode,
+    turnip_loader_path, write_driver_selection, DrawRefusal, DrawRequirements, DriverChoice,
+    DriverDecision, DriverFeatures, DriverId, DriverIdentity, EffectiveDriver,
+    FloorEvaluation, FloorFeature, FloorTier, OptionalFeature, PipelineRefusal,
+    PipelineRequirements, TimingMode, VendorWorkaround, ADRENOTOOLS_FILE_NAME,
+    CA_DISABLE_ASYNCHRONOUS, FLOOR_FEATURES, MIN_WORKGROUP_INVOCATIONS, OPTIONAL_FEATURES,
     TURNIP_DEBUG_DEFAULT, TURNIP_DRIVER_FILE_NAME, TURNIP_SHIM_FILE_NAME, VENDOR_WORKAROUNDS,
 };
 pub use render_pass::InPlaceAttachmentReadGate;
