@@ -107,6 +107,10 @@ pub enum IpaError {
     InvalidPlist(String),
     MissingExecutable(String),
     ExecutableNotMachO(String),
+    /// The main executable is FairPlay-encrypted (nonzero
+    /// cryptid). Refused typed: this runtime never decrypts.
+    /// A decrypted dump has cryptid 0 and loads normally.
+    EncryptedExecutable { cryptid: u32 },
     FrameworkNotMachO(String),
     InvalidExecutableName(String),
     /// The app's minimum OS is newer than the runtime's.
@@ -123,7 +127,7 @@ impl fmt::Display for IpaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotAZip => write!(f, "not a zip archive: no end-of-central-directory record"),
-            Self::UnsupportedZip64 => write!(f, "zip64 archives are not supported"),
+            Self::UnsupportedZip64 => write!(f, "malformed zip64 archive"),
             Self::UnsupportedMethod(m) => write!(f, "unsupported zip compression method {m}"),
             Self::TruncatedZip { expected, actual } => {
                 write!(f, "truncated zip: need {expected} bytes, have {actual}")
@@ -138,6 +142,10 @@ impl fmt::Display for IpaError {
             Self::InvalidPlist(m) => write!(f, "invalid Info.plist: {m}"),
             Self::MissingExecutable(name) => write!(f, "executable not in the .ipa: {name}"),
             Self::ExecutableNotMachO(m) => write!(f, "executable is not a Mach-O: {m}"),
+            Self::EncryptedExecutable { cryptid } => write!(
+                f,
+                "executable is FairPlay-encrypted (cryptid {cryptid}); encrypted IPAs are refused"
+            ),
             Self::FrameworkNotMachO(m) => write!(f, "framework is not a Mach-O: {m}"),
             Self::InvalidExecutableName(n) => write!(f, "invalid executable name: {n}"),
             Self::MinimumOsTooHigh { required, runtime } => {
@@ -198,18 +206,48 @@ pub struct ZipEntry {
     pub name: String,
     pub method: u16,
     pub crc32: u32,
-    pub compressed_size: u32,
-    pub size: u32,
-    pub local_header_offset: u32,
+    pub compressed_size: u64,
+    pub size: u64,
+    pub local_header_offset: u64,
 }
 
 /// A zip archive read from memory. Stored (method 0) and
-/// deflate (method 8) entries only; zip64 is rejected with a
-/// typed error, not silently misread.
+/// deflate (method 8) entries; zip64 end records and per-entry
+/// zip64 extra fields are read so re-packed dumps from tools
+/// that emit zip64 still open. Entry names are normalized
+/// (backslashes to slashes, leading `./` and `/` stripped) so
+/// Payload matching survives re-pack variations, and a
+/// duplicated entry name resolves to its last occurrence,
+/// matching common zip readers.
 #[derive(Debug, Clone)]
 pub struct IpaArchive {
     data: Vec<u8>,
     entries: Vec<ZipEntry>,
+}
+
+fn read_u64(data: &[u8], off: usize) -> Result<u64, IpaError> {
+    let b = data.get(off..off + 8).ok_or(IpaError::TruncatedZip {
+        expected: off + 8,
+        actual: data.len(),
+    })?;
+    Ok(u64::from_le_bytes(b.try_into().unwrap()))
+}
+
+/// Normalize a zip entry name from a re-packed archive:
+/// backslash separators become slashes, and leading `./`
+/// segments and a leading slash are stripped.
+fn normalize_entry_name(raw: &str) -> String {
+    let mut name = raw.replace('\\', "/");
+    loop {
+        if let Some(rest) = name.strip_prefix("./") {
+            name = rest.to_string();
+        } else if let Some(rest) = name.strip_prefix('/') {
+            name = rest.to_string();
+        } else {
+            break;
+        }
+    }
+    name
 }
 
 impl IpaArchive {
@@ -226,12 +264,27 @@ impl IpaArchive {
             }
         }
         let eocd = eocd.ok_or(IpaError::NotAZip)?;
-        let total = read_u16(&data, eocd + 10)?;
-        let cd_size = read_u32(&data, eocd + 12)? as usize;
-        let cd_off = read_u32(&data, eocd + 16)? as usize;
+        let mut total = read_u16(&data, eocd + 10)? as u64;
+        let mut cd_size = read_u32(&data, eocd + 12)? as u64;
+        let mut cd_off = read_u32(&data, eocd + 16)? as u64;
         if total == 0xffff || cd_size == 0xffff_ffff || cd_off == 0xffff_ffff {
-            return Err(IpaError::UnsupportedZip64);
+            // Zip64: the locator record (0x07064b50) sits
+            // immediately before the classic EOCD and points at
+            // the zip64 end record (0x06064b50) carrying the
+            // real counts and offsets.
+            if eocd < 20 || data.get(eocd - 20..eocd - 16) != Some(&[0x50, 0x4b, 0x06, 0x07]) {
+                return Err(IpaError::UnsupportedZip64);
+            }
+            let eocd64_off = read_u64(&data, eocd - 12)? as usize;
+            if data.get(eocd64_off..eocd64_off + 4) != Some(&[0x50, 0x4b, 0x06, 0x06]) {
+                return Err(IpaError::UnsupportedZip64);
+            }
+            total = read_u64(&data, eocd64_off + 32)?;
+            cd_size = read_u64(&data, eocd64_off + 40)?;
+            cd_off = read_u64(&data, eocd64_off + 48)?;
         }
+        let cd_off = usize::try_from(cd_off).map_err(|_| IpaError::UnsupportedZip64)?;
+        let cd_size = usize::try_from(cd_size).map_err(|_| IpaError::UnsupportedZip64)?;
         let cd_end = cd_off.checked_add(cd_size).ok_or(IpaError::TruncatedZip {
             expected: cd_off + cd_size,
             actual: data.len(),
@@ -242,7 +295,7 @@ impl IpaArchive {
                 actual: data.len(),
             });
         }
-        let mut entries = Vec::with_capacity(total as usize);
+        let mut entries = Vec::with_capacity(total.min(1 << 20) as usize);
         let mut pos = cd_off;
         for _ in 0..total {
             if data.get(pos..pos + 4) != Some(&[0x50, 0x4b, 0x01, 0x02]) {
@@ -253,22 +306,51 @@ impl IpaArchive {
             }
             let method = read_u16(&data, pos + 10)?;
             let crc = read_u32(&data, pos + 16)?;
-            let comp_size = read_u32(&data, pos + 20)?;
-            let size = read_u32(&data, pos + 24)?;
+            let mut comp_size = read_u32(&data, pos + 20)? as u64;
+            let mut size = read_u32(&data, pos + 24)? as u64;
             let name_len = read_u16(&data, pos + 28)? as usize;
             let extra_len = read_u16(&data, pos + 30)? as usize;
             let comment_len = read_u16(&data, pos + 32)? as usize;
-            let local_off = read_u32(&data, pos + 42)?;
-            if comp_size == 0xffff_ffff || size == 0xffff_ffff {
-                return Err(IpaError::UnsupportedZip64);
-            }
+            let mut local_off = read_u32(&data, pos + 42)? as u64;
             let name_start = pos + 46;
             let name_end = name_start + name_len;
             let name_bytes = data.get(name_start..name_end).ok_or(IpaError::TruncatedZip {
                 expected: name_end,
                 actual: data.len(),
             })?;
-            let name = String::from_utf8_lossy(name_bytes).into_owned();
+            let name = normalize_entry_name(&String::from_utf8_lossy(name_bytes));
+            if comp_size == 0xffff_ffff || size == 0xffff_ffff || local_off == 0xffff_ffff {
+                // Zip64 extra field (0x0001): 8-byte values in
+                // size, compressed size, local offset order,
+                // present only for fields holding the sentinel.
+                let mut xpos = name_end;
+                let xend = name_end + extra_len;
+                let mut found = false;
+                while xpos + 4 <= xend {
+                    let tag = read_u16(&data, xpos)?;
+                    let xlen = read_u16(&data, xpos + 2)? as usize;
+                    if tag == 0x0001 {
+                        let mut vpos = xpos + 4;
+                        if size == 0xffff_ffff {
+                            size = read_u64(&data, vpos)?;
+                            vpos += 8;
+                        }
+                        if comp_size == 0xffff_ffff {
+                            comp_size = read_u64(&data, vpos)?;
+                            vpos += 8;
+                        }
+                        if local_off == 0xffff_ffff {
+                            local_off = read_u64(&data, vpos)?;
+                        }
+                        found = true;
+                        break;
+                    }
+                    xpos += 4 + xlen;
+                }
+                if !found {
+                    return Err(IpaError::UnsupportedZip64);
+                }
+            }
             entries.push(ZipEntry {
                 name,
                 method,
@@ -287,7 +369,9 @@ impl IpaArchive {
     }
 
     pub fn entry(&self, name: &str) -> Option<&ZipEntry> {
-        self.entries.iter().find(|e| e.name == name)
+        // Last occurrence wins: re-packers that append a
+        // replacement entry leave the stale one in place.
+        self.entries.iter().rev().find(|e| e.name == name)
     }
 
     /// Raw bytes of one entry, decompressed and CRC-checked.
@@ -315,7 +399,17 @@ impl IpaArchive {
         let name_len = read_u16(&self.data, off + 26)? as usize;
         let extra_len = read_u16(&self.data, off + 28)? as usize;
         let data_off = off + 30 + name_len + extra_len;
-        let data_end = data_off + entry.compressed_size as usize;
+        let data_end = data_off
+            .checked_add(usize::try_from(entry.compressed_size).map_err(|_| {
+                IpaError::TruncatedZip {
+                    expected: usize::MAX,
+                    actual: self.data.len(),
+                }
+            })?)
+            .ok_or(IpaError::TruncatedZip {
+                expected: usize::MAX,
+                actual: self.data.len(),
+            })?;
         let raw = self.data.get(data_off..data_end).ok_or(IpaError::TruncatedZip {
             expected: data_end,
             actual: self.data.len(),
@@ -438,6 +532,19 @@ fn parse_ipa_archive(archive: &IpaArchive) -> Result<ParsedIpa, IpaError> {
         .ok_or_else(|| IpaError::MissingExecutable(executable_name.clone()))?;
     let executable_parsed = Parser::parse(&executable)
         .map_err(|e| IpaError::ExecutableNotMachO(e.to_string()))?;
+    // FairPlay gate for the main executable: nonzero cryptid
+    // means __TEXT is encrypted on disk and this runtime never
+    // decrypts, so refuse typed instead of loading garbage.
+    // cryptid 0 (a decrypted dump, stale crypt range or not)
+    // loads normally. Encrypted shipped frameworks are skipped
+    // with names later, matching dyld's per-image refusal.
+    if let Some(info) = &executable_parsed.encryption_info {
+        if info.is_encrypted() {
+            return Err(IpaError::EncryptedExecutable {
+                cryptid: info.cryptid,
+            });
+        }
+    }
     let code_signature_present = executable_parsed
         .load_command_kinds
         .contains(&LC_CODE_SIGNATURE);
@@ -864,6 +971,127 @@ mod tests {
             parse_ipa(&zip).unwrap_err(),
             IpaError::ExecutableNotMachO(_)
         ));
+    }
+
+    #[test]
+    fn parse_ipa_accepts_repacked_dump_layout() {
+        // Decrypted-dump re-pack: ./ prefixes, backslash
+        // separators, __MACOSX junk, stale duplicate Info.plist
+        // ahead of the real one, no SC_Info.
+        let zip = build_zip(&[
+            ("__MACOSX/Payload/._TestApp.app", b"junk"),
+            ("./Payload/TestApp.app/Info.plist", b"stale"),
+            (".\\Payload\\TestApp.app\\TestApp", REAL_MACHO),
+            ("./Payload/TestApp.app/Info.plist", INFO_PLIST.as_bytes()),
+        ]);
+        let parsed = parse_ipa(&zip).expect("re-packed dump parses");
+        assert_eq!(parsed.bundle_id, "com.spyboy.testapp");
+        assert_eq!(parsed.executable, REAL_MACHO);
+    }
+
+    #[test]
+    fn parse_ipa_refuses_encrypted_executable() {
+        // Patch REAL_MACHO's encryption command to cryptid 1 if
+        // it carries one; otherwise build a minimal encrypted
+        // header the parser records.
+        let mut exe = REAL_MACHO.to_vec();
+        let ncmds = u32::from_le_bytes(exe[16..20].try_into().unwrap());
+        let mut pos = 32usize;
+        let mut patched = false;
+        for _ in 0..ncmds {
+            let cmd = u32::from_le_bytes(exe[pos..pos + 4].try_into().unwrap());
+            let size = u32::from_le_bytes(exe[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            if cmd == 0x2c {
+                exe[pos + 16..pos + 20].copy_from_slice(&1u32.to_le_bytes());
+                patched = true;
+                break;
+            }
+            pos += size;
+        }
+        assert!(patched, "REAL_MACHO carries LC_ENCRYPTION_INFO_64");
+        let zip = build_zip(&[
+            ("Payload/TestApp.app/TestApp", &exe),
+            ("Payload/TestApp.app/Info.plist", INFO_PLIST.as_bytes()),
+        ]);
+        assert!(matches!(
+            parse_ipa(&zip).unwrap_err(),
+            IpaError::EncryptedExecutable { cryptid: 1 }
+        ));
+    }
+
+    #[test]
+    fn zip64_archive_opens_and_reads() {
+        // Hand-built zip64: one stored entry whose central
+        // record carries sentinel sizes with a zip64 extra
+        // field, plus zip64 end records.
+        let name = b"a.txt";
+        let data = b"hello zip64";
+        let crc = crc32(data);
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+        out.extend_from_slice(&45u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name);
+        out.extend_from_slice(data);
+        let cd_off = out.len() as u64;
+        let mut central: Vec<u8> = Vec::new();
+        central.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+        central.extend_from_slice(&45u16.to_le_bytes());
+        central.extend_from_slice(&45u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        central.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes()); // extra: tag+len+16
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(name);
+        central.extend_from_slice(&0x0001u16.to_le_bytes());
+        central.extend_from_slice(&16u16.to_le_bytes());
+        central.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        central.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        let cd_size = central.len() as u64;
+        out.extend_from_slice(&central);
+        let eocd64_off = out.len() as u64;
+        out.extend_from_slice(&[0x50, 0x4b, 0x06, 0x06]);
+        out.extend_from_slice(&44u64.to_le_bytes()); // record size - 12
+        out.extend_from_slice(&45u16.to_le_bytes());
+        out.extend_from_slice(&45u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&[0x50, 0x4b, 0x06, 0x07]);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&eocd64_off.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0xffffu16.to_le_bytes());
+        out.extend_from_slice(&0xffffu16.to_le_bytes());
+        out.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        out.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        let archive = IpaArchive::open(out).expect("zip64 opens");
+        assert_eq!(archive.read("a.txt").unwrap().unwrap(), data);
     }
 
     #[test]

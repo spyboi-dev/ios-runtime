@@ -561,7 +561,36 @@ fn parse_load_command(
             let cryptsize = r.read_u32()?;
             let cryptid = r.read_u32()?;
             let _pad = r.read_u32()?;
-            check_region(data.len(), cryptoff, cryptsize, "encrypted region")?;
+            // The region is only meaningful while encryption is
+            // active. Decrypted dumps clear cryptid but leave
+            // stale cryptoff/cryptsize behind, sometimes pointing
+            // outside the re-packed file; with cryptid 0 the code
+            // is in clear and the stale range is ignored.
+            if cryptid != 0 {
+                check_region(data.len(), cryptoff, cryptsize, "encrypted region")?;
+            }
+            image.encryption_info = Some(EncryptionInfo64 {
+                cryptoff,
+                cryptsize,
+                cryptid,
+            });
+            Ok(())
+        }
+        LC_ENCRYPTION_INFO => {
+            // encryption_info_command is 20 bytes: cmd, cmdsize,
+            // cryptoff, cryptsize, cryptid. Recorded the same way
+            // so the refusal logic sees a nonzero cryptid even
+            // when a tool emitted the 32-bit form.
+            if cmdsize < 20 {
+                return Err(MachOError::InvalidCommandSize { cmd, size: cmdsize });
+            }
+            let mut r = Reader::new(data, pos + 8);
+            let cryptoff = r.read_u32()?;
+            let cryptsize = r.read_u32()?;
+            let cryptid = r.read_u32()?;
+            if cryptid != 0 {
+                check_region(data.len(), cryptoff, cryptsize, "encrypted region")?;
+            }
             image.encryption_info = Some(EncryptionInfo64 {
                 cryptoff,
                 cryptsize,
@@ -944,6 +973,31 @@ mod tests {
         let cmd = encryption_cmd(0x1_0000, 0x1000, 1);
         let data = synthetic_macho_with_commands(&[&cmd]);
         assert!(Parser::parse(&data).is_err());
+    }
+
+    #[test]
+    fn encryption_info_64_cryptid0_ignores_stale_region() {
+        // Decrypted dump: cryptid cleared, stale range beyond EOF.
+        let cmd = encryption_cmd(0x7fff_0000, 0x1_0000, 0);
+        let data = synthetic_macho_with_commands(&[&cmd]);
+        let image = Parser::parse(&data).expect("cryptid 0 ignores the stale range");
+        let info = image.encryption_info.expect("encryption info recorded");
+        assert_eq!(info.cryptid, 0);
+        assert!(!info.is_encrypted());
+    }
+
+    #[test]
+    fn encryption_info_32bit_records_cryptid() {
+        let mut cmd: Vec<u8> = Vec::new();
+        push_u32(&mut cmd, LC_ENCRYPTION_INFO);
+        push_u32(&mut cmd, 20);
+        push_u32(&mut cmd, 32);
+        push_u32(&mut cmd, 16);
+        push_u32(&mut cmd, 1);
+        let data = synthetic_macho_with_commands(&[&cmd]);
+        let image = Parser::parse(&data).expect("32-bit encryption cmd parses");
+        let info = image.encryption_info.expect("encryption info recorded");
+        assert!(info.is_encrypted());
     }
 
     #[test]

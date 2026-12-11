@@ -43,6 +43,7 @@ jobs:
       matrix:
         probe:
           - guest_dylib_probe
+          - decrypted_dump_probe
           - guest_prebind_probe
           - guest_uikit_probe
           - guest_uikit_containers_probe
