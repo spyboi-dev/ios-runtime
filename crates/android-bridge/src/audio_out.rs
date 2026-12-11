@@ -45,12 +45,31 @@
 //! changes are inaudible, and clamps at ±4000 ppm. At zero
 //! trim the step factor is exactly 1.0 and output is
 //! byte-identical to the untrimmed path.
+//!
+//! Device clock: the channel owns a CoreAudio-style
+//! device clock (`avfoundation::audio_output::DeviceClock`)
+//! anchored at the session mach tick of the first audio
+//! tick. Zero/current timestamps compute the period from
+//! the anchor directly, so a stalled caller recovers in
+//! one query instead of lagging a period per call. Guest
+//! AudioUnit/AudioQueue dispatch does not exist yet;
+//! these host-side queries are the surface it will read.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use avfoundation::audio_output::{AudioTimeStamp, DeviceClock, DEFAULT_PERIOD_FRAMES};
+
 pub const OUTPUT_RATE: u32 = 44100;
 pub const OUTPUT_CHANNELS: u16 = 2;
+
+/// IO period of the output device clock, in frames.
+pub const OUTPUT_PERIOD_FRAMES: u32 = DEFAULT_PERIOD_FRAMES;
+
+/// Host ticks are session mach ticks (24 MHz virtual
+/// counter from `guest_libsystem::MachClock`), so guest
+/// host times and device sample times share one anchor.
+pub const HOST_TICKS_PER_SECOND: u64 = crate::guest_libsystem::MACH_TICKS_PER_SECOND;
 
 /// Ring capacity in frames: two seconds of output audio.
 /// Spans arrive per render tick (1/60 s), so two seconds
@@ -156,6 +175,13 @@ pub struct AudioChannel {
     window_underrun_start: u64,
     volume_generation: u64,
     volume_from_host: bool,
+    /// Output device clock: sample/host pairs from one
+    /// anchor on the session mach tick counter. Anchored
+    /// at the first host tick the media bridge reports
+    /// (device start); before that, queries anchor at
+    /// the queried tick.
+    clock: DeviceClock,
+    clock_anchored: bool,
 }
 
 impl AudioChannel {
@@ -185,7 +211,49 @@ impl AudioChannel {
             window_underrun_start: 0,
             volume_generation: 0,
             volume_from_host: false,
+            clock: DeviceClock::new(
+                OUTPUT_RATE,
+                OUTPUT_PERIOD_FRAMES,
+                HOST_TICKS_PER_SECOND,
+                0.0,
+                0,
+            )
+            .expect("output device clock parameters are valid"),
+            clock_anchored: false,
         }
+    }
+
+    /// Anchor the device clock at `host_ticks` (session
+    /// mach ticks) on first use: sample time 0 at device
+    /// start. Later calls leave the anchor alone.
+    pub fn anchor_clock(&mut self, host_ticks: u64) {
+        if !self.clock_anchored {
+            self.clock.reanchor(0.0, host_ticks);
+            self.clock_anchored = true;
+        }
+    }
+
+    pub fn device_clock(&self) -> &DeviceClock {
+        &self.clock
+    }
+
+    pub fn clock_anchored(&self) -> bool {
+        self.clock_anchored
+    }
+
+    /// Zero timestamp at `host_ticks`: the period
+    /// boundary at or before now, computed from the
+    /// anchor so one call after a stall lands on the
+    /// current period.
+    pub fn zero_timestamp(&mut self, host_ticks: u64) -> AudioTimeStamp {
+        self.anchor_clock(host_ticks);
+        self.clock.zero_timestamp(host_ticks)
+    }
+
+    /// Current (sample, host) pair at `host_ticks`.
+    pub fn current_timestamp(&mut self, host_ticks: u64) -> AudioTimeStamp {
+        self.anchor_clock(host_ticks);
+        self.clock.current_timestamp(host_ticks)
     }
 
     pub fn reset(&mut self) {
@@ -212,6 +280,8 @@ impl AudioChannel {
         self.window_underrun_start = 0;
         self.volume_generation = 0;
         self.volume_from_host = false;
+        self.clock.reanchor(0.0, 0);
+        self.clock_anchored = false;
     }
 
     /// Applied drift trim in ppm (guest side only; the DAC
@@ -505,6 +575,24 @@ pub fn session_volume_generation() -> u64 {
 
 pub fn session_volume_from_host() -> bool {
     with_channel(|c| c.session_volume_from_host())
+}
+
+/// Anchor the output device clock at the session mach
+/// tick of the first audio tick (device start).
+pub fn anchor_clock(host_ticks: u64) {
+    with_channel(|c| c.anchor_clock(host_ticks));
+}
+
+/// Zero timestamp of the output device at `host_ticks`
+/// (session mach ticks).
+pub fn zero_timestamp(host_ticks: u64) -> AudioTimeStamp {
+    with_channel(|c| c.zero_timestamp(host_ticks))
+}
+
+/// Current (sample, host) pair of the output device at
+/// `host_ticks` (session mach ticks).
+pub fn current_timestamp(host_ticks: u64) -> AudioTimeStamp {
+    with_channel(|c| c.current_timestamp(host_ticks))
 }
 
 #[cfg(test)]
