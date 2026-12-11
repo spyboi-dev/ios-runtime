@@ -32,6 +32,28 @@ Parallel damage hashing: tile hashing now fans horizontal tile-row bands across 
 
 
 
+
+
+Guest time zone follows the host zone: Foundation locale and wave1 date code resolve the system time zone from the host instead of a fixed zone, so guest dates render in the device's zone (round 21, iDroid #287 oracle).
+
+XNU ABI semantics: port-set membership and dead-name classification (`is_member`/`is_dead_name`/`classify_name`), semaphore errors mapped to `kern_return` codes, and mincore/send-rights answers now match XNU behavior; `DarwinError` carries the `KernReturn { call, kern_return }` and `MachMsg` forms (round 19).
+
+SwiftUI default stack spacing is per neighbor pair: `layout_stack_ctx` takes a gap list, text-to-text neighbors touch, other pairs use the 8.0 default, and explicit spacing overrides per stack (round 24).
+
+SF Symbol sizing: symbols fill by name component with ink-fit boxes and filled closed shapes knock out correctly; includes a CGPath fill CTM fix (round 26).
+
+Framebuffer fetch: shadow-attachment reads go through an in-place attachment read gate (`InPlaceAttachmentReadGate`); sampled formats (bgra8/rgba16f) and `rasterization_order_color` are reported in the capability compact string as `fetch=`/`roa=`, bit-exact against the CPU reference (round 23).
+
+Counter emulation: guest `CNTPCT_EL0`/`CNTFRQ_EL0` reads that SIGILL on the host are decoded and answered with emulated counter values in the native executor (round 24).
+
+Extension endpoints: launchd publishes manager-gated extension endpoint ports (routines 712/1009); darwin-kernel tests at 364. Guest MIG dispatch wiring for 712/1009 is still owed (round 25).
+
+Pipeline cache idle checkpoint: sub-threshold cache growth now checkpoints after an idle interval of clamp(2 s + 1 ms/KiB, 2 s, 30 s) instead of waiting for the growth threshold (round 25).
+
+Small GPU floor: drivers below the full floor but above a small tier (Mali-G78 class) run non-layered draws; `FloorTier` is Full/Small/BelowFloor with a 512 minimum compute workgroup invocation count, and layered draws on the small tier refuse typed (round 26).
+
+Mach eventlinks: `mach_eventlink_signal`/`wait_until` syscalls (496-498) with `EventlinkError` mapped to kern_return, plus task identity tokens in darwin-kernel (rounds 30/31).
+
 ## v0.144.0 (2026-12-11)
 
 Damage-aware present: `render_frame` no longer letterbox-copies the full frame into a fresh canvas on every present. The session retains the last window frame and canvas (`crates/android-bridge/src/damage_present.rs`) and copies only damaged regions: guest layer mutations noted by the QuartzCore bridge (mutated layer frames; hierarchy changes note full-frame damage) unioned with a frame diff against the retained frame, coalesced into rects before the blit. The diff keeps the presented canvas byte-identical to a full-frame copy. A present consumes its damage only after the blit completes (damage noted mid-present stays pending), and uncertain state (size change, missing retained frame) falls back to a full-frame copy. `IOS_RUNTIME_DAMAGE_PRESENT=0` restores the legacy full copy. Verification: `damage_present_probe` on the layers fixture at 780x1688 (full-copy equivalent 10,533,120 bytes per present): first present full; display-link tick present copied 3,072 bytes; Animate present (opacity + corner-radius change, 4 rects) copied 2,731,000 bytes; steady present 3,600 bytes; 4 presents copied 13,270,792 of 42,132,480 full-copy bytes (69% saved), pixel gates held, 0 unknown dispatches, 1,194 guest-run dispatches. Unit tests assert byte-identity against the full-copy path. Limits: the window still rasterizes in full each frame; damage cuts the present copy only. Oracle: OneiOS damage copy (`docs/reference/oneios-damage-present.md`).
