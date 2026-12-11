@@ -32,6 +32,7 @@ pub mod round15;
 pub mod round16;
 pub mod route_picker;
 pub mod speech;
+pub mod system_sounds;
 pub mod video;
 
 pub use engine::{AVAudioEngine, AVAudioMixerNode, AVAudioPlayerNode, AVAudioUnit};
@@ -47,6 +48,12 @@ pub use round2::{
 };
 pub use route_picker::AVRoutePickerView;
 pub use speech::{AVSpeechSynthesizer, AVSpeechUtterance, SpeechEvent};
+pub use system_sounds::{
+    audio_session_property, decode_sound_bytes, fourcc, AudioSessionProperty,
+    CompletionEvent, DecodedAudio, PlayReceipt, RouteDescription, RoutePort, SoundInfo,
+    SystemSoundError, SystemSoundTable, PROPERTY_AUDIO_ROUTE,
+    PROPERTY_CURRENT_HARDWARE_ROUTE,
+};
 pub use video::{
     AVMediaComposition, AVVideoTrack, CapturedPhoto, ExportedComposition, TimeObserver,
     VideoFrame,
