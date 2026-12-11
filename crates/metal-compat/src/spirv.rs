@@ -147,7 +147,9 @@ pub fn compile_psb_probe() -> SpirvResult<Vec<u32>> {
     b.capability(spirv::Capability::Shader);
     b.capability(spirv::Capability::Int64);
     b.capability(spirv::Capability::PhysicalStorageBufferAddresses);
-    b.extension("SPV_KHR_physical_storage_buffer");
+    // No OpExtension: at SPIR-V 1.5 the capability is
+    // declared directly (the shape glslang emits for
+    // vulkan1.2 buffer references).
     b.memory_model(
         spirv::AddressingModel::PhysicalStorageBuffer64,
         spirv::MemoryModel::GLSL450,
