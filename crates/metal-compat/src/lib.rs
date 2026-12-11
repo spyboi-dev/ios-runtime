@@ -11,6 +11,7 @@ pub mod capture;
 pub mod compute;
 pub mod driver_floor;
 pub mod encoders;
+pub mod framebuffer_fetch;
 pub mod mps;
 pub mod msl;
 pub mod pipeline_cache;
@@ -59,6 +60,13 @@ pub use compute::{
 };
 pub use encoders::{
     MTLBlitCommandEncoder, MTLFunction, MTLLibrary, MTLRenderCommandEncoder,
+};
+pub use framebuffer_fetch::{
+    composite_card_pixel, f16_to_f32, f32_to_f16, framebuffer_fetch_capabilities,
+    plan_fetch, quantize_unorm8, render_card_cpu, rounded_card_coverage,
+    rounded_card_push_constants, rounded_card_sdf, rounded_card_shaders,
+    solid_color_shaders, FetchError, FetchPlan, FetchRequest, FetchTargetFormat,
+    FramebufferFetchCapabilities, InPlaceAttachmentReadGate, RoundedCard, FETCH_BINDING,
 };
 pub use mps::{gaussian_blur_rgba, histogram_rgba, sobel_rgba, MpsHistogram};
 pub use msl::{MslError, MslKernel, MslProgram, Uniforms};

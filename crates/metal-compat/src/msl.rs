@@ -27,6 +27,11 @@ pub enum MslError {
     UnknownName(String),
     Type(String),
     Metal(MetalError),
+    /// A framebuffer-fetch request the runtime cannot
+    /// serve (no fetched value supplied, or an attachment
+    /// index outside the implemented surface). Refused
+    /// typed; never served stale or zero data.
+    FramebufferFetch(String),
 }
 
 impl fmt::Display for MslError {
@@ -36,6 +41,9 @@ impl fmt::Display for MslError {
             MslError::UnknownName(name) => write!(f, "MSL unknown name: {name}"),
             MslError::Type(what) => write!(f, "MSL type error: {what}"),
             MslError::Metal(e) => write!(f, "MSL render error: {e}"),
+            MslError::FramebufferFetch(what) => {
+                write!(f, "MSL framebuffer fetch refused: {what}")
+            }
         }
     }
 }
@@ -119,6 +127,12 @@ pub struct MslParam {
     pub name: String,
     pub ty: MslType,
     pub constant: bool,
+    /// `[[color(N)]]` framebuffer-fetch parameter: the
+    /// parameter reads color attachment N's current value
+    /// at the fragment's pixel. Only attachment 0 is
+    /// served (see `framebuffer_fetch`); other indices
+    /// parse and are refused typed at run/compile time.
+    pub color_attachment: Option<u32>,
 }
 
 /// One shader function: a stage, a name, parameters, and a single
@@ -191,8 +205,9 @@ impl MslProgram {
             }
         }
         let vertex = vertex.ok_or_else(|| MslError::Parse("no vertex function".to_string()))?;
-        let fragment =
+        let mut fragment =
             fragment.ok_or_else(|| MslError::Parse("no fragment function".to_string()))?;
+        annotate_color_attachments(&mut fragment, source);
         Ok(Self { vertex, fragment })
     }
 
@@ -263,6 +278,15 @@ impl MslProgram {
         (pos, attrs.next().is_some())
     }
 
+    /// The color attachment the fragment stage fetches
+    /// (`[[color(N)]]`), when it declares one.
+    pub fn fragment_fetch_attachment(&self) -> Option<u32> {
+        self.fragment
+            .params
+            .iter()
+            .find_map(|p| p.color_attachment)
+    }
+
     /// Whether the fragment stage samples a texture.
     pub fn fragment_samples_texture(&self) -> bool {
         self.fragment
@@ -282,23 +306,70 @@ impl MslProgram {
     }
 
     /// Run the fragment shader with an optional bound
-    /// texture for `tex.sample(sampler, uv)`.
+    /// texture for `tex.sample(sampler, uv)`. A program
+    /// that fetches the framebuffer is refused here: use
+    /// [`MslProgram::run_fragment_fetch`], which supplies
+    /// the fetched value. Fetching programs never run
+    /// with a substituted zero.
     pub fn run_fragment_tex(
         &self,
         varying: [f32; 4],
         uniforms: &Uniforms,
         texture: Option<&SampledTexture>,
     ) -> Result<[f32; 4], MslError> {
-        let mut env = HashMap::new();
-        // Bind the varying to the first non-constant,
-        // non-texture fragment parameter (any name), and
-        // to the legacy name `in`.
-        if let Some(first) = self
+        self.run_fragment_fetch_inner(varying, uniforms, texture, None)
+    }
+
+    /// Run the fragment shader with the framebuffer value
+    /// fetched at this pixel (`[[color(0)]]`). Only
+    /// attachment 0 is served; any other index is refused
+    /// typed.
+    pub fn run_fragment_fetch(
+        &self,
+        varying: [f32; 4],
+        uniforms: &Uniforms,
+        texture: Option<&SampledTexture>,
+        fetched: [f32; 4],
+    ) -> Result<[f32; 4], MslError> {
+        self.run_fragment_fetch_inner(varying, uniforms, texture, Some(fetched))
+    }
+
+    fn run_fragment_fetch_inner(
+        &self,
+        varying: [f32; 4],
+        uniforms: &Uniforms,
+        texture: Option<&SampledTexture>,
+        fetched: Option<[f32; 4]>,
+    ) -> Result<[f32; 4], MslError> {
+        let fetch_param = self
             .fragment
             .params
             .iter()
-            .find(|p| !p.constant && p.ty.components() > 0)
-        {
+            .find(|p| p.color_attachment.is_some());
+        if let Some(param) = fetch_param {
+            let index = param.color_attachment.unwrap_or(0);
+            if index != 0 {
+                return Err(MslError::FramebufferFetch(format!(
+                    "only color attachment 0 can be fetched, got {index}"
+                )));
+            }
+            if fetched.is_none() {
+                return Err(MslError::FramebufferFetch(
+                    "fragment fetches the framebuffer but no fetched value was supplied"
+                        .to_string(),
+                ));
+            }
+        }
+        let mut env = HashMap::new();
+        if let (Some(param), Some(value)) = (fetch_param, fetched) {
+            env.insert(param.name.clone(), value.to_vec());
+        }
+        // Bind the varying to the first non-constant,
+        // non-texture, non-fetch fragment parameter (any
+        // name), and to the legacy name `in`.
+        if let Some(first) = self.fragment.params.iter().find(|p| {
+            !p.constant && p.ty.components() > 0 && p.color_attachment.is_none()
+        }) {
             env.insert(first.name.clone(), varying.to_vec());
         }
         env.entry("in".to_string())
@@ -397,7 +468,10 @@ impl MslLibrary {
             }
         }
         let program = match (vertex, fragment) {
-            (Some(vertex), Some(fragment)) => Some(MslProgram { vertex, fragment }),
+            (Some(vertex), Some(mut fragment)) => {
+                annotate_color_attachments(&mut fragment, source);
+                Some(MslProgram { vertex, fragment })
+            }
             (None, None) => None,
             _ => {
                 return Err(MslError::Parse(
@@ -563,6 +637,40 @@ pub fn render_msl_triangle(
 // ---------------------------------------------------------------
 
 /// Remove every `[[...]]` span, replacing it with a space.
+/// Recover `[[color(N)]]` framebuffer-fetch attributes
+/// from the raw source (attributes are stripped before
+/// tokenizing) and stamp them onto the fragment
+/// parameters they follow. The parameter name is the
+/// last identifier before the attribute block.
+fn annotate_color_attachments(fragment: &mut MslFunction, source: &str) {
+    let mut rest = source;
+    let mut offset = 0usize;
+    while let Some(start) = rest.find("[[") {
+        let abs = offset + start;
+        let Some(end) = rest[start + 2..].find("]]") else {
+            return;
+        };
+        let inner = rest[start + 2..start + 2 + end].trim();
+        if let Some(index) = inner
+            .strip_prefix("color(")
+            .and_then(|s| s.strip_suffix(')'))
+            .and_then(|s| s.trim().parse::<u32>().ok())
+        {
+            let before = source[..abs].trim_end();
+            let name_start = before
+                .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let name = &before[name_start..];
+            if let Some(param) = fragment.params.iter_mut().find(|p| p.name == name) {
+                param.color_attachment = Some(index);
+            }
+        }
+        offset = abs + 2 + end + 2;
+        rest = &source[offset..];
+    }
+}
+
 fn strip_attributes(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let mut rest = source;
@@ -721,6 +829,7 @@ impl Parser {
                     name: param_name,
                     ty,
                     constant,
+                    color_attachment: None,
                 });
                 if self.peek_sym(',') {
                     self.next();
