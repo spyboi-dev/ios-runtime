@@ -19088,12 +19088,18 @@ pub fn launch_real_ipa_session_with_system(
     // maps, and the launch facts the bridge reads (system
     // root, progname, stack, argc/argv, mach header).
     {
+        // Mach header address: the segment covering file
+        // offset 0, which in a split-__TEXT image is not
+        // necessarily the first __TEXT segment.
         let text_vmaddr = |img: &macho_parser::MachOImage| {
-            img.segments
-                .iter()
-                .find(|s| s.name == "__TEXT")
-                .or_else(|| img.segments.first())
-                .map(|s| s.vmaddr)
+            img.header_vmaddr()
+                .or_else(|| {
+                    img.segments
+                        .iter()
+                        .find(|s| s.name == "__TEXT")
+                        .or_else(|| img.segments.first())
+                        .map(|s| s.vmaddr)
+                })
                 .unwrap_or(0)
         };
         let mut dyld_images: Vec<objc_runtime::direct::DyldImageInfo> = Vec::new();
@@ -19232,45 +19238,25 @@ pub fn launch_real_ipa_session_with_system(
                                    img_slide: u64,
                                    category_count: &mut usize,
                                    initializers: &mut Vec<u64>| {
-        // __init_offsets entries are u32 offsets from the
-        // __TEXT segment vmaddr (the modern initializer
-        // table the Swift runtime dylibs use instead of
-        // __mod_init_func).
-        let text_base = img
-            .segments
-            .iter()
-            .find(|s| s.name == "__TEXT")
-            .or_else(|| img.segments.first())
-            .map(|s| s.vmaddr)
-            .unwrap_or(0);
         for segment in &img.segments {
             for section in &segment.sections {
                 if section.name == "__objc_catlist" {
                     *category_count += (section.size / 8) as usize;
                 }
-                if section.name == "__mod_init_func" {
-                    for i in 0..section.size / 8 {
-                        // Initializer pointers may carry PAC
-                        // from signed fixups; the host calls
-                        // the canonical address.
-                        if let Ok(addr) = core.read_ptr(section.addr + img_slide + i * 8) {
-                            initializers.push(addr);
-                        }
-                    }
-                }
-                if section.name == "__init_offsets" {
-                    if let Ok(bytes) =
-                        core.read_bytes(section.addr + img_slide, section.size as usize)
-                    {
-                        for chunk in bytes.chunks_exact(4) {
-                            let offset =
-                                u32::from_le_bytes(chunk.try_into().unwrap()) as u64;
-                            initializers.push(text_base + img_slide + offset);
-                        }
-                    }
-                }
             }
         }
+        // Initializers by section type across segments in
+        // load-command order, __init_offsets based on the
+        // mach header address (see macho_loader).
+        // Initializer pointers may carry PAC from signed
+        // fixups; read_ptr returns the canonical address
+        // the host calls.
+        initializers.extend(macho_loader::collect_initializers(
+            img,
+            img_slide,
+            &|addr, len| core.read_bytes(addr, len).ok(),
+            &|addr| core.read_ptr(addr).ok(),
+        ));
     };
     for shipped in &all_images {
         let before = initializers.len();

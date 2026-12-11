@@ -66,7 +66,10 @@ impl fmt::Display for LoaderError {
             Self::MissingTextSegment => write!(f, "image has no __TEXT segment"),
             Self::MissingEntry => write!(f, "executable has no LC_MAIN entry point"),
             Self::InvalidEntryOffset(o) => {
-                write!(f, "entry offset 0x{o:x} is outside the __TEXT segment")
+                write!(
+                    f,
+                    "entry offset 0x{o:x} does not land in an executable segment"
+                )
             }
             Self::DependencyCycle(names) => {
                 write!(f, "dependency cycle among: {}", names.join(", "))
@@ -238,22 +241,116 @@ pub fn materialize_fixed(
 
 /// Entry address for an image at a given slide.
 ///
-/// `LC_MAIN` `entryoff` is defined as an offset from the start of the
-/// `__TEXT` segment. That is the interpretation used here and in the
-/// synthetic fixtures.
+/// `LC_MAIN` `entryoff` is an offset from the mach header
+/// address (dyld semantics), not from the first `__TEXT`
+/// segment: in a split-`__TEXT` image the two can differ.
+/// The entry must land inside a segment with execute
+/// permission; an offset pointing into data is refused,
+/// not called.
 pub fn entry_address(image: &MachOImage, slide: u64) -> Result<u64, LoaderError> {
-    let text = image
-        .segments
-        .iter()
-        .find(|s| s.name == "__TEXT")
-        .ok_or(LoaderError::MissingTextSegment)?;
     let off = image.entry_offset.ok_or(LoaderError::MissingEntry)?;
-    if off >= text.vmsize {
+    let header = image
+        .header_vmaddr()
+        .or_else(|| {
+            image
+                .segments
+                .iter()
+                .find(|s| s.name == "__TEXT")
+                .map(|s| s.vmaddr)
+        })
+        .ok_or(LoaderError::MissingTextSegment)?;
+    let entry_va = header
+        .checked_add(off)
+        .ok_or(LoaderError::InvalidEntryOffset(off))?;
+    let in_executable = image.segments.iter().any(|s| {
+        s.initprot & guest_memory::PROT_EXEC != 0
+            && entry_va >= s.vmaddr
+            && entry_va < s.vmaddr.saturating_add(s.vmsize)
+    });
+    if !in_executable {
         return Err(LoaderError::InvalidEntryOffset(off));
     }
-    let base = text.vmaddr.checked_add(slide).ok_or(LoaderError::InvalidEntryOffset(off))?;
-    base.checked_add(off)
+    entry_va
+        .checked_add(slide)
         .ok_or(LoaderError::InvalidEntryOffset(off))
+}
+
+/// Collect an image's initializer addresses in load-command
+/// order.
+///
+/// Initializers are discovered by section **type**
+/// (`S_INIT_FUNC_OFFSETS`, `S_MOD_INIT_FUNC_POINTERS`) across
+/// every mapped readable segment, not by section name within
+/// one segment: a split-`__TEXT` image can carry its init
+/// section in a later `__TEXT.n` segment, under any name.
+/// `S_INIT_FUNC_OFFSETS` entries are u32 offsets from the
+/// mach header address. `S_MOD_INIT_FUNC_POINTERS` entries
+/// are pointers already relocated in guest memory, read
+/// through `read_ptr` (which canonicalizes PAC-signed
+/// values); offset tables are read through `read_bytes`.
+/// Both readers take slid guest addresses.
+///
+/// Name matching (`__init_offsets`, `__mod_init_func`) is
+/// kept only as a fallback for a section whose type is
+/// `S_REGULAR`: the parser always records section flags, so
+/// type data is present on every real parse path and the
+/// fallback only fires for hand-built images whose flags
+/// were never set. A typed section is never double-counted
+/// through the fallback.
+pub fn collect_initializers(
+    image: &MachOImage,
+    slide: u64,
+    read_bytes: &dyn Fn(u64, usize) -> Option<Vec<u8>>,
+    read_ptr: &dyn Fn(u64) -> Option<u64>,
+) -> Vec<u64> {
+    let header_base = image
+        .header_vmaddr()
+        .or_else(|| {
+            image
+                .segments
+                .iter()
+                .find(|s| s.name == "__TEXT")
+                .map(|s| s.vmaddr)
+        })
+        .or_else(|| image.segments.first().map(|s| s.vmaddr))
+        .unwrap_or(0)
+        .saturating_add(slide);
+    let mut initializers = Vec::new();
+    for segment in &image.segments {
+        if segment.initprot & guest_memory::PROT_READ == 0 {
+            continue;
+        }
+        for section in &segment.sections {
+            let by_offsets = match section.section_type() {
+                macho_parser::SectionType::InitFuncOffsets => true,
+                macho_parser::SectionType::ModInitFuncPointers => false,
+                macho_parser::SectionType::Regular if section.name == "__init_offsets" => true,
+                macho_parser::SectionType::Regular if section.name == "__mod_init_func" => false,
+                _ => continue,
+            };
+            if by_offsets {
+                if let Some(bytes) =
+                    read_bytes(section.addr.saturating_add(slide), section.size as usize)
+                {
+                    for chunk in bytes.chunks_exact(4) {
+                        let offset = u32::from_le_bytes(chunk.try_into().unwrap()) as u64;
+                        initializers.push(header_base.saturating_add(offset));
+                    }
+                }
+            } else {
+                for i in 0..section.size / 8 {
+                    let slot = section
+                        .addr
+                        .saturating_add(slide)
+                        .saturating_add(i * 8);
+                    if let Some(addr) = read_ptr(slot) {
+                        initializers.push(addr);
+                    }
+                }
+            }
+        }
+    }
+    initializers
 }
 
 pub trait ImageLoader {
@@ -547,5 +644,188 @@ mod tests {
         let short = &file[..100];
         let mut loader = MachOLoader::new();
         assert!(loader.map_image(&image, short).is_err());
+    }
+
+    fn probe_section(name: &str, addr: u64, size: u64, flags: u32) -> macho_parser::Section {
+        macho_parser::Section {
+            name: name.to_string(),
+            segment_name: String::new(),
+            addr,
+            size,
+            offset: 0,
+            flags,
+        }
+    }
+
+    fn probe_segment(
+        name: &str,
+        vmaddr: u64,
+        fileoff: u64,
+        initprot: u32,
+        sections: Vec<macho_parser::Section>,
+    ) -> macho_parser::Segment {
+        macho_parser::Segment {
+            name: name.to_string(),
+            vmaddr,
+            vmsize: 0x4000,
+            fileoff,
+            filesize: 0x4000,
+            maxprot: 7,
+            initprot,
+            flags: 0,
+            sections,
+        }
+    }
+
+    fn probe_image(segments: Vec<macho_parser::Segment>) -> MachOImage {
+        MachOImage {
+            architecture: macho_parser::Architecture::Arm64,
+            file_type: FileType::Execute,
+            flags: 0,
+            segments,
+            dependencies: Vec::new(),
+            install_name: None,
+            rpaths: Vec::new(),
+            exports_trie: None,
+            chained_fixups: None,
+            dyld_info: None,
+            symtab: None,
+            entry_offset: None,
+            uuid: None,
+            build_platform: None,
+            encryption_info: None,
+            load_command_kinds: Vec::new(),
+        }
+    }
+
+    /// Split __TEXT: the header segment (fileoff 0) is last
+    /// in load order, a plain __TEXT segment precedes it,
+    /// and the init section lives in __TEXT.3 under a
+    /// renamed name with only its S_INIT_FUNC_OFFSETS type
+    /// marking it. Name/segment-scoped collection missed
+    /// the __TEXT.3 entries and based offsets on the first
+    /// __TEXT vmaddr; type-based collection in load-command
+    /// order with a mach-header base gets all of them.
+    #[test]
+    fn split_text_renamed_init_section_collected_by_type() {
+        let image = probe_image(vec![
+            probe_segment("__TEXT", 0x1_0002_0000, 0x2_0000, 5, Vec::new()),
+            probe_segment(
+                "__TEXT.3",
+                0x1_0001_0000,
+                0x1_0000,
+                5,
+                vec![probe_section("__init_off2", 0x1_0001_0100, 8, 0x16)],
+            ),
+            probe_segment(
+                "__TEXT",
+                0x1_0000_0000,
+                0,
+                5,
+                vec![probe_section("__init_offsets", 0x1_0000_0200, 4, 0x16)],
+            ),
+        ]);
+        assert_eq!(image.header_vmaddr(), Some(0x1_0000_0000));
+        let slide = 0x4000u64;
+        let read_bytes = |addr: u64, _len: usize| -> Option<Vec<u8>> {
+            match addr {
+                // __TEXT.3 section at 0x100010100 + slide.
+                0x1_0001_4100 => Some(
+                    [0x1_0040u32, 0x1_0080]
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect(),
+                ),
+                // Header segment section at 0x100000200 + slide.
+                0x1_0000_4200 => Some(0x300u32.to_le_bytes().to_vec()),
+                _ => None,
+            }
+        };
+        let inits = collect_initializers(&image, slide, &read_bytes, &|_| None);
+        // Load-command order: __TEXT.3 entries first, then
+        // the header segment's; every address is
+        // header_vmaddr + slide + entry.
+        assert_eq!(
+            inits,
+            vec![
+                0x1_0000_0000 + slide + 0x1_0040,
+                0x1_0000_0000 + slide + 0x1_0080,
+                0x1_0000_0000 + slide + 0x300,
+            ]
+        );
+    }
+
+    /// S_MOD_INIT_FUNC_POINTERS is found by type under a
+    /// renamed section; the name fallback fires only for an
+    /// S_REGULAR section, and a section merely named
+    /// __init_offsets with a different type is not an
+    /// initializer table.
+    #[test]
+    fn mod_init_pointers_collected_by_type_with_name_fallback() {
+        let image = probe_image(vec![
+            probe_segment("__TEXT", 0x1_0000_0000, 0, 5, Vec::new()),
+            probe_segment(
+                "__DATA",
+                0x1_0001_0000,
+                0x1_0000,
+                3,
+                vec![
+                    probe_section("__mod_init2", 0x1_0001_0100, 16, 9),
+                    probe_section("__init_offsets", 0x1_0001_0200, 8, 2),
+                    probe_section("__mod_init_func", 0x1_0001_0300, 8, 0),
+                ],
+            ),
+        ]);
+        let read_ptr = |addr: u64| -> Option<u64> {
+            match addr {
+                0x1_0001_0100 => Some(0x1_0000_0500),
+                0x1_0001_0108 => Some(0x1_0000_0600),
+                0x1_0001_0300 => Some(0x1_0000_0700),
+                _ => None,
+            }
+        };
+        let inits = collect_initializers(&image, 0, &|_, _| None, &read_ptr);
+        assert_eq!(inits, vec![0x1_0000_0500, 0x1_0000_0600, 0x1_0000_0700]);
+    }
+
+    /// LC_MAIN.entryoff is validated against executable
+    /// segments relative to header_vmaddr: an entry into a
+    /// later executable segment is accepted at its
+    /// header-based address; an entry into __DATA or past
+    /// every segment is refused.
+    #[test]
+    fn entryoff_validated_against_executable_segments() {
+        let mut image = probe_image(vec![
+            probe_segment("__TEXT", 0x1_0000_0000, 0, 5, Vec::new()),
+            probe_segment("__TEXT.3", 0x1_0001_0000, 0x1_0000, 5, Vec::new()),
+            probe_segment("__DATA", 0x1_0002_0000, 0x2_0000, 3, Vec::new()),
+        ]);
+        image.entry_offset = Some(0x1_0040);
+        assert_eq!(
+            entry_address(&image, 0x4000).unwrap(),
+            0x1_0000_0000 + 0x4000 + 0x1_0040
+        );
+        image.entry_offset = Some(0x2_0040);
+        assert!(matches!(
+            entry_address(&image, 0),
+            Err(LoaderError::InvalidEntryOffset(0x2_0040))
+        ));
+        image.entry_offset = Some(0x9_0000);
+        assert!(matches!(
+            entry_address(&image, 0),
+            Err(LoaderError::InvalidEntryOffset(0x9_0000))
+        ));
+    }
+
+    #[test]
+    fn map_image_refuses_entryoff_outside_executable_segment() {
+        let file = synthetic_exec_fixture();
+        let mut image = Parser::parse(&file).expect("fixture should parse");
+        image.entry_offset = Some(0x8000);
+        let mut loader = MachOLoader::new();
+        assert!(matches!(
+            loader.map_image(&image, &file),
+            Err(LoaderError::InvalidEntryOffset(0x8000))
+        ));
     }
 }

@@ -152,6 +152,14 @@ pub struct Section {
     pub flags: u32,
 }
 
+impl Section {
+    /// The section's type: the low byte of its flags
+    /// (`S_INIT_FUNC_OFFSETS`, `S_MOD_INIT_FUNC_POINTERS`, ...).
+    pub fn section_type(&self) -> SectionType {
+        section_type(self.flags)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Segment {
     pub name: String,
@@ -223,6 +231,24 @@ pub struct MachOImage {
     /// decrypted here.
     pub encryption_info: Option<EncryptionInfo64>,
     pub load_command_kinds: Vec<u32>,
+}
+
+impl MachOImage {
+    /// Unslid address of the mach header: the vmaddr of the
+    /// segment whose file range covers offset 0 (the header
+    /// sits at file offset 0), adjusted by that segment's
+    /// fileoff. `LC_MAIN.entryoff` and `S_INIT_FUNC_OFFSETS`
+    /// entries are offsets from this address, which is not
+    /// necessarily the first `__TEXT` segment's vmaddr in a
+    /// split-`__TEXT` image. Returns `None` when no segment
+    /// covers the header.
+    pub fn header_vmaddr(&self) -> Option<u64> {
+        self.segments
+            .iter()
+            .find(|s| s.fileoff == 0 && s.filesize > 0)
+            .or_else(|| self.segments.iter().find(|s| s.fileoff == 0))
+            .map(|s| s.vmaddr)
+    }
 }
 
 /// One LC_ENCRYPTION_INFO_64 command: the file range that is
