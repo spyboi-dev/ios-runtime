@@ -395,13 +395,14 @@ pub fn layout_stack(
     proposal: Proposal,
     font: Option<f32>,
 ) -> ContainerLayout {
-    layout_stack_ctx(children, vertical, spacing, alignment, proposal, font)
+    let gaps = vec![spacing; children.len().saturating_sub(1)];
+    layout_stack_ctx(children, vertical, &gaps, alignment, proposal, font)
 }
 
 pub(crate) fn layout_stack_ctx(
     children: &[ViewNode],
     vertical: bool,
-    spacing: f32,
+    gaps: &[f32],
     alignment: StackAlignment,
     proposal: Proposal,
     font: Option<f32>,
@@ -451,7 +452,7 @@ pub(crate) fn layout_stack_ctx(
         }
     }
 
-    let spacing_total = spacing * (n - 1) as f32;
+    let spacing_total: f32 = gaps.iter().sum();
     let base_total: f32 = (0..n)
         .map(|i| if flexible[i] { min_along[i] } else { along[i] })
         .sum::<f32>()
@@ -495,7 +496,7 @@ pub(crate) fn layout_stack_ctx(
             CGRect::new(cursor, cross_pos, along[i], cross[i])
         };
         child_frames.push(frame);
-        cursor += along[i] + spacing;
+        cursor += along[i] + gaps.get(i).copied().unwrap_or(0.0);
     }
 
     let size = if vertical {
