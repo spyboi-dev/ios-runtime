@@ -16,6 +16,15 @@
 //!   features and produces a typed verdict naming every
 //!   missing feature. Nothing is inferred from the device
 //!   name.
+//! - Every extension device creation may enable is listed
+//!   once in [`CREATION_EXTENSIONS`], and the floor table
+//!   ([`FLOOR_TABLE`]) places each one: required, or
+//!   optional with the degradation its absence causes. A
+//!   test asserts the placed set equals the creation set
+//!   exactly (round 37 adoption; metal2vulkan e49db8f,
+//!   GPL oracle only), so an extension added to creation
+//!   without a floor-table placement fails the test
+//!   instead of drifting the table short.
 //! - `VK_EXT_calibrated_timestamps` is optional, never part
 //!   of the floor. Turnip on KGSL reads calibration through
 //!   `IOCTL_KGSL_READ_CALIBRATED_TIMESTAMPS`, absent on some
@@ -141,6 +150,199 @@ pub const FLOOR_FEATURES: [FloorFeature; 4] = [
     FloorFeature::ShaderOutputViewportIndex,
     FloorFeature::LargePoints,
 ];
+
+/// One Vulkan device extension device creation may enable.
+/// `vulkan.rs` builds its `enabled_extension_names` from
+/// [`CREATION_EXTENSIONS`] only, so an extension that is
+/// not listed here cannot be enabled, and one listed here
+/// must be placed in [`FLOOR_TABLE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CreationExtension {
+    /// `VK_EXT_calibrated_timestamps`, the original
+    /// calibrated-timestamps extension.
+    CalibratedTimestampsExt,
+    /// `VK_KHR_calibrated_timestamps`, the KHR promotion.
+    /// Creation enables at most one calibrated-timestamps
+    /// extension, the EXT original first.
+    CalibratedTimestampsKhr,
+    /// `VK_EXT_rasterization_order_attachment_access`,
+    /// enabled when rasterization-order color attachment
+    /// access is present.
+    RasterizationOrderAttachmentAccess,
+    /// `VK_EXT_shader_tile_image`, enabled when the
+    /// color-read feature is present.
+    ShaderTileImage,
+}
+
+impl CreationExtension {
+    /// The Vulkan extension name, as device creation and
+    /// the capability line spell it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::CalibratedTimestampsExt => "VK_EXT_calibrated_timestamps",
+            Self::CalibratedTimestampsKhr => "VK_KHR_calibrated_timestamps",
+            Self::RasterizationOrderAttachmentAccess => {
+                "VK_EXT_rasterization_order_attachment_access"
+            }
+            Self::ShaderTileImage => "VK_EXT_shader_tile_image",
+        }
+    }
+}
+
+/// Every extension device creation may enable, in enable
+/// order. This is the single creation-extensions source
+/// list: required, optional, tile-image, and calibrated
+/// timestamps entries all live here. There is no mesh or
+/// swapchain entry because creation enables neither (the
+/// Android loader provides the swapchain; rendering is
+/// offscreen).
+pub const CREATION_EXTENSIONS: [CreationExtension; 4] = [
+    CreationExtension::CalibratedTimestampsExt,
+    CreationExtension::CalibratedTimestampsKhr,
+    CreationExtension::RasterizationOrderAttachmentAccess,
+    CreationExtension::ShaderTileImage,
+];
+
+/// Where one creation extension sits in the floor table:
+/// what its absence costs. Only `Required` gates the
+/// floor; every current entry is optional.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtensionPlacement {
+    /// Creation requires the extension; its absence fails
+    /// the floor.
+    Required,
+    /// Optional timing: absence degrades GPU timestamps
+    /// to [`TimingMode::Untimed`], never the floor.
+    OptionalTiming,
+    /// Optional fetch barrier skip: absence leaves the
+    /// framebuffer-fetch read gate to refresh the shadow
+    /// with a barrier instead of skipping it.
+    OptionalFetchBarrierSkip,
+    /// Optional coherent fetch: absence leaves
+    /// framebuffer fetch on the shadow-attachment path.
+    OptionalFetchCoherent,
+}
+
+impl ExtensionPlacement {
+    /// Whether absence of an extension with this placement
+    /// fails the floor.
+    pub fn gates_floor(self) -> bool {
+        matches!(self, Self::Required)
+    }
+}
+
+/// One floor-table row: a creation extension and its
+/// placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FloorTableEntry {
+    pub extension: CreationExtension,
+    pub placement: ExtensionPlacement,
+}
+
+/// The documented GPU floor table for extensions: one row
+/// per [`CREATION_EXTENSIONS`] entry, in the same order.
+/// The floor gate and the capability report read their
+/// placed set from here; the completeness test asserts
+/// this set equals the creation set exactly.
+pub const FLOOR_TABLE: [FloorTableEntry; 4] = [
+    FloorTableEntry {
+        extension: CreationExtension::CalibratedTimestampsExt,
+        placement: ExtensionPlacement::OptionalTiming,
+    },
+    FloorTableEntry {
+        extension: CreationExtension::CalibratedTimestampsKhr,
+        placement: ExtensionPlacement::OptionalTiming,
+    },
+    FloorTableEntry {
+        extension: CreationExtension::RasterizationOrderAttachmentAccess,
+        placement: ExtensionPlacement::OptionalFetchBarrierSkip,
+    },
+    FloorTableEntry {
+        extension: CreationExtension::ShaderTileImage,
+        placement: ExtensionPlacement::OptionalFetchCoherent,
+    },
+];
+
+/// The extensions the floor table places, in table order.
+pub fn placed_extensions() -> impl Iterator<Item = CreationExtension> {
+    FLOOR_TABLE.iter().map(|entry| entry.extension)
+}
+
+/// The floor-table placement of `extension`, or `None`
+/// when the table does not place it.
+pub fn extension_placement(extension: CreationExtension) -> Option<ExtensionPlacement> {
+    FLOOR_TABLE
+        .iter()
+        .find(|entry| entry.extension == extension)
+        .map(|entry| entry.placement)
+}
+
+/// How a creation list and a floor table disagree. Empty
+/// on every field means the placed set equals the
+/// creation set exactly.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FloorTableCheck {
+    /// Creation extensions with no floor-table row.
+    pub unplaced: Vec<CreationExtension>,
+    /// Floor-table rows naming an extension creation
+    /// never enables.
+    pub uncreated: Vec<CreationExtension>,
+    /// Extensions listed more than once for creation.
+    pub duplicate_creation: Vec<CreationExtension>,
+    /// Extensions placed more than once in the table.
+    pub duplicate_placed: Vec<CreationExtension>,
+}
+
+impl FloorTableCheck {
+    pub fn is_complete(&self) -> bool {
+        self.unplaced.is_empty()
+            && self.uncreated.is_empty()
+            && self.duplicate_creation.is_empty()
+            && self.duplicate_placed.is_empty()
+    }
+}
+
+/// Compare a creation list against a floor table as sets,
+/// collecting every disagreement.
+pub fn check_floor_table(
+    creation: &[CreationExtension],
+    table: &[FloorTableEntry],
+) -> FloorTableCheck {
+    let placed: Vec<CreationExtension> = table.iter().map(|entry| entry.extension).collect();
+    let duplicates = |list: &[CreationExtension]| {
+        let mut seen: Vec<CreationExtension> = Vec::new();
+        let mut dup: Vec<CreationExtension> = Vec::new();
+        for ext in list {
+            if seen.contains(ext) {
+                if !dup.contains(ext) {
+                    dup.push(*ext);
+                }
+            } else {
+                seen.push(*ext);
+            }
+        }
+        dup
+    };
+    FloorTableCheck {
+        unplaced: creation
+            .iter()
+            .copied()
+            .filter(|ext| !placed.contains(ext))
+            .collect(),
+        uncreated: placed
+            .iter()
+            .copied()
+            .filter(|ext| !creation.contains(ext))
+            .collect(),
+        duplicate_creation: duplicates(creation),
+        duplicate_placed: duplicates(&placed),
+    }
+}
+
+/// [`check_floor_table`] for the shipped lists.
+pub fn floor_table_check() -> FloorTableCheck {
+    check_floor_table(&CREATION_EXTENSIONS, &FLOOR_TABLE)
+}
 
 /// Typed result of evaluating one driver against the floor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -504,6 +706,90 @@ mod tests {
             assert_eq!(evaluation.missing, vec![feature]);
             assert_eq!(evaluation.missing_names(), feature.name());
         }
+    }
+
+    #[test]
+    fn floor_table_places_every_creation_extension_exactly_once() {
+        let check = floor_table_check();
+        assert!(
+            check.is_complete(),
+            "floor table drifted from the creation set: unplaced={:?} uncreated={:?} \
+             duplicate_creation={:?} duplicate_placed={:?}",
+            check.unplaced, check.uncreated, check.duplicate_creation, check.duplicate_placed
+        );
+        // The placed set equals the creation set exactly:
+        // same extensions, same names, same count.
+        let mut placed: Vec<&str> = placed_extensions().map(|e| e.name()).collect();
+        let mut creation: Vec<&str> = CREATION_EXTENSIONS.iter().map(|e| e.name()).collect();
+        placed.sort_unstable();
+        creation.sort_unstable();
+        assert_eq!(placed, creation);
+        assert_eq!(FLOOR_TABLE.len(), CREATION_EXTENSIONS.len());
+        for extension in CREATION_EXTENSIONS {
+            let placement = extension_placement(extension)
+                .unwrap_or_else(|| panic!("{} has no floor-table placement", extension.name()));
+            assert!(
+                !placement.gates_floor(),
+                "{} is placed as floor-gating; no creation extension gates the floor",
+                extension.name()
+            );
+        }
+        assert_eq!(
+            extension_placement(CreationExtension::CalibratedTimestampsExt),
+            Some(ExtensionPlacement::OptionalTiming)
+        );
+        assert_eq!(
+            extension_placement(CreationExtension::CalibratedTimestampsKhr),
+            Some(ExtensionPlacement::OptionalTiming)
+        );
+        assert_eq!(
+            extension_placement(CreationExtension::RasterizationOrderAttachmentAccess),
+            Some(ExtensionPlacement::OptionalFetchBarrierSkip)
+        );
+        assert_eq!(
+            extension_placement(CreationExtension::ShaderTileImage),
+            Some(ExtensionPlacement::OptionalFetchCoherent)
+        );
+    }
+
+    #[test]
+    fn unplaced_creation_extension_fails_the_floor_table_check() {
+        // An extension creation may enable that the floor
+        // table never placed: the tile-image entry added
+        // to creation against a table that stops at
+        // rasterization-order access.
+        let short_table = &FLOOR_TABLE[..3];
+        let check = check_floor_table(&CREATION_EXTENSIONS, short_table);
+        assert!(!check.is_complete());
+        assert_eq!(check.unplaced, vec![CreationExtension::ShaderTileImage]);
+        assert!(check.uncreated.is_empty());
+
+        // The mirror drift: a placed extension creation no
+        // longer enables.
+        let short_creation = &CREATION_EXTENSIONS[..3];
+        let check = check_floor_table(short_creation, &FLOOR_TABLE);
+        assert!(!check.is_complete());
+        assert_eq!(check.uncreated, vec![CreationExtension::ShaderTileImage]);
+        assert!(check.unplaced.is_empty());
+
+        // Duplicates on either side are drift too.
+        let dup_creation = [
+            CreationExtension::ShaderTileImage,
+            CreationExtension::ShaderTileImage,
+        ];
+        let check = check_floor_table(&dup_creation, &FLOOR_TABLE[3..]);
+        assert!(!check.is_complete());
+        assert_eq!(
+            check.duplicate_creation,
+            vec![CreationExtension::ShaderTileImage]
+        );
+        let dup_table = [FLOOR_TABLE[3], FLOOR_TABLE[3]];
+        let check = check_floor_table(&CREATION_EXTENSIONS[3..], &dup_table);
+        assert!(!check.is_complete());
+        assert_eq!(
+            check.duplicate_placed,
+            vec![CreationExtension::ShaderTileImage]
+        );
     }
 
     #[test]
