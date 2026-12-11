@@ -186,7 +186,7 @@ fn slider_intrinsic_width_when_nothing_offers_one() {
     let layout = layout_stack(
         &children,
         false,
-        8.0,
+        Some(8.0),
         StackAlignment::Center,
         Proposal::unbounded(),
         None,
