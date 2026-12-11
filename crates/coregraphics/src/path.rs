@@ -329,19 +329,36 @@ fn cubic_point(
 }
 
 /// Fill a path into a context, even-odd rule, with the
-/// context's current fill color.
+/// context's current fill color. Path coordinates are user
+/// space: the context transform maps them to device pixels,
+/// and each device pixel is tested at its user-space center.
 pub fn fill_path(ctx: &mut CGContext, path: &CGPath) -> Result<(), CGError> {
     let Some(bounds) = path.bounds() else {
         return Ok(());
     };
+    let ctm = ctx.ctm();
+    let Some(inverse) = ctm.inverted() else {
+        return Ok(());
+    };
+    let corners = [
+        ctm.apply(CGPoint::new(bounds.x(), bounds.y())),
+        ctm.apply(CGPoint::new(bounds.max_x(), bounds.y())),
+        ctm.apply(CGPoint::new(bounds.x(), bounds.max_y())),
+        ctm.apply(CGPoint::new(bounds.max_x(), bounds.max_y())),
+    ];
+    let min_x = corners.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+    let min_y = corners.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+    let max_x = corners.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+    let max_y = corners.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
     let color = ctx.fill_color();
-    let x0 = bounds.x().floor().max(0.0) as usize;
-    let y0 = bounds.y().floor().max(0.0) as usize;
-    let x1 = (bounds.max_x().ceil() as usize).min(ctx.width);
-    let y1 = (bounds.max_y().ceil() as usize).min(ctx.height);
+    let x0 = min_x.floor().max(0.0) as usize;
+    let y0 = min_y.floor().max(0.0) as usize;
+    let x1 = (max_x.ceil() as usize).min(ctx.width);
+    let y1 = (max_y.ceil() as usize).min(ctx.height);
     for y in y0..y1 {
         for x in x0..x1 {
-            if path.contains_point(CGPoint::new(x as f32 + 0.5, y as f32 + 0.5)) {
+            let user = inverse.apply(CGPoint::new(x as f32 + 0.5, y as f32 + 0.5));
+            if path.contains_point(user) {
                 ctx.set_pixel(x, y, color);
             }
         }
@@ -436,5 +453,21 @@ mod tests {
         assert_eq!(ctx.pixel(10, 10), Some([255, 0, 0, 255]));
         assert_eq!(ctx.pixel(0, 0), Some([0, 0, 0, 0]));
         assert_eq!(ctx.pixel(19, 19), Some([0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn fill_path_paints_through_the_transform() {
+        // Path coordinates are user space: under a 3x
+        // transform a 2..6 user rect lands on device pixels
+        // 6..18, not 2..6.
+        let mut ctx = CGContext::new(30, 30).unwrap();
+        ctx.scale_ctm(3.0, 3.0);
+        ctx.set_fill_color(CGColor::new(1.0, 0.0, 0.0, 1.0));
+        let path = CGPath::from_rect(CGRect::new(2.0, 2.0, 4.0, 4.0));
+        fill_path(&mut ctx, &path).unwrap();
+        assert_eq!(ctx.pixel(10, 10), Some([255, 0, 0, 255]));
+        assert_eq!(ctx.pixel(17, 17), Some([255, 0, 0, 255]));
+        assert_eq!(ctx.pixel(3, 3), Some([0, 0, 0, 0]));
+        assert_eq!(ctx.pixel(20, 20), Some([0, 0, 0, 0]));
     }
 }

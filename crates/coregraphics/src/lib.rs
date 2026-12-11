@@ -86,6 +86,9 @@ pub enum CGBlendMode {
     Multiply,
     Screen,
     Overlay,
+    /// Destination-out: the source alpha erases the backdrop,
+    /// leaving its color where any alpha remains.
+    Clear,
 }
 
 /// Blend `src` onto `dst` under `mode`. `Normal` is source-over;
@@ -100,6 +103,14 @@ fn blend_with_mode(dst: [u8; 4], src: [u8; 4], mode: CGBlendMode) -> [u8; 4] {
     let sa = src[3] as f32 / 255.0;
     if sa <= 0.0 {
         return dst;
+    }
+    if mode == CGBlendMode::Clear {
+        let da = dst[3] as f32 / 255.0;
+        let out_a = da * (1.0 - sa);
+        if out_a <= 0.0 {
+            return [0, 0, 0, 0];
+        }
+        return [dst[0], dst[1], dst[2], (out_a * 255.0).round() as u8];
     }
     let da = dst[3] as f32 / 255.0;
     let out_a = sa + da * (1.0 - sa);
@@ -117,7 +128,7 @@ fn blend_with_mode(dst: [u8; 4], src: [u8; 4], mode: CGBlendMode) -> [u8; 4] {
                     1.0 - 2.0 * (1.0 - s) * (1.0 - d)
                 }
             }
-            CGBlendMode::Normal => unreachable!(),
+            CGBlendMode::Normal | CGBlendMode::Clear => unreachable!(),
         };
         let v = m * sa + d * da * (1.0 - sa);
         out[i] = (v / out_a.max(1e-6) * 255.0).clamp(0.0, 255.0).round() as u8;
@@ -2037,6 +2048,17 @@ mod tests {
         assert_eq!(ctx.pixel(0, 0), Some([255, 0, 0, 255]));
         // The untouched pixel keeps the backdrop in every mode.
         assert_eq!(ctx.pixel(1, 0), Some([0, 255, 0, 255]));
+        // Clear erases: an opaque source removes the backdrop,
+        // a half-alpha source halves its alpha.
+        ctx.set_blend_mode(CGBlendMode::Clear);
+        ctx.set_fill_color(CGColor::white());
+        ctx.fill_rect(CGRect::new(0.0, 0.0, 1.0, 1.0));
+        assert_eq!(ctx.pixel(0, 0), Some([0, 0, 0, 0]));
+        ctx.set_fill_color(CGColor::new(1.0, 1.0, 1.0, 0.5));
+        ctx.fill_rect(CGRect::new(1.0, 0.0, 1.0, 1.0));
+        let erased = ctx.pixel(1, 0).unwrap();
+        assert_eq!(&erased[..3], &[0, 255, 0]);
+        assert!((erased[3] as i32 - 128).abs() <= 1, "alpha {}", erased[3]);
     }
 
     #[test]
