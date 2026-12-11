@@ -907,3 +907,107 @@ dup3 close-on-replace semantics with watcher notification,
 and a probe covering unknown-flag EINVAL, dup3 from==to
 EINVAL, and a pipe2(O_CLOEXEC|O_NONBLOCK) wakeup-pair round
 trip.
+
+## Round 23 update (2026-12-11): two-way volume sync, framebuffer fetch test, refusal logging
+
+Source: tiann/iDroid commits 6aa60bc (#291), 9861659 (#321),
+b3ab055 (#146), 77408da (#229). GPL-3.0; oracle only —
+behavior and architecture, our own code.
+
+### The phone's volume follows iOS's, and iOS's follows the phone's
+
+iOS's system volume is MediaExperience's
+(com.apple.mediaexperience, 'Speaker~Speaker' ->
+'Audio/Video'), not a HAL property: measured with a probe,
+the audio server reads a control's class and never its
+level, and the HUD's volume is where MediaExperience keeps
+it. The speaker driver reads it twice a second, reports it
+as volume records, and the app sets Android's media volume
+to it — the keys stay iOS's, its HUD appears, and a player
+that raises the volume can no longer be silenced by a
+phone left at zero. The other direction: a change of
+Android's media volume goes over the same records to the
+driver, which sets iOS's own with MediaExperience's
+AVSystemController; the preference file is mediaserverd's
+to write, and setting it there does not stick. iOS's HUD,
+the players and the phone then agree whichever side moved.
+
+Link discipline from the review rounds:
+
+- A client that connects is sent the guest's latest record,
+  so a link that comes back does not wait for a change to
+  learn iOS's volume.
+- The volume device has no path check: a process is the
+  speaker's server by what it opened (the audio device),
+  and only it reports the volume. Capability, not path
+  identity.
+- A record that goes out clears a queued older one; a
+  client that replaces another discards the queued report
+  that was the other's.
+- The socket lock is held through listen, so a process
+  that waits finds the listener there; the first
+  successful bind listens too.
+- The volume device sets SO_NOSIGPIPE (a host that went
+  is an EPIPE the write returns).
+- The app applies iOS's volume when an output comes or
+  goes (route change), not on a timer.
+
+Our state: AVAudioSession outputVolume maps only to
+AudioTrack gain (AudioOutput applies
+nativeAudioVolumeMilli via track.setVolume). A guest at
+1.0 with the phone's media volume at zero is silent, and
+Android volume keys never reach the guest session, its
+volume KVO, or MPVolumeView. Adoption:
+verify/volume-sync — guest session volume drives
+AudioManager STREAM_MUSIC (0..1 mapped to stream steps),
+Android media-volume changes drive the guest session
+volume back (with echo suppression so a guest-originated
+set does not bounce), the current volume is applied at
+start and reapplied on route change, and a probe covers
+the mapping, the echo rule, and the initial sync.
+
+### Translucent rounded-card framebuffer fetch
+
+A regression test (metalfetch) for framebuffer fetch on a
+translucent rounded card: single attachment, fetch the
+seeded background at zero coverage, composite partial
+coverage at the curved boundary, every pixel checked
+against the CPU reference in BGRA8Unorm and RGBA16Float.
+The identical test sources passed on a physical Adreno 710
+through its packaged native payload; native Apple Metal
+reference execution remains unverified there. This is the
+probe shape for the round-18 rule: prefer the attachment
+shadow for fetches when the target can be sampled, keep
+in-place only for targets that cannot, split fetches stay
+in place.
+
+Our state: metal-compat has no framebuffer-fetch surface
+(no input attachments, no shadow fetch path; the round-19
+InPlaceAttachmentReadGate exists but no read path consults
+it). Adoption: verify/framebuffer-fetch — a
+shadow-attachment fetch path (attachment copied to a
+sampled shadow before a fetching draw, refreshed per draw
+so rasterization-order semantics hold), with the
+rounded-card probe in BGRA8 and RGBA16F checked per pixel
+against a CPU reference.
+
+### Refusal logging without --log
+
+A wallpaper, widget or folder icon can stay blank on the
+GPU path with nothing in the default logs to say why. The
+kernel now logs a refused IOSurface create (program, size
+and format, why) at most 32 times a process; the GPU host
+logs a refused render/compute pipeline (client, function)
+at most 64 times a run. Review corrections: the pipeline
+answer is decoded as the reflection it is and logged only
+when its status is not OK (a transport error or an asker
+that went away is not a device refusal); the
+compressed-format fallback that WebKit retries as linear
+gets its own quota of 4, apart from allocation failures,
+and both counts restart in a forked, spawned or exec'd
+process.
+
+Folded into our iosurface-lossless and metal-depth
+expectations: typed refusals stay, bounded refusal logging
+is added with the separate linear-retry quota and the
+non-OK-status-only rule. No separate slice.

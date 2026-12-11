@@ -269,3 +269,43 @@ wiring lands, a function-constant-removed argument reads
 as null in all three forms, gated-off loads touch no
 memory, and fixtures pin each form the way the census
 does there.
+
+## Round 23 update (2026-12-11): a handle read out of an aggregate, member by member
+
+Source: steelbrain/metal2vulkan commits 3ed8a9a, 3cc71cc,
+b579997, 83d11b1. GPL/LGPL; oracle only.
+
+For a handle operand only, the layoutless trace takes its
+sources member by member: an extractvalue at constant
+indices asks for that member; an insertvalue answers with
+the inserted value for the member it writes (a deeper
+member's rest asked of it), with its base for a member
+apart from it, and with both for a member holding it. The
+member asked for goes through select, phi, a defined
+callee's returns and a parameter's call sites; anywhere
+else the whole value is asked for. If any source so found
+may come out of a plain buffer's memory (a load through an
+address that may point into one, an unfollowed call with
+such operands, or a value the trace does not follow), the
+handle keeps the whole aggregate's sources, as before.
+Every other question (the family, thread writes, escapes,
+offsets) keeps whole aggregates.
+
+Why the fallback: the translator follows a heap handle out
+of an aggregate only through one lowering path and refuses
+it elsewhere, and its outcome is not told by member
+structure alone — a handle read out of a plain buffer and
+returned in a one-member aggregate compiles, and the same
+handle in a three-member pack is refused. A member that
+may hold a plain buffer's value is read whole, so the
+trace never raises less than before for such a handle. A
+parameter's handle read out of an aggregate is lowered by
+its static candidates and is now read alone.
+
+Our argument buffers are Tier 1 (encoder only; the shader
+path does not chase GPU pointers yet). Folded into the
+argument-buffers Tier 2 expectations: when descriptor
+wiring lands, a handle extracted from an aggregate is
+traced per member with the plain-buffer fallback to
+whole-aggregate sources, and the one-member-compiles /
+three-member-refused pair is a probe case.
