@@ -58,6 +58,13 @@ fn build_err<T>(r: Result<T, rspirv::dr::Error>) -> SpirvResult<T> {
 pub struct CompiledShaders {
     pub vertex: Vec<u32>,
     pub fragment: Vec<u32>,
+    /// Color attachment the fragment shader fetches
+    /// (`[[color(0)]]`), when it declares one. The
+    /// fragment module reads it from the shadow image at
+    /// descriptor set 0, binding
+    /// `framebuffer_fetch::FETCH_BINDING`; the renderer
+    /// must bind the refreshed shadow there.
+    pub fetch_attachment: Option<u32>,
 }
 
 /// Push constant layout: three vec4s, 48 bytes.
@@ -88,9 +95,17 @@ pub fn compile_msl_to_spirv(program: &MslProgram) -> SpirvResult<CompiledShaders
             "program shape is not on the SPIR-V path".to_string(),
         ));
     }
+    if let Some(index) = program.fragment_fetch_attachment() {
+        if index != 0 {
+            return Err(SpirvError::Type(format!(
+                "framebuffer fetch refused: only color attachment 0 can be fetched, got {index}"
+            )));
+        }
+    }
     Ok(CompiledShaders {
         vertex: compile_vertex(program)?,
         fragment: compile_fragment(program)?,
+        fetch_attachment: program.fragment_fetch_attachment(),
     })
 }
 
@@ -141,12 +156,25 @@ struct ModuleBuilder {
     ptr_pc_vec4: spirv::Word,
     sampled_image_ty: spirv::Word,
     ptr_sampled_image: spirv::Word,
+    /// Plain sampled-image type for framebuffer fetch
+    /// (`OpImageFetch` reads an image, not a sampled
+    /// image), plus its pointer and the integer types
+    /// the fetch coordinate needs.
+    image_ty: spirv::Word,
+    ptr_image: spirv::Word,
+    int: spirv::Word,
+    ivec2: spirv::Word,
     fn_ty: spirv::Word,
     pc: spirv::Word,
     /// The fragment texture variable, when the program
     /// samples one; set by `compile_fragment`.
     tex_var: Option<spirv::Word>,
     tex_name: Option<String>,
+    /// The shadow fetch image variable, when the program
+    /// fetches the framebuffer; set by
+    /// `compile_fragment`.
+    fetch_var: Option<spirv::Word>,
+    fetch_name: Option<String>,
 }
 
 impl ModuleBuilder {
@@ -205,6 +233,9 @@ impl ModuleBuilder {
             spirv::StorageClass::UniformConstant,
             sampled_image_ty,
         );
+        let ptr_image = b.type_pointer(None, spirv::StorageClass::UniformConstant, image_ty);
+        let int = b.type_int(32, 1);
+        let ivec2 = b.type_vector(int, 2);
         let fn_ty = b.type_function(void, vec![]);
         let pc = b.variable(pc_ptr, None, spirv::StorageClass::PushConstant, None);
         Self {
@@ -222,10 +253,16 @@ impl ModuleBuilder {
             ptr_pc_vec4,
             sampled_image_ty,
             ptr_sampled_image,
+            image_ty,
+            ptr_image,
+            int,
+            ivec2,
             fn_ty,
             pc,
             tex_var: None,
             tex_name: None,
+            fetch_var: None,
+            fetch_name: None,
         }
     }
 
@@ -695,6 +732,48 @@ fn compile_fragment(program: &MslProgram) -> SpirvResult<Vec<u32>> {
         m.tex_var = Some(tex_var);
         m.tex_name = Some(tex_param.name.clone());
     }
+    // Framebuffer-fetch parameter (`[[color(0)]]`), when
+    // present: the shadow image at set 0, binding
+    // FETCH_BINDING, plus a gl_FragCoord input to address
+    // the fragment's own texel.
+    let mut frag_coord_var = None;
+    if let Some(fetch_param) = program
+        .fragment
+        .params
+        .iter()
+        .find(|p| p.color_attachment.is_some())
+    {
+        let fetch_var = m.b.variable(
+            m.ptr_image,
+            None,
+            spirv::StorageClass::UniformConstant,
+            None,
+        );
+        m.b.decorate(
+            fetch_var,
+            spirv::Decoration::DescriptorSet,
+            vec![Operand::LiteralBit32(0)],
+        );
+        m.b.decorate(
+            fetch_var,
+            spirv::Decoration::Binding,
+            vec![Operand::LiteralBit32(crate::framebuffer_fetch::FETCH_BINDING)],
+        );
+        m.fetch_var = Some(fetch_var);
+        m.fetch_name = Some(fetch_param.name.clone());
+        let fc = m.b.variable(
+            m.ptr_input_vec4,
+            None,
+            spirv::StorageClass::Input,
+            None,
+        );
+        m.b.decorate(
+            fc,
+            spirv::Decoration::BuiltIn,
+            vec![Operand::BuiltIn(spirv::BuiltIn::FragCoord)],
+        );
+        frag_coord_var = Some(fc);
+    }
     let fn_ty = m.fn_ty;
     let main = build_err(m.b.begin_function(
         m.void,
@@ -706,6 +785,12 @@ fn compile_fragment(program: &MslProgram) -> SpirvResult<Vec<u32>> {
     // the validator requires it in the interface list.
     let mut interface = vec![in_color, out_color, m.pc];
     if let Some(v) = m.tex_var {
+        interface.push(v);
+    }
+    if let Some(v) = m.fetch_var {
+        interface.push(v);
+    }
+    if let Some(v) = frag_coord_var {
         interface.push(v);
     }
     m.b.entry_point(
@@ -725,14 +810,35 @@ fn compile_fragment(program: &MslProgram) -> SpirvResult<Vec<u32>> {
     let color = m.uniform_vec4(1)?;
     let color2 = m.uniform_vec4(2)?;
     let mut env = HashMap::new();
-    // Bind the varying to the first non-constant, non-texture
-    // parameter (any name), and to the legacy name `in`.
-    if let Some(first) = program
-        .fragment
-        .params
-        .iter()
-        .find(|p| !p.constant && components(p.ty) > 0)
+    // Framebuffer fetch: read the shadow texel at this
+    // fragment's own pixel and bind it to the
+    // `[[color(0)]]` parameter.
+    if let (Some(fetch_var), Some(fc_var), Some(fetch_name)) =
+        (m.fetch_var, frag_coord_var, m.fetch_name.clone())
     {
+        let fc = build_err(m.b.load(m.vec4, None, fc_var, None, vec![]))?;
+        let fx = build_err(m.b.composite_extract(m.float, None, fc, vec![0]))?;
+        let fy = build_err(m.b.composite_extract(m.float, None, fc, vec![1]))?;
+        let ix = build_err(m.b.convert_f_to_s(m.int, None, fx))?;
+        let iy = build_err(m.b.convert_f_to_s(m.int, None, fy))?;
+        let coord = build_err(m.b.composite_construct(m.ivec2, None, vec![ix, iy]))?;
+        let img = build_err(m.b.load(m.image_ty, None, fetch_var, None, vec![]))?;
+        let fetched = build_err(m.b.image_fetch(
+            m.vec4,
+            None,
+            img,
+            coord,
+            None,
+            std::iter::empty(),
+        ))?;
+        env.insert(fetch_name, (fetched, MslType::Float4));
+    }
+    // Bind the varying to the first non-constant, non-texture,
+    // non-fetch parameter (any name), and to the legacy
+    // name `in`.
+    if let Some(first) = program.fragment.params.iter().find(|p| {
+        !p.constant && components(p.ty) > 0 && p.color_attachment.is_none()
+    }) {
         env.insert(first.name.clone(), (varying, MslType::Float4));
     }
     env.entry("in".to_string())
