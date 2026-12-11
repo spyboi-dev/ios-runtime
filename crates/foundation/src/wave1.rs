@@ -40021,6 +40021,24 @@ impl FoundationRuntime {
         std::mem::take(&mut self.pending_notifications)
     }
 
+    /// Post a notification by name on the default center
+    /// from host code (the runtime posting
+    /// UIApplication lifecycle notifications is the caller).
+    /// Observer matching and pending delivery follow the
+    /// same path as a guest `postNotificationName:object:`.
+    pub fn post_default_notification(&mut self, name: &str, object: Option<ObjectId>) {
+        let center = self.get_or_make_singleton(
+            "notificationCenter",
+            FoundationObject::NotificationCenter(NotificationCenterState::default()),
+        );
+        let notification = self.alloc(FoundationObject::Notification {
+            name: name.to_string(),
+            object,
+            user_info: None,
+        });
+        self.post_notification(center, notification);
+    }
+
     pub fn pending_timer_count(&self) -> usize {
         self.pending_timers.len()
     }

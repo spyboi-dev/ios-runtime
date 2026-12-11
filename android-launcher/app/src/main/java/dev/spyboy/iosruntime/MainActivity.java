@@ -22,6 +22,7 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 
+import androidx.activity.BackEventCompat;
 import androidx.activity.OnBackPressedCallback;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
@@ -132,6 +133,13 @@ public class MainActivity extends AppCompatActivity {
 
     private volatile boolean ipaLoaded;
     private volatile boolean runnerVisible;
+    /**
+     * Swipe edge of the in-flight predictive back, from
+     * BackEventCompat: EDGE_LEFT, EDGE_RIGHT, or EDGE_NONE
+     * (navigation button, or no gesture reported). Read
+     * when the back completes, reset on cancel/complete.
+     */
+    private int backSwipeEdge = BackEventCompat.EDGE_NONE;
     private volatile String runtimeStatus = "Runtime starting";
     private volatile GpuCheck.Result gpuResult = GpuCheck.parse(null);
 
@@ -204,11 +212,43 @@ public class MainActivity extends AppCompatActivity {
                         refreshGestureExclusions());
         setContentView(root);
 
+        // Back splits by origin while a guest shows. The
+        // predictive-back event reports the swipe edge
+        // (BackEventCompat.getSwipeEdge, platform API 34+;
+        // minSdk is 34, and the manifest opts into
+        // OnBackInvokedCallback so the dispatcher receives
+        // it). A completed left-edge back is the guest's
+        // edge-back: the navigation surface pops and the
+        // guest stays foreground. Every other completed
+        // back — right-edge gesture, navigation button, or
+        // an origin the platform did not report — is Home:
+        // the guest resigns active and enters background
+        // with its state preserved, and the launcher shows.
+        // Left-edge swipes inside the runner's gesture
+        // exclusion rects never reach system back; they
+        // already arrive as guest touches. With no guest
+        // visible, back keeps the host behavior below.
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
+            public void handleOnBackStarted(@androidx.annotation.NonNull BackEventCompat backEvent) {
+                backSwipeEdge = backEvent.getSwipeEdge();
+            }
+
+            @Override
+            public void handleOnBackCancelled() {
+                backSwipeEdge = BackEventCompat.EDGE_NONE;
+            }
+
+            @Override
             public void handleOnBackPressed() {
+                int edge = backSwipeEdge;
+                backSwipeEdge = BackEventCompat.EDGE_NONE;
                 if (runnerVisible) {
-                    leaveApp();
+                    if (edge == BackEventCompat.EDGE_LEFT) {
+                        bridge.nativeGuestEdgeBack();
+                    } else {
+                        goHome();
+                    }
                 } else if (homeView.isEditing()) {
                     homeView.setEditing(false);
                 } else {
@@ -1083,7 +1123,7 @@ public class MainActivity extends AppCompatActivity {
         View indicator = new View(this);
         homeIndicator = indicator;
         setIndicatorColor(0xFFFFFFFF);
-        indicator.setOnClickListener(v -> leaveApp());
+        indicator.setOnClickListener(v -> goHome());
         FrameLayout.LayoutParams indicatorParams = new FrameLayout.LayoutParams(dp(134), dp(5));
         indicatorParams.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
         indicatorParams.bottomMargin = dp(8);
@@ -1109,7 +1149,7 @@ public class MainActivity extends AppCompatActivity {
                                 .setDuration(150).setInterpolator(Design.EASE_OUT).start();
                         if (downY - event.getY() > dp(40)
                                 || Math.abs(downY - event.getY()) < dp(10)) {
-                            leaveApp();
+                            goHome();
                         }
                         return true;
                     case MotionEvent.ACTION_CANCEL:
@@ -1128,6 +1168,17 @@ public class MainActivity extends AppCompatActivity {
         return screen;
     }
 
+    /**
+     * Home: background the guest (resign-active, then
+     * enter-background; state preserved) and show the
+     * launcher. Returning through showRunner fires
+     * will-enter-foreground and did-become-active.
+     */
+    private void goHome() {
+        bridge.nativeGuestHome();
+        leaveApp();
+    }
+
     private void leaveApp() {
         animateClose(() -> {
             runnerVisible = false;
@@ -1138,6 +1189,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void showHome() {
+        bridge.nativeGuestHome();
         runnerVisible = false;
         runnerScreen.setVisibility(View.GONE);
         homeView.setVisibility(View.VISIBLE);
@@ -1339,6 +1391,10 @@ public class MainActivity extends AppCompatActivity {
             homeView.setVisibility(View.GONE);
             runnerScreen.setVisibility(View.VISIBLE);
             setRunnerBars(true);
+            // Returning from Home: will-enter-foreground
+            // then did-become-active. A no-op on first
+            // launch, when the guest is already active.
+            bridge.nativeGuestReturn();
             if (guestFrameMode && !Design.reducedMotion(this)) {
                 // The guest app owns the screen; the name chip
                 // steps aside once it has been read.

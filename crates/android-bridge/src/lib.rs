@@ -47,6 +47,7 @@ pub mod snapshot;
 pub mod guest_uikit;
 pub mod guest_xpc;
 pub mod hle_dispatch;
+pub mod lifecycle;
 pub mod lifeline;
 pub mod round2;
 pub mod touch;
@@ -108,6 +109,9 @@ struct BridgeState {
     /// Why the real launch fell back to the placeholder
     /// window; empty when the guest window is live.
     load_failure: String,
+    /// Foreground/background state machine for the guest
+    /// session (Home, return, edge-back).
+    lifecycle: lifecycle::GuestLifecycle,
 }
 
 static STATE: Mutex<BridgeState> = Mutex::new(BridgeState {
@@ -122,6 +126,7 @@ static STATE: Mutex<BridgeState> = Mutex::new(BridgeState {
     real_session: None,
     window_is_guest: false,
     load_failure: String::new(),
+    lifecycle: lifecycle::GuestLifecycle::new(),
 });
 
 /// Negative return codes. Positive values from `launch` are the
@@ -264,6 +269,7 @@ pub extern "C" fn ios_runtime_setup_demo_window() -> c_int {
     state.demo_button = Some(button);
     state.ui = Some(ui);
     state.real_session = None;
+    state.lifecycle = lifecycle::GuestLifecycle::new();
     state.window_is_guest = false;
     state.load_failure.clear();
     0
@@ -294,6 +300,7 @@ fn load_ipa_bytes_inner(bytes: &[u8]) -> c_int {
                 log: report.log_lines.clone(),
             });
             state.real_session = Some(SendSession(session));
+            state.lifecycle = lifecycle::GuestLifecycle::new();
             state.window_is_guest = true;
             state.load_failure.clear();
             state.ui = None;
@@ -582,6 +589,80 @@ pub extern "C" fn ios_runtime_touch_cancel(x: f32, y: f32) -> c_int {
     touch_event(TouchPhase::Cancel, x, y)
 }
 
+/// Home: the launcher is taking the screen. Delivers
+/// resign-active then enter-background to the guest
+/// exactly once, with guest state preserved. Returns the
+/// number of lifecycle steps delivered (0 on a repeat
+/// Home), or `ERR_NO_WINDOW` when no guest session runs.
+#[no_mangle]
+pub extern "C" fn ios_runtime_guest_home() -> c_int {
+    let mut state = STATE.lock().unwrap();
+    if state.real_session.is_none() {
+        return ERR_NO_WINDOW;
+    }
+    let events = state.lifecycle.home();
+    if let Some(session) = &mut state.real_session {
+        session.0.deliver_lifecycle(&events);
+    }
+    events.len() as c_int
+}
+
+/// Return to the guest after Home: delivers
+/// will-enter-foreground then did-become-active. Returns
+/// the number of lifecycle steps delivered (0 when the
+/// guest was already active), or `ERR_NO_WINDOW` when no
+/// guest session runs.
+#[no_mangle]
+pub extern "C" fn ios_runtime_guest_return() -> c_int {
+    let mut state = STATE.lock().unwrap();
+    if state.real_session.is_none() {
+        return ERR_NO_WINDOW;
+    }
+    let events = state.lifecycle.return_to_foreground();
+    if let Some(session) = &mut state.real_session {
+        session.0.deliver_lifecycle(&events);
+    }
+    events.len() as c_int
+}
+
+/// A completed left-edge back: a typed guest event the
+/// navigation surface consumes as a pop. The guest is
+/// never backgrounded by it. Returns 1 when a controller
+/// popped, 0 when no visible stack could pop, or
+/// `ERR_NO_WINDOW` when no guest session runs.
+#[no_mangle]
+pub extern "C" fn ios_runtime_guest_edge_back() -> c_int {
+    let mut state = STATE.lock().unwrap();
+    if state.real_session.is_none() {
+        return ERR_NO_WINDOW;
+    }
+    let event = state.lifecycle.edge_back();
+    let popped = match &mut state.real_session {
+        Some(session) => session.0.deliver_edge_back(),
+        None => false,
+    };
+    if popped {
+        state.lifecycle.mark_edge_back_consumed(event.sequence);
+        1
+    } else {
+        0
+    }
+}
+
+/// Guest foreground state: 0 active, 1 backgrounded by
+/// Home, or `ERR_NO_WINDOW` when no guest session runs.
+#[no_mangle]
+pub extern "C" fn ios_runtime_guest_lifecycle_state() -> c_int {
+    let state = STATE.lock().unwrap();
+    if state.real_session.is_none() {
+        return ERR_NO_WINDOW;
+    }
+    match state.lifecycle.state() {
+        lifecycle::GuestForegroundState::Active => 0,
+        lifecycle::GuestForegroundState::Backgrounded => 1,
+    }
+}
+
 /// The demo button's view id, or `ERR_NO_WINDOW` when no demo
 /// window exists.
 #[no_mangle]
@@ -664,6 +745,7 @@ pub extern "C" fn ios_runtime_shutdown() -> c_int {
     state.frame_sink = FrameSink::new();
     state.touch = TouchInjector::new();
     state.real_session = None;
+    state.lifecycle = lifecycle::GuestLifecycle::new();
     state.window_is_guest = false;
     state.load_failure.clear();
     drop(state);
@@ -1139,6 +1221,45 @@ pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeTouchCancel(
     ios_runtime_touch_cancel(x, y)
 }
 
+/// Home: resign-active + enter-background to the guest.
+/// Returns steps delivered, or a negative error code.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeGuestHome(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) -> c_int {
+    ios_runtime_guest_home()
+}
+
+/// Return after Home: will-enter-foreground +
+/// did-become-active to the guest.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeGuestReturn(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) -> c_int {
+    ios_runtime_guest_return()
+}
+
+/// Completed left-edge back: 1 when the guest navigation
+/// stack popped, 0 when it could not.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeGuestEdgeBack(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) -> c_int {
+    ios_runtime_guest_edge_back()
+}
+
+/// 0 active, 1 backgrounded, negative with no session.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeGuestLifecycleState(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) -> c_int {
+    ios_runtime_guest_lifecycle_state()
+}
+
 #[no_mangle]
 pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeDemoButtonId(
     _env: *mut std::ffi::c_void,
@@ -1236,6 +1357,24 @@ mod tests {
         );
         assert_eq!(ios_runtime_shutdown(), 0);
         assert_eq!(ios_runtime_launch(), ERR_NOT_INITIALIZED);
+    }
+
+    /// With no guest session, the lifecycle surface
+    /// reports ERR_NO_WINDOW instead of fabricating
+    /// deliveries: Home, return, and edge-back need a
+    /// running guest. The state-machine sequences
+    /// themselves are covered in lifecycle::tests.
+    #[test]
+    fn lifecycle_surface_without_session_reports_no_window() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        assert_eq!(ios_runtime_shutdown(), 0);
+        assert_eq!(ios_runtime_guest_home(), ERR_NO_WINDOW);
+        assert_eq!(ios_runtime_guest_return(), ERR_NO_WINDOW);
+        assert_eq!(ios_runtime_guest_edge_back(), ERR_NO_WINDOW);
+        assert_eq!(ios_runtime_guest_lifecycle_state(), ERR_NO_WINDOW);
+        assert_eq!(ios_runtime_init(), 0);
+        assert_eq!(ios_runtime_guest_home(), ERR_NO_WINDOW);
+        assert_eq!(ios_runtime_shutdown(), 0);
     }
 
     #[test]

@@ -68,6 +68,32 @@ public class RuntimeBridge {
     /** Presses delivered to a guest handler; negative when no guest app runs. */
     public native int nativeGuestPressCount();
 
+    /**
+     * Home: delivers resign-active then enter-background
+     * to the guest, state preserved. Returns lifecycle
+     * steps delivered (0 on a repeat Home), negative with
+     * no guest session.
+     */
+    public native int nativeGuestHome();
+
+    /**
+     * Return after Home: delivers will-enter-foreground
+     * then did-become-active. Returns steps delivered (0
+     * when already active), negative with no session.
+     */
+    public native int nativeGuestReturn();
+
+    /**
+     * A completed left-edge back: the guest navigation
+     * surface pops. Returns 1 when a controller popped,
+     * 0 when no visible stack could pop, negative with
+     * no session. Never backgrounds the guest.
+     */
+    public native int nativeGuestEdgeBack();
+
+    /** 0 active, 1 backgrounded by Home, negative with no session. */
+    public native int nativeGuestLifecycleState();
+
     /** Per-app sandbox directory for later launches. */
     public native int nativeSetSandboxDir(String path);
 

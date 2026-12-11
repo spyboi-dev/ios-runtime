@@ -3,7 +3,8 @@
     <application
         android:label="iOS Runtime"
         android:icon="@mipmap/ic_launcher"
-        android:theme="@style/Theme.IosRuntime">
+        android:theme="@style/Theme.IosRuntime"
+        android:enableOnBackInvokedCallback="true">
         <activity
             android:name=".MainActivity"
             android:exported="true"

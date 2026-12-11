@@ -21339,6 +21339,160 @@ pub struct UiStats {
 /// UIControlEventTouchUpInside.
 const TOUCH_UP_INSIDE: u64 = 1 << 6;
 
+/// Deliver one lifecycle step to guest code: move
+/// applicationState the way UIKit does around the
+/// callback (resign runs while still Active, background
+/// is set before its callback, foreground runs while
+/// still Background, active is set before its callback),
+/// call the app-delegate selector when the guest
+/// implements it, then post the UIApplication
+/// notification and drain it to observers.
+fn bridge_lifecycle_event(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    event: crate::lifecycle::LifecycleEvent,
+) {
+    use crate::lifecycle::LifecycleEvent;
+    match event {
+        LifecycleEvent::DidEnterBackground => {
+            cell.borrow_mut().app.state = ApplicationState::Background;
+        }
+        LifecycleEvent::DidBecomeActive => {
+            cell.borrow_mut().app.state = ApplicationState::Active;
+        }
+        LifecycleEvent::WillResignActive | LifecycleEvent::WillEnterForeground => {}
+    }
+    let (delegate, app_addr) = {
+        let state = cell.borrow();
+        let app_addr = if state.app_object_addr != 0 {
+            state.app_object_addr
+        } else {
+            core.object_addr_for("UIApplication", uikit::wave2::misc::APP_HANDLE)
+        };
+        (state.app_delegate_addr, app_addr)
+    };
+    if delegate != 0 {
+        if let Some(class) = core.class_name(delegate).map(|s| s.to_string()) {
+            let _ = call_delegate_method(
+                core,
+                &class,
+                delegate,
+                event.delegate_selector(),
+                &[app_addr],
+            );
+        }
+    }
+    {
+        let mut state = cell.borrow_mut();
+        let object = if app_addr != 0 {
+            Some(state.foundation.external_object(app_addr, "UIApplication"))
+        } else {
+            None
+        };
+        state
+            .foundation
+            .post_default_notification(event.notification_name(), object);
+    }
+    drain_foundation_pending(cell, core);
+    match event {
+        LifecycleEvent::WillResignActive | LifecycleEvent::WillEnterForeground => {
+            cell.borrow_mut().app.state = ApplicationState::Inactive;
+        }
+        LifecycleEvent::DidEnterBackground | LifecycleEvent::DidBecomeActive => {}
+    }
+}
+
+/// The navigation controller an edge-back should pop: the
+/// deepest visible stack. A candidate's top controller
+/// must be in the key window's view hierarchy with no
+/// modal presented above it. Deterministic on ties
+/// (deepest stack, then lowest id).
+fn edge_back_target(state: &HleState, window_handle: u64) -> Option<uikit::NavigationControllerId> {
+    let window = uikit::WindowId(window_handle as u32);
+    let root = state.uikit.root_view(window).ok()?;
+    let mut in_hierarchy: Vec<uikit::ViewId> = Vec::new();
+    let mut stack = vec![root];
+    while let Some(view) = stack.pop() {
+        in_hierarchy.push(view);
+        if let Ok(v) = state.uikit.view(view) {
+            stack.extend(v.subviews.iter().copied());
+        }
+    }
+    let mut best: Option<(usize, u32)> = None;
+    for nav in state.uikit.nav_controllers.values() {
+        if nav.depth() <= 1 {
+            continue;
+        }
+        let Some(top) = nav.top() else { continue };
+        let Some(top_view) = state.uikit.controllers.get(&top).and_then(|c| c.view) else {
+            continue;
+        };
+        if !in_hierarchy.contains(&top_view) {
+            continue;
+        }
+        if state.uikit.controller_ext(top).presented.is_some() {
+            continue;
+        }
+        let candidate = (nav.depth(), nav.id.0);
+        let better = match best {
+            None => true,
+            Some((depth, id)) => candidate.0 > depth || (candidate.0 == depth && candidate.1 < id),
+        };
+        if better {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, id)| uikit::NavigationControllerId(id))
+}
+
+/// Deliver a completed left-edge back. Guest-backed nav
+/// controllers pop through their guest IMP so the guest
+/// stack stays authoritative (the nav-bar back tap does
+/// the same); host-only stacks pop through the host
+/// navigation surface. Either way the pending UIKit
+/// lifecycle drains to guest code. Returns whether a
+/// controller popped. Mid-gesture progress is not
+/// forwarded: no guest interactive-transition surface
+/// exists yet, so the completed gesture delivers the pop
+/// it would complete.
+fn bridge_edge_back(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    window_handle: u64,
+) -> bool {
+    let Some(nav) = edge_back_target(&cell.borrow(), window_handle) else {
+        return false;
+    };
+    let guest_addr = {
+        let state = cell.borrow();
+        guest_controller_addr(&state, nav.0 as u64)
+    };
+    let popped = if let Some(addr) = guest_addr {
+        let depth_before = cell
+            .borrow()
+            .uikit
+            .nav_controllers
+            .get(&nav)
+            .map(|n| n.depth())
+            .unwrap_or(0);
+        let _ = guest_call_full(cell, core, addr, "popViewControllerAnimated:", &[1], &[]);
+        cell.borrow()
+            .uikit
+            .nav_controllers
+            .get(&nav)
+            .map(|n| n.depth())
+            .unwrap_or(0)
+            < depth_before
+    } else {
+        let mut state = cell.borrow_mut();
+        uikit::wave2::containers::nav_pop(&mut state.uikit, nav, true).is_some()
+    };
+    if popped {
+        drain_uikit_pending(cell, core);
+    }
+    popped
+}
+
 /// A launched real app, kept alive for rendering and touch.
 pub struct RealAppSession {
     bridge: DirectBridge,
@@ -21686,6 +21840,37 @@ impl RealAppSession {
             bridge_tick(&self.state, &mut self.bridge.core, ms).map_err(|e| e.to_string())?;
         self.guest_presses += presses as u64;
         Ok(presses > 0)
+    }
+
+    /// Deliver lifecycle steps from the bridge state
+    /// machine (Home, return) to guest code: the app
+    /// delegate selector and the UIApplication
+    /// notification for each step, with applicationState
+    /// moving the way UIKit moves it.
+    pub fn deliver_lifecycle(&mut self, events: &[crate::lifecycle::LifecycleEvent]) {
+        let _guard = self.bridge.activate();
+        for event in events {
+            bridge_lifecycle_event(&self.state, &mut self.bridge.core, *event);
+        }
+    }
+
+    /// Deliver a completed left-edge back: pop the visible
+    /// navigation stack the way a completed interactive
+    /// pop does. Returns whether a pop happened; at a
+    /// navigation root (or with no visible stack) nothing
+    /// pops and the guest stays foreground, as on iOS.
+    pub fn deliver_edge_back(&mut self) -> bool {
+        if self.window_handle == 0 {
+            return false;
+        }
+        let _guard = self.bridge.activate();
+        let popped = bridge_edge_back(&self.state, &mut self.bridge.core, self.window_handle);
+        if popped {
+            let mut state = self.state.borrow_mut();
+            let now = state.now_ns();
+            state.pacer.post_commit(now, None);
+        }
+        popped
     }
 
     /// Type text into the first responder.
