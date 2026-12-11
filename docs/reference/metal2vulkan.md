@@ -444,3 +444,15 @@ path removes that copy and barrier on capable devices and
 makes within-draw fetches ordered; the shadow path stays
 the fallback and keeps the unordered note. Adoption:
 verify/tile-image-fetch.
+
+### Round 36 update (2026-12-12, 7126b3c)
+
+Idle-trim boundary (GPL/LGPL, oracle only).
+`forget_unused_since` compares `at <= since`, not
+`at < before`: an entry last used at the trim's time has
+been unused for the whole span asked, and a zero span
+forgets every entry nothing else holds whatever the
+clock's resolution. A span reaching past the clock's
+start forgets nothing (`Instant::checked_sub` is None).
+Binds the staging pool in verify/texture-storage-modes
+when it merges.

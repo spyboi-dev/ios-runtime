@@ -221,3 +221,20 @@ end and dispose/unknown-ID refusals.
 - Removing an app deletes its per-app data folder (0.5.35):
   saves, settings, and caches go with the app. Folded into
   launcher lifecycle expectations.
+
+### Round 36 update (2026-12-12, 85a3bc0)
+
+Always-on crash record (Apache-2.0). Diagnostics/Crashes
+holds what the runtime was doing at the crash: for a fatal
+signal the fault address, registers and return addresses;
+for a runtime panic its message and backtrace; for an
+uncaught exception its stack. The next launch offers to
+share the report, and Export Log includes it. A launch the
+system ended without a signal leaves its notes in
+previous.txt, so a silent kill still leaves evidence.
+
+Our runtime has startup breadcrumbs and a diagnostics card
+naming stage and signal, but no persisted guest crash
+record with fault address/registers/return addresses, no
+previous-launch notes, and no next-launch surfacing.
+Adoption: verify/crash-record.

@@ -324,3 +324,26 @@ x scale ratio, no-font default `.body`, ink-fit box per
 macOS (GTK's >= em box is their approximation, not the
 target). Container-font propagation is SwiftUI
 environment work in the swiftui-exec line.
+
+### Round 36 update (2026-12-12, d9e81e7 #414, 6821f1a #432)
+
+Default stack spacing is per neighbor pair (MIT). A VStack
+with default spacing picks each gap from its neighbors'
+edges, as SwiftUI does: text-like neighbors touch (0),
+every other pair is 8, none beside a Spacer. An explicit
+`spacing:` and any HStack keep one uniform gap. Edge
+classification passes through `.frame`, `.background`,
+`.border`, `.foregroundColor` and `.font` (the content's
+edge is kept); `.background(view)`'s synthetic zstack is
+marked so a real ZStack stays "other". Sheets, alerts and
+empty views take no gap. Missing or mismatched per-pair
+gaps fall back to the uniform spacing. Separately (#432):
+a stack's only child stack stays one child — the inner
+stack is not flattened into the outer.
+
+Our stacks (crates/swiftui) carry one uniform `spacing:
+8.0` default applied to every pair, so text pairs get an
+8pt gap SwiftUI does not give them. Adoption:
+verify/swiftui-stack-spacing (per-pair gaps, wrapper edge
+classification, single-child-stack identity, parity
+scenarios against recorded geometry).
