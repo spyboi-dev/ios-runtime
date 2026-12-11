@@ -91,3 +91,40 @@ views overflow see-through on the Direct2D backend: the
 transformed view's bounds grow and the overflow region
 shows what is behind it, matching the round 12 blur-halo
 note that effects need room beyond the view's bounds.
+
+## Round 20 update (2026-12-11): shadow layout space, drag moves
+
+Sources: SwiftOpenUI commit c705ab9 (#395) and PR #397,
+merge 29becab (MIT; semantics only).
+
+1. **A shadow never changes layout.** Their GTK backend
+   had made room for the shadow with CSS margins, so a
+   shadowed view grew by 2 x radius plus offset on each
+   side and moved its neighbors. The fix drops the
+   margin: the backend draws the shadow past the view's
+   allocation and clips only where SwiftUI clips
+   (.clipped, .clipShape, a frame smaller than its
+   content, scroll viewports). Measured after the fix:
+   the shadow profile is the same on all four sides, the
+   card sits flush in its row, and the neighbor no
+   longer moves.
+2. **A drag counts only moves with the button down.**
+   Taking mouse capture makes the OS deliver a move at
+   the real cursor position; treating it as a drag step
+   fired onChanged at wherever the cursor was. Moves
+   without the button flag are ignored: a buttonless
+   move mid-drag reaches no onChanged, and a real step
+   after it still does. The guest analogue: a move
+   delivered without an active touch-down (for example
+   after a recognizer takes over the touch stream) is
+   not a drag step.
+
+Our audit: the swiftui-layout-parity slice measures
+geometry but has no shadow scenario (shadowed size equal
+to unshadowed, neighbor unmoved, shadow drawn past
+bounds unless clipped), and the guest gesture path has
+no recorded rule that a move without an active
+touch-down is not a drag step. Adopted as
+verify/swiftui-shadow-layout: shadow parity scenarios
+plus clip-boundary cases in the host layout layer, and
+the buttonless-move rule in drag handling.

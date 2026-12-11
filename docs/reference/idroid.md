@@ -726,3 +726,30 @@ representation and no refusal; no
 Adopted as `verify/abi-xnu-semantics`, including the
 probe discipline: observations recorded per case, a
 deviations list checked both ways.
+
+## Round 20 update (2026-12-11): RGBA16F IOSurface scanout
+
+Source: iDroid commit 530e5e5 (#224, GPL-3.0; semantics
+only, no code copied).
+
+Panel scanout accepts RGBA16F IOSurfaces. The RGhA fourcc
+with eight-byte pixels is recognized when selecting a
+framebuffer; half-float rows convert to opaque RGBA8 for
+the panel link while the BGRA8 path is retained. Front
+buffers are validated before scanout: non-planar
+1x1-element surfaces whose bytes_per_row covers
+width * bpp and whose final visible row fits within
+alloc_size, computed with overflow-safe arithmetic.
+RGBA16F pixels are copied via memcpy in scan() to avoid
+unaligned __fp16 loads.
+
+Our audit: iosurface_allocate (verify/iosurface-lossless)
+allocates BGRA/RGBA/420v/x420 only, so RGhA hits the
+UnknownFormat refusal and a wide-gamut/EDR guest surface
+(kCAContentsFormatRGBA16Float is in our registry) cannot
+allocate. The damage-present canvas is RGBA8 with no
+half-float conversion and no front-buffer row validation.
+Adopted as verify/iosurface-rgba16f, stacked on
+verify/iosurface-lossless: RGhA allocation at 8 bpp,
+front-buffer row-bounds validation, half-to-RGBA8 opaque
+conversion for present, unaligned-safe reads.

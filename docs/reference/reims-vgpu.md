@@ -103,3 +103,24 @@ carry it as the longest with its own bytes and runs, then
 a shorter, larger unmap and requires the longest to stay.
 Whether teardowns should also move off the guest thread
 onto a worker is a later decision the numbers will inform.
+
+## Round 20 update (2026-12-11): teardown hand-over naming
+
+Source: reims-vgpu commit 52f7aaf (NOASSERTION; oracle
+only).
+
+A teardown of 20 ms or more now also names the thread
+that handed the teardown over and the microseconds from
+hand-over to begin, read where it is handed over on the
+teardown's own clock. A platform-thread hand-over with a
+near-zero wait puts the gap in the import release; the
+worker's thread, or a long wait, puts it in the worker
+queue (their case: a 115.6 ms teardown began 206 ms
+after let-go). Same level, target, and 20 ms bound as
+before, so at most 50 lines a second; nothing decides
+on the numbers.
+
+Folded into the round-17 teardown-timing slice
+expectations: the >=20 ms line carries the hand-over
+thread and the wait-to-begin. Diagnostic only, no
+separate slice.
