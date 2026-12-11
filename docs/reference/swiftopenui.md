@@ -128,3 +128,20 @@ touch-down is not a drag step. Adopted as
 verify/swiftui-shadow-layout: shadow parity scenarios
 plus clip-boundary cases in the host layout layer, and
 the buttonless-move rule in drag handling.
+
+## Round 21 update (2026-12-11): a single child stack stays one child
+
+Source: codelynx/SwiftOpenUI PR #402 (faf5e5c) and
+#403 (083e868). MIT.
+
+A stack's content splits into separate children only
+when it is list content (stackElements(of:)). A real
+stack, even as the only child of another stack, stays
+one child; flattening it into the parent changed
+spacing and alignment geometry on the GTK4 backend.
+
+Folded into swiftui-layout-parity and
+swiftui-shadow-layout expectations: a parity scenario
+with VStack { VStack { ... } } must keep the inner
+stack as one child carrying its own spacing, distinct
+from list content (ForEach/Group) which does split.

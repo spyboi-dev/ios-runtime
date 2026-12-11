@@ -76,3 +76,26 @@ after diffing, 8-rect cap with bbox fold; probe: two-buffer
 rotation where buffer B must receive frame 1's damage plus
 frame 2's, epoch bump mid-diff forces full copy, unchanged
 frame copies zero bytes).
+
+## Round 21 update (2026-12-11): one receive batch per poll turn
+
+Source: akshaynexus/OneiOS commit 1a84268 (#229). MIT.
+
+The Wi-Fi frames thread reads at most one AF_PACKET
+receive batch (up to 32 packets) per poll turn. Stop
+and queued sends are rechecked before the next batch,
+including the first queued packet's eventfd kick: a
+queued send gets its turn even when RX stays readable
+and even with no TX deadline at poll entry, and stop
+wins when both incoming traffic and outgoing work are
+ready. Receive iovecs are built from writable slots and
+read only after the syscall; non-guest packets are
+filtered and a coalesced-packet EINVAL is counted
+before the next poll instead of ending the drain.
+
+Our audit: no AF_PACKET poll loop exists (host sockets
+plus session events), so there is no direct starvation
+site. Folded into multiproc/network expectations: any
+future guest-frame or message drain loop caps one batch
+per turn, then rechecks stop and queued sends before
+reading again.
