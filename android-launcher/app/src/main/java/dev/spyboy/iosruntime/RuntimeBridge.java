@@ -42,9 +42,24 @@ public class RuntimeBridge {
     /** Guest AVAudioSession output volume in thousandths (0..1000). */
     public native int nativeAudioVolumeMilli();
 
-    /** Reports motor capability masks for the haptics ladder. */
+    /**
+     * Reports motor capability masks for the haptics ladder,
+     * plus the vendor tier: {@code oppoLinearMotor} flags the
+     * OPPO vendor feature; {@code richtapKind} is 0 (absent),
+     * 1 (numeric engine version) or 2 (Xiaomi MiHaptic string
+     * version), with {@code richtapMilli} the version in
+     * thousandths.
+     */
     public native void nativeSetHapticCaps(int primitiveMask, int effectMask,
-            int amplitudeControl, int hasVibrator);
+            int amplitudeControl, int hasVibrator,
+            int oppoLinearMotor, int richtapKind, int richtapMilli);
+
+    /**
+     * Reports that a vendor tap was rejected ({@code kind} is
+     * the request encoding kind: 4 = OPPO, 5 = RichTap). The
+     * native router demotes that vendor for the session.
+     */
+    public native void nativeReportHapticVendorReject(int kind);
 
     /**
      * Pulls the next guest haptic request into {@code out}
