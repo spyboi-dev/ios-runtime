@@ -39,6 +39,7 @@ pub mod prebind;
 pub mod startup_trail;
 pub mod guest_quartzcore;
 pub mod guest_libsystem;
+pub mod guest_sockets;
 pub mod guest_nib;
 pub mod nib;
 pub mod guest_media;

@@ -2,12 +2,13 @@
 //! and guest Foundation bind against (malloc, pthread, file
 //! IO, stdio, time, dlopen, dyld image APIs, dispatch extras,
 //! math, CMTime). Indices continue the C_FN table after the
-//! guest UIKit bridge (275-395) and the QuartzCore bridge (990-1019); libSystem sits between them at 396-989, with swift_once at 1020 past the QuartzCore table.
+//! guest UIKit bridge (275-395) and the QuartzCore bridge (990-1019); libSystem sits between them at 396-989, with swift_once at 1023 past the QuartzCore table and the socket family at 1024-1053 (see guest_sockets).
 //!
 //! Honest limits: one guest thread (pthread_create returns
 //! EAGAIN; cond waits return immediately), file IO is real
 //! against the system image (read-only) and a per-launch
-//! sandbox directory, sockets return honest errors.
+//! sandbox directory, sockets are real host sockets with
+//! loopback-only listeners.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -459,8 +460,40 @@ pub mod libsys_fn {
     // dispatch checks first; swift_once sits past it so
     // the HLE path cannot misroute into a layer call.
     pub const SWIFT_ONCE: u32 = 1023;
+    // Socket family (network-egress slice): real egress over
+    // host sockets, loopback-only listeners, guest kqueue.
+    pub const SOCKET: u32 = 1024;
+    pub const CONNECT: u32 = 1025;
+    pub const CONNECTX: u32 = 1026;
+    pub const DISCONNECTX: u32 = 1027;
+    pub const BIND: u32 = 1028;
+    pub const LISTEN: u32 = 1029;
+    pub const ACCEPT: u32 = 1030;
+    pub const SEND: u32 = 1031;
+    pub const RECV: u32 = 1032;
+    pub const SENDTO: u32 = 1033;
+    pub const RECVFROM: u32 = 1034;
+    pub const SENDMSG: u32 = 1035;
+    pub const RECVMSG: u32 = 1036;
+    pub const SHUTDOWN: u32 = 1037;
+    pub const GETSOCKNAME: u32 = 1038;
+    pub const GETPEERNAME: u32 = 1039;
+    pub const SETSOCKOPT: u32 = 1040;
+    pub const GETSOCKOPT: u32 = 1041;
+    pub const SOCKETPAIR: u32 = 1042;
+    pub const KQUEUE: u32 = 1043;
+    pub const KEVENT: u32 = 1044;
+    pub const POLL: u32 = 1045;
+    pub const SELECT: u32 = 1046;
+    pub const SC_REACH_CREATE_NAME: u32 = 1047;
+    pub const SC_REACH_CREATE_ADDR: u32 = 1048;
+    pub const SC_REACH_GET_FLAGS: u32 = 1049;
+    pub const SC_REACH_SET_CALLBACK: u32 = 1050;
+    pub const SC_REACH_SCHEDULE: u32 = 1051;
+    pub const SC_REACH_UNSCHEDULE: u32 = 1052;
+    pub const GAI_STRERROR: u32 = 1053;
     pub const FIRST: u32 = 396;
-    pub const LAST: u32 = 1020;
+    pub const LAST: u32 = 1053;
 }
 
 /// Map a libSystem symbol to its bridge index. Math
@@ -785,6 +818,36 @@ pub fn libsys_fn_for_symbol(name: &str) -> Option<u32> {
         "_getaddrinfo" => f::GETADDRINFO,
         "_freeaddrinfo" => f::FREEADDRINFO,
         "_getnameinfo" => f::GETNAMEINFO,
+        "_gai_strerror" => f::GAI_STRERROR,
+        "_socket" => f::SOCKET,
+        "_connect" | "_connect$NOCANCEL" => f::CONNECT,
+        "_connectx" => f::CONNECTX,
+        "_disconnectx" => f::DISCONNECTX,
+        "_bind" => f::BIND,
+        "_listen" => f::LISTEN,
+        "_accept" | "_accept$NOCANCEL" => f::ACCEPT,
+        "_send" | "_send$NOCANCEL" => f::SEND,
+        "_recv" | "_recv$NOCANCEL" => f::RECV,
+        "_sendto" | "_sendto$NOCANCEL" => f::SENDTO,
+        "_recvfrom" | "_recvfrom$NOCANCEL" => f::RECVFROM,
+        "_sendmsg" | "_sendmsg$NOCANCEL" => f::SENDMSG,
+        "_recvmsg" | "_recvmsg$NOCANCEL" => f::RECVMSG,
+        "_shutdown" => f::SHUTDOWN,
+        "_getsockname" => f::GETSOCKNAME,
+        "_getpeername" => f::GETPEERNAME,
+        "_setsockopt" => f::SETSOCKOPT,
+        "_getsockopt" => f::GETSOCKOPT,
+        "_socketpair" => f::SOCKETPAIR,
+        "_kqueue" => f::KQUEUE,
+        "_kevent" => f::KEVENT,
+        "_poll" => f::POLL,
+        "_select" => f::SELECT,
+        "_SCNetworkReachabilityCreateWithName" => f::SC_REACH_CREATE_NAME,
+        "_SCNetworkReachabilityCreateWithAddress" => f::SC_REACH_CREATE_ADDR,
+        "_SCNetworkReachabilityGetFlags" => f::SC_REACH_GET_FLAGS,
+        "_SCNetworkReachabilitySetCallback" => f::SC_REACH_SET_CALLBACK,
+        "_SCNetworkReachabilityScheduleWithRunLoop" => f::SC_REACH_SCHEDULE,
+        "_SCNetworkReachabilityUnscheduleFromRunLoop" => f::SC_REACH_UNSCHEDULE,
         "_sem_open" => f::SEM_OPEN,
         "_sem_close" => f::SEM_CLOSE,
         "_sem_wait" => f::SEM_WAIT,
@@ -1101,6 +1164,12 @@ enum Fd {
     Dir(PathBuf),
     PipeRead(u64),
     PipeWrite(u64),
+    /// Real egress socket (guest_sockets). Shared so dup
+    /// keeps one file description, O_NONBLOCK included.
+    Socket(Rc<std::cell::RefCell<crate::guest_sockets::GuestSocket>>),
+    /// Guest kqueue (darwin-kernel events). Shared so dup
+    /// keeps one registration set.
+    Kqueue(Rc<std::cell::RefCell<darwin_kernel::events::Kqueue>>),
 }
 
 struct DirState {
@@ -1128,6 +1197,15 @@ struct IoState {
     path: Option<PathBuf>,
 }
 
+/// One SCNetworkReachability object: the single-path flags
+/// for its target plus the guest callback, fired once when
+/// scheduled (the path never changes in this runtime).
+struct ReachState {
+    target: Option<crate::guest_sockets::GuestAddr>,
+    callback: u64,
+    context: u64,
+}
+
 /// libSystem bridge state, held in HleState.
 pub struct LibSysState {
     heap_free: Vec<(u64, u64)>,
@@ -1144,6 +1222,14 @@ pub struct LibSysState {
     fds: HashMap<i32, Fd>,
     closed_fds: HashSet<i32>,
     next_fd: i32,
+    /// Errno from the last fd_read/fd_write failure, so the
+    /// READ/WRITE arms can report EAGAIN instead of EBADF.
+    fd_errno: i32,
+    /// getaddrinfo results: list head -> every heap block
+    /// the list owns, freed together by freeaddrinfo.
+    addrinfo_allocs: HashMap<u64, Vec<u64>>,
+    /// SCNetworkReachability objects by guest handle.
+    reachability: HashMap<u64, ReachState>,
     pipes: HashMap<u64, VecDeque<u8>>,
     next_pipe: u64,
     files: HashMap<u64, i32>,
@@ -1317,6 +1403,9 @@ impl LibSysState {
             fds: HashMap::new(),
             closed_fds: HashSet::new(),
             next_fd: 3,
+            fd_errno: EBADF,
+            addrinfo_allocs: HashMap::new(),
+            reachability: HashMap::new(),
             pipes: HashMap::new(),
             next_pipe: 1,
             files: HashMap::new(),
@@ -1751,6 +1840,16 @@ impl LibSysState {
                     -1
                 }
             }
+            Some(Fd::Socket(sock)) => {
+                let sock = Rc::clone(sock);
+                match sock.borrow_mut().send(bytes, 0) {
+                    Ok(n) => n as i64,
+                    Err(e) => {
+                        self.fd_errno = e;
+                        -1
+                    }
+                }
+            }
             _ => -1,
         }
     }
@@ -1776,6 +1875,16 @@ impl LibSysState {
                         n as i64
                     }
                     None => -1,
+                }
+            }
+            Some(Fd::Socket(sock)) => {
+                let sock = Rc::clone(sock);
+                match sock.borrow_mut().recv(out, 0) {
+                    Ok((n, _)) => n as i64,
+                    Err(e) => {
+                        self.fd_errno = e;
+                        -1
+                    }
                 }
             }
             _ => -1,
@@ -2473,6 +2582,123 @@ fn fd_meta(state: &HleState, fd: i32) -> Option<std::fs::Metadata> {
     }
 }
 
+// --- socket helpers (network-egress slice) ---
+
+type SockRc = Rc<std::cell::RefCell<crate::guest_sockets::GuestSocket>>;
+type KqueueRc = Rc<std::cell::RefCell<darwin_kernel::events::Kqueue>>;
+
+fn sock_of(state: &HleState, fd: i32) -> Result<SockRc, i32> {
+    match state.libsys.fds.get(&fd) {
+        Some(Fd::Socket(sock)) => Ok(Rc::clone(sock)),
+        Some(_) => Err(crate::guest_sockets::ENOTSOCK),
+        None => Err(EBADF),
+    }
+}
+
+fn kqueue_of(state: &HleState, fd: i32) -> Result<KqueueRc, i32> {
+    match state.libsys.fds.get(&fd) {
+        Some(Fd::Kqueue(kq)) => Ok(Rc::clone(kq)),
+        Some(_) => Err(crate::guest_sockets::EINVAL),
+        None => Err(EBADF),
+    }
+}
+
+fn read_sockaddr(
+    core: &BridgeCore,
+    addr: u64,
+    len: u64,
+) -> Result<crate::guest_sockets::GuestAddr, i32> {
+    if addr == 0 || len < 2 {
+        return Err(crate::guest_sockets::EINVAL);
+    }
+    let bytes = core
+        .read_bytes(addr, (len as usize).min(128))
+        .map_err(|_| crate::guest_sockets::EFAULT)?;
+    crate::guest_sockets::parse_sockaddr(&bytes)
+}
+
+fn write_sockaddr(
+    core: &mut BridgeCore,
+    addr: u64,
+    len_ptr: u64,
+    guest: &crate::guest_sockets::GuestAddr,
+) {
+    if addr == 0 || len_ptr == 0 {
+        return;
+    }
+    let bytes = crate::guest_sockets::format_sockaddr(guest);
+    let capacity = core.read_bytes(len_ptr, 4).ok().map_or(0, |b| {
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize
+    });
+    let write_len = capacity.min(bytes.len());
+    if write_len > 0 {
+        let _ = core.write_bytes(addr, &bytes[..write_len]);
+    }
+    let _ = core.write_bytes(len_ptr, &(bytes.len() as u32).to_le_bytes());
+}
+
+/// Host path for a guest AF_UNIX path: resolved into the
+/// sandbox like any guest file path, parent created.
+fn unix_host_path(state: &mut HleState, guest_path: &str) -> PathBuf {
+    let (host, _) = state.libsys.resolve_path(guest_path);
+    if let Some(parent) = host.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    host
+}
+
+/// Readiness for kqueue/poll/select: (ready, bytes for
+/// EVFILT_READ data). Depth caps kqueue-on-kqueue chains.
+fn fd_readable(state: &HleState, fd: i32, depth: u32) -> (bool, i64) {
+    match state.libsys.fds.get(&fd) {
+        Some(Fd::Socket(sock)) => {
+            let sock = Rc::clone(sock);
+            let mut sock = sock.borrow_mut();
+            (sock.readable(), sock.readable_bytes())
+        }
+        Some(Fd::PipeRead(id)) => match state.libsys.pipes.get(id) {
+            Some(buf) => (!buf.is_empty(), buf.len() as i64),
+            None => (true, 0),
+        },
+        Some(Fd::File(_)) => (true, 1),
+        Some(Fd::Kqueue(kq)) => {
+            if depth > 2 {
+                return (false, 0);
+            }
+            let kq = Rc::clone(kq);
+            let now = state.libsys.start.elapsed().as_millis() as u64;
+            let readable = |ident: u64| fd_readable(state, ident as i32, depth + 1).0;
+            let writable = |ident: u64| fd_writable(state, ident as i32, depth + 1);
+            let pending = kq.borrow_mut().pending(now, &readable, &writable);
+            (!pending.is_empty(), pending.len() as i64)
+        }
+        Some(Fd::Stdin) => (false, 0),
+        _ => (false, 0),
+    }
+}
+
+fn fd_writable(state: &HleState, fd: i32, _depth: u32) -> bool {
+    match state.libsys.fds.get(&fd) {
+        Some(Fd::Socket(sock)) => {
+            let sock = Rc::clone(sock);
+            sock.borrow_mut().writable()
+        }
+        Some(Fd::PipeWrite(_)) => true,
+        Some(Fd::File(_)) | Some(Fd::Stdout) | Some(Fd::Stderr) => true,
+        _ => false,
+    }
+}
+
+fn fd_exception(state: &HleState, fd: i32) -> bool {
+    match state.libsys.fds.get(&fd) {
+        Some(Fd::Socket(sock)) => {
+            let sock = Rc::clone(sock);
+            sock.borrow_mut().pending_error() != 0
+        }
+        _ => false,
+    }
+}
+
 /// The libSystem C-function handler. Indices 396+ (see
 /// libsys_fn) and MATH_BASE+kind for math symbols.
 pub fn call_libsys_fn(
@@ -2633,19 +2859,23 @@ pub fn call_libsys_fn(
         f::WRITE => {
             let bytes = guest_bytes(core, x[1], x[2] as usize);
             let mut state = cell.borrow_mut();
+            state.libsys.fd_errno = EBADF;
             let HleState { libsys, log_lines, .. } = &mut *state;
             let n = libsys.fd_write(log_lines, x[0] as i32, &bytes);
             if n < 0 {
-                state.libsys.set_errno(core, EBADF);
+                let e = state.libsys.fd_errno;
+                state.libsys.set_errno(core, e);
             }
             ret_i64(gate, n);
         }
         f::READ => {
             let mut buf = vec![0u8; x[2] as usize];
             let mut state = cell.borrow_mut();
+            state.libsys.fd_errno = EBADF;
             let n = state.libsys.fd_read(x[0] as i32, &mut buf);
             if n < 0 {
-                state.libsys.set_errno(core, EBADF);
+                let e = state.libsys.fd_errno;
+                state.libsys.set_errno(core, e);
             } else if n > 0 {
                 put_bytes(core, x[1], &buf[..n as usize]);
             }
@@ -2700,9 +2930,28 @@ pub fn call_libsys_fn(
                     ret(gate, 0);
                 }
                 None => {
-                    drop(state);
-                    let mut state = cell.borrow_mut();
-                    fail(core, &mut state, gate, EBADF);
+                    // Sockets and kqueues stat as S_IFSOCK /
+                    // S_IFIFO with zero size, like Darwin.
+                    let mode = match state.libsys.fds.get(&(x[0] as i32)) {
+                        Some(Fd::Socket(_)) => Some(0o140777u16),
+                        Some(Fd::Kqueue(_)) => Some(0o010777u16),
+                        _ => None,
+                    };
+                    match mode {
+                        Some(mode) => {
+                            let mut b = [0u8; 144];
+                            b[4..6].copy_from_slice(&mode.to_le_bytes());
+                            b[6..8].copy_from_slice(&1u16.to_le_bytes());
+                            b[112..116].copy_from_slice(&4096i32.to_le_bytes());
+                            put_bytes(core, x[1], &b);
+                            ret(gate, 0);
+                        }
+                        None => {
+                            drop(state);
+                            let mut state = cell.borrow_mut();
+                            fail(core, &mut state, gate, EBADF);
+                        }
+                    }
                 }
             }
         }
@@ -2910,6 +3159,8 @@ pub fn call_libsys_fn(
                         Some(Fd::Stdin) => Some(Fd::Stdin),
                         Some(Fd::PipeRead(id)) => Some(Fd::PipeRead(*id)),
                         Some(Fd::PipeWrite(id)) => Some(Fd::PipeWrite(*id)),
+                        Some(Fd::Socket(sock)) => Some(Fd::Socket(Rc::clone(sock))),
+                        Some(Fd::Kqueue(kq)) => Some(Fd::Kqueue(Rc::clone(kq))),
                         None => None,
                     };
                     match cloned {
@@ -2920,8 +3171,25 @@ pub fn call_libsys_fn(
                         None => fail(core, &mut state, gate, EIO),
                     }
                 }
-                1 | 3 => ret(gate, 0),
-                2 | 4 => ret(gate, 0),
+                3 => {
+                    // F_GETFL: O_NONBLOCK (0x4) for sockets.
+                    match state.libsys.fds.get(&fd) {
+                        Some(Fd::Socket(sock)) => {
+                            let on = sock.borrow().nonblock();
+                            ret(gate, if on { 0x4 } else { 0 });
+                        }
+                        _ => ret(gate, 0),
+                    }
+                }
+                4 => {
+                    // F_SETFL: O_NONBLOCK for sockets.
+                    if let Some(Fd::Socket(sock)) = state.libsys.fds.get(&fd) {
+                        let sock = Rc::clone(sock);
+                        sock.borrow_mut().set_nonblock(x[2] & 0x4 != 0);
+                    }
+                    ret(gate, 0);
+                }
+                1 | 2 => ret(gate, 0),
                 _ => ret(gate, 0),
             }
         }
@@ -2955,6 +3223,8 @@ pub fn call_libsys_fn(
                 Some(Fd::Stdin) => Some(Fd::Stdin),
                 Some(Fd::PipeRead(id)) => Some(Fd::PipeRead(*id)),
                 Some(Fd::PipeWrite(id)) => Some(Fd::PipeWrite(*id)),
+                Some(Fd::Socket(sock)) => Some(Fd::Socket(Rc::clone(sock))),
+                Some(Fd::Kqueue(kq)) => Some(Fd::Kqueue(Rc::clone(kq))),
                 None => None,
             };
             match cloned {
@@ -2980,6 +3250,8 @@ pub fn call_libsys_fn(
                 Some(Fd::Stdin) => Some(Fd::Stdin),
                 Some(Fd::PipeRead(id)) => Some(Fd::PipeRead(*id)),
                 Some(Fd::PipeWrite(id)) => Some(Fd::PipeWrite(*id)),
+                Some(Fd::Socket(sock)) => Some(Fd::Socket(Rc::clone(sock))),
+                Some(Fd::Kqueue(kq)) => Some(Fd::Kqueue(Rc::clone(kq))),
                 None => None,
             };
             match cloned {
@@ -6034,13 +6306,852 @@ fn call_libsys_fn_tail(
             }
         }
         f::GETADDRINFO => {
-            if x[3] != 0 {
-                core.write_u64(x[3], 0);
+            use crate::guest_sockets as gs;
+            let node = if x[0] != 0 {
+                Some(read_cstr_lossy(core, x[0]))
+            } else {
+                None
+            };
+            let service = if x[1] != 0 {
+                Some(read_cstr_lossy(core, x[1]))
+            } else {
+                None
+            };
+            let (mut hflags, mut hfamily, mut hsocktype, mut hprotocol) = (0i32, 0i32, 0i32, 0i32);
+            if x[2] != 0 {
+                if let Ok(b) = core.read_bytes(x[2], 16) {
+                    hflags = i32::from_le_bytes(b[0..4].try_into().unwrap());
+                    hfamily = i32::from_le_bytes(b[4..8].try_into().unwrap());
+                    hsocktype = i32::from_le_bytes(b[8..12].try_into().unwrap());
+                    hprotocol = i32::from_le_bytes(b[12..16].try_into().unwrap());
+                }
             }
-            ret(gate, 8); // EAI_NONAME
+            let resolved = gs::resolve(
+                node.as_deref(),
+                service.as_deref(),
+                hfamily,
+                hsocktype,
+                hprotocol,
+                hflags,
+            );
+            match resolved {
+                Err(eai) => {
+                    if x[3] != 0 {
+                        core.write_u64(x[3], 0);
+                    }
+                    ret(gate, eai as u64);
+                }
+                Ok(list) => {
+                    let mut state = cell.borrow_mut();
+                    let mut allocs: Vec<u64> = Vec::new();
+                    let mut head = 0u64;
+                    let mut prev = 0u64;
+                    for item in &list {
+                        let node_addr = state.libsys.heap_alloc(core, 48, 8);
+                        let sa = gs::GuestAddr::Inet(item.addr);
+                        let sa_bytes = gs::format_sockaddr(&sa);
+                        let sa_addr = state.libsys.heap_alloc(core, sa_bytes.len() as u64, 8);
+                        put_bytes(core, sa_addr, &sa_bytes);
+                        let canon = if hflags & gs::AI_CANONNAME != 0 {
+                            let name = node.clone().unwrap_or_default();
+                            let addr = state.libsys.heap_alloc(core, name.len() as u64 + 1, 8);
+                            let mut bytes = name.into_bytes();
+                            bytes.push(0);
+                            put_bytes(core, addr, &bytes);
+                            allocs.push(addr);
+                            addr
+                        } else {
+                            0
+                        };
+                        let mut b = [0u8; 48];
+                        b[0..4].copy_from_slice(&hflags.to_le_bytes());
+                        b[4..8].copy_from_slice(&sa.family().to_le_bytes());
+                        b[8..12].copy_from_slice(&item.socktype.to_le_bytes());
+                        b[12..16].copy_from_slice(&item.protocol.to_le_bytes());
+                        b[16..20].copy_from_slice(&(sa_bytes.len() as u32).to_le_bytes());
+                        b[24..32].copy_from_slice(&canon.to_le_bytes());
+                        b[32..40].copy_from_slice(&sa_addr.to_le_bytes());
+                        put_bytes(core, node_addr, &b);
+                        allocs.push(node_addr);
+                        allocs.push(sa_addr);
+                        if head == 0 {
+                            head = node_addr;
+                        } else {
+                            core.write_u64(prev + 40, node_addr);
+                        }
+                        prev = node_addr;
+                    }
+                    state.libsys.addrinfo_allocs.insert(head, allocs);
+                    if x[3] != 0 {
+                        core.write_u64(x[3], head);
+                    }
+                    ret(gate, 0);
+                }
+            }
         }
-        f::FREEADDRINFO => ret(gate, 0),
-        f::GETNAMEINFO => ret(gate, 8),
+        f::FREEADDRINFO => {
+            let mut state = cell.borrow_mut();
+            if let Some(allocs) = state.libsys.addrinfo_allocs.remove(&x[0]) {
+                for addr in allocs {
+                    state.libsys.heap_free_block(addr);
+                }
+            }
+            ret(gate, 0);
+        }
+        f::GETNAMEINFO => {
+            use crate::guest_sockets as gs;
+            // (sa, salen, host, hostlen, serv, servlen, flags)
+            let parsed = read_sockaddr(core, x[0], x[1]);
+            match parsed {
+                Err(_) => ret(gate, gs::EAI_NONAME as u64),
+                Ok(addr) => {
+                    let flags = x[6] as i32;
+                    let mut code = 0u64;
+                    if x[2] != 0 && x[3] > 0 {
+                        // NI_NAMEREQD (4): no reverse names in
+                        // this runtime; fail honestly.
+                        if flags & 0x4 != 0 {
+                            code = gs::EAI_NONAME as u64;
+                        } else {
+                            let host = match &addr {
+                                gs::GuestAddr::Inet(sa) => sa.ip().to_string(),
+                                gs::GuestAddr::Unix(p) => p.clone(),
+                                gs::GuestAddr::Unspec => String::new(),
+                            };
+                            let cap = (x[3] as usize).saturating_sub(1).min(host.len());
+                            let mut bytes = host.as_bytes()[..cap].to_vec();
+                            bytes.push(0);
+                            put_bytes(core, x[2], &bytes);
+                        }
+                    }
+                    if code == 0 && x[4] != 0 && x[5] > 0 {
+                        let serv = match &addr {
+                            gs::GuestAddr::Inet(sa) => {
+                                let port = sa.port();
+                                if flags & 0x8 != 0 {
+                                    port.to_string()
+                                } else {
+                                    match port {
+                                        80 => "http".to_string(),
+                                        443 => "https".to_string(),
+                                        53 => "domain".to_string(),
+                                        22 => "ssh".to_string(),
+                                        _ => port.to_string(),
+                                    }
+                                }
+                            }
+                            _ => String::new(),
+                        };
+                        let cap = (x[5] as usize).saturating_sub(1).min(serv.len());
+                        let mut bytes = serv.as_bytes()[..cap].to_vec();
+                        bytes.push(0);
+                        put_bytes(core, x[4], &bytes);
+                    }
+                    ret(gate, code);
+                }
+            }
+        }
+        f::GAI_STRERROR => {
+            use crate::guest_sockets as gs;
+            let text = match x[0] as i32 {
+                gs::EAI_AGAIN => "Temporary failure in name resolution",
+                gs::EAI_BADFLAGS => "Bad value for ai_flags",
+                gs::EAI_FAIL => "Non-recoverable failure in name resolution",
+                gs::EAI_FAMILY => "ai_family not supported",
+                gs::EAI_NONAME => "Name or service not known",
+                gs::EAI_SERVICE => "Servname not supported for ai_socktype",
+                _ => "Unknown error",
+            };
+            let mut state = cell.borrow_mut();
+            let addr = state.libsys.heap_alloc(core, text.len() as u64 + 1, 8);
+            let mut bytes = text.as_bytes().to_vec();
+            bytes.push(0);
+            put_bytes(core, addr, &bytes);
+            ret(gate, addr);
+        }
+        // --- sockets (network-egress slice) ---
+        f::SOCKET => {
+            let mut state = cell.borrow_mut();
+            match crate::guest_sockets::GuestSocket::new(x[0] as i32, x[1] as i32, x[2] as i32)
+            {
+                Ok(sock) => {
+                    let fd = state.libsys.alloc_fd(Fd::Socket(Rc::new(std::cell::RefCell::new(sock))));
+                    ret_i64(gate, fd as i64);
+                }
+                Err(e) => fail(core, &mut state, gate, e),
+            }
+        }
+        f::SOCKETPAIR => {
+            let mut state = cell.borrow_mut();
+            if x[0] as i32 != crate::guest_sockets::AF_UNIX {
+                fail(core, &mut state, gate, crate::guest_sockets::EAFNOSUPPORT);
+            } else {
+                match crate::guest_sockets::GuestSocket::pair() {
+                    Ok((a, b)) => {
+                        let fa = state.libsys.alloc_fd(Fd::Socket(Rc::new(std::cell::RefCell::new(a))));
+                        let fb = state.libsys.alloc_fd(Fd::Socket(Rc::new(std::cell::RefCell::new(b))));
+                        if x[3] != 0 {
+                            let mut b8 = [0u8; 8];
+                            b8[0..4].copy_from_slice(&fa.to_le_bytes());
+                            b8[4..8].copy_from_slice(&fb.to_le_bytes());
+                            put_bytes(core, x[3], &b8);
+                        }
+                        ret(gate, 0);
+                    }
+                    Err(e) => fail(core, &mut state, gate, e),
+                }
+            }
+        }
+        f::BIND => {
+            let mut state = cell.borrow_mut();
+            let parsed = read_sockaddr(core, x[1], x[2]);
+            match (sock_of(&state, x[0] as i32), parsed) {
+                (Ok(sock), Ok(addr)) => {
+                    let host = match &addr {
+                        crate::guest_sockets::GuestAddr::Unix(p) => {
+                            Some(unix_host_path(&mut state, p))
+                        }
+                        _ => None,
+                    };
+                    match sock.borrow_mut().bind(&addr, host) {
+                        Ok(()) => ret(gate, 0),
+                        Err(e) => fail(core, &mut state, gate, e),
+                    }
+                }
+                (Err(e), _) => fail(core, &mut state, gate, e),
+                (_, Err(e)) => fail(core, &mut state, gate, e),
+            }
+        }
+        f::LISTEN => {
+            let mut state = cell.borrow_mut();
+            match sock_of(&state, x[0] as i32) {
+                Ok(sock) => match sock.borrow_mut().listen(x[1] as i32) {
+                    Ok(()) => ret(gate, 0),
+                    Err(e) => fail(core, &mut state, gate, e),
+                },
+                Err(e) => fail(core, &mut state, gate, e),
+            }
+        }
+        f::ACCEPT => {
+            let mut state = cell.borrow_mut();
+            match sock_of(&state, x[0] as i32) {
+                Ok(sock) => match sock.borrow_mut().accept() {
+                    Ok(mut accepted) => {
+                        let peer = accepted.peer_addr().unwrap_or(crate::guest_sockets::GuestAddr::Unspec);
+                        let fd = state
+                            .libsys
+                            .alloc_fd(Fd::Socket(Rc::new(std::cell::RefCell::new(accepted))));
+                        write_sockaddr(core, x[1], x[2], &peer);
+                        ret_i64(gate, fd as i64);
+                    }
+                    Err(e) => fail(core, &mut state, gate, e),
+                },
+                Err(e) => fail(core, &mut state, gate, e),
+            }
+        }
+        f::CONNECT => {
+            let mut state = cell.borrow_mut();
+            let parsed = read_sockaddr(core, x[1], x[2]);
+            match (sock_of(&state, x[0] as i32), parsed) {
+                (Ok(sock), Ok(addr)) => {
+                    let host = match &addr {
+                        crate::guest_sockets::GuestAddr::Unix(p) => {
+                            Some(unix_host_path(&mut state, p))
+                        }
+                        _ => None,
+                    };
+                    match sock.borrow_mut().connect(&addr, host) {
+                        Ok(()) => ret(gate, 0),
+                        Err(e) => fail(core, &mut state, gate, e),
+                    }
+                }
+                (Err(e), _) => fail(core, &mut state, gate, e),
+                (_, Err(e)) => fail(core, &mut state, gate, e),
+            }
+        }
+        f::CONNECTX => {
+            // (fd, sa_endpoints*, associd, flags, iov, iovlen,
+            // bytes_sent*)
+            let mut state = cell.borrow_mut();
+            let endpoints = core.read_bytes(x[1], 40).unwrap_or_default();
+            let get_ptr = |off: usize| -> u64 {
+                if endpoints.len() >= off + 8 {
+                    u64::from_le_bytes(endpoints[off..off + 8].try_into().unwrap())
+                } else {
+                    0
+                }
+            };
+            let get_len = |off: usize| -> u64 {
+                if endpoints.len() >= off + 4 {
+                    u32::from_le_bytes(endpoints[off..off + 4].try_into().unwrap()) as u64
+                } else {
+                    0
+                }
+            };
+            let src = if get_ptr(8) != 0 {
+                read_sockaddr(core, get_ptr(8), get_len(16)).ok()
+            } else {
+                None
+            };
+            let dst = read_sockaddr(core, get_ptr(24), get_len(32));
+            match (sock_of(&state, x[0] as i32), dst) {
+                (Ok(sock), Ok(dst)) => {
+                    let src_host = match &src {
+                        Some(crate::guest_sockets::GuestAddr::Unix(p)) => {
+                            Some(unix_host_path(&mut state, p))
+                        }
+                        _ => None,
+                    };
+                    let dst_host = match &dst {
+                        crate::guest_sockets::GuestAddr::Unix(p) => {
+                            Some(unix_host_path(&mut state, p))
+                        }
+                        _ => None,
+                    };
+                    match sock.borrow_mut().connectx(src.as_ref(), &dst, src_host, dst_host) {
+                        Ok(()) => {
+                            // CONNECT_DATA: send the iov payload.
+                            let mut sent = 0u64;
+                            if x[4] != 0 && x[5] > 0 {
+                                let mut payload = Vec::new();
+                                for i in 0..(x[5] as usize).min(64) {
+                                    if let Ok(b) = core.read_bytes(x[4] + (i as u64) * 16, 16) {
+                                        let base = u64::from_le_bytes(b[0..8].try_into().unwrap());
+                                        let len = u64::from_le_bytes(b[8..16].try_into().unwrap()) as usize;
+                                        payload.extend(guest_bytes(core, base, len.min(65536)));
+                                    }
+                                }
+                                if let Ok(n) = sock.borrow_mut().send(&payload, 0) {
+                                    sent = n as u64;
+                                }
+                            }
+                            if x[6] != 0 {
+                                core.write_u64(x[6], sent);
+                            }
+                            ret(gate, 0);
+                        }
+                        Err(e) => fail(core, &mut state, gate, e),
+                    }
+                }
+                (Err(e), _) => fail(core, &mut state, gate, e),
+                (_, Err(e)) => fail(core, &mut state, gate, e),
+            }
+        }
+        f::DISCONNECTX => {
+            let mut state = cell.borrow_mut();
+            match sock_of(&state, x[0] as i32) {
+                Ok(sock) => match sock.borrow_mut().disconnectx() {
+                    Ok(()) => ret(gate, 0),
+                    Err(e) => fail(core, &mut state, gate, e),
+                },
+                Err(e) => fail(core, &mut state, gate, e),
+            }
+        }
+        f::SEND => {
+            let bytes = guest_bytes(core, x[1], (x[2] as usize).min(1 << 20));
+            let mut state = cell.borrow_mut();
+            match sock_of(&state, x[0] as i32) {
+                Ok(sock) => match sock.borrow_mut().send(&bytes, x[3] as i32) {
+                    Ok(n) => ret_i64(gate, n as i64),
+                    Err(e) => fail(core, &mut state, gate, e),
+                },
+                Err(e) => fail(core, &mut state, gate, e),
+            }
+        }
+        f::RECV => {
+            let mut state = cell.borrow_mut();
+            match sock_of(&state, x[0] as i32) {
+                Ok(sock) => {
+                    let mut buf = vec![0u8; (x[2] as usize).min(1 << 20)];
+                    match sock.borrow_mut().recv(&mut buf, x[3] as i32) {
+                        Ok((n, _)) => {
+                            if n > 0 {
+                                put_bytes(core, x[1], &buf[..n]);
+                            }
+                            ret_i64(gate, n as i64);
+                        }
+                        Err(e) => fail(core, &mut state, gate, e),
+                    }
+                }
+                Err(e) => fail(core, &mut state, gate, e),
+            }
+        }
+        f::SENDTO => {
+            let bytes = guest_bytes(core, x[1], (x[2] as usize).min(1 << 20));
+            let mut state = cell.borrow_mut();
+            let dest = if x[4] != 0 {
+                match read_sockaddr(core, x[4], x[5]) {
+                    Ok(a) => Some(a),
+                    Err(e) => {
+                        fail(core, &mut state, gate, e);
+                        return Ok(());
+                    }
+                }
+            } else {
+                None
+            };
+            match sock_of(&state, x[0] as i32) {
+                Ok(sock) => {
+                    let host = match &dest {
+                        Some(crate::guest_sockets::GuestAddr::Unix(p)) => {
+                            Some(unix_host_path(&mut state, p))
+                        }
+                        _ => None,
+                    };
+                    match sock.borrow_mut().send_to(&bytes, x[3] as i32, dest.as_ref(), host) {
+                        Ok(n) => ret_i64(gate, n as i64),
+                        Err(e) => fail(core, &mut state, gate, e),
+                    }
+                }
+                Err(e) => fail(core, &mut state, gate, e),
+            }
+        }
+        f::RECVFROM => {
+            let mut state = cell.borrow_mut();
+            match sock_of(&state, x[0] as i32) {
+                Ok(sock) => {
+                    let mut buf = vec![0u8; (x[2] as usize).min(1 << 20)];
+                    match sock.borrow_mut().recv(&mut buf, x[3] as i32) {
+                        Ok((n, from)) => {
+                            if n > 0 {
+                                put_bytes(core, x[1], &buf[..n]);
+                            }
+                            if let Some(from) = from {
+                                write_sockaddr(core, x[4], x[5], &from);
+                            }
+                            ret_i64(gate, n as i64);
+                        }
+                        Err(e) => fail(core, &mut state, gate, e),
+                    }
+                }
+                Err(e) => fail(core, &mut state, gate, e),
+            }
+        }
+        f::SENDMSG => {
+            let mut state = cell.borrow_mut();
+            let msg = core.read_bytes(x[1], 48).unwrap_or_default();
+            let get_ptr = |b: &[u8], off: usize| -> u64 {
+                if b.len() >= off + 8 {
+                    u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
+                } else {
+                    0
+                }
+            };
+            let name_ptr = get_ptr(&msg, 0);
+            let name_len = if msg.len() >= 12 {
+                u32::from_le_bytes(msg[8..12].try_into().unwrap()) as u64
+            } else {
+                0
+            };
+            let iov_ptr = get_ptr(&msg, 16);
+            let iov_len = if msg.len() >= 28 {
+                i32::from_le_bytes(msg[24..28].try_into().unwrap())
+            } else {
+                0
+            };
+            let dest = if name_ptr != 0 {
+                match read_sockaddr(core, name_ptr, name_len) {
+                    Ok(a) => Some(a),
+                    Err(e) => {
+                        fail(core, &mut state, gate, e);
+                        return Ok(());
+                    }
+                }
+            } else {
+                None
+            };
+            let mut payload = Vec::new();
+            for i in 0..(iov_len.max(0) as usize).min(256) {
+                if let Ok(b) = core.read_bytes(iov_ptr + (i as u64) * 16, 16) {
+                    let base = u64::from_le_bytes(b[0..8].try_into().unwrap());
+                    let len = u64::from_le_bytes(b[8..16].try_into().unwrap()) as usize;
+                    payload.extend(guest_bytes(core, base, len.min(1 << 20)));
+                    if payload.len() > (4 << 20) {
+                        break;
+                    }
+                }
+            }
+            match sock_of(&state, x[0] as i32) {
+                Ok(sock) => {
+                    let host = match &dest {
+                        Some(crate::guest_sockets::GuestAddr::Unix(p)) => {
+                            Some(unix_host_path(&mut state, p))
+                        }
+                        _ => None,
+                    };
+                    match sock.borrow_mut().send_to(&payload, x[2] as i32, dest.as_ref(), host) {
+                        Ok(n) => ret_i64(gate, n as i64),
+                        Err(e) => fail(core, &mut state, gate, e),
+                    }
+                }
+                Err(e) => fail(core, &mut state, gate, e),
+            }
+        }
+        f::RECVMSG => {
+            let mut state = cell.borrow_mut();
+            let msg = core.read_bytes(x[1], 48).unwrap_or_default();
+            let get_ptr = |b: &[u8], off: usize| -> u64 {
+                if b.len() >= off + 8 {
+                    u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
+                } else {
+                    0
+                }
+            };
+            let name_ptr = get_ptr(&msg, 0);
+            let iov_ptr = get_ptr(&msg, 16);
+            let iov_len = if msg.len() >= 28 {
+                i32::from_le_bytes(msg[24..28].try_into().unwrap())
+            } else {
+                0
+            };
+            let mut iovs: Vec<(u64, usize)> = Vec::new();
+            let mut capacity = 0usize;
+            for i in 0..(iov_len.max(0) as usize).min(256) {
+                if let Ok(b) = core.read_bytes(iov_ptr + (i as u64) * 16, 16) {
+                    let base = u64::from_le_bytes(b[0..8].try_into().unwrap());
+                    let len = u64::from_le_bytes(b[8..16].try_into().unwrap()) as usize;
+                    capacity += len.min(1 << 20);
+                    iovs.push((base, len.min(1 << 20)));
+                }
+            }
+            match sock_of(&state, x[0] as i32) {
+                Ok(sock) => {
+                    let mut buf = vec![0u8; capacity];
+                    match sock.borrow_mut().recv(&mut buf, x[2] as i32) {
+                        Ok((n, from)) => {
+                            let mut off = 0usize;
+                            for (base, len) in &iovs {
+                                if off >= n {
+                                    break;
+                                }
+                                let take = (*len).min(n - off);
+                                put_bytes(core, *base, &buf[off..off + take]);
+                                off += take;
+                            }
+                            if name_ptr != 0 {
+                                if let Some(from) = from {
+                                    let bytes = crate::guest_sockets::format_sockaddr(&from);
+                                    let cap = if msg.len() >= 12 {
+                                        u32::from_le_bytes(msg[8..12].try_into().unwrap()) as usize
+                                    } else {
+                                        0
+                                    };
+                                    let w = cap.min(bytes.len());
+                                    if w > 0 {
+                                        let _ = core.write_bytes(name_ptr, &bytes[..w]);
+                                    }
+                                    let _ = core.write_bytes(
+                                        x[1] + 8,
+                                        &(bytes.len() as u32).to_le_bytes(),
+                                    );
+                                }
+                            }
+                            // msg_controllen = 0, msg_flags = 0:
+                            // no ancillary data in this runtime.
+                            let _ = core.write_bytes(x[1] + 40, &0u32.to_le_bytes());
+                            let _ = core.write_bytes(x[1] + 44, &0i32.to_le_bytes());
+                            ret_i64(gate, n as i64);
+                        }
+                        Err(e) => fail(core, &mut state, gate, e),
+                    }
+                }
+                Err(e) => fail(core, &mut state, gate, e),
+            }
+        }
+        f::SHUTDOWN => {
+            let mut state = cell.borrow_mut();
+            match sock_of(&state, x[0] as i32) {
+                Ok(sock) => match sock.borrow_mut().shutdown(x[1] as i32) {
+                    Ok(()) => ret(gate, 0),
+                    Err(e) => fail(core, &mut state, gate, e),
+                },
+                Err(e) => fail(core, &mut state, gate, e),
+            }
+        }
+        f::GETSOCKNAME => {
+            let mut state = cell.borrow_mut();
+            match sock_of(&state, x[0] as i32) {
+                Ok(sock) => {
+                    let local = sock.borrow_mut().local_addr();
+                    write_sockaddr(core, x[1], x[2], &local);
+                    ret(gate, 0);
+                }
+                Err(e) => fail(core, &mut state, gate, e),
+            }
+        }
+        f::GETPEERNAME => {
+            let mut state = cell.borrow_mut();
+            match sock_of(&state, x[0] as i32) {
+                Ok(sock) => match sock.borrow_mut().peer_addr() {
+                    Ok(peer) => {
+                        write_sockaddr(core, x[1], x[2], &peer);
+                        ret(gate, 0);
+                    }
+                    Err(e) => fail(core, &mut state, gate, e),
+                },
+                Err(e) => fail(core, &mut state, gate, e),
+            }
+        }
+        f::SETSOCKOPT => {
+            let mut state = cell.borrow_mut();
+            match sock_of(&state, x[0] as i32) {
+                Ok(sock) => {
+                    let value = core
+                        .read_bytes(x[3], 4)
+                        .ok()
+                        .map_or(0, |b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                    match sock.borrow_mut().set_option(x[1] as i32, x[2] as i32, value) {
+                        Ok(()) => ret(gate, 0),
+                        Err(e) => fail(core, &mut state, gate, e),
+                    }
+                }
+                Err(e) => fail(core, &mut state, gate, e),
+            }
+        }
+        f::GETSOCKOPT => {
+            let mut state = cell.borrow_mut();
+            match sock_of(&state, x[0] as i32) {
+                Ok(sock) => match sock.borrow_mut().get_option(x[1] as i32, x[2] as i32) {
+                    Ok(value) => {
+                        if x[3] != 0 {
+                            let _ = core.write_bytes(x[3], &value.to_le_bytes());
+                        }
+                        if x[4] != 0 {
+                            let _ = core.write_bytes(x[4], &4u32.to_le_bytes());
+                        }
+                        ret(gate, 0);
+                    }
+                    Err(e) => fail(core, &mut state, gate, e),
+                },
+                Err(e) => fail(core, &mut state, gate, e),
+            }
+        }
+        f::KQUEUE => {
+            let mut state = cell.borrow_mut();
+            let fd = state.libsys.alloc_fd(Fd::Kqueue(Rc::new(std::cell::RefCell::new(
+                darwin_kernel::events::Kqueue::new(),
+            ))));
+            ret_i64(gate, fd as i64);
+        }
+        f::KEVENT => {
+            // (kq, changelist, nchanges, eventlist, nevents,
+            // timeout) — timeout accepted, never waited on
+            // (the runtime is tick-driven; readiness is
+            // reported as it stands).
+            let mut state = cell.borrow_mut();
+            match kqueue_of(&state, x[0] as i32) {
+                Ok(kq) => {
+                    let now = state.libsys.start.elapsed().as_millis() as u64;
+                    let mut receipts = Vec::new();
+                    if x[1] != 0 && x[2] > 0 {
+                        let mut changes = Vec::new();
+                        for i in 0..(x[2] as usize).min(1024) {
+                            if let Ok(b) = core.read_bytes(x[1] + (i as u64) * 32, 32) {
+                                if let Some(ev) = darwin_kernel::events::Kevent::from_bytes(&b) {
+                                    changes.push(ev);
+                                }
+                            }
+                        }
+                        receipts = kq.borrow_mut().register_receipts(&changes, now);
+                    }
+                    let readable = |ident: u64| fd_readable(&state, ident as i32, 0).0;
+                    let writable = |ident: u64| fd_writable(&state, ident as i32, 0);
+                    let mut fired = kq.borrow_mut().pending(now, &readable, &writable);
+                    // EVFILT_READ data carries the byte count.
+                    for ev in fired.iter_mut() {
+                        if ev.filter == darwin_kernel::events::EVFILT_READ {
+                            ev.data = fd_readable(&state, ev.ident as i32, 0).1;
+                        }
+                    }
+                    let mut out: Vec<darwin_kernel::events::Kevent> = receipts;
+                    out.extend(fired);
+                    let cap = (x[4] as usize).min(1024);
+                    let count = out.len().min(cap);
+                    for (i, ev) in out.iter().take(count).enumerate() {
+                        put_bytes(core, x[3] + (i as u64) * 32, &ev.to_bytes());
+                    }
+                    ret_i64(gate, count as i64);
+                }
+                Err(e) => fail(core, &mut state, gate, e),
+            }
+        }
+        f::POLL => {
+            // (fds, nfds, timeout) — timeout accepted, never
+            // waited on, like kevent.
+            let mut state = cell.borrow_mut();
+            let nfds = (x[1] as usize).min(1024);
+            let mut ready = 0i64;
+            for i in 0..nfds {
+                let base = x[0] + (i as u64) * 8;
+                let Ok(b) = core.read_bytes(base, 8) else {
+                    continue;
+                };
+                let fd = i32::from_le_bytes(b[0..4].try_into().unwrap());
+                let events = i16::from_le_bytes(b[4..6].try_into().unwrap());
+                let mut revents: i16 = 0;
+                if fd >= 0 {
+                    if !state.libsys.fds.contains_key(&fd) {
+                        revents |= 0x20; // POLLNVAL
+                    } else {
+                        if events & 0x1 != 0 && fd_readable(&state, fd, 0).0 {
+                            revents |= 0x1; // POLLIN
+                        }
+                        if events & 0x4 != 0 && fd_writable(&state, fd, 0) {
+                            revents |= 0x4; // POLLOUT
+                        }
+                        if fd_exception(&state, fd) {
+                            revents |= 0x8; // POLLERR
+                        }
+                    }
+                }
+                if revents != 0 {
+                    ready += 1;
+                }
+                let _ = core.write_bytes(base + 6, &revents.to_le_bytes());
+            }
+            ret_i64(gate, ready);
+        }
+        f::SELECT => {
+            // (nfds, readfds, writefds, exceptfds, timeout)
+            let mut state = cell.borrow_mut();
+            let nfds = (x[0] as i32).clamp(0, 1024);
+            let read_set = |core: &BridgeCore, ptr: u64| -> [u8; 128] {
+                let mut set = [0u8; 128];
+                if ptr != 0 {
+                    if let Ok(b) = core.read_bytes(ptr, 128) {
+                        set.copy_from_slice(&b);
+                    }
+                }
+                set
+            };
+            let in_set = |set: &[u8; 128], fd: i32| -> bool {
+                fd >= 0 && (set[(fd / 8) as usize] >> (fd % 8)) & 1 == 1
+            };
+            let rset = read_set(core, x[1]);
+            let wset = read_set(core, x[2]);
+            let eset = read_set(core, x[3]);
+            let mut rout = [0u8; 128];
+            let mut wout = [0u8; 128];
+            let mut eout = [0u8; 128];
+            let mut ready = 0i64;
+            for fd in 0..nfds {
+                if in_set(&rset, fd) && fd_readable(&state, fd, 0).0 {
+                    rout[(fd / 8) as usize] |= 1 << (fd % 8);
+                    ready += 1;
+                }
+                if in_set(&wset, fd) && fd_writable(&state, fd, 0) {
+                    wout[(fd / 8) as usize] |= 1 << (fd % 8);
+                    ready += 1;
+                }
+                if in_set(&eset, fd) && fd_exception(&state, fd) {
+                    eout[(fd / 8) as usize] |= 1 << (fd % 8);
+                    ready += 1;
+                }
+            }
+            if x[1] != 0 {
+                put_bytes(core, x[1], &rout);
+            }
+            if x[2] != 0 {
+                put_bytes(core, x[2], &wout);
+            }
+            if x[3] != 0 {
+                put_bytes(core, x[3], &eout);
+            }
+            ret_i64(gate, ready);
+        }
+        // --- SCNetworkReachability: the single NECP path ---
+        f::SC_REACH_CREATE_NAME => {
+            let name = read_cstr_lossy(core, x[1]);
+            let target = name
+                .parse::<std::net::IpAddr>()
+                .ok()
+                .map(|ip| crate::guest_sockets::GuestAddr::Inet(std::net::SocketAddr::new(ip, 0)));
+            let mut state = cell.borrow_mut();
+            let handle = state.libsys.heap_alloc(core, 8, 8);
+            state.libsys.reachability.insert(
+                handle,
+                ReachState {
+                    target,
+                    callback: 0,
+                    context: 0,
+                },
+            );
+            ret(gate, handle);
+        }
+        f::SC_REACH_CREATE_ADDR => {
+            let target = read_sockaddr(core, x[1], 128).ok();
+            let mut state = cell.borrow_mut();
+            let handle = state.libsys.heap_alloc(core, 8, 8);
+            state.libsys.reachability.insert(
+                handle,
+                ReachState {
+                    target,
+                    callback: 0,
+                    context: 0,
+                },
+            );
+            ret(gate, handle);
+        }
+        f::SC_REACH_GET_FLAGS => {
+            let state = cell.borrow();
+            match state.libsys.reachability.get(&x[0]) {
+                Some(reach) => {
+                    let flags = crate::guest_sockets::reachability_flags(reach.target.as_ref());
+                    if x[1] != 0 {
+                        let _ = core.write_bytes(x[1], &flags.to_le_bytes());
+                    }
+                    ret(gate, 1);
+                }
+                None => ret(gate, 0),
+            }
+        }
+        f::SC_REACH_SET_CALLBACK => {
+            let mut state = cell.borrow_mut();
+            match state.libsys.reachability.get_mut(&x[0]) {
+                Some(reach) => {
+                    reach.callback = x[1];
+                    // SCNetworkReachabilityContext: version
+                    // (8 bytes with padding), then info.
+                    reach.context = if x[2] != 0 {
+                        core.read_u64(x[2] + 8).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    ret(gate, 1);
+                }
+                None => ret(gate, 0),
+            }
+        }
+        f::SC_REACH_SCHEDULE => {
+            // Fire the callback once with the current flags:
+            // the single path is satisfied and never changes.
+            let fire = {
+                let state = cell.borrow();
+                state.libsys.reachability.get(&x[0]).and_then(|reach| {
+                    if reach.callback != 0 {
+                        Some((
+                            reach.callback,
+                            crate::guest_sockets::reachability_flags(reach.target.as_ref())
+                                as u64,
+                            reach.context,
+                        ))
+                    } else {
+                        None
+                    }
+                })
+            };
+            match fire {
+                Some((callback, flags, context)) => {
+                    core.call_guest_fn(callback, &[x[0], flags, context], &[])?;
+                    ret(gate, 1);
+                }
+                None => {
+                    let state = cell.borrow();
+                    ret(gate, state.libsys.reachability.contains_key(&x[0]) as u64);
+                }
+            }
+        }
+        f::SC_REACH_UNSCHEDULE => ret(gate, 1),
         f::SEM_OPEN => {
             let mut state = cell.borrow_mut();
             state.libsys.set_errno(core, ENOSYS);

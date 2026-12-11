@@ -156,6 +156,33 @@ impl Kqueue {
     /// registration; `EV_DELETE` removes it; `EV_ENABLE` /
     /// `EV_DISABLE` toggle it. `now_ms` starts a timer's clock.
     pub fn register(&mut self, changes: &[Kevent], now_ms: u64) {
+        self.register_receipts(changes, now_ms);
+    }
+
+    /// `register` plus EV_RECEIPT handling: every change
+    /// carrying EV_RECEIPT yields a receipt event (EV_ERROR
+    /// set, data 0 — registration here does not fail) for the
+    /// caller to return ahead of pending events, matching
+    /// kevent's contract.
+    pub fn register_receipts(&mut self, changes: &[Kevent], now_ms: u64) -> Vec<Kevent> {
+        let mut receipts = Vec::new();
+        for change in changes {
+            if change.flags & EV_RECEIPT != 0 {
+                receipts.push(Kevent {
+                    ident: change.ident,
+                    filter: change.filter,
+                    flags: EV_ERROR,
+                    fflags: 0,
+                    data: 0,
+                    udata: change.udata,
+                });
+            }
+        }
+        self.register_inner(changes, now_ms);
+        receipts
+    }
+
+    fn register_inner(&mut self, changes: &[Kevent], now_ms: u64) {
         for change in changes {
             if change.flags & EV_DELETE != 0 {
                 self.registrations
@@ -412,5 +439,50 @@ mod tests {
         let fired = kq.pending(0, &readable, &writable);
         assert_eq!(fired.len(), 1);
         assert_eq!(fired[0].ident, 3);
+    }
+
+    #[test]
+    fn readiness_reaches_every_knote_on_one_descriptor() {
+        // Multi-knote delivery (round 15 find): one ready
+        // descriptor fires its READ and WRITE knotes on one
+        // queue and its READ knote on a second queue; no
+        // knote consumes another's readiness.
+        let mut kq1 = Kqueue::new();
+        let mut kq2 = Kqueue::new();
+        kq1.register(
+            &[
+                Kevent::new(7, EVFILT_READ, EV_ADD),
+                Kevent::new(7, EVFILT_WRITE, EV_ADD),
+            ],
+            0,
+        );
+        kq2.register(&[Kevent::new(7, EVFILT_READ, EV_ADD)], 0);
+        let readable = |fd: u64| fd == 7;
+        let writable = |fd: u64| fd == 7;
+        let fired1 = kq1.pending(0, &readable, &writable);
+        assert_eq!(fired1.len(), 2);
+        let fired2 = kq2.pending(0, &readable, &writable);
+        assert_eq!(fired2.len(), 1);
+        assert_eq!(fired2[0].filter, EVFILT_READ);
+        // Level-triggered: still ready on the next pass.
+        assert_eq!(kq1.pending(0, &readable, &writable).len(), 2);
+        assert_eq!(kq2.pending(0, &readable, &writable).len(), 1);
+    }
+
+    #[test]
+    fn receipts_answer_ev_receipt_changes() {
+        let mut kq = Kqueue::new();
+        let receipts = kq.register_receipts(
+            &[
+                Kevent::new(3, EVFILT_READ, EV_ADD | EV_RECEIPT),
+                Kevent::new(4, EVFILT_WRITE, EV_ADD),
+            ],
+            0,
+        );
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].ident, 3);
+        assert_eq!(receipts[0].flags & EV_ERROR, EV_ERROR);
+        assert_eq!(receipts[0].data, 0);
+        assert_eq!(kq.registration_count(), 2);
     }
 }
