@@ -79,6 +79,8 @@ public class RuntimeBridge {
      * 0 when nothing is pending.
      */
     public native int nativePullHaptic(int[] out);
+    /** Audio-played summary line for the diagnostics card. */
+    public native String nativeAudioPlayedSummary();
 
     public native int nativeTouchDown(float x, float y);
 

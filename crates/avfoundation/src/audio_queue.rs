@@ -24,8 +24,10 @@
 //! so a render returns the decoder's actual samples. Nothing here
 //! synthesizes or fakes decoded audio.
 
+use crate::audio_output::{AudioOutputError, AudioSink};
+use crate::audio_played::{AudioPath, AudioPlayedLog, AudioPlayedSummary};
 use crate::system_sounds::{decode_sound_bytes, DecodedAudio, SystemSoundError};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
 #[derive(Debug, PartialEq)]
@@ -69,6 +71,10 @@ pub enum AudioQueueError {
     },
     /// Decoding the source bytes failed.
     Decode(SystemSoundError),
+    /// Enqueueing a buffer with no samples.
+    EmptyBuffer,
+    /// Writing a played buffer to the output sink failed.
+    Output(AudioOutputError),
 }
 
 impl fmt::Display for AudioQueueError {
@@ -111,11 +117,19 @@ impl fmt::Display for AudioQueueError {
                 "render buffer holds {buffer_samples} samples, {needed_samples} needed"
             ),
             Self::Decode(e) => write!(f, "decode source error: {e}"),
+            Self::EmptyBuffer => write!(f, "audio queue buffer is empty"),
+            Self::Output(e) => write!(f, "audio output error: {e}"),
         }
     }
 }
 
 impl std::error::Error for AudioQueueError {}
+
+impl From<AudioOutputError> for AudioQueueError {
+    fn from(e: AudioOutputError) -> Self {
+        Self::Output(e)
+    }
+}
 
 impl From<SystemSoundError> for AudioQueueError {
     fn from(e: SystemSoundError) -> Self {
@@ -291,6 +305,7 @@ pub struct OfflineRenderOutcome {
 }
 
 struct AudioQueue {
+    buffers: VecDeque<Vec<i16>>,
     format: AudioStreamFormat,
     offline_format: Option<AudioStreamFormat>,
     source: Box<dyn FrameSource>,
@@ -304,6 +319,7 @@ struct AudioQueue {
 /// refusal, matching the system-sounds table's behavior.
 #[derive(Default)]
 pub struct AudioQueueTable {
+    played: AudioPlayedLog,
     queues: HashMap<u32, AudioQueue>,
     disposed: HashSet<u32>,
     next_id: u32,
@@ -312,6 +328,7 @@ pub struct AudioQueueTable {
 impl AudioQueueTable {
     pub fn new() -> Self {
         Self {
+            played: AudioPlayedLog::new(),
             queues: HashMap::new(),
             disposed: HashSet::new(),
             next_id: 1,
@@ -353,6 +370,7 @@ impl AudioQueueTable {
         self.queues.insert(
             id,
             AudioQueue {
+                buffers: VecDeque::new(),
                 format,
                 offline_format: None,
                 source,
@@ -497,15 +515,67 @@ impl AudioQueueTable {
                 }
             }
         }
+        let rendered_audible =
+            frames > 0 && pulled[..frames * channels].iter().any(|v| *v != 0);
         queue.frames_rendered += frames as u64;
         if frames < frames_requested as usize {
             queue.end_of_stream = true;
         }
         queue.last_timestamp = *timestamp;
+        let end_of_stream = queue.end_of_stream;
+        if frames > 0 {
+            self.played
+                .record_audible(AudioPath::OfflineRenders, rendered_audible);
+        }
         Ok(OfflineRenderOutcome {
             frames_rendered: frames as u32,
-            end_of_stream: queue.end_of_stream,
+            end_of_stream,
         })
+    }
+
+    /// Enqueue one PCM buffer for playback on this queue
+    /// (`AudioQueueEnqueueBuffer`). Returns buffers now queued.
+    /// Playing is `play_buffer`; an enqueued buffer that never
+    /// plays is not a played event.
+    pub fn enqueue_buffer(&mut self, id: u32, samples: &[i16]) -> Result<usize> {
+        if samples.is_empty() {
+            return Err(AudioQueueError::EmptyBuffer);
+        }
+        let queue = self.queue_mut(id)?;
+        queue.buffers.push_back(samples.to_vec());
+        Ok(queue.buffers.len())
+    }
+
+    /// Play the oldest queued buffer into `sink`. Returns the
+    /// frames played, or `None` when no buffer is queued. A
+    /// played buffer is one audioqueue-buffers event, audible
+    /// when it carries a nonzero sample.
+    pub fn play_buffer(
+        &mut self,
+        id: u32,
+        sink: &mut dyn AudioSink,
+    ) -> Result<Option<usize>> {
+        let queue = self.queue_mut(id)?;
+        let Some(buffer) = queue.buffers.pop_front() else {
+            return Ok(None);
+        };
+        let channels = queue.format.channels.max(1) as usize;
+        let frames = buffer.len() / channels;
+        sink.write(&buffer)?;
+        self.played.record(AudioPath::AudioQueueBuffers, &buffer);
+        Ok(Some(frames))
+    }
+
+    /// Buffers queued and not yet played on this queue.
+    pub fn buffers_queued(&self, id: u32) -> Result<usize> {
+        Ok(self.queue(id)?.buffers.len())
+    }
+
+    /// Audio-played summary for this table's renders and
+    /// played buffers. The first call starts recording; later
+    /// calls drain new events into running totals.
+    pub fn played_summary(&mut self, route: &str, volume: f32) -> AudioPlayedSummary {
+        self.played.summary(route, volume)
     }
 
     /// `AudioQueueDispose`: remove the queue. The id is not

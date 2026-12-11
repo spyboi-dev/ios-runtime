@@ -11,6 +11,7 @@
 //! and a WAV file sink for verification.
 
 pub mod audio_output;
+pub mod audio_played;
 pub mod audio_queue;
 pub mod decode;
 pub mod mp4;
@@ -41,6 +42,9 @@ pub mod video;
 pub use audio_output::{
     AudioTimeStamp, DeviceClock, FnHostClock, HostClock, MonotonicHostClock,
     DEFAULT_PERIOD_FRAMES,
+};
+pub use audio_played::{
+    buffer_audible, combined_summary, AudioPath, AudioPlayedLog, AudioPlayedSummary, PathCounts,
 };
 pub use audio_queue::{
     AudioQueueError, AudioQueueTable, AudioStreamFormat, DecodedPcmSource, FrameSource,

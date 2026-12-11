@@ -15,6 +15,7 @@
 //! fires due completions exactly once per play.
 
 use crate::audio_output::{AudioOutputError, AudioSink};
+use crate::audio_played::{AudioPath, AudioPlayedLog, AudioPlayedSummary};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
@@ -585,6 +586,7 @@ struct ActivePlay {
 /// DisposeSystemSoundID.
 #[derive(Default)]
 pub struct SystemSoundTable {
+    played: AudioPlayedLog,
     sounds: HashMap<u32, Sound>,
     disposed: HashSet<u32>,
     active: Vec<ActivePlay>,
@@ -595,6 +597,7 @@ pub struct SystemSoundTable {
 impl SystemSoundTable {
     pub fn new() -> Self {
         Self {
+            played: AudioPlayedLog::new(),
             sounds: HashMap::new(),
             disposed: HashSet::new(),
             active: Vec::new(),
@@ -697,6 +700,7 @@ impl SystemSoundTable {
             )
         };
         sink.write(&samples)?;
+        self.played.record(AudioPath::SystemSounds, &samples);
         let ends_at = self.now + duration;
         self.active.push(ActivePlay { id, ends_at });
         Ok(PlayReceipt {
@@ -734,6 +738,13 @@ impl SystemSoundTable {
         self.disposed.insert(id);
         self.active.retain(|p| p.id != id);
         Ok(())
+    }
+
+    /// Audio-played summary for this table's plays. The first
+    /// call starts recording; later calls drain new plays into
+    /// running totals.
+    pub fn played_summary(&mut self, route: &str, volume: f32) -> AudioPlayedSummary {
+        self.played.summary(route, volume)
     }
 
     pub fn active_plays(&self) -> usize {

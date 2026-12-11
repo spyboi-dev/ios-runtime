@@ -55,6 +55,7 @@
 //! AudioUnit/AudioQueue dispatch does not exist yet;
 //! these host-side queries are the surface it will read.
 
+use avfoundation::audio_played::{AudioPath, AudioPlayedLog, AudioPlayedSummary};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -143,6 +144,7 @@ pub struct AudioStats {
 }
 
 pub struct AudioChannel {
+    played: AudioPlayedLog,
     ring: Vec<i16>,
     read_frame: usize,
     write_frame: usize,
@@ -187,6 +189,7 @@ pub struct AudioChannel {
 impl AudioChannel {
     pub fn new() -> Self {
         AudioChannel {
+            played: AudioPlayedLog::new(),
             ring: vec![0; RING_FRAMES * OUTPUT_CHANNELS as usize],
             read_frame: 0,
             write_frame: 0,
@@ -257,6 +260,7 @@ impl AudioChannel {
     }
 
     pub fn reset(&mut self) {
+        self.played = AudioPlayedLog::new();
         self.read_frame = 0;
         self.write_frame = 0;
         self.len_frames = 0;
@@ -416,6 +420,9 @@ impl AudioChannel {
         if spans.is_empty() {
             return;
         }
+        for span in spans {
+            self.played.record(AudioPath::GuestPcm, &span.samples);
+        }
         // Slew the drift trim by this tick's audio duration
         // before resampling, so the ratio moves smoothly.
         let tick_seconds = spans
@@ -502,6 +509,20 @@ impl AudioChannel {
             }
         }
         want
+    }
+
+    /// Audio-played summary for the guest PCM slices mixed
+    /// into this channel, with the session output route and
+    /// volume. The first call starts recording; later calls
+    /// drain new slices into running totals.
+    pub fn played_summary(&mut self) -> AudioPlayedSummary {
+        let route = match avfoundation::audio_session_property(
+            avfoundation::PROPERTY_AUDIO_ROUTE,
+        ) {
+            Ok(avfoundation::AudioSessionProperty::Route(name)) => name,
+            _ => "Speaker".to_string(),
+        };
+        self.played.summary(&route, self.session_volume)
     }
 
     pub fn stats(&self) -> AudioStats {
@@ -593,6 +614,17 @@ pub fn zero_timestamp(host_ticks: u64) -> AudioTimeStamp {
 /// `host_ticks` (session mach ticks).
 pub fn current_timestamp(host_ticks: u64) -> AudioTimeStamp {
     with_channel(|c| c.current_timestamp(host_ticks))
+}
+
+/// Audio-played summary for the output channel (guest PCM
+/// slices, output route, session volume).
+pub fn played_summary() -> AudioPlayedSummary {
+    with_channel(|c| c.played_summary())
+}
+
+/// The summary as one line for the diagnostics card.
+pub fn played_summary_line() -> String {
+    played_summary().to_line()
 }
 
 #[cfg(test)]

@@ -42,6 +42,7 @@ jobs:
       fail-fast: false
       matrix:
         probe:
+          - audio_played_probe
           - guest_dylib_probe
           - decrypted_dump_probe
           - guest_prebind_probe

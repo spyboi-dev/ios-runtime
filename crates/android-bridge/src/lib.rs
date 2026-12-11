@@ -1265,6 +1265,18 @@ pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativePullAudio<'loca
     ios_runtime_pull_audio(addr, capacity)
 }
 
+/// Audio-played summary line for the diagnostics card: per
+/// path, played events and how many carried sound, plus the
+/// output route and session volume.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeAudioPlayedSummary<'local>(
+    env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+) -> jni::objects::JString<'local> {
+    env.new_string(crate::audio_out::played_summary_line())
+        .unwrap_or_else(|_| jni::objects::JString::from(jni::objects::JObject::null()))
+}
+
 /// Guest AVAudioSession output volume in thousandths.
 #[no_mangle]
 pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeAudioVolumeMilli(
