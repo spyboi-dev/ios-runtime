@@ -108,6 +108,12 @@ struct BridgeState {
     /// Why the real launch fell back to the placeholder
     /// window; empty when the guest window is live.
     load_failure: String,
+    /// User-facing reason the last IPA load failed (typed:
+    /// unreadable file, parse failure, encrypted executable,
+    /// launch failure); empty after a successful load. The
+    /// launcher's failure dialog shows this instead of a
+    /// bare error code.
+    load_error: String,
 }
 
 static STATE: Mutex<BridgeState> = Mutex::new(BridgeState {
@@ -122,6 +128,7 @@ static STATE: Mutex<BridgeState> = Mutex::new(BridgeState {
     real_session: None,
     window_is_guest: false,
     load_failure: String::new(),
+    load_error: String::new(),
 });
 
 /// Negative return codes. Positive values from `launch` are the
@@ -282,6 +289,17 @@ fn load_ipa_bytes_inner(bytes: &[u8]) -> c_int {
     if STATE.lock().unwrap().config.is_none() {
         return ERR_NOT_INITIALIZED;
     }
+    // Classify parse failures up front so the launcher can
+    // name the actual reason (not an IPA, damaged zip,
+    // FairPlay-encrypted executable) instead of a bare
+    // code. Launch paths below re-parse; the duplicate
+    // parse is cheap next to a guest launch.
+    if let Err(e) = ipa_loader::parse_ipa(bytes) {
+        let mut state = STATE.lock().unwrap();
+        state.load_error = e.user_facing();
+        state.load_failure = format!("ipa parse failed: {e}");
+        return ERR_IPA_FAILED;
+    }
     crate::audio_out::reset();
     let failure = match crate::hle_dispatch::launch_real_ipa_session(bytes) {
         Ok(session) if session.window_is_guest() => {
@@ -296,6 +314,7 @@ fn load_ipa_bytes_inner(bytes: &[u8]) -> c_int {
             state.real_session = Some(SendSession(session));
             state.window_is_guest = true;
             state.load_failure.clear();
+            state.load_error.clear();
             state.ui = None;
             state.demo_window = None;
             state.demo_button = None;
@@ -311,11 +330,27 @@ fn load_ipa_bytes_inner(bytes: &[u8]) -> c_int {
         }
         Err(e) => format!("real launch failed: {e}"),
     };
-    let staging = std::env::temp_dir().join("ios-runtime-launcher-staging");
+    // Staging lives under the guest sandbox base (the
+    // launcher points it at an app-owned directory before
+    // every load). The system temp dir is not writable by
+    // an Android app, which used to fail every import whose
+    // real launch fell back.
+    let staging = guest_libsystem::sandbox_base().join("launcher-staging");
+    if let Err(e) = std::fs::create_dir_all(&staging) {
+        let mut state = STATE.lock().unwrap();
+        state.load_error = format!(
+            "The app could not be staged for launch ({}): {e}",
+            staging.display()
+        );
+        state.load_failure = format!("{failure}; staging dir failed: {e}");
+        return ERR_IPA_FAILED;
+    }
     let launched = match launch_ipa(bytes, &staging, 3) {
         Ok(launched) => launched,
-        Err(_) => {
-            STATE.lock().unwrap().load_failure = failure;
+        Err(e) => {
+            let mut state = STATE.lock().unwrap();
+            state.load_error = e.user_facing();
+            state.load_failure = format!("{failure}; placeholder launch failed: {e}");
             return ERR_IPA_FAILED;
         }
     };
@@ -336,6 +371,7 @@ fn load_ipa_bytes_inner(bytes: &[u8]) -> c_int {
     state.real_session = None;
     state.window_is_guest = false;
     state.load_failure = failure;
+    state.load_error.clear();
     0
 }
 
@@ -359,7 +395,12 @@ pub extern "C" fn ios_runtime_load_ipa_file(path: *const c_char) -> c_int {
     let path = unsafe { CStr::from_ptr(path).to_string_lossy().into_owned() };
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(_) => return ERR_IPA_FAILED,
+        Err(e) => {
+            let mut state = STATE.lock().unwrap();
+            state.load_error = format!("The IPA file could not be read ({path}): {e}");
+            state.load_failure = format!("ipa file read failed: {e}");
+            return ERR_IPA_FAILED;
+        }
     };
     load_ipa_bytes_inner(&bytes)
 }
@@ -795,6 +836,12 @@ pub fn load_failure() -> String {
     STATE.lock().unwrap().load_failure.clone()
 }
 
+/// User-facing reason the last IPA load failed; empty after
+/// a successful load. The launcher dialog shows this.
+pub fn load_error() -> String {
+    STATE.lock().unwrap().load_error.clone()
+}
+
 /// 1 when the current window is the guest app's own window,
 /// 0 for the runtime placeholder.
 #[no_mangle]
@@ -888,6 +935,35 @@ pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeLoadFailure<'lo
     _class: jni::objects::JObject<'local>,
 ) -> jni::objects::JString<'local> {
     env.new_string(load_failure())
+        .unwrap_or_else(|_| jni::objects::JString::from(jni::objects::JObject::null()))
+}
+
+/// Load an .ipa from an app-owned file path. The launcher
+/// copies picked documents into its own storage first, so
+/// the native side only ever receives a real path.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeLoadIpaFile<'local>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+    path: jni::objects::JString<'local>,
+) -> jni::sys::jint {
+    match jni_string(&mut env, &path) {
+        Some(path) => match std::ffi::CString::new(path) {
+            Ok(c_path) => ios_runtime_load_ipa_file(c_path.as_ptr()),
+            Err(_) => ERR_INVALID_ARG,
+        },
+        None => ERR_INVALID_ARG,
+    }
+}
+
+/// User-facing reason the last IPA load failed; empty after
+/// a successful load.
+#[no_mangle]
+pub extern "C" fn Java_dev_spyboy_iosruntime_RuntimeBridge_nativeLoadError<'local>(
+    env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+) -> jni::objects::JString<'local> {
+    env.new_string(load_error())
         .unwrap_or_else(|_| jni::objects::JString::from(jni::objects::JObject::null()))
 }
 
@@ -1546,6 +1622,41 @@ mod tests {
             ios_runtime_load_ipa_file(missing.as_ptr()),
             ERR_IPA_FAILED
         );
+        assert_eq!(ios_runtime_shutdown(), 0);
+    }
+
+    #[test]
+    fn load_failures_carry_typed_user_reasons() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        assert_eq!(ios_runtime_shutdown(), 0);
+        assert_eq!(ios_runtime_init(), 0);
+        // Not a zip: parse class, named as such.
+        assert_eq!(
+            ios_runtime_load_ipa_bytes(b"not a zip".as_ptr(), 9),
+            ERR_IPA_FAILED
+        );
+        assert!(
+            load_error().contains("not an IPA"),
+            "got: {}",
+            load_error()
+        );
+        // Missing file: unreadable class, path named.
+        let missing = CString::new("/tmp/no-such-ipa-xyz.ipa").unwrap();
+        assert_eq!(
+            ios_runtime_load_ipa_file(missing.as_ptr()),
+            ERR_IPA_FAILED
+        );
+        assert!(
+            load_error().contains("could not be read"),
+            "got: {}",
+            load_error()
+        );
+        // A successful load clears the reason.
+        assert_eq!(
+            ios_runtime_load_ipa_bytes(TEST_IPA.as_ptr(), TEST_IPA.len()),
+            0
+        );
+        assert_eq!(load_error(), "");
         assert_eq!(ios_runtime_shutdown(), 0);
     }
 

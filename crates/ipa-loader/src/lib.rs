@@ -106,6 +106,11 @@ pub enum IpaError {
     MissingInfoPlist,
     InvalidPlist(String),
     MissingExecutable(String),
+    /// The main executable carries an active FairPlay
+    /// encryption region (`cryptid` nonzero). Encrypted
+    /// App Store binaries cannot run; a decrypted copy of
+    /// the same app can.
+    EncryptedExecutable { cryptid: u32 },
     ExecutableNotMachO(String),
     FrameworkNotMachO(String),
     InvalidExecutableName(String),
@@ -137,6 +142,11 @@ impl fmt::Display for IpaError {
             Self::MissingInfoPlist => write!(f, "no Info.plist in the .app bundle"),
             Self::InvalidPlist(m) => write!(f, "invalid Info.plist: {m}"),
             Self::MissingExecutable(name) => write!(f, "executable not in the .ipa: {name}"),
+            Self::EncryptedExecutable { cryptid } => write!(
+                f,
+                "the app executable is FairPlay-encrypted (cryptid {cryptid}); \
+                 only a decrypted copy of this app can run"
+            ),
             Self::ExecutableNotMachO(m) => write!(f, "executable is not a Mach-O: {m}"),
             Self::FrameworkNotMachO(m) => write!(f, "framework is not a Mach-O: {m}"),
             Self::InvalidExecutableName(n) => write!(f, "invalid executable name: {n}"),
@@ -154,6 +164,68 @@ impl fmt::Display for IpaError {
 }
 
 impl std::error::Error for IpaError {}
+
+impl IpaError {
+    /// One plain sentence for the launcher's failure dialog:
+    /// what went wrong and, where the fix is the user's,
+    /// what to do. The dialog shows this instead of a bare
+    /// error code.
+    pub fn user_facing(&self) -> String {
+        match self {
+            Self::EncryptedExecutable { .. } => self.to_string(),
+            Self::NotAZip => {
+                "This file is not an IPA (it is not a zip archive). Pick the .ipa file itself."
+                    .to_string()
+            }
+            Self::UnsupportedZip64 => {
+                "This IPA uses zip64 packaging, which the runtime cannot read yet.".to_string()
+            }
+            Self::UnsupportedMethod(m) => {
+                format!("This IPA uses zip compression method {m}, which the runtime cannot read.")
+            }
+            Self::TruncatedZip { .. } | Self::BadCrc { .. } => {
+                "This IPA file is damaged or incomplete (its zip data does not check out). \
+                 Download or copy it again."
+                    .to_string()
+            }
+            Self::MissingPayload => {
+                "This file has no Payload/*.app inside, so it is not an installable IPA."
+                    .to_string()
+            }
+            Self::MultipleApps(apps) => format!(
+                "This IPA contains more than one app ({}); install one app per IPA.",
+                apps.join(", ")
+            ),
+            Self::MissingInfoPlist => {
+                "This app bundle has no Info.plist, so it cannot be installed.".to_string()
+            }
+            Self::InvalidPlist(m) => format!("This app's Info.plist cannot be read: {m}"),
+            Self::MissingExecutable(name) => {
+                format!("The app executable {name} is missing from this IPA.")
+            }
+            Self::ExecutableNotMachO(m) => {
+                format!("The app executable is not a runnable Mach-O binary: {m}")
+            }
+            Self::FrameworkNotMachO(m) => {
+                format!("A framework inside this app is not a runnable Mach-O binary: {m}")
+            }
+            Self::InvalidExecutableName(n) => {
+                format!("This app declares an invalid executable name: {n}")
+            }
+            Self::MissingEntry(name) => format!("This IPA is missing a file it needs: {name}"),
+            Self::MinimumOsTooHigh { required, runtime } => {
+                format!("This app needs iOS {required}; the runtime provides iOS {runtime}.")
+            }
+            Self::Io(m) => format!("The IPA could not be read or staged: {m}"),
+            Self::UnsupportedHost => {
+                "Guest execution needs an ARM64 host; this device cannot run iOS apps.".to_string()
+            }
+            Self::MachO(m) | Self::Loader(m) | Self::Dyld(m) | Self::Executor(m) => {
+                format!("The app could not start: {m}")
+            }
+        }
+    }
+}
 
 // ---------------------------------------------------------------- CRC32
 
@@ -438,6 +510,13 @@ fn parse_ipa_archive(archive: &IpaArchive) -> Result<ParsedIpa, IpaError> {
         .ok_or_else(|| IpaError::MissingExecutable(executable_name.clone()))?;
     let executable_parsed = Parser::parse(&executable)
         .map_err(|e| IpaError::ExecutableNotMachO(e.to_string()))?;
+    if let Some(info) = executable_parsed.encryption_info {
+        if info.is_encrypted() {
+            return Err(IpaError::EncryptedExecutable {
+                cryptid: info.cryptid,
+            });
+        }
+    }
     let code_signature_present = executable_parsed
         .load_command_kinds
         .contains(&LC_CODE_SIGNATURE);
@@ -864,6 +943,54 @@ mod tests {
             parse_ipa(&zip).unwrap_err(),
             IpaError::ExecutableNotMachO(_)
         ));
+    }
+
+    #[test]
+    fn parse_ipa_rejects_encrypted_executable_typed() {
+        // Minimal arm64 Mach-O carrying LC_ENCRYPTION_INFO_64
+        // with cryptid 1 (FairPlay active).
+        let mut macho = Vec::new();
+        let push = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_le_bytes());
+        push(&mut macho, 0xfeed_facf); // MH_MAGIC_64
+        push(&mut macho, 0x0100_000c); // CPU_TYPE_ARM64
+        push(&mut macho, 0); // subtype
+        push(&mut macho, 2); // MH_EXECUTE
+        push(&mut macho, 1); // ncmds
+        push(&mut macho, 24); // sizeofcmds
+        push(&mut macho, 0); // flags
+        push(&mut macho, 0); // reserved
+        push(&mut macho, 0x2c); // LC_ENCRYPTION_INFO_64
+        push(&mut macho, 24);
+        push(&mut macho, 56); // cryptoff
+        push(&mut macho, 8); // cryptsize
+        push(&mut macho, 1); // cryptid
+        push(&mut macho, 0); // pad
+        macho.extend_from_slice(&[0xaa; 8]);
+        let zip = build_zip(&[
+            ("Payload/TestApp.app/TestApp", &macho),
+            ("Payload/TestApp.app/Info.plist", INFO_PLIST.as_bytes()),
+        ]);
+        let err = parse_ipa(&zip).unwrap_err();
+        assert_eq!(err, IpaError::EncryptedExecutable { cryptid: 1 });
+        assert!(err.user_facing().contains("FairPlay-encrypted"));
+        assert!(err.user_facing().contains("decrypted copy"));
+    }
+
+    #[test]
+    fn user_facing_names_each_failure_class() {
+        assert!(IpaError::NotAZip.user_facing().contains("not an IPA"));
+        assert!(IpaError::MissingPayload
+            .user_facing()
+            .contains("Payload/*.app"));
+        assert!(IpaError::TruncatedZip {
+            expected: 10,
+            actual: 4
+        }
+        .user_facing()
+        .contains("damaged"));
+        assert!(IpaError::Io("no space".to_string())
+            .user_facing()
+            .contains("no space"));
     }
 
     #[test]
