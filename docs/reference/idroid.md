@@ -1566,3 +1566,26 @@ Our state at audit: `DarwinSemaphore` wait has no abort or
 destroy outcome; `__semwait_signal` answers only
 `ETIMEDOUT`/`EAGAIN`; `nanosleep` has no `EINTR`/remainder
 answer. Adoption: verify/semwait-abort.
+
+## Round 48 update (2026-12-12)
+
+### Audit session propagation across posix_spawn
+
+iDroid 7bd38b8 (#431, GPL-3.0, oracle only): the macOS boot
+experiment needed `PSPA_AU_SESSION` (spawn attribute type 2)
+carried across posix_spawn and the real session auid included
+in Mach message audit trailers; without it XPC services reject
+callers (iconservicesagent/Finder icons there). The same change
+raised `executable_path=` buffers to 512 bytes for deep
+.app/.xpc bundle paths.
+
+Rules: a spawn attribute of type 2 sets the child's audit
+session; the session auid stamps the audit token and trailer
+of messages the process sends; an unset session stays
+AU_DEFAUDITID-shaped rather than inventing an identity.
+
+Our state at audit (632640b): audit_token_t and trailer
+validation exist, getauid/setauid store a value, but no
+PSPA_AU_SESSION spawn attribute, no session auid propagation
+to spawned helpers, and no audit trailer stamping from a
+session. Adoption: verify/audit-session.

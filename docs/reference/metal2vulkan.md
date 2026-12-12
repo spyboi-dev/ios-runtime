@@ -582,3 +582,28 @@ recording with the merge at plan time, a range cap with
 whole-span collapse past it, a recycled wrote-block set
 freed past its bound, probe cases for the heap target and
 the read-declared block).
+
+## Round 48 update (2026-12-12): written-span tracking cost
+
+metal2vulkan 3b04d84 + 6ee9210/be289d6 (GPL/LGPL, oracle
+only): while a texture over a buffer lives, every draw and
+dispatch records the spans it wrote. That tracking cost
+1,047-1,048 extra user-space instructions per two-write
+command because each write hashed its key with SipHash. The
+fix pairs an address hasher (integer keys mixed so the low
+bucket bits depend on every bit; a byte-wise form put all
+block numbers below 2^24 in one bucket) with a last-eight
+recent-span cache: a repeat write returns after the scan, no
+hash, no lookup, no allocation. Tracked overhead falls to
+about 299 (draw) / 316 (dispatch) instructions, held by a
+budget test.
+
+Our state at audit: buffer-sync-ranges (round 45) tracks
+used/read ranges; no written-span tracker for
+texture-over-buffer coherence, no recent-span cache, std
+SipHash on any span-keyed map.
+
+Adopted: verify/written-spans (per-block written-span sets
+with the address hasher and recent-8 fast path, meets and
+before/after semantics, probe for fast-path repeats, bucket
+spread, and span-set correctness).
