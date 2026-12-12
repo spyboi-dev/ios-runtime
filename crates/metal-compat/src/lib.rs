@@ -35,6 +35,7 @@ pub mod round17;
 pub mod spirv;
 pub mod states;
 pub mod textures;
+pub mod two_plane;
 #[cfg(any(target_arch = "x86_64", target_os = "android"))]
 pub mod vulkan;
 
@@ -109,6 +110,11 @@ pub use rgb8444::{
     f32_to_unorm, planes_to_rgba32f, rgba32f_to_planes, unorm_to_f32, ConversionExecutor,
     ConversionResources, ConversionStats, LoadAction, Rgb8444Error, Rgb8444Pass,
     Rgb8444Texture, StoreAction, TextureUsage,
+};
+pub use two_plane::{
+    chroma_sample_texels, planes420_to_rgba32f, rgba32f_to_planes420, two_plane_backing_plan,
+    Rgb8420Pass, Rgb8420Texture, TwoPlaneBackingPlan, TwoPlaneError, TwoPlaneStats,
+    RGB8_420_2P_METAL_FORMAT,
 };
 pub use textures::{
     biplanar_plane_descriptors, check_cpu_access, texture_capabilities, BiplanarFormat,

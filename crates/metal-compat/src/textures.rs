@@ -31,9 +31,12 @@
 //!
 //! Biplanar descriptors cover the decoded-video frame shapes
 //! (`420v`: luma R8Unorm, chroma RG8Unorm at half resolution;
-//! `x420`: luma R16Unorm, chroma RG16Unorm) and `RGB8_444_2P`
+//! `x420`: luma R16Unorm, chroma RG16Unorm), `RGB8_444_2P`
 //! (R8Unorm luma, RG8Unorm chroma, both full resolution),
-//! whose render-target backing lives in `rgb8444`. Each plane
+//! whose render-target backing lives in `rgb8444`, and
+//! `RGB8_420_2P` (Metal format 540 over a `420f` IOSurface:
+//! R8Unorm luma, RG8Unorm chroma at half resolution), whose
+//! render-target backing lives in `two_plane`. Each plane
 //! carries a format, a byte offset, and a row pitch. Plane
 //! offsets and row pitches use the 256-byte alignment already
 //! used for heap placement in this crate (`HEAP_ALIGNMENT`).
@@ -541,6 +544,11 @@ pub enum BiplanarFormat {
     /// planes full resolution. Renderable through the
     /// RGBA32Float backing in `rgb8444`.
     Rgb8444,
+    /// `RGB8_420_2P` (Metal pixel format 540): luma R8Unorm
+    /// at full resolution, chroma RG8Unorm at half
+    /// resolution, over a `420f` IOSurface. Renderable
+    /// through the RGBA32Float backing in `two_plane`.
+    Rgb8420,
 }
 
 impl BiplanarFormat {
@@ -549,6 +557,30 @@ impl BiplanarFormat {
             Self::Video420v => "420v",
             Self::VideoX420 => "x420",
             Self::Rgb8444 => "RGB8_444_2P",
+            Self::Rgb8420 => "RGB8_420_2P",
+        }
+    }
+
+    /// Metal `MTLPixelFormat` raw value, where this crate
+    /// records one. Only `RGB8_420_2P` (540) is recorded;
+    /// the video shapes are IOSurface formats, not Metal
+    /// pixel formats.
+    pub fn metal_pixel_format_value(self) -> Option<u32> {
+        match self {
+            Self::Rgb8420 => Some(540),
+            _ => None,
+        }
+    }
+
+    /// IOSurface pixel-format FourCC the planes arrive
+    /// under, where known: `420v`/`x420` video frames and
+    /// the full-range `420f` surface under `RGB8_420_2P`.
+    pub fn iosurface_fourcc(self) -> Option<&'static str> {
+        match self {
+            Self::Video420v => Some("420v"),
+            Self::VideoX420 => Some("x420"),
+            Self::Rgb8420 => Some("420f"),
+            Self::Rgb8444 => None,
         }
     }
 
@@ -559,6 +591,7 @@ impl BiplanarFormat {
             Self::Video420v => ("R8Unorm", 1, "RG8Unorm", 2),
             Self::VideoX420 => ("R16Unorm", 2, "RG16Unorm", 4),
             Self::Rgb8444 => ("R8Unorm", 1, "RG8Unorm", 2),
+            Self::Rgb8420 => ("R8Unorm", 1, "RG8Unorm", 2),
         }
     }
 }
@@ -790,7 +823,7 @@ pub fn texture_capabilities() -> TextureCapabilities {
         storage_modes: vec!["Shared", "Managed", "Private", "Memoryless"],
         cpu_access_refusals: true,
         staging_pool: true,
-        biplanar_formats: vec!["420v", "x420", "RGB8_444_2P"],
+        biplanar_formats: vec!["420v", "x420", "RGB8_444_2P", "RGB8_420_2P"],
         biplanar_gpu_sampling: false,
         biplanar_note: "descriptor and CPU-access semantics only; no GPU biplanar sampling",
     }
@@ -896,7 +929,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn plane_layout_rgb8444_full_resolution() {
         let planes =
             biplanar_plane_descriptors(BiplanarFormat::Rgb8444, 641, 481, MTLStorageMode::Shared)
@@ -910,6 +942,28 @@ mod tests {
         assert_eq!(BiplanarFormat::Rgb8444.name(), "RGB8_444_2P");
     }
 
+    #[test]
+    fn plane_layout_rgb8420_odd_dimensions() {
+        // 15x9: luma 15x9 R8, pitch 256, size 2304. Chroma
+        // ceil(15/2)=8 x ceil(9/2)=5 RG8, pitch 256, offset
+        // 2304, size 1280.
+        let planes =
+            biplanar_plane_descriptors(BiplanarFormat::Rgb8420, 15, 9, MTLStorageMode::Shared)
+                .unwrap();
+        assert_eq!(planes[0].pixel_format, "R8Unorm");
+        assert_eq!((planes[0].width, planes[0].height), (15, 9));
+        assert_eq!(planes[0].row_pitch, 256);
+        assert_eq!(planes[0].byte_size, 2304);
+        assert_eq!(planes[1].pixel_format, "RG8Unorm");
+        assert_eq!((planes[1].width, planes[1].height), (8, 5));
+        assert_eq!(planes[1].byte_offset, 2304);
+        assert_eq!(planes[1].byte_size, 1280);
+        assert_eq!(BiplanarFormat::Rgb8420.name(), "RGB8_420_2P");
+        assert_eq!(BiplanarFormat::Rgb8420.metal_pixel_format_value(), Some(540));
+        assert_eq!(BiplanarFormat::Rgb8420.iosurface_fourcc(), Some("420f"));
+    }
+
+    #[test]
     fn plane_layout_x420_odd_dimensions() {
         // 641x481: luma R16 rows 1282B -> pitch 1536;
         // size 1536*481 = 738816. Chroma 321x241 RG16 rows
@@ -1167,7 +1221,10 @@ mod tests {
     #[test]
     fn capabilities_report_biplanar_honestly() {
         let caps = texture_capabilities();
-        assert_eq!(caps.biplanar_formats, vec!["420v", "x420", "RGB8_444_2P"]);
+        assert_eq!(
+            caps.biplanar_formats,
+            vec!["420v", "x420", "RGB8_444_2P", "RGB8_420_2P"]
+        );
         assert!(!caps.biplanar_gpu_sampling);
         assert!(caps.cpu_access_refusals);
         assert!(caps.staging_pool);
