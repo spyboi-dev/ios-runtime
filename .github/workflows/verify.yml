@@ -65,6 +65,7 @@ jobs:
           - animation_identity_probe
           - real_ipa_probe
           - commit_vsync_probe
+          - display_rate_pacing_probe
           - arm64e_pac_probe
           - lifeline_probe
           - damage_tiles_probe
