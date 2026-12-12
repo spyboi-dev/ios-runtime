@@ -148,6 +148,24 @@ impl AudioPlayedLog {
     pub fn totals(&self) -> [PathCounts; 4] {
         self.totals
     }
+
+    /// Totals plus the pending record, without draining: the
+    /// crash-note sample. Starts recording (the note is a
+    /// standing sample, so events after the first peek count),
+    /// but leaves the pending record in place, so a later
+    /// `summary` drain reports the same totals.
+    pub fn peek_summary(&mut self, route: &str, volume: f32) -> AudioPlayedSummary {
+        self.recording = true;
+        let mut counts = self.totals;
+        for i in 0..4 {
+            counts[i].add(self.pending[i]);
+        }
+        AudioPlayedSummary {
+            counts,
+            route: route.to_string(),
+            volume,
+        }
+    }
 }
 
 /// Drain several logs into one summary (one log per table or
@@ -220,6 +238,23 @@ impl AudioPlayedSummary {
         };
         let percent = (self.volume.clamp(0.0, 1.0) * 100.0).round() as u32;
         format!("Audio played: {played} · {} · volume {percent}%", self.route)
+    }
+
+    /// The crash-note line: what guests played, by path, or
+    /// `none`. Separates a guest that never asked for sound
+    /// from one whose sound was lost on the way out, in the
+    /// exported record a reporter sends.
+    pub fn sound_played_line(&self) -> String {
+        let paths = self.active_paths();
+        if paths.is_empty() {
+            return "sound played: none".to_string();
+        }
+        let played = paths
+            .iter()
+            .map(|(p, c)| format!("{} {} ({} audible)", p.label(), c.events, c.audible))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("sound played: {played}")
     }
 }
 
@@ -305,5 +340,31 @@ mod tests {
             PathCounts { events: 2, audible: 1 }
         );
         assert_eq!(s.counts(AudioPath::GuestPcm).events, 1);
+    }
+
+    #[test]
+    fn peek_counts_pending_without_draining() {
+        let mut log = AudioPlayedLog::new();
+        // First peek starts recording and reports nothing yet.
+        let p0 = log.peek_summary("Speaker", 1.0);
+        assert_eq!(p0.sound_played_line(), "sound played: none");
+        log.record(AudioPath::AudioQueueBuffers, &[0, 0]);
+        log.record(AudioPath::AudioQueueBuffers, &[5]);
+        let p1 = log.peek_summary("Speaker", 1.0);
+        assert_eq!(
+            p1.sound_played_line(),
+            "sound played: audioqueue buffers 2 (1 audible)"
+        );
+        // The peek left the pending record in place: the
+        // draining summary reports the same totals.
+        let s = log.summary("Speaker", 1.0);
+        assert_eq!(s.counts(AudioPath::AudioQueueBuffers), p1.counts(AudioPath::AudioQueueBuffers));
+        // Events after the drain accumulate onto the next peek.
+        log.record(AudioPath::GuestPcm, &[1]);
+        let p2 = log.peek_summary("Speaker", 1.0);
+        assert_eq!(
+            p2.sound_played_line(),
+            "sound played: audioqueue buffers 2 (1 audible), guest pcm 1 (1 audible)"
+        );
     }
 }

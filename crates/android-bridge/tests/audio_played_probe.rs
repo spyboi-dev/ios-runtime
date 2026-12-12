@@ -175,6 +175,14 @@ fn audio_played_counts_are_exact() {
         "Audio played: guest pcm 2 (1 audible) · Speaker · volume 80%"
     );
 
+    // The crash record's sampled audio note carries the
+    // same counts in sound-played form, refreshed by the
+    // global mix path and the summary call.
+    assert_eq!(
+        android_bridge::crash_record::audio_note_line(),
+        "sound played: guest pcm 2 (1 audible)"
+    );
+
     // combined_summary over fresh logs omits empty paths.
     let mut log = avfoundation::AudioPlayedLog::new();
     let empty = combined_summary(&mut [&mut log], "Speaker", 1.0);
