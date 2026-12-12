@@ -236,6 +236,8 @@ pub fn summarize_spirv(words: &[u32]) -> SpirvSummary {
         i += len;
     }
     summary
+}
+
 /// Workgroup size of the PSB probe kernel.
 pub const PSB_PROBE_LOCAL_SIZE: u32 = 64;
 
