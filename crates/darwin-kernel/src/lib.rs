@@ -2213,11 +2213,6 @@ impl DarwinLayer {
         })?;
         self.ports.insert(port, VecDeque::new());
         self.port_rights.register(port.0)?;
-        // The layer's ports are self-addressable: the
-        // owner holds a send right alongside receive, so
-        // sends to own ports pass the send-right check.
-        self.port_rights
-            .insert_right(port.0, mach_ports::MachRight::Send)?;
         Ok(port)
     }
 
@@ -2607,14 +2602,18 @@ impl DarwinLayer {
             return Err(DarwinError::MachMsg(MACH_SEND_INVALID_DEST));
         }
         let rights = self.port_rights.rights(dest);
-        let (has_send, has_send_once) = match &rights {
+        let (has_send, has_send_once, has_receive) = match &rights {
             Some(r) => (
                 r.contains_key(&mach_ports::MachRight::Send),
                 r.contains_key(&mach_ports::MachRight::SendOnce),
+                r.contains_key(&mach_ports::MachRight::Receive),
             ),
-            None => (false, false),
+            None => (false, false, false),
         };
-        if !has_send && !has_send_once {
+        // A send to a port whose receive right this layer
+        // holds is a self-send and passes; anything else
+        // needs a send or send-once right.
+        if !has_send && !has_send_once && !has_receive {
             return Err(DarwinError::MachMsg(MACH_SEND_INVALID_RIGHT));
         }
         let queue = self
