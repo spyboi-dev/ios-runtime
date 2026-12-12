@@ -48,7 +48,8 @@ use crate::argument_encoder::{
 };
 use crate::driver_floor::{
     active_workarounds, apply_turnip_env_defaults, attempt_order, check_draw_requirements,
-    creation_extensions_to_enable, default_driver_record_path, evaluate_floor,
+    core_features_to_enable, creation_extensions_to_enable, default_driver_record_path,
+    evaluate_floor,
     evaluate_psb_gate, extension_placement, floor_table_check, read_driver_selection,
     timing_mode, turnip_loader_path, write_driver_selection, CreationConditions,
     CreationExtension, DrawRefusal, DrawRequirements, DriverChoice, DriverFeatures, DriverId,
@@ -997,10 +998,11 @@ fn offered_creation_extensions(
 
 /// Read the floor features from a physical device. The
 /// core feature set carries `shaderInt64`, `largePoints`,
-/// and the four core optional features
+/// and the six core optional features
 /// (`shaderClipDistance`,
 /// `shaderTessellationAndGeometryPointSize`,
-/// `multiViewport`, `vertexPipelineStoresAndAtomics`).
+/// `multiViewport`, `vertexPipelineStoresAndAtomics`,
+/// `logicOp`, `dualSrcBlend`).
 /// `shaderOutputLayer` and `shaderOutputViewportIndex` come
 /// from the Vulkan 1.2 feature struct on 1.2+ devices, and
 /// on older devices from `VK_EXT_shader_viewport_index_layer`
@@ -1041,6 +1043,8 @@ fn query_driver_features(
         multi_viewport: core.multi_viewport != vk::FALSE,
         vertex_pipeline_stores_and_atomics: core.vertex_pipeline_stores_and_atomics
             != vk::FALSE,
+        logic_op: core.logic_op != vk::FALSE,
+        dual_src_blend: core.dual_src_blend != vk::FALSE,
         max_compute_workgroup_invocations: limits.max_compute_work_group_invocations,
         calibrated_timestamps: extension_offered(
             &extensions,
@@ -1400,17 +1404,20 @@ impl VulkanSoftwareDevice {
         // optional features stay disabled and refuse only
         // the pipelines that need them. The enabled
         // extension set derives from the floor table.
+        let enable = core_features_to_enable(&features);
         let enabled_features = vk::PhysicalDeviceFeatures::default()
-            .shader_int64(features.shader_int64)
-            .large_points(features.large_points)
-            .shader_clip_distance(features.shader_clip_distance)
+            .shader_int64(enable.shader_int64)
+            .large_points(enable.large_points)
+            .shader_clip_distance(enable.shader_clip_distance)
             .shader_tessellation_and_geometry_point_size(
-                features.shader_tessellation_and_geometry_point_size,
+                enable.shader_tessellation_and_geometry_point_size,
             )
-            .multi_viewport(features.multi_viewport)
+            .multi_viewport(enable.multi_viewport)
             .vertex_pipeline_stores_and_atomics(
-                features.vertex_pipeline_stores_and_atomics,
-            );
+                enable.vertex_pipeline_stores_and_atomics,
+            )
+            .logic_op(enable.logic_op)
+            .dual_src_blend(enable.dual_src_blend);
         let mut enabled_v12 = vk::PhysicalDeviceVulkan12Features::default()
             .shader_output_layer(features.shader_output_layer)
             .shader_output_viewport_index(features.shader_output_viewport_index)
@@ -1718,8 +1725,10 @@ impl VulkanSoftwareDevice {
         vert_spv: &[u32],
         frag_spv: &[u32],
         viewport_count: u32,
+        blend_factor_codes: &[u32],
     ) -> Result<(), VulkanError> {
         PipelineRequirements::from_spirv(vert_spv, frag_spv, viewport_count)
+            .with_blend_factor_codes(blend_factor_codes)
             .check(&self.capability.features)?;
         Ok(())
     }
@@ -2234,7 +2243,7 @@ impl VulkanSoftwareDevice {
         // instead of the device being rejected wholesale.
         // This pipeline uses one viewport, so multiViewport
         // is never required.
-        self.check_pipeline_requirements(vert_spv, frag_spv, 1)?;
+        self.check_pipeline_requirements(vert_spv, frag_spv, 1, &[])?;
         // Floor gate before any pipeline work: shaders
         // using a feature this driver lacks refuse typed.
         // The framebuffer here is single-layer.
@@ -3068,6 +3077,13 @@ fn vk_blend_factor(code: u32) -> vk::BlendFactor {
         7 => vk::BlendFactor::ONE_MINUS_DST_COLOR,
         8 => vk::BlendFactor::DST_ALPHA,
         9 => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
+        // Source1 factors: only reach pipeline creation
+        // where dualSrcBlend is reported and enabled; the
+        // per-pipeline gate refuses them elsewhere.
+        15 => vk::BlendFactor::SRC1_COLOR,
+        16 => vk::BlendFactor::ONE_MINUS_SRC1_COLOR,
+        17 => vk::BlendFactor::SRC1_ALPHA,
+        18 => vk::BlendFactor::ONE_MINUS_SRC1_ALPHA,
         _ => vk::BlendFactor::ONE,
     }
 }
@@ -3309,8 +3325,20 @@ impl VulkanSoftwareDevice {
         // samples its texture in-bounds with clamp-to-edge,
         // so only shader-declared needs (clip distance,
         // point-size capabilities, vertex storage writes)
-        // can refuse it.
-        self.check_pipeline_requirements(scene.vert_spv, scene.frag_spv, 1)?;
+        // can refuse it. A Source1 blend factor needs
+        // dualSrcBlend the same way: refused per pipeline
+        // on Mali-G720/Immortalis-G925, which report it
+        // absent, instead of gating the device.
+        let blend_factor_codes: [u32; 4] = match scene.blend {
+            Some(b) => [b.src_rgb, b.dst_rgb, b.src_alpha, b.dst_alpha],
+            None => [1, 0, 1, 0],
+        };
+        self.check_pipeline_requirements(
+            scene.vert_spv,
+            scene.frag_spv,
+            1,
+            &blend_factor_codes,
+        )?;
         let depth_format = self.capability.depth_format.ok_or_else(|| {
             VulkanError::LoadFailed(
                 "no Vulkan depth attachment format supported".to_string(),
@@ -5997,7 +6025,7 @@ mod tests {
         assert!(compact.contains("verdict=limited;"));
         assert!(compact.contains("detail=limited:below Vulkan floor (missing shaderInt64"));
         assert!(compact.contains(
-            "floor=fail:shaderInt64,shaderOutputLayer,shaderOutputViewportIndex,largePoints,nullDescriptor,maxComputeWorkGroupInvocations<64;tier=none;optional=missing:robustImageAccess2,shaderClipDistance,shaderTessellationAndGeometryPointSize,multiViewport,vertexPipelineStoresAndAtomics;driver=cpu;driverid=unknown;workarounds=none;timing=calibrated"
+            "floor=fail:shaderInt64,shaderOutputLayer,shaderOutputViewportIndex,largePoints,nullDescriptor,maxComputeWorkGroupInvocations<64;tier=none;optional=missing:robustImageAccess2,shaderClipDistance,shaderTessellationAndGeometryPointSize,multiViewport,vertexPipelineStoresAndAtomics,logicOp,dualSrcBlend;driver=cpu;driverid=unknown;workarounds=none;timing=calibrated"
         ));
 
         // The same device through Turnip (floor cleared,

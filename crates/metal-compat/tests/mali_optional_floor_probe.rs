@@ -34,7 +34,7 @@ fn mali_device_renders_on_system_driver() {
     let evaluation = evaluate_floor(&mali_features());
     assert!(evaluation.meets_floor());
     assert!(evaluation.missing_required.is_empty());
-    assert_eq!(evaluation.missing_optional, OPTIONAL_FEATURES.to_vec());
+    assert_eq!(evaluation.missing_optional, OPTIONAL_FEATURES[..5].to_vec());
 
     // Selection keeps the system driver: no Turnip attempt,
     // no CPU fallback, for a device missing only optional
@@ -77,7 +77,7 @@ fn pipelines_refuse_per_feature_not_per_device() {
     // the optional tier.
     assert!(PipelineRequirements::default().check(&mali).is_ok());
 
-    for feature in OPTIONAL_FEATURES {
+    for feature in OPTIONAL_FEATURES[..5].iter().copied() {
         let mut requirements = PipelineRequirements::default();
         match feature {
             OptionalFeature::RobustImageAccess2 => requirements.robust_image_access2 = true,
@@ -89,6 +89,8 @@ fn pipelines_refuse_per_feature_not_per_device() {
             OptionalFeature::VertexPipelineStoresAndAtomics => {
                 requirements.vertex_pipeline_stores_and_atomics = true
             }
+            OptionalFeature::LogicOp => requirements.logic_op = true,
+            OptionalFeature::DualSrcBlend => requirements.dual_src_blend = true,
         }
         let refusal = requirements.check(&mali).unwrap_err();
         assert_eq!(refusal.missing, vec![feature]);

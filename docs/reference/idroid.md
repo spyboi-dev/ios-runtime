@@ -1589,3 +1589,30 @@ validation exist, getauid/setauid store a value, but no
 PSPA_AU_SESSION spawn attribute, no session auid propagation
 to spawned helpers, and no audit trailer stamping from a
 session. Adoption: verify/audit-session.
+
+## Round 49 update (2026-12-12)
+
+### Mali logicOp and dualSrcBlend are optional floor features
+
+iDroid 965e64a (#770, GPL-3.0, oracle only): Mali-G720 and
+Immortalis-G925 report neither `logicOp` nor `dualSrcBlend`.
+Treating both as required refused the device and dropped iOS
+rendering to the CPU. The fix moves both to optional: still
+enabled where reported; without `logicOp`, Copy and NoOp logic
+operations still translate and other logic operations refuse
+per pipeline; without `dualSrcBlend`, Source1 blend factors
+refuse per pipeline. Their Dimensity 9400 proof ran
+106-116 fps after the change.
+
+Rules: absence of either feature never gates the device; the
+refusal is per pipeline and typed, naming the missing feature;
+enablement at device creation follows the reported feature
+exactly.
+
+Our state at audit (5fc66c2): `validate_blend13` knew the
+dual-source refusal, but `DriverFeatures` carried neither
+feature, so nothing classified them in the floor model and
+device creation enabled neither. Adoption:
+verify/mali-feature-floor, as optional entries in the existing
+floor model (floor table, small tier, device-import split
+unchanged).

@@ -95,12 +95,15 @@ pub use metallib::{
 pub use mps::{gaussian_blur_rgba, histogram_rgba, sobel_rgba, MpsHistogram};
 pub use msl::{MslError, MslKernel, MslProgram, Uniforms};
 pub use driver_floor::{
-    active_workarounds, apply_turnip_env_defaults, attempt_order, check_draw_requirements,
-    check_floor_table, check_floor_table_sets, creation_extensions_to_enable, decide_driver,
+    active_workarounds, apply_turnip_env_defaults, attempt_order,
+    blend_factor_needs_dual_src_blend, check_draw_requirements, check_floor_table,
+    check_floor_table_sets, core_features_to_enable, creation_extensions_to_enable,
+    decide_driver,
     default_driver_record_path, evaluate_floor, evaluate_psb_gate, extension_placement,
     floor_table_check, placed_extensions, read_driver_selection, resolve_ca_async_env,
     resolve_tu_debug, resolve_turnip_loader, timing_mode, turnip_loader_path,
-    write_driver_selection, CreationConditions, CreationExtension, DrawRefusal,
+    write_driver_selection, ColorLogicOp, CoreFeaturesToEnable, CreationConditions,
+    CreationExtension, DrawRefusal,
     DrawRequirements, DriverChoice, DriverDecision, DriverFeatures, DriverId, DriverIdentity,
     EffectiveDriver, ExtensionPlacement, FloorEvaluation, FloorFeature, FloorTableCheck,
     FloorTableDrift, FloorTableEntry, FloorTier, OptionalFeature, PipelineRefusal,
