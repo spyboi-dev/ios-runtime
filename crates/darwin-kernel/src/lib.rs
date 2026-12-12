@@ -18,6 +18,7 @@ pub mod exceptions;
 pub mod files;
 pub mod iokit;
 pub mod launchd;
+pub mod loopback;
 pub mod mach_ports;
 pub mod mach_vm;
 pub mod notifyd;
