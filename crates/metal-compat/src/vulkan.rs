@@ -5397,6 +5397,7 @@ mod tests {
             },
             EffectiveDriver::System,
             FetchSupport::default(),
+            Vec::new(),
         );
         assert!(report.floor.meets_floor());
         assert!(matches!(report.verdict, GpuVerdict::Limited(_)));
@@ -5432,6 +5433,7 @@ mod tests {
             DriverIdentity::default(),
             EffectiveDriver::System,
             FetchSupport::default(),
+            Vec::new(),
         );
         assert_eq!(report.floor.tier, FloorTier::Small);
         assert!(report.floor.gpu_usable());
@@ -5475,7 +5477,10 @@ mod tests {
                 ..DepthFormatSupport::default()
             },
             features,
+            DriverIdentity::default(),
             EffectiveDriver::System,
+            FetchSupport::default(),
+            Vec::new(),
         );
         assert_eq!(report.floor.tier, FloorTier::Small);
         assert!(report.floor.gpu_usable());
@@ -5536,7 +5541,10 @@ mod tests {
                 ..DepthFormatSupport::default()
             },
             features,
+            DriverIdentity::default(),
             EffectiveDriver::System,
+            FetchSupport::default(),
+            Vec::new(),
         );
         assert_eq!(report.floor.tier, FloorTier::Full);
         assert_eq!(report.verdict, GpuVerdict::Full);
@@ -5605,6 +5613,7 @@ mod tests {
                 ..DepthFormatSupport::default()
             },
             DriverFeatures::full_floor(),
+            DriverIdentity::default(),
             EffectiveDriver::System,
             FetchSupport::default(),
             CREATION_EXTENSIONS.to_vec(),
@@ -5621,7 +5630,8 @@ mod tests {
         }
         assert!(compact.contains(
             "ext=VK_EXT_calibrated_timestamps,VK_KHR_calibrated_timestamps,\
-             VK_EXT_rasterization_order_attachment_access,VK_EXT_shader_tile_image"
+             VK_EXT_rasterization_order_attachment_access,VK_EXT_shader_tile_image,\
+             VK_EXT_robustness2,VK_EXT_shader_viewport_index_layer"
         ));
 
         let unavailable = GpuCapabilityReport::unavailable();
