@@ -29,6 +29,7 @@ use runtime_core::{GuestApplication, RuntimeConfig, RuntimeError};
 use std::ffi::{CStr, CString};
 
 pub mod aaudio;
+pub mod adpf;
 pub mod audio_out;
 pub mod damage_present;
 pub mod audit;

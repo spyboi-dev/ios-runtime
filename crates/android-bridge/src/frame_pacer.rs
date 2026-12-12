@@ -148,6 +148,10 @@ impl FramePacer {
         self.link_fires_skipped = 0;
     }
 
+    pub fn period_ns(&self) -> u64 {
+        self.period_ns
+    }
+
     pub fn set_period_ns(&mut self, period_ns: u64) {
         if period_ns > 0 {
             self.period_ns = period_ns;

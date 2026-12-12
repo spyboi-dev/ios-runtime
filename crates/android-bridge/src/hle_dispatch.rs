@@ -21522,11 +21522,16 @@ impl RealAppSession {
                 self.frames_rendered, frame_us, frame_calls
             );
         }
-        {
+        let period_ns = {
             let mut state = self.state.borrow_mut();
             let done_ns = state.now_ns();
             state.pacer.begin_present(fire_ns, done_ns);
-        }
+            state.pacer.period_ns()
+        };
+        // ADPF: report this frame's actual work duration
+        // against the pacer-period target (no-op where
+        // APerformanceHint_* is absent, Android < 13).
+        crate::adpf::report_present_work(frame_us * 1_000, period_ns);
         Some((width, height, canvas))
     }
 
