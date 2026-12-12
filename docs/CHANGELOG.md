@@ -105,6 +105,8 @@ Compute pipeline compiles run on a bounded shared compile pool with a per-owner 
 
 Sparse damage rect lists are capped with exact joins and least-inflating pair merges plus horizontal-run coalescing, so pathological damage patterns stay bounded without inflating the repainted area.
 
+Shared-buffer sync is per-copy used-range: copies announce the exact host-written ranges they touch, so coherence syncs only the used span of a Shared block instead of the whole allocation.
+
 
 ## v0.144.0 (2026-12-11)
 
