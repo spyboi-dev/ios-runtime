@@ -10077,6 +10077,109 @@ mod tests {
         obj
     }
 
+    /// The guest synchronization fast stubs in
+    /// objc-runtime test the guest control word before
+    /// trapping. Their index table and done values must
+    /// match these handlers exactly; this test pins both.
+    /// Done-state calls use a null initializer: the done
+    /// path must return without entering guest code.
+    #[test]
+    fn once_fastpath_encodings_match_host_handlers() {
+        use objc_runtime::direct::once_fastpath as fp;
+        assert_eq!(libsys_fn::CXA_GUARD_ACQUIRE as u64, fp::CXA_GUARD_ACQUIRE);
+        assert_eq!(libsys_fn::PTHREAD_ONCE as u64, fp::PTHREAD_ONCE);
+        assert_eq!(libsys_fn::DISPATCH_ONCE_F as u64, fp::DISPATCH_ONCE_F);
+        assert_eq!(libsys_fn::CXX_CALL_ONCE as u64, fp::CXX_CALL_ONCE);
+        assert_eq!(libsys_fn::SWIFT_ONCE as u64, fp::SWIFT_ONCE);
+
+        let mut core = BridgeCore::new().unwrap();
+        let cell = Rc::new(RefCell::new(HleState::new()));
+        let mut call = |core: &mut BridgeCore, index: u32, x: [u64; 9]| {
+            let mut gate = DirectGate {
+                kind: objc_runtime::direct::kind::C_FN,
+                index: index as u64,
+                x,
+                _pad: 0,
+                v: [0; 8],
+                sp: 0,
+                lr: 0,
+            };
+            let result = call_libsys_fn(&cell, core, index, &mut gate);
+            (result, gate.x[0])
+        };
+
+        // Guard: byte 0 -> acquire returns 1 and sets the
+        // byte; byte nonzero -> returns 0. Abort clears,
+        // release sets. The fast stub tests byte != 0.
+        let guard = core.data_alloc(8, 8);
+        let (r, ret) = call(&mut core, libsys_fn::CXA_GUARD_ACQUIRE, [guard, 0, 0, 0, 0, 0, 0, 0, 0]);
+        r.unwrap();
+        assert_eq!(ret, 1);
+        assert_eq!(core.read_bytes(guard, 1).unwrap(), vec![1u8]);
+        let (r, ret) = call(&mut core, libsys_fn::CXA_GUARD_ACQUIRE, [guard, 0, 0, 0, 0, 0, 0, 0, 0]);
+        r.unwrap();
+        assert_eq!(ret, 0, "nonzero guard byte is the done state");
+        let (r, _) = call(&mut core, libsys_fn::CXA_GUARD_ABORT, [guard, 0, 0, 0, 0, 0, 0, 0, 0]);
+        r.unwrap();
+        assert_eq!(core.read_bytes(guard, 1).unwrap(), vec![0u8]);
+        let (r, ret) = call(&mut core, libsys_fn::CXA_GUARD_ACQUIRE, [guard, 0, 0, 0, 0, 0, 0, 0, 0]);
+        r.unwrap();
+        assert_eq!(ret, 1, "post-abort acquire re-enters initialization");
+        let (r, _) = call(&mut core, libsys_fn::CXA_GUARD_RELEASE, [guard, 0, 0, 0, 0, 0, 0, 0, 0]);
+        r.unwrap();
+        assert_eq!(core.read_bytes(guard, 1).unwrap(), vec![1u8]);
+
+        // pthread_once: the host sets and the guest word 1
+        // mark completion. The first call tries to enter
+        // the (null) initializer and fails, but the handler
+        // still records done and writes 1, the value the
+        // fast stub tests; the second call returns cleanly.
+        let pred = core.data_alloc(16, 8);
+        let _ = call(&mut core, libsys_fn::PTHREAD_ONCE, [pred, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(core.read_u64(pred).unwrap(), 1, "host writes 1 when done");
+        let (r, ret) = call(&mut core, libsys_fn::PTHREAD_ONCE, [pred, 0, 0, 0, 0, 0, 0, 0, 0]);
+        r.unwrap();
+        assert_eq!(ret, 0);
+
+        // dispatch_once_f: done word is -1.
+        let dispatch_pred = core.data_alloc(8, 8);
+        core.write_u64(dispatch_pred, u64::MAX);
+        let (r, ret) = call(
+            &mut core,
+            libsys_fn::DISPATCH_ONCE_F,
+            [dispatch_pred, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        r.unwrap();
+        assert_eq!(ret, 0, "predicate -1 returns without running the fn");
+        core.write_u64(dispatch_pred, 0);
+        let (r, _) = call(
+            &mut core,
+            libsys_fn::DISPATCH_ONCE_F,
+            [dispatch_pred, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        assert!(r.is_err(), "predicate 0 takes the initializer path");
+
+        // __call_once: done flag is nonzero (host writes 1).
+        let flag = core.data_alloc(8, 8);
+        core.write_u64(flag, 1);
+        let (r, ret) = call(&mut core, libsys_fn::CXX_CALL_ONCE, [flag, 0, 0, 0, 0, 0, 0, 0, 0]);
+        r.unwrap();
+        assert_eq!(ret, 0);
+        core.write_u64(flag, 0);
+        let (r, _) = call(&mut core, libsys_fn::CXX_CALL_ONCE, [flag, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(r.is_err(), "flag 0 takes the initializer path");
+
+        // swift_once: done token is -1; token 0 runs the fn.
+        let token = core.data_alloc(8, 8);
+        core.write_u64(token, u64::MAX);
+        let (r, ret) = call(&mut core, libsys_fn::SWIFT_ONCE, [token, 0, 0, 0, 0, 0, 0, 0, 0]);
+        r.unwrap();
+        assert_eq!(ret, 0, "token -1 returns without running the fn");
+        core.write_u64(token, 0);
+        let (r, _) = call(&mut core, libsys_fn::SWIFT_ONCE, [token, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(r.is_err(), "token 0 takes the initializer path");
+    }
+
     #[test]
     fn mach_timebase_is_24mhz() {
         let clock = MachClock::new();

@@ -439,7 +439,7 @@ impl HleState {
         self.libsys.clock.elapsed_ns()
     }
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             uikit: UIKitRuntime::new(),
             foundation: FoundationRuntime::new(),

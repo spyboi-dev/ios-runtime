@@ -86,6 +86,8 @@ Written-range coherence for Shared memory: command buffers now track which Share
 
 Coherence recording is append-only with a sync range budget: written ranges record without merging at write time, the merged view is computed at query time, and sync calls are budgeted so a command buffer with many small writes issues bounded flush/invalidate ranges instead of one call per write. Three wrong test expectations in the base coherence probe were corrected to the merged-view semantics.
 
+Guest synchronization fast paths (round 38, lunaria shape): `___cxa_guard_acquire`, `_pthread_once`, `_dispatch_once_f`, `std::__call_once`, and `_swift_once` now test their guest control word in a guest stub (`ldar`/`ldarb` acquire load) and return the already-initialized case without a host trap; first-init, contended, post-abort, and null-pointer cases take the unchanged host path, and guard release/abort stay host-side. Done values match the `guest_libsystem.rs` handlers (guard byte nonzero, pthread word 1, dispatch/swift -1, C++ flag nonzero), pinned by a host test. Verification: `guest_once_fastpath_probe` runs one scenario through the normal stubs and the fast stubs under qemu-aarch64; host dispatches drop from guard 10, pthread 6, dispatch 3, C++ 3, swift 3 to guard 3, pthread 3, dispatch 1, C++ 1, swift 1, with each initializer running exactly once in both runs, including a recursive pthread_once from inside its own initializer. Guest execution is single-threaded, so re-entry is the concurrent-first-call interleaving the model allows.
+
 
 ## v0.144.0 (2026-12-11)
 
