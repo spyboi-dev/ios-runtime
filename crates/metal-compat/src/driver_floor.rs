@@ -41,8 +41,9 @@
 //!   see `docs/reference/idroid.md`, round 49.)
 //! - Required-feature misses split by what gates what. The
 //!   full tier requires every required feature. The core
-//!   floor (`shaderInt64`, `largePoints`, workgroup limit
-//!   at or above [`KERNEL_WORKGROUP_SIZE`]) gates the GPU
+///   floor (`shaderInt64`, `largePoints`, `nullDescriptor`,
+///   workgroup limit at or above [`KERNEL_WORKGROUP_SIZE`])
+///   gates the GPU
 //!   path itself; the layer and viewport-index outputs
 //!   gate only the draws that use them, so a device
 //!   missing just those (the Mali-G78 / Pixel 6 shape)
@@ -681,8 +682,9 @@ pub struct FloorEvaluation {
 /// Which floor tier a driver clears.
 ///
 /// The floor splits in two. The core floor
-/// (`shaderInt64`, `largePoints`, workgroup limit at or
-/// above the kernel size) gates the GPU path itself: a
+/// (`shaderInt64`, `largePoints`, `nullDescriptor`,
+/// workgroup limit at or above the kernel size) gates
+/// the GPU path itself: a
 /// driver under it renders on the CPU. The layer and
 /// viewport-index outputs gate only the draws that use
 /// them: a driver missing just those renders everything
@@ -698,10 +700,10 @@ pub enum FloorTier {
     /// proceeds, draws needing a missing output refuse
     /// typed.
     Small,
-    /// Core floor missed (`shaderInt64` or `largePoints`
-    /// absent, or the workgroup limit under the kernel
-    /// size): no GPU rendering, the CPU rasterizer takes
-    /// over.
+    /// Core floor missed (`shaderInt64`, `largePoints`, or
+    /// `nullDescriptor` absent, or the workgroup limit
+    /// under the kernel size): no GPU rendering, the CPU
+    /// rasterizer takes over.
     BelowFloor,
 }
 
@@ -784,8 +786,9 @@ impl FloorEvaluation {
 /// timestamps and rasterization-order access never affect
 /// the outcome. Missing only the layer/viewport outputs
 /// lands on the small tier (per-draw refusals); missing a
-/// core feature (`shaderInt64`, `largePoints`) or a
-/// workgroup limit under the kernel size is below floor.
+/// core feature (`shaderInt64`, `largePoints`,
+/// `nullDescriptor`) or a workgroup limit under the
+/// kernel size is below floor.
 pub fn evaluate_floor(features: &DriverFeatures) -> FloorEvaluation {
     let missing_required: Vec<FloorFeature> = FLOOR_FEATURES
         .iter()
@@ -798,7 +801,12 @@ pub fn evaluate_floor(features: &DriverFeatures) -> FloorEvaluation {
         .filter(|f| !f.present(features))
         .collect();
     let workgroups_ok = features.max_compute_workgroup_invocations >= KERNEL_WORKGROUP_SIZE;
-    let core_ok = workgroups_ok && features.shader_int64 && features.large_points;
+    // nullDescriptor is core: the translation binds null
+    // descriptors for unbound resources on every draw, so
+    // its absence cannot degrade per draw the way the
+    // layer/viewport outputs do.
+    let core_ok =
+        workgroups_ok && features.shader_int64 && features.large_points && features.null_descriptor;
     let tier = if missing_required.is_empty() && workgroups_ok {
         FloorTier::Full
     } else if core_ok {
