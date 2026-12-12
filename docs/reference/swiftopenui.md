@@ -324,3 +324,54 @@ x scale ratio, no-font default `.body`, ink-fit box per
 macOS (GTK's >= em box is their approximation, not the
 target). Container-font propagation is SwiftUI
 environment work in the swiftui-exec line.
+
+### Round 36 update (2026-12-12, d9e81e7 #414, 6821f1a #432)
+
+Default stack spacing is per neighbor pair (MIT). A VStack
+with default spacing picks each gap from its neighbors'
+edges, as SwiftUI does: text-like neighbors touch (0),
+every other pair is 8, none beside a Spacer. An explicit
+`spacing:` and any HStack keep one uniform gap. Edge
+classification passes through `.frame`, `.background`,
+`.border`, `.foregroundColor` and `.font` (the content's
+edge is kept); `.background(view)`'s synthetic zstack is
+marked so a real ZStack stays "other". Sheets, alerts and
+empty views take no gap. Missing or mismatched per-pair
+gaps fall back to the uniform spacing. Separately (#432):
+a stack's only child stack stays one child — the inner
+stack is not flattened into the outer.
+
+Our stacks (crates/swiftui) carry one uniform `spacing:
+8.0` default applied to every pair, so text pairs get an
+8pt gap SwiftUI does not give them. Adoption:
+verify/swiftui-stack-spacing (per-pair gaps, wrapper edge
+classification, single-child-stack identity, parity
+scenarios against recorded geometry).
+
+### Round 42 update (2026-12-12): per-pair spacing re-verified, splicing rule detail
+
+Source: codelynx/SwiftOpenUI d9e81e7 (#414) and 4fef81e (#399), MIT.
+Verified at the commits and their tests
+(AndroidStackSpacingTests, AndroidSingleStackChildTests, StackGapsTest).
+
+Round 36 already adopted the per-pair default spacing from
+d9e81e7/#432 (verify/swiftui-stack-spacing): text-like neighbors
+touch, every other pair is 8, no gap beside a Spacer, explicit
+spacing and HStack stay uniform, edge classification reads
+through frame/background/border/font/foreground-color wrappers,
+padding breaks text-likeness, a real ZStack stays other, and
+sheets/alerts/empty views take no gap. Round 42 re-verified that
+branch against the full evidence, including the #399 splicing
+rule: a stack's content splits into separate children only for
+list content (builder block, ForEach, Group, modifier over list
+content, loose GridRow cells); a real stack stays one child, so
+VStack { HStack { a; b } } lays out one HStack, not a above b.
+The branch covers it (single_child_stack_stays_one_child;
+stack_children_edge presents a nested stack's edge without
+splicing; gap lists fall back to uniform on mismatch). No new
+slice: already covered.
+
+Folded expectation (same window, no slice): ImageScale small/large
+are 0.8/1.3 of medium (8276a59); a symbol's box is one em square
+(cfca8f1); symbol em is font x 20/14 with .body as the no-font
+default (97776ab). Layout-parity material.

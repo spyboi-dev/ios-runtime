@@ -4,7 +4,8 @@
 //! Milestone 43. A real IOKit registry is a tree of device
 //! objects with properties, parents, and children, matched by
 //! class and name. This registry keeps that shape in process:
-//! services register with a class name and string properties,
+//! services register with a class name and typed properties
+//! (string, boolean, data, number),
 //! children attach to parents, and lookups run by name, by
 //! class, or by parent. It is a registry, not a driver: no
 //! hardware is probed, and the properties are the ones the
@@ -62,6 +63,17 @@ pub const KIO_RETURN_BAD_ARGUMENT: i32 = 0xe000_02c2_u32 as i32;
 /// IOReturn: the service is not in the registry
 /// (`kIOReturnNotFound`).
 pub const KIO_RETURN_NOT_FOUND: i32 = 0xe000_02f0_u32 as i32;
+
+/// IOReturn: the named property is not on the entry
+/// (`kIOReturnNoResources`). This is the missing-property
+/// answer of `io_registry_entry_get_property_bytes`
+/// (registry MIG routine 2812), not `kIOReturnNotFound`.
+pub const KIO_RETURN_NO_RESOURCES: i32 = 0xe000_02be_u32 as i32;
+
+/// IOReturn: the caller's buffer is smaller than the
+/// property (`kIOReturnIPCError`). Nothing is copied; the
+/// property is never truncated into a success reply.
+pub const KIO_RETURN_IPC_ERROR: i32 = 0xe000_02bf_u32 as i32;
 
 /// Size of libSMC's SMC parameter block, in and out.
 pub const SMC_PARAM_BLOCK_LEN: usize = 0xa8;
@@ -601,6 +613,61 @@ impl std::fmt::Display for IOSurfaceFrontBufferError {
     }
 }
 
+/// A typed registry property value, in the shape of the
+/// `OSObject` subclasses a real registry entry holds:
+/// `OSString`, `OSBoolean`, `OSData`, `OSNumber`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IOPropertyValue {
+    String(String),
+    Bool(bool),
+    Data(Vec<u8>),
+    /// `OSNumber` is an unsigned 64-bit value.
+    Number(u64),
+}
+
+impl IOPropertyValue {
+    /// The string value, when this property is a string.
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The bytes `io_registry_entry_get_property_bytes`
+    /// (registry MIG routine 2812) returns for this value,
+    /// or `None` when the type has no byte form.
+    ///
+    /// String and boolean values carry their NUL
+    /// terminator: a string is its UTF-8 bytes plus NUL
+    /// (XNU copies `getLength() + 1` bytes of the C
+    /// string), and a boolean is `"Yes"` or `"No"` plus
+    /// NUL, never a refusal. Data is its raw bytes, no
+    /// terminator added. A number has no byte form in
+    /// XNU's routine, so it answers `None` here and
+    /// `kIOReturnBadArgument` at the accessor.
+    pub fn property_bytes(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::String(value) => {
+                let mut bytes = value.as_bytes().to_vec();
+                bytes.push(0);
+                Some(bytes)
+            }
+            Self::Bool(value) => {
+                let mut bytes = if *value {
+                    b"Yes".to_vec()
+                } else {
+                    b"No".to_vec()
+                };
+                bytes.push(0);
+                Some(bytes)
+            }
+            Self::Data(bytes) => Some(bytes.clone()),
+            Self::Number(_) => None,
+        }
+    }
+}
+
 impl std::error::Error for IOSurfaceFrontBufferError {}
 
 /// A front buffer that passed scanout validation: the
@@ -807,13 +874,13 @@ pub fn iosurface_convert_rgba16f_to_rgba8(
     Ok(())
 }
 
-/// One registered device: name, IOKit class, string properties,
-/// and its place in the tree.
+/// One registered device: name, IOKit class, typed
+/// properties, and its place in the tree.
 #[derive(Debug, Clone)]
 pub struct IOService {
     pub name: String,
     pub class_name: String,
-    pub properties: HashMap<String, String>,
+    pub properties: HashMap<String, IOPropertyValue>,
     pub parent: Option<String>,
     pub children: Vec<String>,
 }
@@ -829,12 +896,71 @@ impl IOService {
         }
     }
 
+    /// Set a string property, replacing any typed value
+    /// already under `key`.
     pub fn set_property(&mut self, key: &str, value: &str) {
-        self.properties.insert(key.to_string(), value.to_string());
+        self.set_property_value(key, IOPropertyValue::String(value.to_string()));
     }
 
+    /// Set a typed property, replacing any value already
+    /// under `key`.
+    pub fn set_property_value(&mut self, key: &str, value: IOPropertyValue) {
+        self.properties.insert(key.to_string(), value);
+    }
+
+    pub fn set_bool_property(&mut self, key: &str, value: bool) {
+        self.set_property_value(key, IOPropertyValue::Bool(value));
+    }
+
+    pub fn set_data_property(&mut self, key: &str, value: Vec<u8>) {
+        self.set_property_value(key, IOPropertyValue::Data(value));
+    }
+
+    pub fn set_number_property(&mut self, key: &str, value: u64) {
+        self.set_property_value(key, IOPropertyValue::Number(value));
+    }
+
+    /// The string property under `key`. A typed
+    /// non-string property answers `None` here; read it
+    /// through [`IOService::typed_property`] or
+    /// [`IOService::get_property_bytes`].
     pub fn property(&self, key: &str) -> Option<&str> {
-        self.properties.get(key).map(|s| s.as_str())
+        self.properties.get(key).and_then(IOPropertyValue::as_str)
+    }
+
+    /// The typed property under `key`, whatever its type.
+    pub fn typed_property(&self, key: &str) -> Option<&IOPropertyValue> {
+        self.properties.get(key)
+    }
+
+    /// `io_registry_entry_get_property_bytes` (registry
+    /// MIG routine 2812) with XNU's three answers:
+    ///
+    /// - the property exists and fits: its bytes (see
+    ///   [`IOPropertyValue::property_bytes`]) are copied
+    ///   into `buffer` and the byte count is returned;
+    /// - the property is missing:
+    ///   `Err(KIO_RETURN_NO_RESOURCES)` (`0xe00002be`),
+    ///   not `kIOReturnNotFound`;
+    /// - `buffer` is smaller than the property:
+    ///   `Err(KIO_RETURN_IPC_ERROR)` (`0xe00002bf`) and
+    ///   nothing is copied — the buffer is left untouched,
+    ///   never truncated into a success reply.
+    ///
+    /// A number property has no byte form and answers
+    /// `Err(KIO_RETURN_BAD_ARGUMENT)`, buffer untouched.
+    pub fn get_property_bytes(&self, key: &str, buffer: &mut [u8]) -> Result<usize, i32> {
+        let Some(value) = self.properties.get(key) else {
+            return Err(KIO_RETURN_NO_RESOURCES);
+        };
+        let Some(bytes) = value.property_bytes() else {
+            return Err(KIO_RETURN_BAD_ARGUMENT);
+        };
+        if buffer.len() < bytes.len() {
+            return Err(KIO_RETURN_IPC_ERROR);
+        }
+        buffer[..bytes.len()].copy_from_slice(&bytes);
+        Ok(bytes.len())
     }
 }
 
@@ -884,6 +1010,24 @@ impl IORegistry {
     /// Mutable lookup by name.
     pub fn find_service_mut(&mut self, name: &str) -> Option<&mut IOService> {
         self.services.get_mut(name)
+    }
+
+    /// `io_registry_entry_get_property_bytes` by service
+    /// name: the answers of
+    /// [`IOService::get_property_bytes`], plus
+    /// `Err(KIO_RETURN_NOT_FOUND)` when no service carries
+    /// `service_name` (a missing property on a present
+    /// service stays `KIO_RETURN_NO_RESOURCES`).
+    pub fn get_property_bytes(
+        &self,
+        service_name: &str,
+        key: &str,
+        buffer: &mut [u8],
+    ) -> Result<usize, i32> {
+        let Some(service) = self.services.get(service_name) else {
+            return Err(KIO_RETURN_NOT_FOUND);
+        };
+        service.get_property_bytes(key, buffer)
     }
 
     /// Every service whose IOKit class matches, in
@@ -1527,6 +1671,71 @@ mod tests {
         );
     }
 
+    fn service_with_typed_properties() -> IOService {
+        let mut service = IOService::new("AppleARMPE", "IOPlatformExpertDevice");
+        service.set_property("model", "iPhone15,3");
+        service.set_bool_property("has-ane", true);
+        service.set_bool_property("has-fan", false);
+        service.set_data_property("mac-address", vec![0x02, 0x11, 0x22, 0x33]);
+        service.set_number_property("chip-id", 0x8112);
+        service
+    }
+
+    #[test]
+    fn probe_property_bytes_bool_yes_no_with_nul() {
+        // Probe gate (verify/iokit-property-bytes): a
+        // boolean property returns "Yes"/"No" bytes with
+        // the NUL terminator, not kIOReturnBadArgument.
+        let service = service_with_typed_properties();
+        let mut buffer = [0xaau8; 8];
+        let count = service.get_property_bytes("has-ane", &mut buffer).unwrap();
+        assert_eq!(count, 4);
+        assert_eq!(&buffer[..count], b"Yes\0");
+        let count = service.get_property_bytes("has-fan", &mut buffer).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(&buffer[..count], b"No\0");
+    }
+
+    #[test]
+    fn probe_property_bytes_missing_is_no_resources() {
+        // Probe gate (verify/iokit-property-bytes): a
+        // missing property returns kIOReturnNoResources
+        // (0xe00002be), not kIOReturnNotFound, and the
+        // buffer is untouched.
+        let service = service_with_typed_properties();
+        let mut buffer = [0xaau8; 8];
+        assert_eq!(
+            service.get_property_bytes("no-such-key", &mut buffer),
+            Err(0xe000_02be_u32 as i32)
+        );
+        assert_eq!(KIO_RETURN_NO_RESOURCES, 0xe000_02be_u32 as i32);
+        assert_eq!(buffer, [0xaau8; 8]);
+    }
+
+    #[test]
+    fn probe_property_bytes_short_buffer_is_ipc_error_untouched() {
+        // Probe gate (verify/iokit-property-bytes): a
+        // buffer smaller than the property copies nothing
+        // and returns kIOReturnIPCError (0xe00002bf); the
+        // property is never truncated into success.
+        let service = service_with_typed_properties();
+        // "Yes\0" needs 4 bytes; 3 is one short.
+        let mut buffer = [0xaau8; 3];
+        assert_eq!(
+            service.get_property_bytes("has-ane", &mut buffer),
+            Err(0xe000_02bf_u32 as i32)
+        );
+        assert_eq!(KIO_RETURN_IPC_ERROR, 0xe000_02bf_u32 as i32);
+        assert_eq!(buffer, [0xaau8; 3]);
+        // An empty buffer is short for every non-empty
+        // property, string included.
+        let mut empty: [u8; 0] = [];
+        assert_eq!(
+            service.get_property_bytes("model", &mut empty),
+            Err(KIO_RETURN_IPC_ERROR)
+        );
+    }
+
     #[test]
     fn probe_iosurface_front_buffer_validation() {
         // Probe gate (verify/iosurface-rgba16f): a front
@@ -1620,6 +1829,60 @@ mod tests {
             iosurface_validate_allocation_front_buffer(&biplanar, biplanar.total_size)
                 .unwrap_err(),
             IOSurfaceFrontBufferError::Planar { plane_count: 2 }
+        );
+    }
+
+    fn probe_property_bytes_exact_fit_copies() {
+        // Probe gate (verify/iokit-property-bytes): a
+        // buffer exactly the property's byte length
+        // succeeds and is filled completely.
+        let service = service_with_typed_properties();
+        let mut buffer = [0xaau8; 4];
+        assert_eq!(service.get_property_bytes("has-ane", &mut buffer), Ok(4));
+        assert_eq!(&buffer, b"Yes\0");
+        let mut buffer = [0xaau8; 4];
+        assert_eq!(
+            service.get_property_bytes("mac-address", &mut buffer),
+            Ok(4)
+        );
+        assert_eq!(buffer, [0x02, 0x11, 0x22, 0x33]);
+    }
+
+    #[test]
+    fn probe_property_bytes_string_and_data_forms() {
+        // Probe gate (verify/iokit-property-bytes): a
+        // string property's bytes include the NUL
+        // terminator (XNU copies getLength() + 1); data
+        // is raw bytes with no terminator added.
+        let service = service_with_typed_properties();
+        let mut buffer = [0xaau8; 16];
+        let count = service.get_property_bytes("model", &mut buffer).unwrap();
+        assert_eq!(count, "iPhone15,3".len() + 1);
+        assert_eq!(&buffer[..count], b"iPhone15,3\0");
+        let count = service
+            .get_property_bytes("mac-address", &mut buffer)
+            .unwrap();
+        assert_eq!(count, 4);
+        assert_eq!(&buffer[..count], &[0x02, 0x11, 0x22, 0x33]);
+    }
+
+    #[test]
+    fn probe_property_bytes_number_has_no_byte_form() {
+        // Probe gate (verify/iokit-property-bytes): a
+        // number property has no byte form in XNU's
+        // routine and answers kIOReturnBadArgument,
+        // buffer untouched; the typed value still reads
+        // back as a number.
+        let service = service_with_typed_properties();
+        let mut buffer = [0xaau8; 8];
+        assert_eq!(
+            service.get_property_bytes("chip-id", &mut buffer),
+            Err(KIO_RETURN_BAD_ARGUMENT)
+        );
+        assert_eq!(buffer, [0xaau8; 8]);
+        assert_eq!(
+            service.typed_property("chip-id"),
+            Some(&IOPropertyValue::Number(0x8112))
         );
     }
 
@@ -1744,5 +2007,53 @@ mod tests {
             iosurface_convert_rgba16f_to_rgba8(&src, 2, 2, 15, &mut dst3),
             Err(IOSurfaceFrontBufferError::RowTooNarrow { .. })
         ));
+        );
+    }
+
+    fn probe_typed_properties_beside_string_api() {
+        // Probe gate (verify/iokit-property-bytes): the
+        // string API keeps working beside typed values,
+        // property() answers None for non-strings, and
+        // setting a key replaces its type wholesale.
+        let mut service = service_with_typed_properties();
+        assert_eq!(service.property("model"), Some("iPhone15,3"));
+        assert_eq!(service.property("has-ane"), None);
+        assert_eq!(
+            service.typed_property("has-ane"),
+            Some(&IOPropertyValue::Bool(true))
+        );
+        service.set_property("has-ane", "yes");
+        assert_eq!(service.property("has-ane"), Some("yes"));
+        let mut buffer = [0u8; 8];
+        let count = service.get_property_bytes("has-ane", &mut buffer).unwrap();
+        assert_eq!(&buffer[..count], b"yes\0");
+        service.set_bool_property("model", false);
+        assert_eq!(service.property("model"), None);
+        let count = service.get_property_bytes("model", &mut buffer).unwrap();
+        assert_eq!(&buffer[..count], b"No\0");
+    }
+
+    #[test]
+    fn probe_registry_property_bytes_by_service_name() {
+        // Probe gate (verify/iokit-property-bytes): the
+        // registry accessor routes by service name; a
+        // missing service is kIOReturnNotFound while a
+        // missing property on a present service stays
+        // kIOReturnNoResources.
+        let mut reg = IORegistry::new();
+        reg.register(service_with_typed_properties());
+        let mut buffer = [0xaau8; 8];
+        let count = reg
+            .get_property_bytes("AppleARMPE", "has-ane", &mut buffer)
+            .unwrap();
+        assert_eq!(&buffer[..count], b"Yes\0");
+        assert_eq!(
+            reg.get_property_bytes("AppleARMPE", "no-such-key", &mut buffer),
+            Err(KIO_RETURN_NO_RESOURCES)
+        );
+        assert_eq!(
+            reg.get_property_bytes("Missing", "has-ane", &mut buffer),
+            Err(KIO_RETURN_NOT_FOUND)
+        );
     }
 }

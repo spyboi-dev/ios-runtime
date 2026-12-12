@@ -1278,3 +1278,63 @@ GPL-3.0, oracle only. Commits 7aedff3 (#281), e86ae74
   synchronizes on the value. Ours has no diagnostic owner
   atomic today; the rule binds future hot-path
   diagnostics: Relaxed, never SeqCst.
+
+### Round 35 update (2026-12-11, #497 eb82e48)
+
+Vendor haptics tier (GPL-3.0, oracle only). Android
+primitives stay first; on motors without click/tick
+primitives, OPPO's linear-motor clicks play when the vendor
+feature is present, then RichTap; the public vibrator
+handles taps when a vendor interface is unavailable or
+rejects a call. RichTap selection checks HE 1 support
+first: the reference interface reports an engine major
+version and accepts HE 1 from 1.6; Xiaomi's MiHaptic player
+reports a string version, verified with HE 1 on 2.0
+(Xiaomi 14 Pro). Vendor adapters serve taps only: sustained
+vibration uses Android's vibrator because the reference
+RichTap player can miss a stop sent before its worker
+starts, and the RichTap tap player is released before
+switching to sustained vibration so the vendor service
+gives the motor back. Measured there: 12 ms full-strength
+RichTap tap vs 15 ms EFFECT_CLICK (Xiaomi 14 Pro); OPPO
+vendor click 2.0 m/s² peak vs 0.5 for EFFECT_CLICK.
+
+Our haptics (verify/haptics) drive the motor through
+Android primitives/predefined effects only. The tier order
+and the tap/sustain split are the transferable semantics.
+Adoption: verify/haptics-vendor-tier.
+
+## Round 43 update (2026-12-12): registry property bytes
+
+Source: tiann/iDroid commit 2d2919d (#553), GPL-3.0, oracle
+only — semantics below, no code copied.
+
+`io_registry_entry_get_property_bytes` (registry MIG routine
+2812) answers as XNU's `is_io_registry_entry_get_property_bytes`
+does:
+
+- A boolean property returns its bytes, `"Yes"` or `"No"` with
+  the NUL terminator. It is not refused with
+  `kIOReturnBadArgument`.
+- A missing property returns `kIOReturnNoResources`
+  (`0xe00002be`), not `kIOReturnNotFound`.
+- A buffer smaller than the property copies nothing and
+  returns `kIOReturnIPCError` (`0xe00002bf`). The property is
+  never truncated into a success reply, so a caller can size
+  its buffer from the failure instead of parsing a cut value.
+
+Audit of ours: `IOService` properties in darwin-kernel
+`iokit.rs` are `HashMap<String, String>` only. There are no
+typed property values (boolean, data, number), no
+property-bytes accessor, and no `kIOReturnNoResources` /
+`kIOReturnIPCError` constants. A guest reading registry
+properties by bytes — device identity, battery, platform
+flags — has no surface to bind, and a boolean flag cannot be
+represented at all.
+
+Adopted: verify/iokit-property-bytes (typed property values
+including bool and data beside the existing string
+properties, a `get_property_bytes` accessor with the three
+answers above; probe: bool Yes/No with NUL, missing returns
+NoResources, short buffer returns IPCError with the buffer
+untouched, exact fit copies).
