@@ -878,7 +878,9 @@ mod tests {
 
     #[test]
     fn crash_note_carries_sampled_audio_line() {
-        let _guard = crate::startup_trail::STAGE_TEST_LOCK.lock().unwrap();
+        let _guard = crate::startup_trail::STAGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // Constructed record with a sampled line.
         let mut record = CrashRecord::new(Kind::Panic, "guest exec".to_string());
         record.audio_line =

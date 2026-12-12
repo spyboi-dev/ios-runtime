@@ -303,7 +303,6 @@ impl AudioChannel {
         for span in spans {
             self.played.record(AudioPath::GuestPcm, &span.samples);
         }
-        self.refresh_audio_note();
         // Slew the drift trim by this tick's audio duration
         // before resampling, so the ratio moves smoothly.
         let tick_seconds = spans
@@ -411,10 +410,10 @@ impl AudioChannel {
     }
 
     /// Refresh the crash record's sampled audio note from
-    /// the current counts, without draining them. Called as
-    /// guest PCM lands so a crash record carries what played
-    /// before the fault.
-    fn refresh_audio_note(&mut self) {
+    /// the current counts, without draining them. Called on
+    /// the global channel as guest PCM lands so a crash
+    /// record carries what played before the fault.
+    pub(crate) fn refresh_audio_note(&mut self) {
         let route = self.output_route();
         let summary = self.played.peek_summary(&route, self.session_volume);
         crate::crash_record::set_audio_note(&summary.sound_played_line());
@@ -449,7 +448,10 @@ fn with_channel<R>(f: impl FnOnce(&mut AudioChannel) -> R) -> R {
 
 /// Mix one render tick's player spans into the output ring.
 pub fn mix_tick(spans: &[AudioSpan]) {
-    with_channel(|c| c.mix_tick(spans));
+    with_channel(|c| {
+        c.mix_tick(spans);
+        c.refresh_audio_note();
+    });
 }
 
 /// Drain PCM for the device writer. Fills `out` fully,
@@ -595,32 +597,30 @@ mod tests {
     }
 
     #[test]
-    fn guest_pcm_refreshes_crash_audio_note() {
-        let _guard = crate::startup_trail::STAGE_TEST_LOCK.lock().unwrap();
-        crate::crash_record::set_audio_note("");
+    fn guest_pcm_counts_feed_crash_audio_note() {
+        // Channel-level counts behind the crash note. The
+        // global note itself is asserted in
+        // audio_played_probe, whose process owns the global
+        // channel; lib tests share that global with guest
+        // media tests, so they must not assert on it here.
         let mut ch = AudioChannel::new();
-        // First summary starts recording; the note reads none.
-        ch.played_summary();
-        assert_eq!(crate::crash_record::audio_note_line(), "sound played: none");
+        // First summary starts recording; nothing played yet.
+        let s0 = ch.played_summary();
+        assert_eq!(s0.sound_played_line(), "sound played: none");
         // A silent slice counts as an event, not audible.
         ch.mix_tick(&[span(1, vec![0; 64], 1, 44100)]);
-        assert_eq!(
-            crate::crash_record::audio_note_line(),
-            "sound played: guest pcm 1 (0 audible)"
-        );
-        // An audible slice accumulates onto the note without
-        // draining the summary totals.
+        let route = ch.output_route();
+        let peek = ch.played.peek_summary(&route, ch.session_volume);
+        assert_eq!(peek.sound_played_line(), "sound played: guest pcm 1 (0 audible)");
+        // An audible slice accumulates; the peek does not
+        // drain, so the summary reports the same totals.
         ch.mix_tick(&[span(1, vec![7; 64], 1, 44100)]);
-        assert_eq!(
-            crate::crash_record::audio_note_line(),
-            "sound played: guest pcm 2 (1 audible)"
-        );
         let summary = ch.played_summary();
+        assert_eq!(summary.sound_played_line(), "sound played: guest pcm 2 (1 audible)");
         assert_eq!(
             summary.counts(AudioPath::GuestPcm),
             avfoundation::audio_played::PathCounts { events: 2, audible: 1 }
         );
-        crate::crash_record::set_audio_note("");
     }
 
     #[test]
