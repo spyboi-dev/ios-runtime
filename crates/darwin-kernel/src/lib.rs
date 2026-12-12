@@ -2118,6 +2118,11 @@ impl DarwinLayer {
         })?;
         self.ports.insert(port, VecDeque::new());
         self.port_rights.register(port.0)?;
+        // The layer's ports are self-addressable: the
+        // owner holds a send right alongside receive, so
+        // sends to own ports pass the send-right check.
+        self.port_rights
+            .insert_right(port.0, mach_ports::MachRight::Send)?;
         Ok(port)
     }
 
