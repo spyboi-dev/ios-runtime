@@ -504,6 +504,9 @@ Guest paths resolve physically, namei-style, not lexically. The walk lives in `c
 ## Audit session
 
 Each guest process carries an audit session auid (`crates/darwin-kernel/src/audit_session.rs`). A `posix_spawn` attribute entry of type 2 (`PSPA_AU_SESSION`) assigns the session to the child; without one the child inherits the parent's session, and a process that never joined a session keeps `AU_DEFAUDITID` (`(uid_t)-1`). Attribute lists are typed entries (`[type: u32][len: u32][payload]`, type-2 payload one `u32` auid, last type-2 wins, malformed entries fail the spawn with `EINVAL`); `plan_spawn7` records the resolved auid on its outcome. The session auid stamps word 0 of the sender's audit token and of the audit element in Mach message trailers (`encode_sender_trailer` always emits the audit element), so an XPC service checking the trailer sees the real session instead of rejecting a sessionless caller. The `executable_path=` helper argument uses a 512-byte buffer for deep `.app`/`.xpc` bundle paths and refuses longer paths with `ENAMETOOLONG`. Gate: `audit_session_probe`. Limits: the type-2 payload carries the auid directly (audit-session port resolution is not modeled) and the live helper spawn path does not attach the entry yet. Oracle: iDroid 7bd38b8 (`docs/reference/idroid.md`, round 48).
+## Written-span tracking
+
+Texture-over-buffer coherence records written byte spans per block in `crates/metal-compat/src/written_spans.rs`: coalesced span sets (overlap/meets merge, before/after gaps stay), an address hasher whose low bucket bits depend on every key bit so block numbers below 2^24 spread instead of colliding, and a last-eight recent-span cache so a repeat write returns after a scan with no hash, lookup, or allocation. Settling a block returns its spans and drops its recent entries. Gate: `written_spans_probe`. Oracle: metal2vulkan round 48 (`docs/reference/metal2vulkan.md`).
 
 ## References
 
