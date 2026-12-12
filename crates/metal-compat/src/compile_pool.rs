@@ -677,10 +677,12 @@ mod tests {
         for owner in [OWNER_A, OWNER_B] {
             let kernel = kernel.clone();
             handles.push(std::thread::spawn(move || {
-                *MTLComputePipelineState::new_for_owner(owner, 2, "add", &kernel)
+                MTLComputePipelineState::new_for_owner(owner, 2, "add", &kernel)
                     .unwrap()
                     .prepare_dispatch()
                     .unwrap()
+                    .as_ref()
+                    .clone()
             }));
         }
         for handle in handles {
