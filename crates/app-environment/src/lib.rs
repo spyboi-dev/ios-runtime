@@ -428,27 +428,100 @@ pub fn ui_application_main(
 
 static SANDBOX_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Marker written into a sandbox root the sandbox itself created.
+/// Drop removes the whole tree only when this marker still reads
+/// back with the token this instance wrote; an unreadable or
+/// mismatched marker means the root's identity is unknown, and
+/// unknown identity never counts as owned.
+const SANDBOX_MARKER: &str = ".ios-runtime-sandbox-owned";
+const SANDBOX_MARKER_MAGIC: &str = "ios-runtime-sandbox-v1";
+
 /// The app sandbox: Documents, Library, Caches, tmp, and
-/// Library/Preferences, mapped under a host directory. The temp
-/// sandbox removes its directory on drop.
+/// Library/Preferences, mapped under a host directory.
+///
+/// Ownership: a root that did not pre-exist is created and marked
+/// by the sandbox, and drop removes the whole tree. A pre-existing
+/// root is never removed and foreign files under it survive drop;
+/// only the subtrees and files this sandbox itself created are
+/// removed.
 #[derive(Debug)]
 pub struct Sandbox {
     pub root: PathBuf,
+    /// True when this sandbox created `root` (it did not pre-exist)
+    /// and wrote the ownership marker into it.
+    owned_root: bool,
+    /// Token written into the ownership marker, re-checked on drop.
+    marker_token: String,
+    /// Topmost paths this sandbox created under `root`, deepest
+    /// last. Removed on drop when the root is not owned (or its
+    /// marker no longer proves ownership).
+    created: Vec<PathBuf>,
+    /// Files written through `write_file` into directories that
+    /// pre-existed, so drop can remove exactly those files.
+    created_files: std::sync::Mutex<Vec<PathBuf>>,
 }
 
 impl Sandbox {
     pub fn new(root: PathBuf) -> Result<Self, EnvError> {
+        let root_pre_existed = root.exists();
+        let mut created: Vec<PathBuf> = Vec::new();
         for dir in ["Documents", "Library", "Library/Caches", "Library/Preferences", "tmp"] {
+            // Record each path component that does not exist yet;
+            // create_dir_all would create it, so it is ours. A
+            // component already on disk belongs to whoever put it
+            // there and is never recorded.
+            let mut prefix = root.clone();
+            for part in Path::new(dir).components() {
+                prefix.push(part.as_os_str());
+                if !prefix.exists() && !created.contains(&prefix) {
+                    created.push(prefix.clone());
+                }
+            }
             fs::create_dir_all(root.join(dir))?;
         }
-        Ok(Self { root })
+        let n = SANDBOX_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let marker_token = format!("{SANDBOX_MARKER_MAGIC}:{}-{n}", std::process::id());
+        let owned_root = !root_pre_existed;
+        if owned_root {
+            if let Err(e) = fs::write(root.join(SANDBOX_MARKER), &marker_token) {
+                // We created this root, so removing it on the
+                // error path is proven-owned cleanup.
+                let _ = fs::remove_dir_all(&root);
+                return Err(e.into());
+            }
+        }
+        Ok(Self {
+            root,
+            owned_root,
+            marker_token,
+            created,
+            created_files: std::sync::Mutex::new(Vec::new()),
+        })
     }
 
     pub fn new_temp() -> Result<Self, EnvError> {
-        let n = SANDBOX_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let root = std::env::temp_dir()
-            .join(format!("ios-runtime-sandbox-{}-{n}", std::process::id()));
-        Self::new(root)
+        // Always owned: pick a root that does not exist yet so
+        // `new` creates and marks it. A stale directory left by a
+        // crashed process with a recycled pid is skipped, never
+        // adopted.
+        loop {
+            let n = SANDBOX_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let root = std::env::temp_dir()
+                .join(format!("ios-runtime-sandbox-{}-{n}", std::process::id()));
+            if !root.exists() {
+                return Self::new(root);
+            }
+        }
+    }
+
+    /// True when `root` carries this instance's ownership marker
+    /// with the exact token it wrote. Any read failure or mismatch
+    /// is false: unknown identity never counts as owned.
+    fn marker_proves_ownership(&self) -> bool {
+        match fs::read_to_string(self.root.join(SANDBOX_MARKER)) {
+            Ok(text) => text == self.marker_token,
+            Err(_) => false,
+        }
     }
 
     pub fn documents(&self) -> PathBuf {
@@ -472,7 +545,19 @@ impl Sandbox {
     }
 
     pub fn write_file(&self, dir: &Path, name: &str, bytes: &[u8]) -> Result<(), EnvError> {
-        fs::write(dir.join(name), bytes)?;
+        let path = dir.join(name);
+        let pre_existed = path.exists();
+        fs::write(&path, bytes)?;
+        // Track files we brought into existence so a drop over a
+        // pre-existing root removes exactly our files. A file that
+        // already existed keeps its foreign identity and stays.
+        if !pre_existed {
+            if let Ok(mut files) = self.created_files.lock() {
+                if !files.contains(&path) {
+                    files.push(path);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -483,7 +568,31 @@ impl Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        // Whole-tree removal requires proof: this sandbox created
+        // the root and its marker still reads back as written.
+        // Anything else (pre-existing root, missing or tampered
+        // marker) refuses the destructive path and removes only
+        // what this sandbox itself created.
+        if self.owned_root && self.marker_proves_ownership() {
+            let _ = fs::remove_dir_all(&self.root);
+            return;
+        }
+        if let Ok(files) = self.created_files.lock() {
+            for file in files.iter() {
+                let _ = fs::remove_file(file);
+            }
+        }
+        // Deepest first so a created subtree goes before its
+        // created parent; the root itself is never in `created`.
+        let mut created = self.created.clone();
+        created.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+        for path in &created {
+            if path.is_dir() {
+                let _ = fs::remove_dir_all(path);
+            } else if path.exists() {
+                let _ = fs::remove_file(path);
+            }
+        }
     }
 }
 
@@ -769,6 +878,97 @@ mod tests {
         assert!(sandbox.read_file(&sandbox.documents(), "missing.txt").is_err());
         sandbox.write_file(&sandbox.tmp(), "scratch.bin", &[1, 2, 3]).unwrap();
         assert_eq!(sandbox.read_file(&sandbox.tmp(), "scratch.bin").unwrap(), vec![1, 2, 3]);
+    }
+
+    fn unique_root(tag: &str) -> PathBuf {
+        let n = SANDBOX_COUNTER.fetch_add(1, Ordering::SeqCst);
+        std::env::temp_dir().join(format!(
+            "ios-runtime-ownership-{tag}-{}-{n}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn preexisting_root_foreign_files_survive_drop() {
+        let root = unique_root("preexisting");
+        let _ = fs::remove_dir_all(&root);
+        // Pre-existing root with foreign content, including a
+        // pre-existing Documents subtree holding a foreign file.
+        fs::create_dir_all(root.join("Documents")).unwrap();
+        fs::write(root.join("foreign.txt"), b"not yours").unwrap();
+        fs::write(root.join("Documents/keep.txt"), b"keep me").unwrap();
+        {
+            let sandbox = Sandbox::new(root.clone()).unwrap();
+            assert!(sandbox.documents().is_dir());
+            assert!(sandbox.caches().is_dir());
+            assert!(sandbox.tmp().is_dir());
+            // A pre-existing root is never marked as owned.
+            assert!(!root.join(SANDBOX_MARKER).exists());
+            sandbox
+                .write_file(&sandbox.documents(), "mine.txt", b"sandbox file")
+                .unwrap();
+            sandbox
+                .write_file(&sandbox.tmp(), "scratch.bin", &[9])
+                .unwrap();
+        }
+        // Root and every foreign file survive; only what the
+        // sandbox created (Library tree, tmp, its own file in the
+        // pre-existing Documents) is gone.
+        assert!(root.is_dir());
+        assert_eq!(fs::read(root.join("foreign.txt")).unwrap(), b"not yours");
+        assert_eq!(
+            fs::read(root.join("Documents/keep.txt")).unwrap(),
+            b"keep me"
+        );
+        assert!(!root.join("Documents/mine.txt").exists());
+        assert!(!root.join("Library").exists());
+        assert!(!root.join("tmp").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn owned_root_is_fully_removed_on_drop() {
+        let root = unique_root("owned");
+        let _ = fs::remove_dir_all(&root);
+        {
+            let sandbox = Sandbox::new(root.clone()).unwrap();
+            assert!(root.join(SANDBOX_MARKER).is_file());
+            sandbox
+                .write_file(&sandbox.documents(), "note.txt", b"hi")
+                .unwrap();
+        }
+        assert!(!root.exists());
+        // new_temp is always owned and removes its tree.
+        let temp_root;
+        {
+            let sandbox = Sandbox::new_temp().unwrap();
+            temp_root = sandbox.root.clone();
+            assert!(temp_root.is_dir());
+        }
+        assert!(!temp_root.exists());
+    }
+
+    #[test]
+    fn unreadable_marker_refuses_whole_tree_removal() {
+        let root = unique_root("tampered");
+        let _ = fs::remove_dir_all(&root);
+        {
+            let sandbox = Sandbox::new(root.clone()).unwrap();
+            fs::write(root.join("foreign.txt"), b"planted later").unwrap();
+            // Identity can no longer be proven: drop must refuse
+            // the whole-tree path.
+            fs::remove_file(root.join(SANDBOX_MARKER)).unwrap();
+        }
+        assert!(root.is_dir());
+        assert_eq!(
+            fs::read(root.join("foreign.txt")).unwrap(),
+            b"planted later"
+        );
+        // Proven-created subtrees are still cleaned up.
+        assert!(!root.join("Documents").exists());
+        assert!(!root.join("Library").exists());
+        assert!(!root.join("tmp").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
