@@ -7,8 +7,9 @@
 //!   receive frame 1's damage plus frame 2's, and blitting
 //!   that set repairs B byte-identically;
 //! - an epoch bump mid-diff forces a full-frame repair;
-//! - a 9th damage rect folds the set into its bounding
-//!   box;
+//! - a 9th sparse damage rect merges only the
+//!   least-inflating pair, keeping 8 rects and the other
+//!   rects exact (no bounding-box fold);
 //! - an unchanged frame copies zero bytes;
 //! - tiles clip at frame edges (non-multiple frame size).
 
@@ -143,7 +144,7 @@ fn epoch_bump_mid_diff_forces_full_copy() {
 }
 
 #[test]
-fn ninth_rect_folds_to_bounding_box() {
+fn ninth_sparse_rect_keeps_eight_rects() {
     let mut set = DamageSet::new();
     for i in 0..8 {
         set.add(DamageRect {
@@ -154,25 +155,33 @@ fn ninth_rect_folds_to_bounding_box() {
         });
     }
     assert_eq!(set.len(), 8, "eight rects stay eight");
-    set.add(DamageRect {
+    let ninth = DamageRect {
         x: 50,
         y: 500,
         w: 10,
         h: 10,
-    });
-    assert_eq!(
-        set.rects(),
-        &[DamageRect {
-            x: 0,
+    };
+    set.add(ninth);
+    // Only the least-inflating pair merges; the incoming
+    // rect and the untouched sparse rects keep exact
+    // bounds, and added area is the one pair's gap.
+    assert_eq!(set.len(), 8, "cap stays 8: {:?}", set.rects());
+    assert!(set.rects().contains(&ninth));
+    for i in 2..8 {
+        assert!(set.rects().contains(&DamageRect {
+            x: i * 100,
             y: 0,
-            w: 710,
-            h: 510
-        }],
-        "the ninth folds the set into its bounding box"
-    );
+            w: 10,
+            h: 10
+        }));
+    }
+    let total: u64 = set.rects().iter().map(|r| r.area()).sum();
+    assert_eq!(total, 9 * 100 + 900);
+    assert!(total < 710 * 510 / 100, "not a bounding-box fold");
 
-    // A present with nine changed spots blits one box and
-    // stays byte-identical to the full copy.
+    // A present with nine sparse changed spots blits 8
+    // rects, copies far less than a full frame, and stays
+    // byte-identical to the full copy.
     let (w, h) = (1000, 100);
     let mut canvas = PresentCanvas::default();
     let f1 = frame(w, h, [0, 0, 0, 255]);
@@ -192,12 +201,16 @@ fn ninth_rect_folds_to_bounding_box() {
         );
     }
     let rects_before = canvas.stats().rects;
+    let copied_before = canvas.stats().copied_bytes;
     let out = canvas.present(&f2, w, h, w, h, 0, 0, &[], false);
     assert_eq!(out, present_full_copy(&f2, w, h, w, h, 0, 0));
-    assert_eq!(canvas.stats().rects - rects_before, 1);
+    assert_eq!(canvas.stats().rects - rects_before, 8);
     assert_eq!(canvas.stats().full_presents, 1);
+    let copied = canvas.stats().copied_bytes - copied_before;
+    assert_eq!(copied, (114 * 4 + 7 * 16) * 4 * 2);
+    assert!(copied < (w * h * 4 * 2) as u64 / 10, "no full-screen blit");
 
-    // cap_rects folds a raw nine-rect list the same way.
+    // cap_rects caps a raw nine-rect list the same way.
     let nine: Vec<DamageRect> = (0..9)
         .map(|i| DamageRect {
             x: i * 100,
@@ -206,14 +219,36 @@ fn ninth_rect_folds_to_bounding_box() {
             h: 10,
         })
         .collect();
+    let capped = cap_rects(nine);
+    assert_eq!(capped.len(), 8);
+    assert_eq!(capped.iter().map(|r| r.area()).sum::<u64>(), 9 * 100 + 900);
+    assert!(capped.contains(&DamageRect {
+        x: 800,
+        y: 0,
+        w: 10,
+        h: 10
+    }));
+}
+
+#[test]
+fn corner_touch_and_l_shape_stay_two_rects() {
+    // Exact joins only: a corner touch or L-shape would
+    // copy clean pixels if merged, so both stay.
+    let mut set = DamageSet::new();
+    set.add(DamageRect { x: 0, y: 0, w: 10, h: 10 });
+    set.add(DamageRect { x: 10, y: 10, w: 5, h: 5 });
+    assert_eq!(set.len(), 2, "{:?}", set.rects());
+    let mut set = DamageSet::new();
+    set.add(DamageRect { x: 0, y: 0, w: 10, h: 10 });
+    set.add(DamageRect { x: 10, y: 0, w: 5, h: 5 });
+    assert_eq!(set.len(), 2, "{:?}", set.rects());
+    // Same column, touching spans: exact join.
+    let mut set = DamageSet::new();
+    set.add(DamageRect { x: 10, y: 0, w: 8, h: 10 });
+    set.add(DamageRect { x: 10, y: 10, w: 8, h: 6 });
     assert_eq!(
-        cap_rects(nine),
-        vec![DamageRect {
-            x: 0,
-            y: 0,
-            w: 810,
-            h: 10
-        }]
+        set.rects(),
+        &[DamageRect { x: 10, y: 0, w: 8, h: 16 }]
     );
 }
 

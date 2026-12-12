@@ -12,19 +12,30 @@
 //! The diff runs on tile hashes first: the frame is hashed
 //! in fixed 64x64 tiles (clipped at the edges) into u64
 //! hashes, and only tiles whose hash moved are scanned
-//! pixel by pixel for the exact changed bounds. An
+//! pixel by pixel for horizontal runs of changed pixels. An
 //! unchanged frame hashes identically and copies zero
 //! bytes. Tile hashing is a filter, never the damage
-//! itself: refined rects are pixel-exact, so copied bytes
+//! itself: refined rects cover exactly the changed
+//! pixels, so copied bytes
 //! match the row-diff path this replaces as the primary
 //! diff (`diff_rects` remains as the unfiltered form).
 //!
-//! Damage sets cap at 8 rects. Rects merge when they
-//! overlap or touch (a diagonal corner counts); a 9th rect
-//! folds the whole set into its single bounding box,
-//! because the blit pays a fan-out per rect and a frame
-//! changed in more places is cheaper as one box. Folding
-//! only ever widens coverage, so byte-identity holds.
+//! Damage sets cap at 8 rects. Rects join only when the
+//! join adds no clean pixels: containment, or the same x
+//! and width (or same y and height) with touching spans.
+//! A corner touch or an L-shape stays two rects, where a
+//! touch-merge would copy the clean quadrant too. At the
+//! cap, overflow merges only the least-inflating pair
+//! (added area = union area minus the pair's covered
+//! area, scored over the eight saved rects plus the
+//! incoming one) instead of folding the whole set into
+//! one bounding box, so sparse damage at nine places
+//! stays sparse. Merging only ever widens coverage, so
+//! byte-identity holds. Changed tiles emit horizontal
+//! runs, and the pixel diff emits horizontal runs of
+//! changed pixels, so no clean pixel is copied below
+//! the cap (OneiOS #270 semantics, oracle only:
+//! `docs/reference/oneios.md`).
 //!
 //! Rotating buffers accumulate damage per buffer
 //! (`BufferChain`): frame damage is added to every
@@ -115,8 +126,8 @@ use std::time::{Duration, Instant};
 /// clip at the right and bottom frame edges.
 pub const TILE_SIZE: u32 = 64;
 
-/// Most rects a damage set keeps before folding into its
-/// bounding box.
+/// Most rects a damage set keeps; overflow merges the
+/// least-inflating pair back down to this many.
 pub const MAX_DAMAGE_RECTS: usize = 8;
 
 /// Fewest tiles a frame needs before parallel hashing
@@ -161,14 +172,59 @@ impl DamageRect {
         self.y + self.h
     }
 
-    /// True when the rects overlap or touch (touching rects
-    /// merge for free: one blit covers both). A diagonal
-    /// corner touch counts.
-    fn touches(&self, other: &DamageRect) -> bool {
-        self.x <= other.right()
-            && other.x <= self.right()
+    fn contains(&self, other: &DamageRect) -> bool {
+        self.x <= other.x
+            && self.y <= other.y
+            && self.right() >= other.right()
+            && self.bottom() >= other.bottom()
+    }
+
+    /// The join of two rects when it adds no clean pixels,
+    /// else `None`: one rect contains the other, or both
+    /// share x and width with touching (or overlapping) y
+    /// spans, or share y and height with touching x spans.
+    /// A corner touch or an L-shape has no exact join.
+    fn exact_join(&self, other: &DamageRect) -> Option<DamageRect> {
+        if self.contains(other) {
+            return Some(*self);
+        }
+        if other.contains(self) {
+            return Some(*other);
+        }
+        if self.x == other.x
+            && self.w == other.w
             && self.y <= other.bottom()
             && other.y <= self.bottom()
+        {
+            return Some(self.union(other));
+        }
+        if self.y == other.y
+            && self.h == other.h
+            && self.x <= other.right()
+            && other.x <= self.right()
+        {
+            return Some(self.union(other));
+        }
+        None
+    }
+
+    /// Area covered by both rects (their intersection).
+    fn overlap_area(&self, other: &DamageRect) -> u64 {
+        let w = self
+            .right()
+            .min(other.right())
+            .saturating_sub(self.x.max(other.x));
+        let h = self
+            .bottom()
+            .min(other.bottom())
+            .saturating_sub(self.y.max(other.y));
+        w as u64 * h as u64
+    }
+
+    /// Clean pixels a union of the two rects would add:
+    /// union area minus the area the pair already covers.
+    fn added_area(&self, other: &DamageRect) -> u64 {
+        self.union(other).area() - (self.area() + other.area() - self.overlap_area(other))
     }
 
     fn union(&self, other: &DamageRect) -> DamageRect {
@@ -195,25 +251,40 @@ impl DamageRect {
     }
 }
 
-/// Merge overlapping or touching rects until stable. The
-/// result never covers less than the input union.
+/// Join rects whose join adds no clean pixels (see
+/// `DamageRect::exact_join`) until stable. The result
+/// covers exactly the input union: no clean pixel is
+/// added and none is dropped.
 pub fn coalesce(mut rects: Vec<DamageRect>) -> Vec<DamageRect> {
     rects.retain(|r| r.w > 0 && r.h > 0);
-    let mut merged = true;
-    while merged {
-        merged = false;
-        let mut out: Vec<DamageRect> = Vec::with_capacity(rects.len());
-        for rect in rects.drain(..) {
-            if let Some(hit) = out.iter_mut().find(|r| r.touches(&rect)) {
-                *hit = hit.union(&rect);
-                merged = true;
+    coalesce_in_place(&mut rects);
+    rects
+}
+
+fn coalesce_in_place(rects: &mut Vec<DamageRect>) {
+    let mut i = 0;
+    while i < rects.len() {
+        let mut j = i + 1;
+        let mut joined = false;
+        while j < rects.len() {
+            if let Some(join) = rects[i].exact_join(&rects[j]) {
+                rects[i] = join;
+                rects.remove(j);
+                joined = true;
             } else {
-                out.push(rect);
+                j += 1;
             }
         }
-        rects = out;
+        // A join can enable an exact join with an earlier
+        // rect (containment after a span join), so restart
+        // the scan; rect counts here are small (a capped
+        // set plus one), and tile runs join in one pass.
+        if joined {
+            i = 0;
+        } else {
+            i += 1;
+        }
     }
-    rects
 }
 
 /// The single bounding box of a rect set, or `None` when
@@ -222,21 +293,67 @@ pub fn bounding_box(rects: &[DamageRect]) -> Option<DamageRect> {
     rects.iter().copied().reduce(|a, b| a.union(&b))
 }
 
-/// Coalesce, then fold to one bounding box when more than
-/// `MAX_DAMAGE_RECTS` rects remain.
-pub fn cap_rects(rects: Vec<DamageRect>) -> Vec<DamageRect> {
-    let rects = coalesce(rects);
-    if rects.len() > MAX_DAMAGE_RECTS {
-        bounding_box(&rects).into_iter().collect()
-    } else {
-        rects
+/// Merge the least-inflating pair in `rects`: the pair
+/// whose union adds the fewest clean pixels (added area
+/// = union area minus the pair's covered area). Ties go
+/// to the smaller union, then the earliest pair, so the
+/// choice is deterministic. The merged rect may then
+/// exact-join a neighbour; the caller re-coalesces.
+fn merge_least_inflating_pair(rects: &mut Vec<DamageRect>) {
+    debug_assert!(rects.len() >= 2);
+    let mut best: Option<(u64, u64, usize, usize)> = None;
+    for i in 0..rects.len() {
+        for j in i + 1..rects.len() {
+            let score = (
+                rects[i].added_area(&rects[j]),
+                rects[i].union(&rects[j]).area(),
+                i,
+                j,
+            );
+            if best.is_none_or(|b| score < b) {
+                best = Some(score);
+            }
+        }
+    }
+    let (_, _, i, j) = best.expect("at least one pair");
+    rects[i] = rects[i].union(&rects[j]);
+    rects.remove(j);
+}
+
+/// Insert one rect into a capped set: exact-join what
+/// joins for free, and while more than `MAX_DAMAGE_RECTS`
+/// remain merge only the least-inflating pair. With a
+/// full set plus the incoming rect that is at most 36
+/// pair scores, and every other rect keeps its exact
+/// bounds.
+fn insert_capped(rects: &mut Vec<DamageRect>, rect: DamageRect) {
+    if rect.w == 0 || rect.h == 0 {
+        return;
+    }
+    rects.push(rect);
+    coalesce_in_place(rects);
+    while rects.len() > MAX_DAMAGE_RECTS {
+        merge_least_inflating_pair(rects);
+        coalesce_in_place(rects);
     }
 }
 
-/// A set of damage rects with the merge and cap rules
-/// applied on every addition: rects coalesce when they
-/// overlap or touch, and a set that would keep a 9th rect
-/// folds into its bounding box.
+/// Exact-join, then cap at `MAX_DAMAGE_RECTS` rects by
+/// merging least-inflating pairs. Rects fold in one at a
+/// time, matching `DamageSet::add`, so a long sparse list
+/// never folds into one bounding box.
+pub fn cap_rects(rects: Vec<DamageRect>) -> Vec<DamageRect> {
+    let mut capped = Vec::with_capacity(MAX_DAMAGE_RECTS);
+    for rect in rects {
+        insert_capped(&mut capped, rect);
+    }
+    capped
+}
+
+/// A set of damage rects with the join and cap rules
+/// applied on every addition: rects exact-join when the
+/// join adds no clean pixels, and a set that would keep
+/// a 9th rect merges only its least-inflating pair.
 #[derive(Clone, Debug, Default)]
 pub struct DamageSet {
     rects: Vec<DamageRect>,
@@ -261,11 +378,7 @@ impl DamageSet {
 
     /// Add one rect (zero-area rects are dropped).
     pub fn add(&mut self, rect: DamageRect) {
-        if rect.w == 0 || rect.h == 0 {
-            return;
-        }
-        self.rects.push(rect);
-        self.rects = cap_rects(std::mem::take(&mut self.rects));
+        insert_capped(&mut self.rects, rect);
     }
 
     /// Add one rect clipped to the frame; rects fully
@@ -292,60 +405,106 @@ impl DamageSet {
     }
 }
 
-/// Damage between two same-size RGBA frames: one rect per
-/// run of changed rows, spanning the changed columns of
-/// those rows. Rows are compared as whole slices first, so
-/// unchanged rows cost one memcmp. This is the unfiltered
-/// diff; presents run `tile_refined_diff_rects`, which
-/// produces the same rects after a tile-hash filter.
+/// Accumulates horizontal runs row by row, joining a run
+/// vertically into the previous row's run when both share
+/// x and width (an exact join: no clean pixels added).
+/// Runs that do not continue close out. This is the only
+/// vertical join the pixel diff makes, so diff rects
+/// cover exactly the changed pixels.
+#[derive(Default)]
+struct RunAccumulator {
+    done: Vec<DamageRect>,
+    open: Vec<DamageRect>,
+}
+
+impl RunAccumulator {
+    fn add_row(&mut self, y: u32, runs: &[(u32, u32)]) {
+        let mut next_open = Vec::with_capacity(runs.len());
+        let mut open = std::mem::take(&mut self.open).into_iter().peekable();
+        for &(x, w) in runs {
+            // Close open rects starting left of this run;
+            // they cannot continue on this row.
+            while open.peek().is_some_and(|r| r.x < x) {
+                self.done.push(open.next().expect("peeked"));
+            }
+            match open.peek() {
+                Some(r) if r.x == x && r.w == w && r.bottom() == y => {
+                    let mut rect = open.next().expect("peeked");
+                    rect.h += 1;
+                    next_open.push(rect);
+                }
+                _ => next_open.push(DamageRect { x, y, w, h: 1 }),
+            }
+        }
+        self.done.extend(open);
+        self.open = next_open;
+    }
+
+    fn finish(mut self) -> Vec<DamageRect> {
+        self.done.extend(self.open);
+        self.done
+    }
+}
+
+/// Horizontal runs of changed pixels in one row, as
+/// (x, width) pairs in x order. `segments` are the x
+/// ranges to scan (the whole row, or the row's changed
+/// tiles); pixels outside them count as unchanged, and a
+/// run continues across a segment boundary only when the
+/// changed pixels are contiguous.
+fn row_changed_runs(
+    fresh_row: &[u8],
+    retained_row: &[u8],
+    segments: &[(u32, u32)],
+) -> Vec<(u32, u32)> {
+    let mut runs = Vec::new();
+    let mut run_start: Option<u32> = None;
+    let mut prev_x = 0u32;
+    for &(x0, x1) in segments {
+        for x in x0..x1 {
+            let i = x as usize * 4;
+            if fresh_row[i..i + 4] != retained_row[i..i + 4] {
+                if run_start.is_none() || x != prev_x + 1 {
+                    if let Some(start) = run_start.take() {
+                        runs.push((start, prev_x - start + 1));
+                    }
+                    run_start = Some(x);
+                }
+                prev_x = x;
+            }
+        }
+    }
+    if let Some(start) = run_start {
+        runs.push((start, prev_x - start + 1));
+    }
+    runs
+}
+
+/// Damage between two same-size RGBA frames: horizontal
+/// runs of changed pixels, joined vertically only where
+/// consecutive rows share the run's x and width, so the
+/// rects cover exactly the changed pixels. Rows are
+/// compared as whole slices first, so unchanged rows cost
+/// one memcmp. This is the unfiltered diff; presents run
+/// `tile_refined_diff_rects`, which produces the same
+/// rects after a tile-hash filter.
 pub fn diff_rects(fresh: &[u8], retained: &[u8], w: u32, h: u32) -> Vec<DamageRect> {
     let row_bytes = (w * 4) as usize;
     if fresh.len() != retained.len() || fresh.len() != row_bytes * h as usize {
         return vec![DamageRect::full(w, h)];
     }
-    let mut rects = Vec::new();
-    let mut band: Option<DamageRect> = None;
-    for y in 0..h as usize {
-        let row = y * row_bytes;
+    let mut acc = RunAccumulator::default();
+    for y in 0..h {
+        let row = y as usize * row_bytes;
         let f = &fresh[row..row + row_bytes];
         let r = &retained[row..row + row_bytes];
         if f == r {
-            if let Some(done) = band.take() {
-                rects.push(done);
-            }
-            continue;
-        }
-        // Changed columns in this row, pixel granularity.
-        let mut min_x = w as usize;
-        let mut max_x = 0usize;
-        for x in 0..w as usize {
-            if f[x * 4..x * 4 + 4] != r[x * 4..x * 4 + 4] {
-                min_x = min_x.min(x);
-                max_x = x;
-            }
-        }
-        let row_rect = DamageRect {
-            x: min_x as u32,
-            y: y as u32,
-            w: (max_x - min_x + 1) as u32,
-            h: 1,
-        };
-        match &mut band {
-            Some(b) if b.bottom() == y as u32 => {
-                *b = b.union(&row_rect);
-            }
-            _ => {
-                if let Some(done) = band.take() {
-                    rects.push(done);
-                }
-                band = Some(row_rect);
-            }
+            acc.add_row(y, &[]);
+        } else {
+            acc.add_row(y, &row_changed_runs(f, r, &[(0, w)]));
         }
     }
-    if let Some(done) = band.take() {
-        rects.push(done);
-    }
-    rects
+    acc.finish()
 }
 
 /// Tile grid dimensions for a frame: (tiles across, tiles
@@ -685,10 +844,12 @@ fn changed_tiles(fresh: &[u64], retained: &[u64]) -> Vec<bool> {
         .collect()
 }
 
-/// Tile-aligned damage: one rect per changed tile,
-/// coalesced. Coarser than the refined diff (a changed
-/// tile copies whole), exact in coverage: every changed
-/// pixel lies inside a changed tile.
+/// Tile-aligned damage: horizontal runs of changed
+/// tiles, exact-joined vertically where consecutive tile
+/// rows share a run's x and width. Coarser than the
+/// refined diff (a changed tile copies whole), exact in
+/// coverage: every changed pixel lies inside a changed
+/// tile, and no unchanged tile is copied.
 pub fn tile_diff_rects(fresh: &[u8], retained: &[u8], w: u32, h: u32) -> Vec<DamageRect> {
     if fresh.len() != (w * h * 4) as usize || retained.len() != fresh.len() {
         return vec![DamageRect::full(w, h)];
@@ -700,10 +861,24 @@ pub fn tile_diff_rects(fresh: &[u8], retained: &[u8], w: u32, h: u32) -> Vec<Dam
     let (tiles_x, tiles_y) = tile_grid(w, h);
     let mut rects = Vec::new();
     for ty in 0..tiles_y {
-        for tx in 0..tiles_x {
-            if changed[(ty * tiles_x + tx) as usize] {
-                rects.push(tile_rect(tx, ty, w, h));
+        let mut tx = 0;
+        while tx < tiles_x {
+            if !changed[(ty * tiles_x + tx) as usize] {
+                tx += 1;
+                continue;
             }
+            let run_start = tx;
+            while tx < tiles_x && changed[(ty * tiles_x + tx) as usize] {
+                tx += 1;
+            }
+            let x = run_start * TILE_SIZE;
+            let y = ty * TILE_SIZE;
+            rects.push(DamageRect {
+                x,
+                y,
+                w: (tx * TILE_SIZE).min(w) - x,
+                h: TILE_SIZE.min(h - y),
+            });
         }
     }
     coalesce(rects)
@@ -711,10 +886,10 @@ pub fn tile_diff_rects(fresh: &[u8], retained: &[u8], w: u32, h: u32) -> Vec<Dam
 
 /// Pixel-exact damage with a tile-hash filter: tiles whose
 /// hash is unchanged are skipped without a pixel scan, and
-/// changed tiles are scanned for the exact changed bounds,
-/// banded per run of changed rows exactly as `diff_rects`
-/// bands them. The result equals `diff_rects` whenever
-/// equal hashes mean equal tiles.
+/// changed tiles are scanned for horizontal runs of
+/// changed pixels exactly as `diff_rects` emits them. The
+/// result equals `diff_rects` whenever equal hashes mean
+/// equal tiles.
 pub fn tile_refined_diff_rects(fresh: &[u8], retained: &[u8], w: u32, h: u32) -> Vec<DamageRect> {
     if fresh.len() != (w * h * 4) as usize || retained.len() != fresh.len() {
         return vec![DamageRect::full(w, h)];
@@ -726,7 +901,9 @@ pub fn tile_refined_diff_rects(fresh: &[u8], retained: &[u8], w: u32, h: u32) ->
     refined_rects(fresh, retained, w, h, &changed)
 }
 
-/// Banded pixel scan restricted to changed tiles.
+/// Horizontal-run pixel scan restricted to changed
+/// tiles: same runs and vertical exact joins as
+/// `diff_rects`, scanning only changed tiles' pixels.
 fn refined_rects(
     fresh: &[u8],
     retained: &[u8],
@@ -736,62 +913,30 @@ fn refined_rects(
 ) -> Vec<DamageRect> {
     let (tiles_x, _) = tile_grid(w, h);
     let row_bytes = (w * 4) as usize;
-    let mut rects = Vec::new();
-    let mut band: Option<DamageRect> = None;
-    for y in 0..h as usize {
-        let ty = y as u32 / TILE_SIZE;
-        let row = y * row_bytes;
-        let f = &fresh[row..row + row_bytes];
-        let r = &retained[row..row + row_bytes];
-        let mut min_x = w as usize;
-        let mut max_x = 0usize;
-        let mut row_changed = false;
+    let mut acc = RunAccumulator::default();
+    let mut segments: Vec<(u32, u32)> = Vec::new();
+    for y in 0..h {
+        let ty = y / TILE_SIZE;
+        segments.clear();
         for tx in 0..tiles_x {
-            if !changed
+            if changed
                 .get((ty * tiles_x + tx) as usize)
                 .copied()
                 .unwrap_or(true)
             {
-                continue;
-            }
-            let x0 = (tx * TILE_SIZE) as usize;
-            let x1 = ((tx + 1) * TILE_SIZE).min(w) as usize;
-            for x in x0..x1 {
-                if f[x * 4..x * 4 + 4] != r[x * 4..x * 4 + 4] {
-                    min_x = min_x.min(x);
-                    max_x = x;
-                    row_changed = true;
-                }
+                segments.push((tx * TILE_SIZE, ((tx + 1) * TILE_SIZE).min(w)));
             }
         }
-        if !row_changed {
-            if let Some(done) = band.take() {
-                rects.push(done);
-            }
+        if segments.is_empty() {
+            acc.add_row(y, &[]);
             continue;
         }
-        let row_rect = DamageRect {
-            x: min_x as u32,
-            y: y as u32,
-            w: (max_x - min_x + 1) as u32,
-            h: 1,
-        };
-        match &mut band {
-            Some(b) if b.bottom() == y as u32 => {
-                *b = b.union(&row_rect);
-            }
-            _ => {
-                if let Some(done) = band.take() {
-                    rects.push(done);
-                }
-                band = Some(row_rect);
-            }
-        }
+        let row = y as usize * row_bytes;
+        let f = &fresh[row..row + row_bytes];
+        let r = &retained[row..row + row_bytes];
+        acc.add_row(y, &row_changed_runs(f, r, &segments));
     }
-    if let Some(done) = band.take() {
-        rects.push(done);
-    }
-    rects
+    acc.finish()
 }
 
 /// Clipped area of the changed tiles: the sum of
@@ -2244,8 +2389,10 @@ mod tests {
     }
 
     #[test]
-    fn coalesce_merges_diagonal_corner_touch() {
-        let out = coalesce(vec![
+    fn coalesce_corner_touch_and_l_shape_stay_two_rects() {
+        // Diagonal corner touch: joining would copy the two
+        // clean quadrants, so both rects stay exact.
+        let corner = vec![
             DamageRect {
                 x: 0,
                 y: 0,
@@ -2258,15 +2405,286 @@ mod tests {
                 w: 5,
                 h: 5,
             },
-        ]);
+        ];
+        assert_eq!(coalesce(corner.clone()), corner);
+        // L-shape: edge-touching but neither span matches.
+        let ell = vec![
+            DamageRect {
+                x: 0,
+                y: 0,
+                w: 10,
+                h: 10,
+            },
+            DamageRect {
+                x: 10,
+                y: 0,
+                w: 5,
+                h: 5,
+            },
+        ];
+        assert_eq!(coalesce(ell.clone()), ell);
+        // Partial overlap with offset spans is also an L.
+        let overlap = vec![
+            DamageRect {
+                x: 0,
+                y: 0,
+                w: 10,
+                h: 10,
+            },
+            DamageRect {
+                x: 5,
+                y: 5,
+                w: 10,
+                h: 10,
+            },
+        ];
+        assert_eq!(coalesce(overlap.clone()), overlap);
+        // No clean-pixel inflation below the cap.
+        let mut set = DamageSet::new();
+        set.add_all(&corner);
+        set.add_all(&ell[1..]);
+        let covered: u64 = set.rects().iter().map(|r| r.area()).sum();
+        assert_eq!(covered, 100 + 25 + 25);
+    }
+
+    #[test]
+    fn coalesce_exact_joins_containment_and_same_span() {
+        // Containment joins for free.
         assert_eq!(
-            out,
+            coalesce(vec![
+                DamageRect {
+                    x: 0,
+                    y: 0,
+                    w: 20,
+                    h: 20
+                },
+                DamageRect {
+                    x: 5,
+                    y: 5,
+                    w: 4,
+                    h: 4
+                },
+            ]),
             vec![DamageRect {
                 x: 0,
                 y: 0,
-                w: 15,
+                w: 20,
+                h: 20
+            }]
+        );
+        // Same column (x and width), touching y spans.
+        assert_eq!(
+            coalesce(vec![
+                DamageRect {
+                    x: 10,
+                    y: 0,
+                    w: 8,
+                    h: 10
+                },
+                DamageRect {
+                    x: 10,
+                    y: 10,
+                    w: 8,
+                    h: 6
+                },
+                DamageRect {
+                    x: 10,
+                    y: 30,
+                    w: 8,
+                    h: 6
+                },
+            ]),
+            vec![
+                DamageRect {
+                    x: 10,
+                    y: 0,
+                    w: 8,
+                    h: 16
+                },
+                DamageRect {
+                    x: 10,
+                    y: 30,
+                    w: 8,
+                    h: 6
+                },
+            ]
+        );
+        // Same column, overlapping y spans.
+        assert_eq!(
+            coalesce(vec![
+                DamageRect {
+                    x: 10,
+                    y: 0,
+                    w: 8,
+                    h: 10
+                },
+                DamageRect {
+                    x: 10,
+                    y: 5,
+                    w: 8,
+                    h: 10
+                },
+            ]),
+            vec![DamageRect {
+                x: 10,
+                y: 0,
+                w: 8,
                 h: 15
             }]
+        );
+    }
+
+    #[test]
+    fn tile_runs_join_same_column_and_stay_l_shaped() {
+        // Changes in tiles (0,0) and (0,1): one vertical
+        // rect, exact.
+        let (w, h) = (192, 192);
+        let a = frame(w, h, [0, 0, 0, 255]);
+        let mut b = a.clone();
+        paint(
+            &mut b,
+            w,
+            DamageRect {
+                x: 1,
+                y: 1,
+                w: 2,
+                h: 2,
+            },
+            [255, 0, 0, 255],
+        );
+        paint(
+            &mut b,
+            w,
+            DamageRect {
+                x: 1,
+                y: 65,
+                w: 2,
+                h: 2,
+            },
+            [255, 0, 0, 255],
+        );
+        assert_eq!(
+            tile_diff_rects(&b, &a, w, h),
+            vec![DamageRect {
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 128
+            }]
+        );
+        // A horizontal run of three tiles is one rect.
+        let mut c = a.clone();
+        for tx in 0..3 {
+            paint(
+                &mut c,
+                w,
+                DamageRect {
+                    x: tx * 64 + 1,
+                    y: 1,
+                    w: 2,
+                    h: 2,
+                },
+                [255, 0, 0, 255],
+            );
+        }
+        assert_eq!(
+            tile_diff_rects(&c, &a, w, h),
+            vec![DamageRect {
+                x: 0,
+                y: 0,
+                w: 192,
+                h: 64
+            }]
+        );
+        // L of tiles (0,0), (1,0), (0,1) stays two rects:
+        // the clean tile (1,1) is not copied.
+        let mut d = a.clone();
+        paint(
+            &mut d,
+            w,
+            DamageRect {
+                x: 1,
+                y: 1,
+                w: 2,
+                h: 2,
+            },
+            [255, 0, 0, 255],
+        );
+        paint(
+            &mut d,
+            w,
+            DamageRect {
+                x: 65,
+                y: 1,
+                w: 2,
+                h: 2,
+            },
+            [255, 0, 0, 255],
+        );
+        paint(
+            &mut d,
+            w,
+            DamageRect {
+                x: 1,
+                y: 65,
+                w: 2,
+                h: 2,
+            },
+            [255, 0, 0, 255],
+        );
+        let rects = tile_diff_rects(&d, &a, w, h);
+        assert_eq!(rects.len(), 2, "{rects:?}");
+        assert_eq!(rects.iter().map(|r| r.area()).sum::<u64>(), 3 * 64 * 64);
+    }
+
+    #[test]
+    fn diff_emits_horizontal_runs_without_gap_inflation() {
+        let a = frame(40, 20, [0, 0, 0, 255]);
+        let mut b = a.clone();
+        // Two spots on the same rows, clean gap between:
+        // two rects, the gap is not copied.
+        paint(
+            &mut b,
+            40,
+            DamageRect {
+                x: 2,
+                y: 3,
+                w: 4,
+                h: 3,
+            },
+            [255, 0, 0, 255],
+        );
+        paint(
+            &mut b,
+            40,
+            DamageRect {
+                x: 30,
+                y: 3,
+                w: 4,
+                h: 3,
+            },
+            [255, 0, 0, 255],
+        );
+        assert_eq!(
+            diff_rects(&b, &a, 40, 20),
+            vec![
+                DamageRect {
+                    x: 2,
+                    y: 3,
+                    w: 4,
+                    h: 3
+                },
+                DamageRect {
+                    x: 30,
+                    y: 3,
+                    w: 4,
+                    h: 3
+                },
+            ]
+        );
+        assert_eq!(
+            tile_refined_diff_rects(&b, &a, 40, 20),
+            diff_rects(&b, &a, 40, 20)
         );
     }
 
@@ -2544,9 +2962,9 @@ mod tests {
     }
 
     #[test]
-    fn ninth_rect_folds_set_to_bounding_box() {
+    fn ninth_sparse_rect_merges_least_inflating_pair() {
         let mut set = DamageSet::new();
-        // Eight disjoint rects stay eight.
+        // Eight disjoint rects stay eight, exact.
         for i in 0..8 {
             set.add(DamageRect {
                 x: i * 100,
@@ -2556,23 +2974,45 @@ mod tests {
             });
         }
         assert_eq!(set.len(), 8);
-        // The ninth folds the set into one bounding box.
-        set.add(DamageRect {
+        // The ninth, far below, merges only the
+        // least-inflating pair (the first two neighbours:
+        // added area 900) and keeps every other rect,
+        // including the incoming one, at its exact bounds.
+        let ninth = DamageRect {
             x: 50,
             y: 500,
             w: 10,
             h: 10,
-        });
-        assert_eq!(
-            set.rects(),
-            &[DamageRect {
-                x: 0,
-                y: 0,
-                w: 710,
-                h: 510
-            }]
-        );
-        // cap_rects applies the same fold directly.
+        };
+        set.add(ninth);
+        assert_eq!(set.len(), MAX_DAMAGE_RECTS);
+        assert!(set.rects().contains(&ninth), "{:?}", set.rects());
+        for i in 2..8 {
+            assert!(
+                set.rects().contains(&DamageRect {
+                    x: i * 100,
+                    y: 0,
+                    w: 10,
+                    h: 10
+                }),
+                "rect {i} preserved: {:?}",
+                set.rects()
+            );
+        }
+        assert!(set.rects().contains(&DamageRect {
+            x: 0,
+            y: 0,
+            w: 110,
+            h: 10
+        }));
+        // Added area is bounded by the one pair merge, far
+        // below the old 710x510 bounding-box fold.
+        let total: u64 = set.rects().iter().map(|r| r.area()).sum();
+        assert_eq!(total, 9 * 100 + 900);
+        assert!(total < 710 * 510 / 100);
+
+        // cap_rects applies the same cap directly: nine in
+        // a row keep 8 rects, first pair merged.
         let nine: Vec<DamageRect> = (0..9)
             .map(|i| DamageRect {
                 x: i * 100,
@@ -2581,15 +3021,15 @@ mod tests {
                 h: 10,
             })
             .collect();
-        assert_eq!(
-            cap_rects(nine),
-            vec![DamageRect {
-                x: 0,
-                y: 0,
-                w: 810,
-                h: 10
-            }]
-        );
+        let capped = cap_rects(nine);
+        assert_eq!(capped.len(), MAX_DAMAGE_RECTS);
+        assert_eq!(capped.iter().map(|r| r.area()).sum::<u64>(), 9 * 100 + 900);
+        assert!(capped.contains(&DamageRect {
+            x: 800,
+            y: 0,
+            w: 10,
+            h: 10
+        }));
     }
 
     #[test]
@@ -2613,11 +3053,19 @@ mod tests {
             );
         }
         let rects_before = canvas.stats().rects;
+        let copied_before = canvas.stats().copied_bytes;
         let out = canvas.present(&f2, w, h, w, h, 0, 0, &[], false);
         assert_eq!(out, present_full_copy(&f2, w, h, w, h, 0, 0));
-        // Nine changed spots fold into one bounding-box blit.
-        assert_eq!(canvas.stats().rects - rects_before, 1);
+        // Nine sparse spots cap at 8 rects (one
+        // least-inflating pair merged), never one
+        // full-width bounding-box blit.
+        assert_eq!(canvas.stats().rects - rects_before, 8);
         assert_eq!(canvas.stats().full_presents, 1);
+        // Copied area: merged pair 114x4 plus seven exact
+        // 4x4 spots, both blits; far under a full frame.
+        let copied = canvas.stats().copied_bytes - copied_before;
+        assert_eq!(copied, (114 * 4 + 7 * 16) * 4 * 2);
+        assert!(copied < (w * h * 4 * 2) as u64 / 10);
     }
 
     #[test]
