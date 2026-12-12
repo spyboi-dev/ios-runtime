@@ -18,6 +18,7 @@ pub mod events;
 pub mod exceptions;
 pub mod files;
 pub mod iokit;
+pub mod jetsam;
 pub mod launchd;
 pub mod mach_ports;
 pub mod mach_vm;
@@ -637,6 +638,11 @@ pub struct DarwinLayer {
     heap_break: u64,
     /// Recorded `madvise` calls: (addr, len, advice).
     madvise_log: Vec<(u64, u64, u32)>,
+    /// Jetsam shedding policy: shared memorystatus level,
+    /// respawn cooldowns, tick budget. The level cell is
+    /// shared, so guest handles and the sysctl surface read it
+    /// live.
+    jetsam: jetsam::JetsamPolicy,
     /// kqueues created by `kqueue()`, by id.
     kqueues: HashMap<u32, events::Kqueue>,
     next_kq: u32,
@@ -698,6 +704,7 @@ impl DarwinLayer {
             heap_break: 0,
             madvise_log: Vec::new(),
             kqueues: HashMap::new(),
+            jetsam: jetsam::JetsamPolicy::new(),
             next_kq: 1,
             eventlinks: eventlink::EventlinkRegistry::new(),
             identity_tokens: eventlink::TaskIdentityRegistry::new(),
@@ -1599,6 +1606,11 @@ impl DarwinLayer {
             "kern.osrelease" => Ok(SysctlValue::String("23.0.0".to_string())),
             "kern.ostype" => Ok(SysctlValue::String("Darwin".to_string())),
             "kern.hostname" => Ok(SysctlValue::String("iphone".to_string())),
+            // Live, not a fixed test value: guests cache-trim
+            // on this level, so it tracks host pressure.
+            "kern.memorystatus_level" => Ok(SysctlValue::Integer(
+                self.jetsam.memorystatus_get_level() as i64,
+            )),
             _ => Err(DarwinError::InvalidArgument {
                 call: "sysctl unknown name",
                 value: 0,
@@ -1609,6 +1621,25 @@ impl DarwinLayer {
     /// Alias for `sysctl`, matching the `sysctlbyname` entry point.
     pub fn sysctlbyname(&self, name: &str) -> Result<SysctlValue, DarwinError> {
         self.sysctl(name)
+    }
+
+    /// `memorystatus_get_level`: host available memory as a
+    /// percentage 0..=100, read live from the shared cell.
+    pub fn memorystatus_get_level(&self) -> u8 {
+        self.jetsam.memorystatus_get_level()
+    }
+
+    /// The shared memorystatus level handle. Clones read the
+    /// same cell live; hand one to each guest process instead
+    /// of copying the level at fork.
+    pub fn memorystatus_level_handle(&self) -> jetsam::SharedLevel {
+        self.jetsam.level_handle()
+    }
+
+    /// The jetsam shedding policy, for the host tick that
+    /// samples pressure and sheds guest processes.
+    pub fn jetsam_policy_mut(&mut self) -> &mut jetsam::JetsamPolicy {
+        &mut self.jetsam
     }
 
     // ------------------------------------------------------------ vm calls
@@ -4739,6 +4770,30 @@ mod tests {
             layer.sysctl("kern.nonexistent"),
             Err(DarwinError::InvalidArgument { .. })
         ));
+    }
+
+    #[test]
+    fn memorystatus_level_sysctl_reads_live() {
+        let layer = DarwinLayer::new();
+        // Unsampled: fully available, no shed pressure claimed.
+        assert_eq!(layer.memorystatus_get_level(), 100);
+        assert_eq!(
+            layer.sysctl("kern.memorystatus_level").unwrap(),
+            SysctlValue::Integer(100)
+        );
+        // A handle taken before pressure rose reads the fall
+        // live through both surfaces; nothing is fork-copied.
+        let guest = layer.memorystatus_level_handle();
+        guest.update_from(jetsam::MemInfo {
+            total_kb: 8_000_000,
+            available_kb: 880_000,
+        });
+        assert_eq!(guest.get_level(), 11);
+        assert_eq!(layer.memorystatus_get_level(), 11);
+        assert_eq!(
+            layer.sysctlbyname("kern.memorystatus_level").unwrap(),
+            SysctlValue::Integer(11)
+        );
     }
 
     #[test]

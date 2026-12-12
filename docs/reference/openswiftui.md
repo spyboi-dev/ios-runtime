@@ -44,3 +44,29 @@ rediscovered later.
 - `37c6abe` (#1304): `accessibilityHidden` modifiers implemented.
   Registry coverage for SwiftUI accessibility surface; lands
   with the same pin bump.
+
+## Round 46 update (2026-12-12): Metal shader visual effects (#1305)
+
+`47602dd` (#1305): VisualEffect.colorEffect /
+distortionEffect / layerEffect over `[[stitchable]]` shader
+functions. Signatures: color = half4(position, color,
+args...); distortion = float2(position, args...) with
+maxSampleOffset bounding source displacement; layer =
+half4(position, Layer, args...) with Layer.sample(position)
+linearly-filtered premultiplied RGBA. Color and distortion
+are layerEffect specializations (options
+.colorFilter/.distortionFilter; distortion carries
+maxSampleOffset, color zero). UIKit/AppKit-backed views log
+and show a placeholder instead of filtering. MIT.
+
+Audit of ours: SwiftUI ShaderLibrary / View.colorEffect /
+distortionEffect exist only as api-registry entries; no
+shader-effect node in crates/swiftui, no stitchable
+signature classification, no maxSampleOffset damage
+expansion.
+
+Adopted: verify/swiftui-shader-effect (effect node kinds +
+stitchable signature validation with typed refusal +
+maxSampleOffset bounds/damage expansion + isEnabled
+pass-through; CPU reference evaluation probe, GPU wiring
+deferred to the swiftui-exec frame).
