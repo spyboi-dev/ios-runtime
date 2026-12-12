@@ -41,9 +41,9 @@
 //!   see `docs/reference/idroid.md`, round 49.)
 //! - Required-feature misses split by what gates what. The
 //!   full tier requires every required feature. The core
-///   floor (`shaderInt64`, `largePoints`, `nullDescriptor`,
-///   workgroup limit at or above [`KERNEL_WORKGROUP_SIZE`])
-///   gates the GPU
+//!   floor (`shaderInt64`, `largePoints`, `nullDescriptor`,
+//!   workgroup limit at or above [`KERNEL_WORKGROUP_SIZE`])
+//!   gates the GPU
 //!   path itself; the layer and viewport-index outputs
 //!   gate only the draws that use them, so a device
 //!   missing just those (the Mali-G78 / Pixel 6 shape)
