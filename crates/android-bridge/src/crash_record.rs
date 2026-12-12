@@ -26,7 +26,7 @@
 //! launcher's diagnostics card and log export read.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
 /// Records kept in `Crashes/` (signal record and
 /// `previous.txt` are separate fixed files, not counted).
@@ -39,6 +39,59 @@ pub const PREVIOUS_TAIL_BYTES: usize = 4 * 1024;
 const CRASHES_DIR: &str = "Crashes";
 const SIGNAL_RECORD_NAME: &str = "signal-record.txt";
 const PREVIOUS_NAME: &str = "previous.txt";
+const AUDIO_NOTE_NAME: &str = "audio-note.txt";
+
+/// Bytes kept for the sampled audio note line.
+const MAX_AUDIO_NOTE: usize = 256;
+
+static AUDIO_NOTE_LEN: AtomicUsize = AtomicUsize::new(0);
+
+struct AudioNoteBuf(std::cell::UnsafeCell<[u8; MAX_AUDIO_NOTE]>);
+// SAFETY: same publication rules as the startup stage
+// buffer: the writer fills bytes then stores the length
+// with Release; the signal-context reader loads the length
+// with Acquire and reads at most that many bytes. A sample
+// racing a signal can tear the text, acceptable for a note.
+unsafe impl Sync for AudioNoteBuf {}
+
+static AUDIO_NOTE_BUF: AudioNoteBuf = AudioNoteBuf(std::cell::UnsafeCell::new([0; MAX_AUDIO_NOTE]));
+
+/// Record the latest sampled audio note (a full
+/// `sound played: ...` line) for the crash record. The
+/// audio path refreshes it as guests play; the signal
+/// writer and panic hook read it back. Also persisted to
+/// `Crashes/audio-note.txt` so the next launch can attach
+/// it to the previous-launch notes.
+pub fn set_audio_note(line: &str) {
+    let bytes = line.as_bytes();
+    let len = bytes.len().min(MAX_AUDIO_NOTE);
+    // SAFETY: see AudioNoteBuf.
+    unsafe {
+        let buf = &mut *AUDIO_NOTE_BUF.0.get();
+        buf[..len].copy_from_slice(&bytes[..len]);
+    }
+    AUDIO_NOTE_LEN.store(len, Ordering::Release);
+    if let Some(dir) = FILES_DIR.get() {
+        let crashes = crashes_dir(dir);
+        if std::fs::create_dir_all(&crashes).is_ok() {
+            let _ = std::fs::write(crashes.join(AUDIO_NOTE_NAME), &bytes[..len]);
+        }
+    }
+}
+
+/// The sampled audio note as bytes, for the signal-context
+/// writer. Empty when no sample has been recorded.
+pub fn audio_note_bytes() -> &'static [u8] {
+    let len = AUDIO_NOTE_LEN.load(Ordering::Acquire).min(MAX_AUDIO_NOTE);
+    // SAFETY: see AudioNoteBuf.
+    let note = unsafe { &*AUDIO_NOTE_BUF.0.get() };
+    &note[..len]
+}
+
+/// The sampled audio note as text, for non-signal callers.
+pub fn audio_note_line() -> String {
+    String::from_utf8_lossy(audio_note_bytes()).into_owned()
+}
 const STATE_NAME: &str = "launch-state.txt";
 
 /// What killed the process.
@@ -75,6 +128,9 @@ pub struct CrashRecord {
     pub message: String,
     /// Rendered backtrace for panics.
     pub backtrace: String,
+    /// Sampled audio note (`sound played: ...`) at capture;
+    /// empty renders as `sound played: none`.
+    pub audio_line: String,
 }
 
 impl CrashRecord {
@@ -89,6 +145,7 @@ impl CrashRecord {
             return_addrs: Vec::new(),
             message: String::new(),
             backtrace: String::new(),
+            audio_line: String::new(),
         }
     }
 
@@ -131,6 +188,17 @@ impl CrashRecord {
             out.push_str("backtrace:\n");
             out.push_str(&self.backtrace);
             if !self.backtrace.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        // What guests played before the crash, by audio
+        // path: separates a guest that never asked for sound
+        // from one whose sound was lost on the way out.
+        if self.audio_line.is_empty() {
+            out.push_str("sound played: none\n");
+        } else {
+            out.push_str(&self.audio_line);
+            if !self.audio_line.ends_with('\n') {
                 out.push('\n');
             }
         }
@@ -270,12 +338,22 @@ pub fn begin_launch(files_dir: &Path, trail_path: &Path) -> LaunchNotes {
                 }
                 let dir = crashes_dir(files_dir);
                 if std::fs::create_dir_all(&dir).is_ok() {
-                    let notes = format!(
+                    let mut notes = format!(
                         "Previous launch ended without a clean exit \
                          (system-ended or killed; no fatal signal record).\n\
                          Breadcrumb tail:\n{}",
                         tail
                     );
+                    // The previous launch's last sampled
+                    // audio note, when one was recorded.
+                    if let Ok(audio) = std::fs::read_to_string(dir.join(AUDIO_NOTE_NAME)) {
+                        let audio = audio.trim();
+                        if !audio.is_empty() {
+                            notes.push_str("\nLast sampled audio note:\n");
+                            notes.push_str(audio);
+                            notes.push('\n');
+                        }
+                    }
                     let _ = std::fs::write(dir.join(PREVIOUS_NAME), notes);
                 }
             }
@@ -359,6 +437,7 @@ pub fn write_panic_record(
     }
     let mut record = CrashRecord::new(Kind::Panic, crate::startup_trail::current_stage());
     record.message = message;
+    record.audio_line = audio_note_line();
     record.backtrace = std::backtrace::Backtrace::force_capture().to_string();
     write_record(files_dir, &record)
 }
@@ -502,6 +581,7 @@ pub fn format_signal_record(
     timestamp_unix: u64,
     stage: &[u8],
     fault: &SignalFault,
+    audio: &[u8],
 ) -> usize {
     let mut w = FixedWriter { buf, n: 0 };
     w.push(b"iOS Runtime crash record\ntime: ");
@@ -541,6 +621,14 @@ pub fn format_signal_record(
             w.hex(*addr);
             w.push(b"\n");
         }
+    }
+    // Sampled audio note: what guests played before the
+    // fault, by path. Empty sample reads as none.
+    if audio.is_empty() {
+        w.push(b"sound played: none\n");
+    } else {
+        w.push(audio);
+        w.push(b"\n");
     }
     w.n
 }
@@ -612,7 +700,13 @@ pub fn write_signal_record_to(fd: i32, fault: &SignalFault, stage: &[u8]) {
     let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
     unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) };
     let mut buf = [0u8; 4096];
-    let n = format_signal_record(&mut buf, ts.tv_sec.max(0) as u64, stage, fault);
+    let n = format_signal_record(
+        &mut buf,
+        ts.tv_sec.max(0) as u64,
+        stage,
+        fault,
+        audio_note_bytes(),
+    );
     unsafe {
         libc::lseek(fd, 0, libc::SEEK_SET);
         libc::ftruncate(fd, 0);
@@ -716,13 +810,24 @@ mod tests {
             return_addrs: vec![0x1000_2000, 0x1000_3000],
         };
         let mut buf = [0u8; 4096];
-        let n = format_signal_record(&mut buf, 1_700_000_000, b"guest exec", &fault);
+        let n = format_signal_record(
+            &mut buf,
+            1_700_000_000,
+            b"guest exec",
+            &fault,
+            b"sound played: audioqueue buffers 30 (30 audible)",
+        );
         let text = std::str::from_utf8(&buf[..n]).unwrap();
         assert!(text.contains("signal: 11 (SIGSEGV)"));
         assert!(text.contains("fault address: 0xdeadbeef"));
         assert!(text.contains("pc 0x10001234"));
         assert!(text.contains("#1 0x10003000"));
         assert!(text.contains("doing: guest exec"));
+        assert!(text.contains("sound played: audioqueue buffers 30 (30 audible)"));
+        // No sample recorded: the none form.
+        let n = format_signal_record(&mut buf, 1_700_000_000, b"guest exec", &fault, b"");
+        let text = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(text.contains("sound played: none"));
     }
 
     #[test]
@@ -769,6 +874,52 @@ mod tests {
         let previous = std::fs::read_to_string(crashes_dir(&files).join(PREVIOUS_NAME)).unwrap();
         assert!(previous.contains("gpu query start"));
         assert!(previous.contains("without a clean exit"));
+    }
+
+    #[test]
+    fn crash_note_carries_sampled_audio_line() {
+        let _guard = crate::startup_trail::STAGE_TEST_LOCK.lock().unwrap();
+        // Constructed record with a sampled line.
+        let mut record = CrashRecord::new(Kind::Panic, "guest exec".to_string());
+        record.audio_line =
+            "sound played: audioqueue buffers 30 (0 audible), guest pcm 2 (2 audible)"
+                .to_string();
+        let text = record.render();
+        assert!(text.contains("sound played: audioqueue buffers 30 (0 audible)"));
+        // No sample: the none form.
+        let bare = CrashRecord::new(Kind::Panic, "guest exec".to_string());
+        assert!(bare.render().contains("sound played: none"));
+
+        // The sampled note reaches the panic record.
+        let files = temp_files_dir("audionote");
+        set_audio_note("sound played: system sounds 1 (1 audible)");
+        assert_eq!(audio_note_line(), "sound played: system sounds 1 (1 audible)");
+        install_panic_hook(&files);
+        let result = std::panic::catch_unwind(|| panic!("audio note fault"));
+        assert!(result.is_err());
+        let text = latest_record(&files).expect("panic record persisted");
+        assert!(text.contains("sound played: system sounds 1 (1 audible)"));
+
+        // The next launch attaches the persisted note to the
+        // previous-launch notes after an unclean exit.
+        // (set_audio_note persists through the remembered
+        // files dir in production; write the file directly
+        // here so the test does not depend on that global.)
+        std::fs::create_dir_all(crashes_dir(&files)).unwrap();
+        std::fs::write(
+            crashes_dir(&files).join(AUDIO_NOTE_NAME),
+            "sound played: system sounds 1 (1 audible)",
+        )
+        .unwrap();
+        let trail = files.join("startup-trail.txt");
+        std::fs::write(&trail, "process start\nguest exec\n").unwrap();
+        begin_launch(&files, &trail);
+        let notes = begin_launch(&files, &trail);
+        assert!(notes.previous_unclean);
+        let previous = std::fs::read_to_string(crashes_dir(&files).join(PREVIOUS_NAME)).unwrap();
+        assert!(previous.contains("Last sampled audio note:"));
+        assert!(previous.contains("sound played: system sounds 1 (1 audible)"));
+        set_audio_note("");
     }
 
     #[test]
