@@ -593,34 +593,14 @@ fn parse_load_command(
             let cryptoff = r.read_u32()?;
             let cryptsize = r.read_u32()?;
             let cryptid = r.read_u32()?;
-            let _pad = r.read_u32()?;
+            if cmd == LC_ENCRYPTION_INFO_64 {
+                let _pad = r.read_u32()?;
+            }
             // The region is only meaningful while encryption is
             // active. Decrypted dumps clear cryptid but leave
             // stale cryptoff/cryptsize behind, sometimes pointing
             // outside the re-packed file; with cryptid 0 the code
             // is in clear and the stale range is ignored.
-            if cryptid != 0 {
-                check_region(data.len(), cryptoff, cryptsize, "encrypted region")?;
-            }
-            image.encryption_info = Some(EncryptionInfo64 {
-                cryptoff,
-                cryptsize,
-                cryptid,
-            });
-            Ok(())
-        }
-        LC_ENCRYPTION_INFO => {
-            // encryption_info_command is 20 bytes: cmd, cmdsize,
-            // cryptoff, cryptsize, cryptid. Recorded the same way
-            // so the refusal logic sees a nonzero cryptid even
-            // when a tool emitted the 32-bit form.
-            if cmdsize < 20 {
-                return Err(MachOError::InvalidCommandSize { cmd, size: cmdsize });
-            }
-            let mut r = Reader::new(data, pos + 8);
-            let cryptoff = r.read_u32()?;
-            let cryptsize = r.read_u32()?;
-            let cryptid = r.read_u32()?;
             if cryptid != 0 {
                 check_region(data.len(), cryptoff, cryptsize, "encrypted region")?;
             }
