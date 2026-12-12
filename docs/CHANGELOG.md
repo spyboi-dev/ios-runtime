@@ -119,6 +119,10 @@ Written-span tracking for texture-over-buffer coherence (`crates/metal-compat/sr
 
 Written-span tracking for Shared buffers uses an address hasher with a recent-8 fast path, so repeated writes to the same spans skip the full range bookkeeping.
 
+Thread exception ports: per-thread Mach exception port registration and lookup, so a faulting guest thread reports to its registered handler port.
+
+Loopback listeners at the kernel layer: real TCP listeners bound loopback-only with chunked reads for large (>1 MiB) transfers, complementing the guest socket egress path.
+
 
 ## v0.144.0 (2026-12-11)
 
