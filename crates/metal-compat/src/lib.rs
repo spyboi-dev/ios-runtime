@@ -143,7 +143,8 @@ pub use textures::{
 };
 pub use coherence::{
     align_range, align_ranges, merge_ranges, BlockInfo, ByteRange, CoherenceTracker,
-    SharedBlockId, SharedPlacement, SharedRange, SyncPlan, SyncStats, WHOLE_BLOCK,
+    SharedBlockId, SharedPlacement, SharedRange, SyncPlan, SyncStats, MAX_SYNC_RANGES,
+    WHOLE_BLOCK,
 };
 
 use coregraphics::CGColor;
@@ -1280,12 +1281,15 @@ impl MTLCommandBuffer {
     }
 
     /// Recorded written ranges for `id`, merged and sorted.
-    pub fn written_ranges(&self, id: coherence::SharedBlockId) -> &[coherence::ByteRange] {
+    /// Recording is append-only; the merge runs on read and
+    /// is cached until the next record for the block.
+    pub fn written_ranges(&self, id: coherence::SharedBlockId) -> Vec<coherence::ByteRange> {
         self.coherence.written_ranges(id)
     }
 
-    /// Recorded read ranges for `id`, merged and sorted.
-    pub fn read_ranges(&self, id: coherence::SharedBlockId) -> &[coherence::ByteRange] {
+    /// Recorded read ranges for `id`, merged and sorted,
+    /// cached like `written_ranges`.
+    pub fn read_ranges(&self, id: coherence::SharedBlockId) -> Vec<coherence::ByteRange> {
         self.coherence.read_ranges(id)
     }
 
