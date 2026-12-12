@@ -394,19 +394,26 @@ pub fn latest_record_default() -> String {
 
 // ---- Panic path ----
 
-static PANIC_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static PANIC_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
 /// Install the panic hook (once): write a crash record,
 /// then chain to the previously installed hook so default
-/// panic output is unchanged.
+/// panic output is unchanged. The record directory is
+/// replaceable: a later install retargets the hook.
 pub fn install_panic_hook(files_dir: &Path) {
-    let _ = PANIC_DIR.set(files_dir.to_path_buf());
+    if let Ok(mut dir) = PANIC_DIR.lock() {
+        *dir = Some(files_dir.to_path_buf());
+    }
     static HOOK: std::sync::Once = std::sync::Once::new();
     HOOK.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            if let Some(dir) = PANIC_DIR.get() {
-                let _ = write_panic_record(dir, info);
+            let dir = PANIC_DIR
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone());
+            if let Some(dir) = dir {
+                let _ = write_panic_record(&dir, info);
             }
             previous(info);
         }));
