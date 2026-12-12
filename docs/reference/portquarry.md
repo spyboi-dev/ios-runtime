@@ -262,3 +262,28 @@ summary plus output route/volume in the diagnostics card so
 the on-device audio check is evidence, not a listening test.
 Probe: silent buffers count as events but not audible; audible
 buffers count in both; empty paths omitted.
+
+### Round 42 update (2026-12-12): crash-note audio-path summary
+
+Source: atomsprout/portquarry e7a3110 (v0.6.0), Apache-2.0.
+Verified at the commit (DiagnosticLog.java, CrashRecord.swift,
+mobile/src/jni.rs, runtime `audio_summary()`).
+
+The crash record's periodic sampled note (phase, fps, memory) ends
+with what guest apps have played, by audio path:
+`sound played: AudioQueue buffers 30 (30 audible), …`, or `none`
+when nothing played. Counters are cumulative since the first call
+and separate buffers rendered from buffers audible, so an exported
+log from a reporter with a silent game shows whether the game asked
+for sound at all and through which path, versus sound produced but
+lost on the way out (#67: Sonic 1 silent, Minecraft PE audible —
+the distinction decided where to look).
+
+Our state after rounds 36-37: verify/crash-record persists fault
+and panic records with previous-launch notes, and
+verify/audio-played-summary counts played/audible events per path
+for the diagnostics card, but the crash record itself carries no
+audio line. Adopted: verify/audio-path-summary (the sampled audio
+note rides in the crash record, panic record, signal record, and
+previous-launch notes, fed by a non-draining peek at the
+audio-played counters).

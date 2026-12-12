@@ -347,3 +347,31 @@ Our stacks (crates/swiftui) carry one uniform `spacing:
 verify/swiftui-stack-spacing (per-pair gaps, wrapper edge
 classification, single-child-stack identity, parity
 scenarios against recorded geometry).
+
+### Round 42 update (2026-12-12): per-pair spacing re-verified, splicing rule detail
+
+Source: codelynx/SwiftOpenUI d9e81e7 (#414) and 4fef81e (#399), MIT.
+Verified at the commits and their tests
+(AndroidStackSpacingTests, AndroidSingleStackChildTests, StackGapsTest).
+
+Round 36 already adopted the per-pair default spacing from
+d9e81e7/#432 (verify/swiftui-stack-spacing): text-like neighbors
+touch, every other pair is 8, no gap beside a Spacer, explicit
+spacing and HStack stay uniform, edge classification reads
+through frame/background/border/font/foreground-color wrappers,
+padding breaks text-likeness, a real ZStack stays other, and
+sheets/alerts/empty views take no gap. Round 42 re-verified that
+branch against the full evidence, including the #399 splicing
+rule: a stack's content splits into separate children only for
+list content (builder block, ForEach, Group, modifier over list
+content, loose GridRow cells); a real stack stays one child, so
+VStack { HStack { a; b } } lays out one HStack, not a above b.
+The branch covers it (single_child_stack_stays_one_child;
+stack_children_edge presents a nested stack's edge without
+splicing; gap lists fall back to uniform on mismatch). No new
+slice: already covered.
+
+Folded expectation (same window, no slice): ImageScale small/large
+are 0.8/1.3 of medium (8276a59); a symbol's box is one em square
+(cfca8f1); symbol em is font x 20/14 with .body as the no-font
+default (97776ab). Layout-parity material.
