@@ -1457,3 +1457,47 @@ Adopted: verify/buffer-sync-ranges (per-copy used ranges
 capped at 64, two-plane whole-copy rule, texture-over-shared
 copy-in gated on announced writes; probe counts synced bytes
 and copy-ins for announced vs unannounced writes).
+
+## Round 46 update (2026-12-12): coherent tile-image framebuffer fetch
+
+`40abc64` (#663): coherent in-place color reads via
+VK_EXT_shader_tile_image. On dynamic-rendering GPUs with
+VK_EXT_attachment_feedback_loop_layout plus coherent tile
+image (PowerVR D-Series, Pixel 10), `[[color(n)]]`
+framebuffer fetches lower to TileImageEXT /
+OpColorAttachmentReadEXT on-chip instead of ending dynamic
+rendering with a per-draw global memory barrier. The tile
+path enables only when both shaderTileImageColorReadAccess
+and shaderTileImageCoherentReadAccelerated report; ordinary
+own-pixel texture reads stay off it; two-plane XR10
+alpha-plane reads are included where attached. Measured:
+metalfetch 62.1 -> 21.3 ms (2.92x), overlapping triangles
+36,864/65,536 -> 0 wrong pixels. GPL-3.0, oracle only.
+
+Audit of ours (dedupe against rounds 23 and 35, verified in
+code on verify/tile-image-fetch `c16db74`): the core is
+already adopted. `plan_fetch` in
+crates/metal-compat/src/framebuffer_fetch.rs picks
+FetchPlan::TileImage only with VK_EXT_shader_tile_image +
+colorReadAccess + coherentReadAccelerated, single-plane,
+`[[color(0)]]`, SPIR-V TileImageEXT +
+OpColorAttachmentReadEXT in-pass with no copy or barrier;
+the shadow attachment path covers the rest. Ordinary
+own-pixel texture reads are excluded exactly as iDroid has
+it: `ordinary_texture_read` returns FetchPlan::NoFetch
+before either lowering, with tests. Two round-46 specifics
+do not transfer yet, for named reasons:
+
+- VK_EXT_attachment_feedback_loop_layout is a
+  dynamic-rendering layout; our Vulkan renderer uses
+  classic render passes throughout (cmd_begin_render_pass,
+  COLOR_ATTACHMENT_OPTIMAL), so the layout has no
+  application point until a dynamic-rendering path exists.
+  Recorded for that migration, not built as dead code.
+- Two-plane XR10 alpha-plane reads: metal-compat has no
+  XR10/RGB10 format, and multi-plane fetch refuses typed
+  (FetchError::MultiPlaneAttachmentUnsupported, probe
+  asserted). Serving the alpha plane rides with XR10 format
+  support if a guest app needs it.
+
+No new slice: covered, with the two deferrals above named.
