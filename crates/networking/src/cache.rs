@@ -10,7 +10,7 @@
 
 use crate::cookies::parse_http_date;
 use crate::{NetworkError, UrlResponse};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Cache policy, as in `NSURLRequest`.
@@ -103,6 +103,18 @@ fn fnv_hash(text: &str) -> u64 {
     hash
 }
 
+/// True for a file name this cache could have written: exactly
+/// 16 lowercase hex digits plus `.cache` (see `file_name`).
+fn is_cache_file_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".cache") else {
+        return false;
+    };
+    stem.len() == 16
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// The cache: memory entries, an optional disk directory, and a
 /// byte capacity enforced by oldest-first eviction.
 pub struct UrlCache {
@@ -112,6 +124,10 @@ pub struct UrlCache {
     order: Vec<String>,
     used: usize,
     now: u64,
+    /// Disk file names this cache wrote or successfully loaded
+    /// this session. Only these are ever removed from disk;
+    /// foreign files in the directory are never touched.
+    owned_files: HashSet<String>,
 }
 
 impl UrlCache {
@@ -124,6 +140,7 @@ impl UrlCache {
             order: Vec::new(),
             used: 0,
             now: 0,
+            owned_files: HashSet::new(),
         }
     }
 
@@ -137,6 +154,7 @@ impl UrlCache {
             order: Vec::new(),
             used: 0,
             now: 0,
+            owned_files: HashSet::new(),
         };
         if let Ok(read) = std::fs::read_dir(dir) {
             let mut files: Vec<PathBuf> = read
@@ -147,6 +165,15 @@ impl UrlCache {
             for path in files {
                 if let Ok(bytes) = std::fs::read(&path) {
                     if let Ok((url, entry)) = decode_entry(&bytes) {
+                        // Loaded this session: owned, but only
+                        // when the name is one this cache writes.
+                        // A decodable file under a foreign name
+                        // has unproven identity and stays.
+                        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                            if is_cache_file_name(name) {
+                                cache.owned_files.insert(name.to_string());
+                            }
+                        }
                         cache.used += entry.body.len();
                         cache.order.push(url.clone());
                         cache.entries.insert(url, entry);
@@ -175,7 +202,10 @@ impl UrlCache {
         self.entries.insert(url.to_string(), entry.clone());
         if let Some(dir) = &self.dir {
             let _ = std::fs::create_dir_all(dir);
-            let _ = std::fs::write(dir.join(file_name(url)), encode_entry(url, &entry));
+            let name = file_name(url);
+            if std::fs::write(dir.join(&name), encode_entry(url, &entry)).is_ok() {
+                self.owned_files.insert(name);
+            }
         }
         self.evict();
         true
@@ -199,7 +229,11 @@ impl UrlCache {
         self.used = self.used.saturating_sub(entry.body.len());
         self.order.retain(|u| u != url);
         if let Some(dir) = &self.dir {
-            let _ = std::fs::remove_file(dir.join(file_name(url)));
+            let name = file_name(url);
+            // The file name derives from a tracked entry, so it
+            // is ours; drop the ownership record with the file.
+            let _ = std::fs::remove_file(dir.join(&name));
+            self.owned_files.remove(&name);
         }
         true
     }
@@ -209,11 +243,17 @@ impl UrlCache {
         self.order.clear();
         self.used = 0;
         if let Some(dir) = &self.dir {
-            if let Ok(read) = std::fs::read_dir(dir) {
-                for entry in read.filter_map(|e| e.ok()) {
-                    let _ = std::fs::remove_file(entry.path());
+            // Remove only files this cache wrote or loaded this
+            // session. Foreign files (including 16-hex `.cache`
+            // files this session never touched, whose identity
+            // cannot be proven) are left in place.
+            for name in self.owned_files.drain() {
+                if is_cache_file_name(&name) {
+                    let _ = std::fs::remove_file(dir.join(&name));
                 }
             }
+        } else {
+            self.owned_files.clear();
         }
     }
 
@@ -231,7 +271,9 @@ impl UrlCache {
             if let Some(entry) = self.entries.remove(&oldest) {
                 self.used = self.used.saturating_sub(entry.body.len());
                 if let Some(dir) = &self.dir {
-                    let _ = std::fs::remove_file(dir.join(file_name(&oldest)));
+                    let name = file_name(&oldest);
+                    let _ = std::fs::remove_file(dir.join(&name));
+                    self.owned_files.remove(&name);
                 }
             }
         }
@@ -388,6 +430,74 @@ mod tests {
         assert!(cache.cached("http://example.com/2").is_some());
         assert!(cache.cached("http://example.com/3").is_some());
         assert_eq!(cache.used_bytes(), 6);
+    }
+
+    #[test]
+    fn clear_removes_only_owned_files() {
+        let dir = std::env::temp_dir().join("ios-runtime-cache-ownership-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cache = UrlCache::with_dir(&dir, 1024);
+        cache.set_now(100);
+        assert!(cache.store("http://example.com/a", &response("alpha", 60)));
+        assert!(cache.store("http://example.com/b", &response("beta", 60)));
+        let owned_a = dir.join(file_name("http://example.com/a"));
+        let owned_b = dir.join(file_name("http://example.com/b"));
+        assert!(owned_a.is_file() && owned_b.is_file());
+        // Foreign files planted in the cache directory: a plain
+        // file, a 16-hex `.cache` file this session never wrote
+        // or loaded, and a non-hex `.cache` file.
+        std::fs::write(dir.join("foreign.txt"), b"not yours").unwrap();
+        std::fs::write(dir.join("0123456789abcdef.cache"), b"planted").unwrap();
+        std::fs::write(dir.join("nothexname.cache"), b"planted").unwrap();
+        cache.clear();
+        assert_eq!(cache.entry_count(), 0);
+        assert!(!owned_a.exists());
+        assert!(!owned_b.exists());
+        assert_eq!(
+            std::fs::read(dir.join("foreign.txt")).unwrap(),
+            b"not yours"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("0123456789abcdef.cache")).unwrap(),
+            b"planted"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("nothexname.cache")).unwrap(),
+            b"planted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_removes_files_loaded_this_session() {
+        let dir = std::env::temp_dir().join("ios-runtime-cache-loaded-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let mut cache = UrlCache::with_dir(&dir, 1024);
+            cache.set_now(200);
+            assert!(cache.store("http://example.com/d", &response("disk", 60)));
+        }
+        let loaded = dir.join(file_name("http://example.com/d"));
+        assert!(loaded.is_file());
+        // Planted after the first session: undecodable 16-hex
+        // file the next session cannot load, so its identity is
+        // unproven and it must survive clear.
+        std::fs::write(dir.join("fedcba9876543210.cache"), b"garbage").unwrap();
+        std::fs::write(dir.join("foreign.txt"), b"not yours").unwrap();
+        let mut cache = UrlCache::with_dir(&dir, 1024);
+        assert_eq!(cache.entry_count(), 1);
+        cache.clear();
+        assert!(!loaded.exists());
+        assert_eq!(
+            std::fs::read(dir.join("fedcba9876543210.cache")).unwrap(),
+            b"garbage"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("foreign.txt")).unwrap(),
+            b"not yours"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
