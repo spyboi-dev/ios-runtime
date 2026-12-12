@@ -58,8 +58,8 @@ pub use argument_encoder::{
     ARGUMENT_BUFFER_OFFSET_ALIGNMENT, GPU_ADDRESS_SIZE,
 };
 pub use buffer_sync::{
-    BufferSyncError, ByteRange, CompareCopyOutcome, CopyInDecision, CopyInReason,
-    CopySyncTracker, CopyUseKind, SharedBlockSync, SyncPlan, MAX_SYNC_RANGES,
+    BufferSyncError, CompareCopyOutcome, CopyInDecision, CopyInReason, CopySyncTracker,
+    CopyUseKind, SharedBlockSync,
 };
 pub use capture::{
     CapturedFrame, HeapAllocation, HeapAllocationKind, MTLCaptureManager,
