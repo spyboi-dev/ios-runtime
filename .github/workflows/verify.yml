@@ -86,6 +86,7 @@ jobs:
           - mach_clock_probe
           - audio_device_clock_probe
           - guest_once_fastpath_probe
+          - audit_session_probe
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
