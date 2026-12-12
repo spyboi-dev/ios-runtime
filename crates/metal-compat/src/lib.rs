@@ -7,6 +7,7 @@
 
 pub mod advanced;
 pub mod argument_encoder;
+pub mod buffer_sync;
 pub mod capture;
 pub mod compute;
 pub mod driver_floor;
@@ -48,6 +49,10 @@ pub use argument_encoder::{
     MTLArgumentBuffersTier, MTLArgumentDescriptor, MTLArgumentEncoder,
     MTLResourceUsage, ResidentResource, ARGUMENT_BUFFER_ALIGNMENT,
     ARGUMENT_BUFFER_OFFSET_ALIGNMENT, GPU_ADDRESS_SIZE,
+};
+pub use buffer_sync::{
+    BufferSyncError, ByteRange, CompareCopyOutcome, CopyInDecision, CopyInReason,
+    CopySyncTracker, CopyUseKind, SharedBlockSync, SyncPlan, MAX_SYNC_RANGES,
 };
 pub use capture::{
     CapturedFrame, HeapAllocation, HeapAllocationKind, MTLCaptureManager,
@@ -459,6 +464,10 @@ pub struct MTLTexture {
     synchronize_count: u64,
     needs_synchronize: bool,
     staging_submissions: u64,
+    /// Host-write announcement state of the Shared block
+    /// backing this texture (see `buffer_sync`). Meaningful
+    /// only for Shared textures.
+    shared_block: SharedBlockSync,
 }
 
 impl MTLTexture {
@@ -483,6 +492,7 @@ impl MTLTexture {
             synchronize_count: 0,
             needs_synchronize: false,
             staging_submissions: 0,
+            shared_block: SharedBlockSync::new(),
         })
     }
 
@@ -518,6 +528,7 @@ impl MTLTexture {
             synchronize_count: 0,
             needs_synchronize: false,
             staging_submissions: 0,
+            shared_block: SharedBlockSync::new(),
         })
     }
 
@@ -535,6 +546,7 @@ impl MTLTexture {
         bytes_per_row: usize,
     ) -> Result<(), TextureError> {
         check_cpu_access(self.storage_mode, CpuTextureOp::ReplaceRegion)?;
+        let before = (self.storage_mode == MTLStorageMode::Shared).then(|| self.pixels.clone());
         let pitch = self.width as usize * self.bytes_per_texel;
         textures::copy_into_region(
             &mut self.pixels,
@@ -549,7 +561,53 @@ impl MTLTexture {
         if self.storage_mode.requires_synchronize() {
             self.needs_synchronize = true;
         }
+        if let Some(before) = before {
+            let changed = before != self.pixels;
+            self.shared_block.note_host_write(changed);
+        }
         Ok(())
+    }
+
+    /// Begin an announced host write to this texture's
+    /// Shared block (`announce_host_writes`); pair with
+    /// `host_writes_done`. See `buffer_sync`.
+    pub fn announce_host_writes(&mut self) {
+        self.shared_block.announce_host_writes();
+    }
+
+    /// End an announced host write (`host_writes_done`).
+    /// `replace_region` writes inside the bracket decide
+    /// whether the bytes changed.
+    pub fn host_writes_done(&mut self) {
+        self.shared_block.host_writes_done();
+    }
+
+    /// Record a GPU fill of this texture's Shared block.
+    /// Does not mark it host-dirty; the next announced-mode
+    /// texture read copies in once.
+    pub fn note_gpu_fill(&mut self) {
+        self.shared_block.note_gpu_fill();
+    }
+
+    pub fn shared_block_sync(&self) -> &SharedBlockSync {
+        &self.shared_block
+    }
+
+    pub fn shared_block_sync_mut(&mut self) -> &mut SharedBlockSync {
+        &mut self.shared_block
+    }
+
+    /// Copy-in decision for one texture read over this
+    /// texture's Shared block. Non-Shared textures have no
+    /// Shared block to copy in from and never copy in here.
+    pub fn texture_over_shared_read(&mut self) -> CopyInDecision {
+        if self.storage_mode != MTLStorageMode::Shared {
+            return CopyInDecision {
+                copy_in: false,
+                reason: CopyInReason::NotShared,
+            };
+        }
+        self.shared_block.texture_read()
     }
 
     /// CPU read of one region, with the same typed refusals.
