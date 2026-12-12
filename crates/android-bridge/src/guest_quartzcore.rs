@@ -692,6 +692,15 @@ fn filter_of(value: u64) -> coreanimation::LayerFilter {
 /// link fires at one per 8 ms in commit-vsync mode, so
 /// renders issued faster than the refresh do not run
 /// guest link callbacks more often than vsync would.
+///
+/// The guest timestamp is the pacer fire's stamp on the
+/// media-epoch clock (grid anchor 0): the latest grid
+/// tick for an on-time or late fire, so a stall reports
+/// the tick it passed rather than the late wall time,
+/// and wall time for a commit-vsync early fire. The
+/// guest link carries no frame count, so the fire's
+/// tick advance stays in the pacer's count; the stamp
+/// is the guest-visible half of the grid accounting.
 pub(crate) fn tick_display_links(cell: &Rc<RefCell<HleState>>, core: &mut BridgeCore) {
     let (links, timestamp) = {
         let mut state = cell.borrow_mut();
@@ -699,16 +708,16 @@ pub(crate) fn tick_display_links(cell: &Rc<RefCell<HleState>>, core: &mut Bridge
             return;
         }
         let now = state.now_ns();
-        if !state.pacer.link_fire_due(now) {
+        let Some(fire) = state.pacer.link_fire(now) else {
             return;
-        }
+        };
         let links: Vec<u64> = state
             .display_links
             .iter()
             .filter(|(_, paused)| !**paused)
             .map(|(addr, _)| *addr)
             .collect();
-        (links, state.libsys.clock.media_time_secs())
+        (links, fire.stamp_ns as f64 / 1_000_000_000.0)
     };
     for link in links {
         let _ = guest_call_full(cell, core, link, "gu_fire:", &[], &[timestamp]);

@@ -99,6 +99,8 @@ Physical-storage-buffer argument buffers (verify/argument-buffer-psb, round 38 m
 
 IOKit registry properties are typed (`IOPropertyValue`: string, boolean, data, number) beside the string API, and `get_property_bytes` follows the registry MIG routine 2812 byte forms: strings and booleans (`"Yes"`/`"No"`) carry their NUL terminator, data is raw bytes, numbers have no byte form (`kIOReturnBadArgument`), a missing property is `kIOReturnNoResources`, and a short buffer copies nothing and returns `kIOReturnIPCError`.
 
+Display-link fires number VBLANK grid ticks: a late fire advances the pacer's tick count by the ticks it passed and stamps the guest callback with the latest grid tick on the media-epoch clock instead of the late wall time; a commit-vsync early fire stamps wall time.
+
 
 ## v0.144.0 (2026-12-11)
 
