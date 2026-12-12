@@ -2293,8 +2293,8 @@ mod tests {
 
     #[test]
     fn floor_table_places_every_creation_extension() {
-        let drift = check_floor_table();
-        assert!(drift.is_clean(), "floor table drift: {drift:?}");
+        let drift = floor_table_check();
+        assert!(drift.is_complete(), "floor table drift: {drift:?}");
         assert_eq!(
             placed_extensions().collect::<Vec<_>>(),
             CREATION_EXTENSIONS.to_vec()

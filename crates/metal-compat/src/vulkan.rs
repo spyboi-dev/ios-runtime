@@ -672,15 +672,6 @@ impl GpuCapabilityReport {
         } else {
             self.enabled_extensions
                 .iter()
-                .map(|extension| extension.name())
-                .collect::<Vec<_>>()
-                .join(",")
-        };
-        let ext = if self.enabled_extensions.is_empty() {
-            "none".to_string()
-        } else {
-            self.enabled_extensions
-                .iter()
                 .map(|e| e.name())
                 .collect::<Vec<_>>()
                 .join(",")
@@ -6197,7 +6188,7 @@ mod tests {
                 "{ext:?}"
             );
         }
-        assert!(crate::driver_floor::check_floor_table().is_clean());
+        assert!(crate::driver_floor::floor_table_check().is_complete());
     }
 
     #[test]
@@ -6210,7 +6201,9 @@ mod tests {
                 ..DepthFormatSupport::default()
             },
             DriverFeatures::full_psb(),
+            DriverIdentity::default(),
             EffectiveDriver::System,
+            FetchSupport::default(),
             vec![CreationExtension::BufferDeviceAddressKhr],
         );
         assert!(report.psb.supported());
