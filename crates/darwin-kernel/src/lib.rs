@@ -11,6 +11,7 @@
 //! only, there is no kernel IPC; dispatch queues are backed by
 //! host threads, not by the Darwin kernel.
 
+pub mod audit_session;
 pub mod configd;
 pub mod encryption;
 pub mod events;

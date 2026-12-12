@@ -914,6 +914,11 @@ pub struct SpawnAttrs7 {
     pub pgroup: i32,
     pub sigmask: u64,
     pub sigdefault: u64,
+    /// Audit session auid resolved for the child (type-2
+    /// `PSPA_AU_SESSION` attribute, else the parent
+    /// session; see `audit_session::child_audit_session`).
+    /// `None` leaves the child `AU_DEFAUDITID`-shaped.
+    pub audit_session_auid: Option<u32>,
 }
 
 /// Where one child descriptor came from.
@@ -941,6 +946,10 @@ pub struct SpawnOutcome7 {
     pub sigdefault: u64,
     pub suspended: bool,
     pub reset_ids: bool,
+    /// The child's audit session auid: the type-2
+    /// attribute value, or `AU_DEFAUDITID` when the spawn
+    /// carried no audit session.
+    pub auid: u32,
 }
 
 /// Validate a `posix_spawn` plan against the parent's fd
@@ -1065,6 +1074,9 @@ pub fn plan_spawn7(
         sigdefault,
         suspended: attrs.flags & POSIX_SPAWN_START_SUSPENDED7 != 0,
         reset_ids: attrs.flags & POSIX_SPAWN_RESETIDS7 != 0,
+        auid: attrs
+            .audit_session_auid
+            .unwrap_or(crate::audit_session::AU_DEFAUDITID),
     })
 }
 
@@ -1644,6 +1656,7 @@ mod tests {
             pgroup: 0,
             sigmask: 0b1010,
             sigdefault: 0,
+            ..Default::default()
         };
         let outcome = plan_spawn7(&parent, &[fb], 100, 0, 200, &actions, &attrs).unwrap();
         assert_eq!(outcome.pgid, 200);
