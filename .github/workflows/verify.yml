@@ -62,6 +62,7 @@ jobs:
           - guest_audio_probe
           - guest_webview_probe
           - guest_metal_probe
+          - guest_argument_buffer_psb_probe
           - guest_snapshot_probe
           - guest_xpc_probe
           - damage_present_probe

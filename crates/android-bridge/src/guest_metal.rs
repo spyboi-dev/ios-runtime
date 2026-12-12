@@ -31,6 +31,23 @@
 //! the CPU rasterizer runs the MSL interpreter.
 //! Presentation copies the drawable texture into the
 //! CAMetalLayer's host mirror layer contents.
+//!
+//! Argument buffers with physical-storage-buffer (PSB)
+//! pointer slots ride the same validated block: an
+//! `OP_ENCODE_PSB_SLOT` entry names an argument buffer, a
+//! slot offset, a target buffer, and a target offset. The
+//! host validates the entry against the registry and the
+//! PSB capability gate before anything executes; a
+//! malformed entry or a red gate fails the whole command
+//! buffer typed, and no slot is written. On execution the
+//! host mirrors the target into a device-address Vulkan
+//! buffer and writes its real `vkGetBufferDeviceAddress`
+//! value plus the offset into the guest argument buffer.
+//! Encoding alone does not make the target resident: a
+//! draw or dispatch that uses an argument buffer with PSB
+//! slots requires an `OP_USE_RESOURCE` declaration for
+//! every encoded target earlier in the block (Metal's
+//! `useResource` rule).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -91,6 +108,12 @@ const OP_DISPATCH: u32 = 15;
 const OP_END_COMPUTE: u32 = 16;
 const OP_SET_DEPTH_STATE: u32 = 17;
 const OP_SET_FRAGMENT_SAMPLER: u32 = 18;
+const OP_ENCODE_PSB_SLOT: u32 = 19;
+const OP_USE_RESOURCE: u32 = 20;
+
+/// PSB slot index cap per argument buffer (the tier 2
+/// texture limit, applied to pointer slots).
+const MAX_PSB_SLOTS: u32 = 128;
 
 // Bridge ops (x0).
 const B_DEVICE_CREATE: u64 = 1;
@@ -109,6 +132,7 @@ const B_DRAWABLE_TEXTURE: u64 = 13;
 const B_TEXTURE_UPLOAD: u64 = 14;
 const B_PIPELINE_BLEND: u64 = 15;
 const B_COMPUTE_PIPELINE_CREATE: u64 = 16;
+const B_BUFFER_DEVICE_ADDRESS: u64 = 17;
 
 // Error codes returned to the guest (x0 on failure paths
 // that report status; MTLCommandBuffer status error = 5
@@ -181,6 +205,14 @@ pub struct MetalState {
     pub drawables: HashMap<u64, MetalDrawable>,
     /// Current unpresented drawable per layer address.
     pub layer_drawable: HashMap<u64, u64>,
+    /// Device-address mirrors of guest buffers encoded as
+    /// PSB targets, kept alive so encoded addresses stay
+    /// valid. Keyed by guest buffer id.
+    #[cfg(any(target_arch = "x86_64", target_os = "android"))]
+    pub psb_mirrors: HashMap<u64, metal_compat::vulkan::DeviceAddressBuffer>,
+    /// Device address per guest buffer id, as last
+    /// mirrored. `B_BUFFER_DEVICE_ADDRESS` reports it.
+    pub psb_addresses: HashMap<u64, u64>,
     pub last_error: u64,
     pub last_error_message: String,
 }
@@ -239,6 +271,58 @@ fn metal_backend() -> MetalBackend {
         Ok("cpu") => MetalBackend::Cpu,
         Ok("vulkan") => MetalBackend::Vulkan,
         _ => MetalBackend::Auto,
+    }
+}
+
+/// PSB capability gate verdict for this host: the Vulkan
+/// capability report's verdict, or every feature missing
+/// on targets without the Vulkan module.
+fn psb_gate_verdict() -> metal_compat::PsbGateVerdict {
+    #[cfg(any(target_arch = "x86_64", target_os = "android"))]
+    {
+        metal_compat::vulkan::capability_report().psb
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_os = "android")))]
+    {
+        metal_compat::PsbGateVerdict::unsupported()
+    }
+}
+
+/// Whether PSB slot encoding can execute here: the
+/// Vulkan backend is selected, a device is available,
+/// and the PSB gate is green. The error names the
+/// blocking cause for the typed refusal.
+fn psb_usable() -> Result<(), String> {
+    if metal_backend() == MetalBackend::Cpu {
+        return Err(
+            "physical storage buffers unavailable on the cpu backend".to_string(),
+        );
+    }
+    let gate = psb_gate_verdict();
+    if !gate.supported() {
+        return Err(format!(
+            "physical storage buffer gate missing {}",
+            gate.missing_names()
+        ));
+    }
+    if backend_code() == 0 {
+        return Err("physical storage buffers need a Vulkan device".to_string());
+    }
+    Ok(())
+}
+
+/// The argument-buffer tier this host reports (1 or 2),
+/// from the same gate + emission rule metal-compat's
+/// `MTLDevice` uses.
+fn argument_buffers_tier() -> u64 {
+    match metal_compat::reported_argument_buffers_tier(
+        &psb_gate_verdict(),
+        metal_compat::psb_emission_supported(),
+    )
+    .tier
+    {
+        metal_compat::MTLArgumentBuffersTier::Tier2 => 2,
+        metal_compat::MTLArgumentBuffersTier::Tier1 => 1,
     }
 }
 
@@ -665,10 +749,64 @@ pub fn call_metal_fn(
             );
             gate.x[0] = id;
         }
-        // 11 device info: x1 device -> backend code
-        // (0 CPU rasterizer, 1 Vulkan/lavapipe).
+        // 11 device info: x1 device, x2 selector ->
+        // selector 0: backend code (0 CPU rasterizer, 1
+        // Vulkan/lavapipe); 1: argument-buffer tier (1 or
+        // 2); 2: PSB gate missing mask (bit 0
+        // bufferDeviceAddress, bit 1 physicalStorageBuffer);
+        // 3: tier reason length, with x3 buffer ptr and x4
+        // capacity receiving the reason text (empty at
+        // tier 2).
         B_DEVICE_INFO => {
-            gate.x[0] = backend_code();
+            match x[2] {
+                1 => gate.x[0] = argument_buffers_tier(),
+                2 => {
+                    let verdict = psb_gate_verdict();
+                    let mut mask = 0u64;
+                    if verdict
+                        .missing
+                        .contains(&metal_compat::PsbFeature::BufferDeviceAddress)
+                    {
+                        mask |= 1;
+                    }
+                    if verdict
+                        .missing
+                        .contains(&metal_compat::PsbFeature::PhysicalStorageBuffer)
+                    {
+                        mask |= 2;
+                    }
+                    gate.x[0] = mask;
+                }
+                3 => {
+                    let reason = metal_compat::reported_argument_buffers_tier(
+                        &psb_gate_verdict(),
+                        metal_compat::psb_emission_supported(),
+                    )
+                    .reason
+                    .unwrap_or_default();
+                    let cap = (x[4] as usize).min(511);
+                    let bytes = reason.as_bytes();
+                    let n = bytes.len().min(cap);
+                    if x[3] != 0 && n > 0 {
+                        let _ = core.write_bytes(x[3], &bytes[..n]);
+                    }
+                    gate.x[0] = n as u64;
+                }
+                _ => gate.x[0] = backend_code(),
+            }
+        }
+        // 17 buffer device address: x1 buffer -> device
+        // address, 0 on error (unknown buffer, or PSB gate
+        // red with the missing features named). Creates the
+        // device-address mirror on first use.
+        B_BUFFER_DEVICE_ADDRESS => {
+            match buffer_device_address(cell, core, x[1]) {
+                Ok(address) => gate.x[0] = address,
+                Err((code, msg)) => {
+                    let mut state = cell.borrow_mut();
+                    state.metal.fail(code, &msg);
+                }
+            }
         }
         // 12 texture info: x1 texture -> width in x0,
         // height in x1.
@@ -781,10 +919,27 @@ struct ComputeJob {
     count: usize,
 }
 
+/// One validated PSB slot encode, resolved against the
+/// registry.
+struct PsbJob {
+    /// Argument buffer receiving the slot.
+    argbuf: u64,
+    /// Byte offset of the 8-byte slot in the argument
+    /// buffer.
+    slot_offset: u64,
+    /// Target buffer whose device address is encoded.
+    target: u64,
+    /// Byte offset bound with the target.
+    target_offset: u64,
+    /// Argument index the slot belongs to (layout order).
+    slot_index: u32,
+}
+
 enum Job {
     Draw(DrawJob),
     Compute(ComputeJob),
     Present(u64),
+    EncodePsb(PsbJob),
 }
 
 /// Vertex stride in bytes for a pipeline's program:
@@ -832,6 +987,24 @@ fn validate(
     let mut in_compute = false;
     let mut compute_pipeline: Option<u64> = None;
     let mut compute_buffers: Vec<Option<(u64, u64)>> = vec![None; 8];
+    // PSB residency state: targets encoded in this block
+    // and resources declared resident in this block. A
+    // draw or dispatch requires every encoded PSB target
+    // declared (Metal's useResource rule).
+    let mut psb_targets: Vec<u64> = Vec::new();
+    let mut resident_declared: Vec<u64> = Vec::new();
+    let check_psb_residency = |psb_targets: &[u64],
+                               resident_declared: &[u64]|
+     -> Result<(), (u64, String)> {
+        for target in psb_targets {
+            if !resident_declared.contains(target) {
+                return Err(bad(
+                    "psb target not declared resident (useResource)",
+                ));
+            }
+        }
+        Ok(())
+    };
 
     // Vertex capacity (vertices addressable from the
     // bound vertex data at the pipeline's stride).
@@ -1109,6 +1282,7 @@ fn validate(
                 if samples && ftex.is_none() {
                     return Err(bad("sampling fragment with no texture bound"));
                 }
+                check_psb_residency(&psb_targets, &resident_declared)?;
                 jobs.push(Job::Draw(DrawJob {
                     texture: tex,
                     clear: if pass_has_draw { None } else { pass_clear },
@@ -1252,6 +1426,7 @@ fn validate(
                         return Err(oob("dispatch writes past target buffer"));
                     }
                 }
+                check_psb_residency(&psb_targets, &resident_declared)?;
                 jobs.push(Job::Compute(ComputeJob {
                     pipeline: pipe,
                     buffers: compute_buffers.clone(),
@@ -1263,6 +1438,106 @@ fn validate(
                     return Err(bad("end compute with no encoder"));
                 }
                 in_compute = false;
+            }
+            OP_ENCODE_PSB_SLOT => {
+                // Payload (40 bytes): argbuf u64, slot
+                // offset u64, target u64, target offset
+                // u64, slot index u32, pad u32. Argument
+                // encoding is encoder-independent in Metal,
+                // so the entry is legal at top level and
+                // inside either encoder kind; jobs execute
+                // in block order.
+                if e.payload.len() < 40 {
+                    return Err(bad("psb slot payload"));
+                }
+                let argbuf_id =
+                    payload_u64(&e.payload, 0).ok_or_else(|| bad("psb slot payload"))?;
+                let slot_offset =
+                    payload_u64(&e.payload, 8).ok_or_else(|| bad("psb slot payload"))?;
+                let target_id =
+                    payload_u64(&e.payload, 16).ok_or_else(|| bad("psb slot payload"))?;
+                let target_offset =
+                    payload_u64(&e.payload, 24).ok_or_else(|| bad("psb slot payload"))?;
+                let slot_index =
+                    payload_u32(&e.payload, 32).ok_or_else(|| bad("psb slot payload"))?;
+                if slot_index > MAX_PSB_SLOTS {
+                    return Err(unsupported("psb slot index over cap"));
+                }
+                let argbuf = metal
+                    .buffers
+                    .get(&argbuf_id)
+                    .ok_or_else(|| unknown("psb argument buffer not registered"))?;
+                let target = metal
+                    .buffers
+                    .get(&target_id)
+                    .ok_or_else(|| unknown("psb target buffer not registered"))?;
+                if slot_offset % 8 != 0 {
+                    return Err(bad("psb slot offset unaligned"));
+                }
+                if slot_offset.checked_add(8).map_or(true, |end| end as usize > argbuf.length) {
+                    return Err(oob("psb slot past argument buffer end"));
+                }
+                if target_offset % 16 != 0 {
+                    return Err(bad("psb target offset unaligned"));
+                }
+                if target_offset as usize >= target.length {
+                    return Err(oob("psb target offset past end"));
+                }
+                if let Err(reason) = psb_usable() {
+                    return Err(unsupported(&reason));
+                }
+                // The slot range must be writable guest
+                // memory and the target readable: execution
+                // mirrors the target and writes the slot.
+                if core.read_bytes(argbuf.guest_ptr + slot_offset, 8).is_err() {
+                    return Err((ERR_FAULT, "psb argument buffer unreadable".to_string()));
+                }
+                if core
+                    .read_bytes(target.guest_ptr + target_offset, 8)
+                    .is_err()
+                {
+                    return Err((ERR_FAULT, "psb target unreadable".to_string()));
+                }
+                if !psb_targets.contains(&target_id) {
+                    psb_targets.push(target_id);
+                }
+                jobs.push(Job::EncodePsb(PsbJob {
+                    argbuf: argbuf_id,
+                    slot_offset,
+                    target: target_id,
+                    target_offset,
+                    slot_index,
+                }));
+            }
+            OP_USE_RESOURCE => {
+                // Payload (16 bytes): resource id u64,
+                // usage u32 (0 read, 1 write, 2 read-write),
+                // kind u32 (0 buffer, 1 texture).
+                let id =
+                    payload_u64(&e.payload, 0).ok_or_else(|| bad("use resource payload"))?;
+                let usage =
+                    payload_u32(&e.payload, 8).ok_or_else(|| bad("use resource payload"))?;
+                let kind =
+                    payload_u32(&e.payload, 12).ok_or_else(|| bad("use resource payload"))?;
+                if usage > 2 {
+                    return Err(bad("use resource usage out of range"));
+                }
+                match kind {
+                    0 => {
+                        if !metal.buffers.contains_key(&id) {
+                            return Err(unknown("use resource buffer not registered"));
+                        }
+                    }
+                    1 => {
+                        if !metal.textures.contains_key(&id) {
+                            return Err(unknown("use resource texture not registered"));
+                        }
+                    }
+                    _ => return Err(unsupported("use resource kind out of range")),
+                }
+                if !resident_declared.contains(&id) {
+                    resident_declared.push(id);
+                }
             }
             other => {
                 return Err(bad(&format!("unknown opcode {other}")));
@@ -1336,12 +1611,117 @@ fn commit_block(
                     return state.metal.fail(code, &msg);
                 }
             }
+            Job::EncodePsb(psb) => {
+                if let Err((code, msg)) = execute_psb(cell, core, &psb) {
+                    let mut state = cell.borrow_mut();
+                    return state.metal.fail(code, &msg);
+                }
+            }
             Job::Present(did) => present_drawable(cell, did),
         }
     }
     let mut state = cell.borrow_mut();
     state.metal.last_error = ERR_OK;
     ERR_OK
+}
+
+/// The device address of a guest buffer, mirroring it
+/// into a device-address Vulkan buffer on first use. The
+/// mirror snapshots the guest bytes at mirror time;
+/// later guest writes refresh it at the next encode.
+/// Refuses typed when the buffer is unknown or the PSB
+/// gate is red.
+fn buffer_device_address(
+    cell: &Rc<RefCell<HleState>>,
+    core: &BridgeCore,
+    buffer_id: u64,
+) -> Result<u64, (u64, String)> {
+    let (guest_ptr, length) = {
+        let state = cell.borrow();
+        let buf = state
+            .metal
+            .buffers
+            .get(&buffer_id)
+            .ok_or((ERR_UNKNOWN_OBJECT, "buffer not registered".to_string()))?;
+        (buf.guest_ptr, buf.length)
+    };
+    if let Err(reason) = psb_usable() {
+        return Err((ERR_UNSUPPORTED, reason));
+    }
+    let bytes = core
+        .read_bytes(guest_ptr, length)
+        .map_err(|_| (ERR_FAULT, "psb target unreadable".to_string()))?;
+    mirror_device_address(cell, buffer_id, &bytes)
+}
+
+/// Create or refresh the device-address mirror for a
+/// guest buffer and return its device address. The
+/// mirror lives in the registry so encoded addresses
+/// stay valid across command buffers.
+#[cfg(any(target_arch = "x86_64", target_os = "android"))]
+fn mirror_device_address(
+    cell: &Rc<RefCell<HleState>>,
+    buffer_id: u64,
+    bytes: &[u8],
+) -> Result<u64, (u64, String)> {
+    let device = metal_compat::vulkan::shared_device()
+        .ok_or((ERR_UNSUPPORTED, "no Vulkan device".to_string()))?;
+    let mut state = cell.borrow_mut();
+    if let Some(mirror) = state.metal.psb_mirrors.get(&buffer_id) {
+        if mirror.len >= bytes.len() {
+            mirror
+                .write(bytes)
+                .map_err(|e| (ERR_FAULT, format!("psb mirror write: {e}")))?;
+            return Ok(mirror.address);
+        }
+    }
+    let mirror = device
+        .create_device_address_buffer(bytes)
+        .map_err(|e| (ERR_FAULT, format!("psb mirror create: {e}")))?;
+    let address = mirror.address;
+    state.metal.psb_mirrors.insert(buffer_id, mirror);
+    state.metal.psb_addresses.insert(buffer_id, address);
+    Ok(address)
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_os = "android")))]
+fn mirror_device_address(
+    _cell: &Rc<RefCell<HleState>>,
+    _buffer_id: u64,
+    _bytes: &[u8],
+) -> Result<u64, (u64, String)> {
+    Err((
+        ERR_UNSUPPORTED,
+        "physical storage buffers need a Vulkan device".to_string(),
+    ))
+}
+
+/// Execute one validated PSB slot encode: mirror the
+/// target, then write `address + target_offset` into the
+/// guest argument buffer at the slot offset. Validation
+/// already ran for the whole block, so a failure here is
+/// a host fault, never a partial validation.
+fn execute_psb(
+    cell: &Rc<RefCell<HleState>>,
+    core: &mut BridgeCore,
+    job: &PsbJob,
+) -> Result<(), (u64, String)> {
+    let address = buffer_device_address(cell, core, job.target)?;
+    let encoded = address
+        .checked_add(job.target_offset)
+        .ok_or((ERR_OUT_OF_BOUNDS, "psb address overflow".to_string()))?;
+    let argbuf_ptr = {
+        let state = cell.borrow();
+        state
+            .metal
+            .buffers
+            .get(&job.argbuf)
+            .map(|b| b.guest_ptr)
+            .ok_or((ERR_UNKNOWN_OBJECT, "psb argument buffer vanished".to_string()))?
+    };
+    core.write_bytes(argbuf_ptr + job.slot_offset, &encoded.to_le_bytes())
+        .map_err(|_| (ERR_FAULT, "psb slot write fault".to_string()))?;
+    Ok(())
 }
 
 fn execute_draw(

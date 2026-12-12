@@ -17,6 +17,15 @@
 // with an optional `constant float4 *color
 // [[buffer(0)]]` uniform fed from fragment
 // buffer/bytes index 0. Triangle primitives only.
+//
+// Argument buffers: MTLArgumentEncoder encodes pointer
+// slots as physical-storage-buffer device addresses.
+// The encode rides the command block (flushed when the
+// argument buffer is bound); the host validates it
+// against the PSB capability gate and writes the real
+// device address into the slot, or fails the command
+// buffer typed with nothing written. Residency is
+// declared with useResource:usage:.
 #import "GuestMetal.h"
 
 // --- Host Metal bridge ------------------------------------------
@@ -41,6 +50,7 @@ enum {
     GMOpTextureUpload = 14,
     GMOpPipelineBlend = 15,
     GMOpComputePipelineCreate = 16,
+    GMOpBufferDeviceAddress = 17,
 };
 
 // Block entry opcodes (must match guest_metal.rs).
@@ -63,6 +73,8 @@ enum {
     GMEntryEndCompute = 16,
     GMEntrySetDepthState = 17,
     GMEntrySetFragmentSampler = 18,
+    GMEntryEncodePsbSlot = 19,
+    GMEntryUseResource = 20,
 };
 
 // --- Arena --------------------------------------------------------
@@ -173,6 +185,169 @@ static void gm_block_u64(MTLCommandBuffer *enc, unsigned int opcode,
 - (void *)contents { return _storage; }
 - (void)didModifyRange:(NSRange)range { (void)range; }
 - (MTLDevice *)device { return _device; }
+
+- (unsigned long long)gpuAddress {
+    long address = IOSGuestMetalBridge(GMOpBufferDeviceAddress, (long)_hostId,
+                                       0, 0, 0, 0, 0);
+    return (unsigned long long)address;
+}
+
+@end
+
+// --- Argument buffers -----------------------------------------------
+
+@implementation MTLArgumentDescriptor
+
++ (MTLArgumentDescriptor *)argumentDescriptor {
+    MTLArgumentDescriptor *desc = [[MTLArgumentDescriptor alloc] init];
+    desc->_arrayLength = 1;
+    return desc;
+}
+
+- (NSUInteger)index { return _index; }
+- (void)setIndex:(NSUInteger)index { _index = index; }
+- (MTLDataType)dataType { return _dataType; }
+- (void)setDataType:(MTLDataType)dataType { _dataType = dataType; }
+- (NSUInteger)arrayLength { return _arrayLength; }
+- (void)setArrayLength:(NSUInteger)arrayLength { _arrayLength = arrayLength; }
+
+@end
+
+// Flush an argument encoder's pending PSB encodes into a
+// command block: one GMEntryEncodePsbSlot per pending
+// slot. Called when the destination argument buffer is
+// bound to a command encoder, so encode entries precede
+// the bind entry in block order.
+static void gm_flush_argument_encoder(MTLCommandBuffer *cb, MTLBuffer *buffer) {
+    if (!buffer || !buffer->_argumentEncoder) {
+        return;
+    }
+    MTLArgumentEncoder *enc = buffer->_argumentEncoder;
+    if (!enc->_destination || enc->_pendingCount == 0) {
+        return;
+    }
+    for (NSUInteger i = 0; i < enc->_pendingCount; i++) {
+        NSUInteger index = enc->_pendingIndexes[i];
+        NSUInteger slotOffset = 0;
+        for (NSUInteger d = 0; d < enc->_descriptorCount; d++) {
+            if (enc->_indexes[d] == index) {
+                slotOffset = enc->_destinationOffset + enc->_offsets[d]
+                    + 8 * enc->_pendingElements[i];
+                break;
+            }
+        }
+        unsigned char payload[40];
+        unsigned long long argbuf = enc->_destination->_hostId;
+        unsigned long long slot = (unsigned long long)slotOffset;
+        unsigned long long target = enc->_pendingTargets[i];
+        unsigned long long targetOffset = enc->_pendingOffsets[i];
+        unsigned int idx = (unsigned int)index;
+        gm_memcpy(payload, &argbuf, 8);
+        gm_memcpy(payload + 8, &slot, 8);
+        gm_memcpy(payload + 16, &target, 8);
+        gm_memcpy(payload + 24, &targetOffset, 8);
+        gm_memcpy(payload + 32, &idx, 4);
+        gm_memset(payload + 36, 0, 4);
+        gm_block_entry(cb, GMEntryEncodePsbSlot, payload, 40);
+    }
+    enc->_pendingCount = 0;
+}
+
+static void gm_use_resource(MTLCommandBuffer *cb, id resource, MTLResourceUsage usage) {
+    unsigned long long id = 0;
+    unsigned int kind = 0;
+    if ([resource isKindOfClass:[MTLTexture class]]) {
+        id = ((MTLTexture *)resource)->_hostId;
+        kind = 1;
+    } else if ([resource isKindOfClass:[MTLBuffer class]]) {
+        id = ((MTLBuffer *)resource)->_hostId;
+        kind = 0;
+    } else {
+        return;
+    }
+    unsigned char payload[16];
+    unsigned int u = (unsigned int)usage;
+    gm_memcpy(payload, &id, 8);
+    gm_memcpy(payload + 8, &u, 4);
+    gm_memcpy(payload + 12, &kind, 4);
+    gm_block_entry(cb, GMEntryUseResource, payload, 16);
+}
+
+static void gm_record_psb(MTLArgumentEncoder *enc, MTLBuffer *buffer,
+                          NSUInteger offset, NSUInteger index, NSUInteger element) {
+    if (!buffer || enc->_pendingCount >= 64) {
+        return;
+    }
+    enc->_pendingTargets[enc->_pendingCount] = buffer->_hostId;
+    enc->_pendingOffsets[enc->_pendingCount] = (unsigned long long)offset;
+    enc->_pendingIndexes[enc->_pendingCount] = index;
+    enc->_pendingElements[enc->_pendingCount] = element;
+    enc->_pendingCount += 1;
+}
+
+static void gm_write_handle(MTLArgumentEncoder *enc, unsigned long long handle,
+                            NSUInteger index) {
+    if (!enc->_destination || !enc->_destination->_storage) {
+        return;
+    }
+    NSUInteger slot = enc->_destinationOffset + [enc offsetForIndex:index];
+    if (slot + 8 <= enc->_destination->_length) {
+        gm_memcpy((unsigned char *)enc->_destination->_storage + slot, &handle, 8);
+    }
+}
+
+@implementation MTLArgumentEncoder
+
+- (NSUInteger)encodedLength { return _encodedLength; }
+- (NSUInteger)alignment { return 16; }
+- (MTLDevice *)device { return _device; }
+
+- (NSUInteger)offsetForIndex:(NSUInteger)index {
+    for (NSUInteger d = 0; d < _descriptorCount; d++) {
+        if (_indexes[d] == index) {
+            return _offsets[d];
+        }
+    }
+    return 0;
+}
+
+- (void)setArgumentBuffer:(MTLBuffer *)buffer offset:(NSUInteger)offset {
+    _destination = buffer;
+    _destinationOffset = offset;
+    if (buffer) {
+        buffer->_argumentEncoder = self;
+    }
+}
+
+- (void)setBuffer:(MTLBuffer *)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    gm_record_psb(self, buffer, offset, index, 0);
+}
+
+- (void)setBuffer:(MTLBuffer *)buffer
+           offset:(NSUInteger)offset
+          atIndex:(NSUInteger)index
+        atElement:(NSUInteger)element {
+    gm_record_psb(self, buffer, offset, index, element);
+}
+
+- (void)setArgumentBuffer:(MTLBuffer *)buffer
+                   offset:(NSUInteger)offset
+                  atIndex:(NSUInteger)index {
+    // A nested argument buffer encodes its device
+    // address, like a buffer pointer slot.
+    gm_record_psb(self, buffer, offset, index, 0);
+}
+
+- (void)setTexture:(MTLTexture *)texture atIndex:(NSUInteger)index {
+    gm_write_handle(self, texture ? texture->_hostId : 0, index);
+}
+
+- (void)setSamplerState:(MTLSamplerState *)sampler atIndex:(NSUInteger)index {
+    (void)sampler;
+    // Sampler state is fixed (nearest, clamp-to-edge) in
+    // this subset; the slot carries the fixed handle.
+    gm_write_handle(self, 1, index);
+}
 
 @end
 
@@ -472,6 +647,7 @@ static void gm_block_u64(MTLCommandBuffer *enc, unsigned int opcode,
 }
 
 - (void)setVertexBuffer:(MTLBuffer *)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    gm_flush_argument_encoder(_commandBuffer, buffer);
     unsigned char payload[24];
     unsigned long long id = buffer ? buffer->_hostId : 0;
     unsigned long long off = (unsigned long long)offset;
@@ -514,6 +690,7 @@ static void gm_block_u64(MTLCommandBuffer *enc, unsigned int opcode,
 }
 
 - (void)setFragmentBuffer:(MTLBuffer *)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    gm_flush_argument_encoder(_commandBuffer, buffer);
     unsigned char payload[24];
     unsigned long long id = buffer ? buffer->_hostId : 0;
     unsigned long long off = (unsigned long long)offset;
@@ -610,6 +787,10 @@ static void gm_block_u64(MTLCommandBuffer *enc, unsigned int opcode,
     gm_block_entry(_commandBuffer, GMEntryDraw, payload, 12);
 }
 
+- (void)useResource:(id)resource usage:(MTLResourceUsage)usage {
+    gm_use_resource(_commandBuffer, resource, usage);
+}
+
 - (void)endEncoding {
     if (_ended) {
         return;
@@ -635,6 +816,7 @@ static void gm_block_u64(MTLCommandBuffer *enc, unsigned int opcode,
 }
 
 - (void)setBuffer:(MTLBuffer *)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    gm_flush_argument_encoder(_commandBuffer, buffer);
     unsigned char payload[24];
     unsigned long long id = buffer ? buffer->_hostId : 0;
     unsigned long long off = (unsigned long long)offset;
@@ -644,6 +826,10 @@ static void gm_block_u64(MTLCommandBuffer *enc, unsigned int opcode,
     gm_memcpy(payload + 16, &idx, 4);
     gm_memset(payload + 20, 0, 4);
     gm_block_entry(_commandBuffer, GMEntrySetComputeBuffer, payload, 20);
+}
+
+- (void)useResource:(id)resource usage:(MTLResourceUsage)usage {
+    gm_use_resource(_commandBuffer, resource, usage);
 }
 
 - (void)dispatchThreadgroups:(MTLSize)threadgroups
@@ -964,6 +1150,53 @@ static void gm_block_u64(MTLCommandBuffer *enc, unsigned int opcode,
 - (BOOL)supportsFamily:(NSInteger)family {
     (void)family;
     return NO;
+}
+
+- (MTLArgumentBuffersTier)argumentBuffersSupport {
+    long tier = IOSGuestMetalBridge(GMOpDeviceInfo, (long)_hostId, 1, 0, 0, 0, 0);
+    return tier == 2 ? MTLArgumentBuffersTier2 : MTLArgumentBuffersTier1;
+}
+
+- (MTLArgumentEncoder *)newArgumentEncoderWithArguments:(NSArray *)arguments {
+    if (!arguments || [arguments count] == 0 || [arguments count] > 32) {
+        return nil;
+    }
+    MTLArgumentEncoder *encoder = [[MTLArgumentEncoder alloc] init];
+    encoder->_device = self;
+    NSUInteger count = [arguments count];
+    for (NSUInteger i = 0; i < count; i++) {
+        MTLArgumentDescriptor *desc = [arguments objectAtIndex:i];
+        encoder->_indexes[i] = desc->_index;
+        encoder->_dataTypes[i] = desc->_dataType;
+        encoder->_arrayLengths[i] = desc->_arrayLength ? desc->_arrayLength : 1;
+    }
+    encoder->_descriptorCount = count;
+    // Layout in index order (insertion sort by index):
+    // every slot in this subset is an 8-byte address or
+    // handle, elements consecutive, total rounds to 16.
+    for (NSUInteger i = 1; i < count; i++) {
+        NSUInteger idx = encoder->_indexes[i];
+        MTLDataType type = encoder->_dataTypes[i];
+        NSUInteger len = encoder->_arrayLengths[i];
+        NSUInteger j = i;
+        while (j > 0 && encoder->_indexes[j - 1] > idx) {
+            encoder->_indexes[j] = encoder->_indexes[j - 1];
+            encoder->_dataTypes[j] = encoder->_dataTypes[j - 1];
+            encoder->_arrayLengths[j] = encoder->_arrayLengths[j - 1];
+            j -= 1;
+        }
+        encoder->_indexes[j] = idx;
+        encoder->_dataTypes[j] = type;
+        encoder->_arrayLengths[j] = len;
+    }
+    NSUInteger cursor = 0;
+    for (NSUInteger i = 0; i < count; i++) {
+        cursor = (cursor + 7) & ~(NSUInteger)7;
+        encoder->_offsets[i] = cursor;
+        cursor += 8 * encoder->_arrayLengths[i];
+    }
+    encoder->_encodedLength = (cursor + 15) & ~(NSUInteger)15;
+    return encoder;
 }
 
 @end

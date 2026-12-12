@@ -43,6 +43,31 @@ typedef NSUInteger MTLCompareFunction;
 typedef NSUInteger MTLBlendFactor;
 typedef NSUInteger MTLBlendOperation;
 typedef NSUInteger MTLIndexType;
+typedef NSUInteger MTLArgumentBuffersTier;
+typedef NSUInteger MTLDataType;
+typedef NSUInteger MTLResourceUsage;
+
+enum {
+    MTLArgumentBuffersTier1 = 1,
+    MTLArgumentBuffersTier2 = 2,
+};
+
+// Argument descriptor data types (guest subset values).
+// Pointer arguments encode physical-storage-buffer
+// pointer slots: 8-byte device addresses the shader
+// dereferences (tier 2 argument buffers).
+enum {
+    MTLDataTypePointer = 60,
+    MTLDataTypeTexture = 61,
+    MTLDataTypeSampler = 62,
+    MTLDataTypeArgumentBuffer = 63,
+};
+
+enum {
+    MTLResourceUsageRead = 0,
+    MTLResourceUsageWrite = 1,
+    MTLResourceUsageReadWrite = 2,
+};
 
 enum {
     MTLCompareFunctionNever = 0,
@@ -188,6 +213,7 @@ static inline MTLClearColor MTLClearColorMake(double r, double g, double b, doub
 @class MTLRenderPassDepthAttachmentDescriptor;
 @class MTLRenderPipelineColorAttachmentDescriptor;
 @class MTLSamplerDescriptor, MTLSamplerState;
+@class MTLArgumentDescriptor, MTLArgumentEncoder;
 
 typedef void (^MTLCommandBufferHandler)(MTLCommandBuffer *);
 
@@ -199,10 +225,77 @@ typedef void (^MTLCommandBufferHandler)(MTLCommandBuffer *);
     void *_storage;
     NSUInteger _length;
     MTLDevice *_device;
+    // Argument encoder with pending encodes into this
+    // buffer, flushed into the command block when the
+    // buffer is bound to a command encoder.
+    MTLArgumentEncoder *_argumentEncoder;
 }
 - (NSUInteger)length;
 - (void *)contents;
 - (void)didModifyRange:(NSRange)range;
+- (MTLDevice *)device;
+// The buffer's GPU device address (0 when physical
+// storage buffers are unsupported on this host).
+- (unsigned long long)gpuAddress;
+@end
+
+// --- Argument buffers -------------------------------------------
+
+@interface MTLArgumentDescriptor : NSObject {
+@public
+    NSUInteger _index;
+    MTLDataType _dataType;
+    NSUInteger _arrayLength;
+}
++ (MTLArgumentDescriptor *)argumentDescriptor;
+- (NSUInteger)index;
+- (void)setIndex:(NSUInteger)index;
+- (MTLDataType)dataType;
+- (void)setDataType:(MTLDataType)dataType;
+- (NSUInteger)arrayLength;
+- (void)setArrayLength:(NSUInteger)arrayLength;
+@end
+
+// Encodes resources into an argument buffer. Pointer and
+// nested-argument-buffer slots encode physical-storage-
+// buffer device addresses: the encode rides the command
+// block (flushed when the argument buffer is bound) and
+// the host validates it against the PSB capability gate
+// before writing the slot. Texture and sampler slots
+// write their handles directly. Encoding does not make
+// a resource resident; declare residency with
+// useResource:usage: on the command encoder.
+@interface MTLArgumentEncoder : NSObject {
+@public
+    MTLDevice *_device;
+    NSUInteger _descriptorCount;
+    NSUInteger _indexes[32];
+    MTLDataType _dataTypes[32];
+    NSUInteger _arrayLengths[32];
+    NSUInteger _offsets[32];
+    NSUInteger _encodedLength;
+    MTLBuffer *_destination;
+    NSUInteger _destinationOffset;
+    NSUInteger _pendingCount;
+    unsigned long long _pendingTargets[64];
+    unsigned long long _pendingOffsets[64];
+    NSUInteger _pendingIndexes[64];
+    NSUInteger _pendingElements[64];
+}
+- (NSUInteger)encodedLength;
+- (NSUInteger)alignment;
+- (NSUInteger)offsetForIndex:(NSUInteger)index;
+- (void)setArgumentBuffer:(MTLBuffer *)buffer offset:(NSUInteger)offset;
+- (void)setBuffer:(MTLBuffer *)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index;
+- (void)setBuffer:(MTLBuffer *)buffer
+           offset:(NSUInteger)offset
+          atIndex:(NSUInteger)index
+        atElement:(NSUInteger)element;
+- (void)setArgumentBuffer:(MTLBuffer *)buffer
+                   offset:(NSUInteger)offset
+                  atIndex:(NSUInteger)index;
+- (void)setTexture:(MTLTexture *)texture atIndex:(NSUInteger)index;
+- (void)setSamplerState:(MTLSamplerState *)sampler atIndex:(NSUInteger)index;
 - (MTLDevice *)device;
 @end
 
@@ -446,6 +539,7 @@ typedef void (^MTLCommandBufferHandler)(MTLCommandBuffer *);
                     indexType:(MTLIndexType)indexType
                   indexBuffer:(MTLBuffer *)indexBuffer
             indexBufferOffset:(NSUInteger)indexBufferOffset;
+- (void)useResource:(id)resource usage:(MTLResourceUsage)usage;
 - (void)endEncoding;
 @end
 
@@ -468,6 +562,7 @@ typedef void (^MTLCommandBufferHandler)(MTLCommandBuffer *);
 - (void)setBuffer:(MTLBuffer *)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index;
 - (void)dispatchThreadgroups:(MTLSize)threadgroups
        threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
+- (void)useResource:(id)resource usage:(MTLResourceUsage)usage;
 - (void)endEncoding;
 @end
 
@@ -529,6 +624,11 @@ typedef void (^MTLCommandBufferHandler)(MTLCommandBuffer *);
                                                            error:(NSError **)error;
 - (MTLDepthStencilState *)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)descriptor;
 - (BOOL)supportsFamily:(NSInteger)family;
+// Tier 2 only when the host PSB capability gate passes
+// and SPIR-V physical-storage-buffer emission is
+// available; tier 1 otherwise.
+- (MTLArgumentBuffersTier)argumentBuffersSupport;
+- (MTLArgumentEncoder *)newArgumentEncoderWithArguments:(NSArray *)arguments;
 @end
 
 MTLDevice *MTLCreateSystemDefaultDevice(void);

@@ -236,6 +236,186 @@ pub fn summarize_spirv(words: &[u32]) -> SpirvSummary {
         i += len;
     }
     summary
+/// Workgroup size of the PSB probe kernel.
+pub const PSB_PROBE_LOCAL_SIZE: u32 = 64;
+
+/// Whether this SPIR-V writer can emit physical-storage-buffer
+/// loads: the probe kernel builds and re-parses. Tier
+/// reporting reads this, so tier 2 is never advertised on a
+/// writer that cannot emit the dereference. Cached after the
+/// first check.
+pub fn psb_emission_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        compile_psb_probe()
+            .map(|words| validate_spirv(&words).is_ok())
+            .unwrap_or(false)
+    })
+}
+
+/// Compile the physical-storage-buffer probe kernel: a
+/// compute module that loads a 64-bit device address from an
+/// argument buffer (descriptor set 0, binding 0: one `u64`
+/// PSB slot at offset 0), converts it with `OpConvertUToPtr`
+/// to a `PhysicalStorageBuffer` pointer, loads
+/// `target[gid]`, and stores `target[gid] + gid` into the
+/// output buffer (binding 1). This is the tier 2 shape: an
+/// encoded GPU address the shader dereferences, with no
+/// descriptor naming the target.
+///
+/// The module declares `PhysicalStorageBufferAddresses` and
+/// `Int64`, uses the `PhysicalStorageBuffer64` addressing
+/// model, and targets SPIR-V 1.5 (Vulkan 1.2+). It only
+/// runs where the PSB capability gate passes
+/// (`bufferDeviceAddress` enabled); elsewhere pipeline
+/// creation is never attempted.
+pub fn compile_psb_probe() -> SpirvResult<Vec<u32>> {
+    let mut b = Builder::new();
+    b.set_version(1, 5);
+    b.capability(spirv::Capability::Shader);
+    b.capability(spirv::Capability::Int64);
+    b.capability(spirv::Capability::PhysicalStorageBufferAddresses);
+    // No OpExtension: at SPIR-V 1.5 the capability is
+    // declared directly (the shape glslang emits for
+    // vulkan1.2 buffer references).
+    b.memory_model(
+        spirv::AddressingModel::PhysicalStorageBuffer64,
+        spirv::MemoryModel::GLSL450,
+    );
+
+    // All types up front (see ModuleBuilder): no type may
+    // be created while building the function.
+    let void = b.type_void();
+    let uint = b.type_int(32, 0);
+    let ulong = b.type_int(64, 0);
+    let uint3 = b.type_vector(uint, 3);
+    let runtime_array = b.type_runtime_array(uint);
+    b.decorate(
+        runtime_array,
+        spirv::Decoration::ArrayStride,
+        vec![Operand::LiteralBit32(4)],
+    );
+    // The PSB pointee and the output buffer share one
+    // Block struct shape (runtime array at offset 0);
+    // rspirv deduplicates identical struct types, so one
+    // type id serves both and is decorated once.
+    let psb_struct = b.type_struct(vec![runtime_array]);
+    b.decorate(psb_struct, spirv::Decoration::Block, vec![]);
+    b.member_decorate(
+        psb_struct,
+        0,
+        spirv::Decoration::Offset,
+        vec![Operand::LiteralBit32(0)],
+    );
+    let out_struct = psb_struct;
+    // The argument buffer: one u64 PSB slot at offset 0.
+    let arg_struct = b.type_struct(vec![ulong]);
+    b.decorate(arg_struct, spirv::Decoration::Block, vec![]);
+    b.member_decorate(
+        arg_struct,
+        0,
+        spirv::Decoration::Offset,
+        vec![Operand::LiteralBit32(0)],
+    );
+    let ptr_input_uint3 = b.type_pointer(None, spirv::StorageClass::Input, uint3);
+    let ptr_arg_struct = b.type_pointer(None, spirv::StorageClass::StorageBuffer, arg_struct);
+    let ptr_arg_ulong = b.type_pointer(None, spirv::StorageClass::StorageBuffer, ulong);
+    let ptr_out_struct = b.type_pointer(None, spirv::StorageClass::StorageBuffer, out_struct);
+    let ptr_out_uint = b.type_pointer(None, spirv::StorageClass::StorageBuffer, uint);
+    let ptr_psb_struct = b.type_pointer(
+        None,
+        spirv::StorageClass::PhysicalStorageBuffer,
+        psb_struct,
+    );
+    let ptr_psb_uint = b.type_pointer(None, spirv::StorageClass::PhysicalStorageBuffer, uint);
+    let fn_ty = b.type_function(void, vec![]);
+
+    let global_id = b.variable(ptr_input_uint3, None, spirv::StorageClass::Input, None);
+    b.decorate(
+        global_id,
+        spirv::Decoration::BuiltIn,
+        vec![Operand::BuiltIn(spirv::BuiltIn::GlobalInvocationId)],
+    );
+    let argbuf = b.variable(
+        ptr_arg_struct,
+        None,
+        spirv::StorageClass::StorageBuffer,
+        None,
+    );
+    b.decorate(
+        argbuf,
+        spirv::Decoration::DescriptorSet,
+        vec![Operand::LiteralBit32(0)],
+    );
+    b.decorate(
+        argbuf,
+        spirv::Decoration::Binding,
+        vec![Operand::LiteralBit32(0)],
+    );
+    let outbuf = b.variable(
+        ptr_out_struct,
+        None,
+        spirv::StorageClass::StorageBuffer,
+        None,
+    );
+    b.decorate(
+        outbuf,
+        spirv::Decoration::DescriptorSet,
+        vec![Operand::LiteralBit32(0)],
+    );
+    b.decorate(
+        outbuf,
+        spirv::Decoration::Binding,
+        vec![Operand::LiteralBit32(1)],
+    );
+
+    let main = build_err(b.begin_function(
+        void,
+        None,
+        spirv::FunctionControl::empty(),
+        fn_ty,
+    ))?;
+    b.entry_point(
+        spirv::ExecutionModel::GLCompute,
+        main,
+        "main",
+        &[global_id, argbuf, outbuf],
+    );
+    b.execution_mode(
+        main,
+        spirv::ExecutionMode::LocalSize,
+        &[PSB_PROBE_LOCAL_SIZE, 1, 1],
+    );
+    build_err(b.begin_block(None))?;
+
+    let zero = b.constant_bit32(uint, 0);
+    let gid3 = build_err(b.load(uint3, None, global_id, None, vec![]))?;
+    let gid = build_err(b.composite_extract(uint, None, gid3, vec![0]))?;
+    // Load the encoded device address from the argument
+    // buffer's PSB slot and convert it to a physical
+    // storage buffer pointer: the dereference tier 2
+    // exists for.
+    let addr_ptr = build_err(b.access_chain(ptr_arg_ulong, None, argbuf, vec![zero]))?;
+    let addr = build_err(b.load(ulong, None, addr_ptr, None, vec![]))?;
+    let psb_ptr = build_err(b.convert_u_to_ptr(ptr_psb_struct, None, addr))?;
+    let elem_ptr = build_err(b.access_chain(ptr_psb_uint, None, psb_ptr, vec![zero, gid]))?;
+    // Physical-storage-buffer accesses must carry the
+    // Aligned memory operand (VUID-StandaloneSpirv-
+    // PhysicalStorageBuffer64-04708): u32 elements at
+    // 4-byte alignment.
+    let value = build_err(b.load(
+        uint,
+        None,
+        elem_ptr,
+        Some(spirv::MemoryAccess::ALIGNED),
+        vec![Operand::LiteralBit32(4)],
+    ))?;
+    let sum = build_err(b.i_add(uint, None, value, gid))?;
+    let out_ptr = build_err(b.access_chain(ptr_out_uint, None, outbuf, vec![zero, gid]))?;
+    build_err(b.store(out_ptr, sum, None, vec![]))?;
+    build_err(b.ret())?;
+    build_err(b.end_function())?;
+    Ok(b.module().assemble())
 }
 
 fn components(ty: MslType) -> usize {
@@ -1062,6 +1242,28 @@ mod tests {
     }
 
     #[test]
+    fn psb_probe_emits_convert_u_to_ptr_load() {
+        let words = compile_psb_probe().unwrap();
+        validate_spirv(&words).unwrap();
+        assert!(psb_emission_supported());
+        let module = rspirv::dr::load_words(&words).unwrap();
+        // Addressing model is PhysicalStorageBuffer64.
+        let memory_model = module.memory_model.as_ref().unwrap();
+        assert_eq!(
+            memory_model.operands[0],
+            Operand::AddressingModel(spirv::AddressingModel::PhysicalStorageBuffer64)
+        );
+        let text = module.disassemble();
+        assert!(
+            text.contains("OpCapability PhysicalStorageBufferAddresses"),
+            "{text}"
+        );
+        assert!(text.contains("OpConvertUToPtr"), "{text}");
+        assert!(text.contains("PhysicalStorageBuffer"), "{text}");
+        assert!(text.contains("OpEntryPoint GLCompute"), "{text}");
+    }
+
+    #[test]
     fn push_constants_lay_out_at_0_16_32() {
         let uniforms = Uniforms {
             scale: [2.0, 3.0],
@@ -1235,3 +1437,4 @@ mod tests {
         }
     }
 }
+

@@ -48,10 +48,11 @@ pub use advanced::{
     MTLTessellationState, RayHit, TessellationPatchType,
 };
 pub use argument_encoder::{
-    gpu_address, layout_argument_buffer, ArgumentBufferLayout, ArgumentDataType,
+    gpu_address, layout_argument_buffer, layout_argument_buffer_with_gate,
+    reported_argument_buffers_tier, ArgumentBufferLayout, ArgumentDataType,
     ArgumentEncoderError, ArgumentEncoderResult, ArgumentResourceRef,
     MTLArgumentBuffersTier, MTLArgumentDescriptor, MTLArgumentEncoder,
-    MTLResourceUsage, ResidentResource, ARGUMENT_BUFFER_ALIGNMENT,
+    MTLResourceUsage, ResidentResource, TierReport, ARGUMENT_BUFFER_ALIGNMENT,
     ARGUMENT_BUFFER_OFFSET_ALIGNMENT, GPU_ADDRESS_SIZE,
 };
 pub use capture::{
@@ -84,17 +85,19 @@ pub use mps::{gaussian_blur_rgba, histogram_rgba, sobel_rgba, MpsHistogram};
 pub use msl::{MslError, MslKernel, MslProgram, Uniforms};
 pub use driver_floor::{
     active_workarounds, apply_turnip_env_defaults, attempt_order, check_draw_requirements,
-    check_floor_table, decide_driver, default_driver_record_path, evaluate_floor,
-    extension_placement, floor_table_check, placed_extensions, read_driver_selection,
-    resolve_ca_async_env, resolve_tu_debug, resolve_turnip_loader, timing_mode,
-    turnip_loader_path, write_driver_selection, CreationExtension, DrawRefusal,
+    check_floor_table, check_floor_table_sets, creation_extensions_to_enable, decide_driver,
+    default_driver_record_path, evaluate_floor, evaluate_psb_gate, extension_placement,
+    floor_table_check, placed_extensions, read_driver_selection, resolve_ca_async_env,
+    resolve_tu_debug, resolve_turnip_loader, timing_mode, turnip_loader_path,
+    write_driver_selection, CreationConditions, CreationExtension, DrawRefusal,
     DrawRequirements, DriverChoice, DriverDecision, DriverFeatures, DriverId, DriverIdentity,
     EffectiveDriver, ExtensionPlacement, FloorEvaluation, FloorFeature, FloorTableCheck,
-    FloorTableEntry, FloorTier, OptionalFeature, PipelineRefusal, PipelineRequirements,
-    TimingMode, VendorWorkaround, ADRENOTOOLS_FILE_NAME, CA_DISABLE_ASYNCHRONOUS,
-    CREATION_EXTENSIONS, FLOOR_FEATURES, FLOOR_TABLE, MIN_WORKGROUP_INVOCATIONS,
-    OPTIONAL_FEATURES, TURNIP_DEBUG_DEFAULT, TURNIP_DRIVER_FILE_NAME, TURNIP_SHIM_FILE_NAME,
-    VENDOR_WORKAROUNDS, KERNEL_WORKGROUP_SIZE,
+    FloorTableDrift, FloorTableEntry, FloorTier, OptionalFeature, PipelineRefusal,
+    PipelineRequirements, PsbFeature, PsbGateVerdict, TimingMode, VendorWorkaround,
+    ADRENOTOOLS_FILE_NAME, CA_DISABLE_ASYNCHRONOUS, CREATION_EXTENSIONS, FLOOR_FEATURES,
+    FLOOR_TABLE, KERNEL_WORKGROUP_SIZE, MIN_WORKGROUP_INVOCATIONS, OPTIONAL_FEATURES,
+    PSB_FEATURES, TURNIP_DEBUG_DEFAULT, TURNIP_DRIVER_FILE_NAME, TURNIP_SHIM_FILE_NAME,
+    VENDOR_WORKAROUNDS,
 };
 
 /// The process-wide driver verdict. On targets with the
@@ -120,8 +123,8 @@ pub use pipeline_cache::{
     DEFAULT_QUIESCE_BUDGET, LEGACY_GENERATION_KEY,
 };
 pub use spirv::{
-    compile_msl_to_spirv, push_constant_bytes, validate_spirv, CompiledShaders,
-    SpirvError, PUSH_CONSTANT_SIZE,
+    compile_msl_to_spirv, compile_psb_probe, psb_emission_supported, push_constant_bytes,
+    validate_spirv, CompiledShaders, SpirvError, PSB_PROBE_LOCAL_SIZE, PUSH_CONSTANT_SIZE,
 };
 pub use states::{
     make_render_pipeline_state, MTLCompareFunction, MTLDepthStencilDescriptor,
@@ -316,6 +319,11 @@ pub struct MTLDevice {
     pub name: String,
     pub vendor: String,
     pub supports_family: u32,
+    /// Physical-storage-buffer gate verdict for this
+    /// device, read from the Vulkan capability report at
+    /// device creation. Tier reporting and PSB argument
+    /// encoding read it.
+    pub psb_gate: PsbGateVerdict,
 }
 
 impl MTLDevice {
@@ -324,6 +332,34 @@ impl MTLDevice {
             name: "ios-runtime-vulkan".to_string(),
             vendor: "Vulkan".to_string(),
             supports_family: 1,
+            psb_gate: Self::queried_psb_gate(),
+        }
+    }
+
+    /// A device with an explicit PSB gate verdict: the
+    /// shape tests use for a device description with or
+    /// without `bufferDeviceAddress`.
+    pub fn with_psb_gate(psb_gate: PsbGateVerdict) -> Self {
+        Self {
+            name: "ios-runtime-vulkan".to_string(),
+            vendor: "Vulkan".to_string(),
+            supports_family: 1,
+            psb_gate,
+        }
+    }
+
+    /// The PSB gate verdict of the process-wide Vulkan
+    /// device. Targets without the Vulkan module (and
+    /// hosts with no Vulkan device) report every gate
+    /// feature missing.
+    fn queried_psb_gate() -> PsbGateVerdict {
+        #[cfg(any(target_arch = "x86_64", target_os = "android"))]
+        {
+            vulkan::capability_report().psb
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_os = "android")))]
+        {
+            PsbGateVerdict::unsupported()
         }
     }
 
@@ -340,22 +376,36 @@ impl MTLDevice {
     }
 
     /// The argument-buffer tier this device advertises
-    /// (`argumentBuffersSupport`). Tier 1: the encoder layout
-    /// is fully implemented, including the tier 2 nested
-    /// pointer slots, but the shader path does not chase
-    /// GPU-side argument-buffer pointers yet, so the device
-    /// does not claim tier 2. See `argument_encoder`.
+    /// (`argumentBuffersSupport`): tier 2 only when the PSB
+    /// capability gate passes and SPIR-V
+    /// physical-storage-buffer emission is available, so
+    /// encoded GPU addresses are dereferenced for real.
+    /// Otherwise tier 1; `argument_buffers_tier_report`
+    /// names the reason. See `argument_encoder`.
     pub fn argument_buffers_support(&self) -> MTLArgumentBuffersTier {
-        MTLArgumentBuffersTier::Tier1
+        self.argument_buffers_tier_report().tier
     }
 
-    /// An argument encoder at this device's tier
-    /// (`newArgumentEncoderWithArguments:` shape).
+    /// The tier report behind `argument_buffers_support`:
+    /// the tier plus, at tier 1, every blocking cause
+    /// named (missing gate features, missing emission).
+    pub fn argument_buffers_tier_report(&self) -> TierReport {
+        reported_argument_buffers_tier(&self.psb_gate, spirv::psb_emission_supported())
+    }
+
+    /// An argument encoder at this device's tier under its
+    /// PSB gate verdict (`newArgumentEncoderWithArguments:`
+    /// shape). PSB descriptors encode only on a tier 2
+    /// device with a green gate.
     pub fn new_argument_encoder(
         &self,
         descriptors: &[MTLArgumentDescriptor],
     ) -> ArgumentEncoderResult<MTLArgumentEncoder> {
-        MTLArgumentEncoder::new(self.argument_buffers_support(), descriptors)
+        MTLArgumentEncoder::new_with_psb_gate(
+            self.argument_buffers_support(),
+            descriptors,
+            self.psb_gate.clone(),
+        )
     }
 
     pub fn new_buffer(&self, id: u32, length: usize) -> Result<MTLBuffer, MetalError> {

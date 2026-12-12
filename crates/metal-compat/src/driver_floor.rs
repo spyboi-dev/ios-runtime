@@ -55,6 +55,16 @@
 //!   GPL oracle only), so an extension added to creation
 //!   without a floor-table placement fails the test
 //!   instead of drifting the table short.
+//! - Physical storage buffers (PSB) are an upgrade path,
+//!   never part of the floor: the PSB gate
+//!   ([`evaluate_psb_gate`]) reads `bufferDeviceAddress`
+//!   and physical-storage-buffer support from the queried
+//!   features and produces a typed verdict naming what is
+//!   missing. A green gate is what lets argument buffers
+//!   carry GPU addresses the shader dereferences (Metal
+//!   tier 2); a red gate keeps tier 1 with the named
+//!   reason. Round 38 adoption (metal2vk opt-in 64-bit
+//!   PSB mode, MIT oracle only).
 //! - `VK_EXT_calibrated_timestamps` is optional, never part
 //!   of the floor. Turnip on KGSL reads calibration through
 //!   `IOCTL_KGSL_READ_CALIBRATED_TIMESTAMPS`, absent on some
@@ -119,7 +129,8 @@ pub const KERNEL_WORKGROUP_SIZE: u32 = 64;
 /// gate itself is [`KERNEL_WORKGROUP_SIZE`].
 pub const MIN_WORKGROUP_INVOCATIONS: u32 = 512;
 
-/// Device features the floor gate reads. `vulkan.rs` fills
+/// Device features the floor gate and the PSB gate read.
+/// `vulkan.rs` fills
 /// this from `VkPhysicalDeviceFeatures`,
 /// `VkPhysicalDeviceVulkan12Features` (or the
 /// `VK_EXT_shader_viewport_index_layer` feature struct on
@@ -171,13 +182,28 @@ pub struct DriverFeatures {
     /// `VK_EXT_calibrated_timestamps` (or its KHR promotion)
     /// is present. Optional; see [`TimingMode`].
     pub calibrated_timestamps: bool,
+    /// `bufferDeviceAddress` (Vulkan 1.2 core feature, or
+    /// the `VK_KHR_buffer_device_address` /
+    /// `VK_EXT_buffer_device_address` feature struct on
+    /// pre-1.2 devices): shaders may dereference 64-bit
+    /// buffer device addresses from
+    /// `vkGetBufferDeviceAddress`. Half of the PSB gate;
+    /// never part of the floor.
+    pub buffer_device_address: bool,
+    /// The SPIR-V physical-storage-buffer path is available:
+    /// a buffer-device-address extension is advertised
+    /// (KHR or EXT), or the device is Vulkan 1.2+ where
+    /// the promotion carries it. The other half of the PSB
+    /// gate; never part of the floor.
+    pub physical_storage_buffer: bool,
 }
 
 impl DriverFeatures {
     /// Every required and optional floor feature present,
     /// workgroup limit exactly at the floor minimum.
-    /// Calibrated timestamps and rasterization-order access
-    /// are not part of the floor and stay false here.
+    /// Calibrated timestamps, rasterization-order access,
+    /// and the PSB features are not part of the floor and
+    /// stay false here.
     pub fn full_floor() -> Self {
         Self {
             shader_int64: true,
@@ -193,6 +219,19 @@ impl DriverFeatures {
             rasterization_order_color_attachment_access: false,
             max_compute_workgroup_invocations: MIN_WORKGROUP_INVOCATIONS,
             calibrated_timestamps: false,
+            buffer_device_address: false,
+            physical_storage_buffer: false,
+        }
+    }
+
+    /// Every floor feature and both PSB features present:
+    /// the device description a tier 2 argument-buffer
+    /// report needs.
+    pub fn full_psb() -> Self {
+        Self {
+            buffer_device_address: true,
+            physical_storage_buffer: true,
+            ..Self::full_floor()
         }
     }
 }
@@ -313,6 +352,14 @@ pub enum CreationExtension {
     /// both output features (`shaderOutputLayer`,
     /// `shaderOutputViewportIndex`).
     ShaderViewportIndexLayer,
+    /// `VK_KHR_buffer_device_address`, the KHR promotion
+    /// of buffer device addresses. Creation enables at
+    /// most one buffer-device-address extension, KHR
+    /// first, and only when the `bufferDeviceAddress`
+    /// feature is present.
+    BufferDeviceAddressKhr,
+    /// `VK_EXT_buffer_device_address`, the EXT original.
+    BufferDeviceAddressExt,
 }
 
 impl CreationExtension {
@@ -328,6 +375,8 @@ impl CreationExtension {
             Self::ShaderTileImage => "VK_EXT_shader_tile_image",
             Self::Robustness2 => "VK_EXT_robustness2",
             Self::ShaderViewportIndexLayer => "VK_EXT_shader_viewport_index_layer",
+            Self::BufferDeviceAddressKhr => "VK_KHR_buffer_device_address",
+            Self::BufferDeviceAddressExt => "VK_EXT_buffer_device_address",
         }
     }
 }
@@ -348,13 +397,15 @@ pub const OPTIONAL_FEATURES: [OptionalFeature; 5] = [
 /// swapchain entry because creation enables neither (the
 /// Android loader provides the swapchain; rendering is
 /// offscreen).
-pub const CREATION_EXTENSIONS: [CreationExtension; 6] = [
+pub const CREATION_EXTENSIONS: [CreationExtension; 8] = [
     CreationExtension::CalibratedTimestampsExt,
     CreationExtension::CalibratedTimestampsKhr,
     CreationExtension::RasterizationOrderAttachmentAccess,
     CreationExtension::ShaderTileImage,
     CreationExtension::Robustness2,
     CreationExtension::ShaderViewportIndexLayer,
+    CreationExtension::BufferDeviceAddressKhr,
+    CreationExtension::BufferDeviceAddressExt,
 ];
 
 /// Where one creation extension sits in the floor table:
@@ -386,6 +437,10 @@ pub enum ExtensionPlacement {
     /// `shaderOutputViewportIndex` absent; draws needing
     /// them refuse typed per draw.
     OptionalLayerViewport,
+    /// Optional physical storage buffers: absence (with
+    /// no Vulkan 1.2 core promotion to carry the path)
+    /// keeps argument buffers at tier 1, never the floor.
+    OptionalPhysicalStorageBuffer,
 }
 
 impl ExtensionPlacement {
@@ -409,7 +464,7 @@ pub struct FloorTableEntry {
 /// The floor gate and the capability report read their
 /// placed set from here; the completeness test asserts
 /// this set equals the creation set exactly.
-pub const FLOOR_TABLE: [FloorTableEntry; 6] = [
+pub const FLOOR_TABLE: [FloorTableEntry; 8] = [
     FloorTableEntry {
         extension: CreationExtension::CalibratedTimestampsExt,
         placement: ExtensionPlacement::OptionalTiming,
@@ -433,6 +488,14 @@ pub const FLOOR_TABLE: [FloorTableEntry; 6] = [
     FloorTableEntry {
         extension: CreationExtension::ShaderViewportIndexLayer,
         placement: ExtensionPlacement::OptionalLayerViewport,
+    },
+    FloorTableEntry {
+        extension: CreationExtension::BufferDeviceAddressKhr,
+        placement: ExtensionPlacement::OptionalPhysicalStorageBuffer,
+    },
+    FloorTableEntry {
+        extension: CreationExtension::BufferDeviceAddressExt,
+        placement: ExtensionPlacement::OptionalPhysicalStorageBuffer,
     },
 ];
 
@@ -510,6 +573,54 @@ pub fn check_floor_table(
         duplicate_creation: duplicates(creation),
         duplicate_placed: duplicates(&placed),
     }
+}
+
+/// How a floor table drifted from its creation list: the
+/// three ways the sets can disagree, each named.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FloorTableDrift {
+    /// Creation extensions with no floor-table row.
+    pub unplaced: Vec<CreationExtension>,
+    /// Floor-table rows naming an extension creation
+    /// cannot enable.
+    pub uncreated: Vec<CreationExtension>,
+    /// Extensions appearing more than once in either list.
+    pub duplicates: Vec<CreationExtension>,
+}
+
+impl FloorTableDrift {
+    pub fn is_clean(&self) -> bool {
+        self.unplaced.is_empty() && self.uncreated.is_empty() && self.duplicates.is_empty()
+    }
+}
+
+/// Compare a creation list against a floor table. Clean
+/// means the placed set equals the creation set exactly,
+/// with no duplicates on either side.
+pub fn check_floor_table_sets(
+    creation: &[CreationExtension],
+    table: &[FloorTableEntry],
+) -> FloorTableDrift {
+    let mut drift = FloorTableDrift::default();
+    for (i, ext) in creation.iter().enumerate() {
+        if creation[..i].contains(ext) && !drift.duplicates.contains(ext) {
+            drift.duplicates.push(*ext);
+        }
+        if !table.iter().any(|entry| entry.extension == *ext) && !drift.unplaced.contains(ext) {
+            drift.unplaced.push(*ext);
+        }
+    }
+    for (i, entry) in table.iter().enumerate() {
+        if table[..i].iter().any(|e| e.extension == entry.extension)
+            && !drift.duplicates.contains(&entry.extension)
+        {
+            drift.duplicates.push(entry.extension);
+        }
+        if !creation.contains(&entry.extension) && !drift.uncreated.contains(&entry.extension) {
+            drift.uncreated.push(entry.extension);
+        }
+    }
+    drift
 }
 
 /// [`check_floor_table`] for the shipped lists.
@@ -1119,6 +1230,181 @@ pub fn check_draw_requirements(
         });
     }
     Ok(())
+}
+
+/// Which creation extensions device creation enables for
+/// a device with `features` offering `offered` (the
+/// device's extension list, as creation extensions). The
+/// result is in [`CREATION_EXTENSIONS`] order:
+///
+/// - Calibrated timestamps: the first optional-timing
+///   entry offered (EXT before KHR), at most one.
+/// - Buffer device address: the first
+///   optional-physical-storage-buffer entry offered (KHR
+///   before EXT), at most one, and only when the
+///   `bufferDeviceAddress` feature is present. On Vulkan
+///   1.2+ devices the core promotion carries the feature
+///   with no extension; enabling an offered extension
+///   alongside it is harmless and keeps one enablement
+///   path.
+/// Creation conditions the feature set alone does not
+/// carry: queried extension-feature states and the device
+/// API level, read by `vulkan.rs` at creation time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CreationConditions {
+    /// Rasterization-order color attachment access is
+    /// present (extension offered and feature true).
+    pub rasterization_order_color: bool,
+    /// The tile-image color-read feature is present.
+    pub tile_color_read: bool,
+    /// The device is pre-Vulkan-1.2, so the layer/viewport
+    /// outputs ride the extension instead of core.
+    pub pre_1_2: bool,
+}
+
+pub fn creation_extensions_to_enable(
+    features: &DriverFeatures,
+    offered: &[CreationExtension],
+    conditions: &CreationConditions,
+) -> Vec<CreationExtension> {
+    let mut enabled = Vec::new();
+    let mut timing_taken = false;
+    let mut psb_taken = false;
+    for ext in CREATION_EXTENSIONS {
+        if !offered.contains(&ext) {
+            continue;
+        }
+        match extension_placement(ext) {
+            Some(ExtensionPlacement::OptionalTiming) => {
+                if !timing_taken {
+                    enabled.push(ext);
+                    timing_taken = true;
+                }
+            }
+            Some(ExtensionPlacement::OptionalPhysicalStorageBuffer) => {
+                if features.buffer_device_address && !psb_taken {
+                    enabled.push(ext);
+                    psb_taken = true;
+                }
+            }
+            Some(ExtensionPlacement::OptionalFetchBarrierSkip) => {
+                if conditions.rasterization_order_color {
+                    enabled.push(ext);
+                }
+            }
+            Some(ExtensionPlacement::OptionalFetchCoherent) => {
+                if conditions.tile_color_read {
+                    enabled.push(ext);
+                }
+            }
+            Some(ExtensionPlacement::OptionalRobustness) => enabled.push(ext),
+            Some(ExtensionPlacement::OptionalLayerViewport) => {
+                if conditions.pre_1_2 {
+                    enabled.push(ext);
+                }
+            }
+            Some(ExtensionPlacement::Required) => enabled.push(ext),
+            None => {}
+        }
+    }
+    enabled
+}
+
+
+/// One feature the physical-storage-buffer gate requires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PsbFeature {
+    /// `bufferDeviceAddress`: 64-bit buffer device
+    /// addresses are dereferenceable in shaders.
+    BufferDeviceAddress,
+    /// Physical storage buffer support: the SPIR-V
+    /// `PhysicalStorageBuffer` path is available (BDA
+    /// extension advertised, or Vulkan 1.2+ core).
+    PhysicalStorageBuffer,
+}
+
+impl PsbFeature {
+    /// The feature name, as logs and the capability line
+    /// spell it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::BufferDeviceAddress => "bufferDeviceAddress",
+            Self::PhysicalStorageBuffer => "physicalStorageBuffer",
+        }
+    }
+
+    fn present(self, features: &DriverFeatures) -> bool {
+        match self {
+            Self::BufferDeviceAddress => features.buffer_device_address,
+            Self::PhysicalStorageBuffer => features.physical_storage_buffer,
+        }
+    }
+}
+
+/// The PSB gate features, in report order.
+pub const PSB_FEATURES: [PsbFeature; 2] = [
+    PsbFeature::BufferDeviceAddress,
+    PsbFeature::PhysicalStorageBuffer,
+];
+
+/// Typed result of evaluating one device against the
+/// physical-storage-buffer gate. This is the verdict
+/// argument-buffer tier reporting reads: supported is
+/// one half of tier 2 (the other half is SPIR-V PSB
+/// emission); anything missing keeps tier 1 with the
+/// missing features named.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PsbGateVerdict {
+    /// Gate features the device lacks, in report order.
+    /// Empty means the gate passes.
+    pub missing: Vec<PsbFeature>,
+}
+
+impl PsbGateVerdict {
+    /// A verdict with every gate feature missing: the
+    /// device description for a target with no Vulkan
+    /// device at all.
+    pub fn unsupported() -> Self {
+        Self {
+            missing: PSB_FEATURES.to_vec(),
+        }
+    }
+
+    pub fn supported(&self) -> bool {
+        self.missing.is_empty()
+    }
+
+    /// Comma-joined missing feature names for logs and
+    /// the capability line; empty when the gate passes.
+    pub fn missing_names(&self) -> String {
+        self.missing
+            .iter()
+            .map(|f| f.name())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// The one-line verdict: `supported`, or
+    /// `missing:<names>`.
+    pub fn verdict_line(&self) -> String {
+        if self.supported() {
+            "supported".to_string()
+        } else {
+            format!("missing:{}", self.missing_names())
+        }
+    }
+}
+
+/// Evaluate `features` against the physical-storage-buffer
+/// gate. The floor features never affect the outcome.
+pub fn evaluate_psb_gate(features: &DriverFeatures) -> PsbGateVerdict {
+    PsbGateVerdict {
+        missing: PSB_FEATURES
+            .iter()
+            .copied()
+            .filter(|f| !f.present(features))
+            .collect(),
+    }
 }
 
 /// How GPU timestamps are handled on the selected driver.
@@ -1952,6 +2238,158 @@ mod tests {
             check.duplicate_placed,
             vec![CreationExtension::ShaderTileImage]
         );
+    }
+
+    #[test]
+    fn psb_gate_names_each_missing_feature() {
+        let full = DriverFeatures::full_psb();
+        assert!(evaluate_psb_gate(&full).supported());
+        assert_eq!(evaluate_psb_gate(&full).verdict_line(), "supported");
+        // PSB features never affect the floor.
+        assert!(evaluate_floor(&full).meets_floor());
+
+        for (feature, features) in [
+            (
+                PsbFeature::BufferDeviceAddress,
+                DriverFeatures {
+                    buffer_device_address: false,
+                    ..full
+                },
+            ),
+            (
+                PsbFeature::PhysicalStorageBuffer,
+                DriverFeatures {
+                    physical_storage_buffer: false,
+                    ..full
+                },
+            ),
+        ] {
+            let verdict = evaluate_psb_gate(&features);
+            assert!(!verdict.supported());
+            assert_eq!(verdict.missing, vec![feature]);
+            assert_eq!(verdict.missing_names(), feature.name());
+            assert_eq!(
+                verdict.verdict_line(),
+                format!("missing:{}", feature.name())
+            );
+        }
+
+        // A floor-only device description (no PSB features
+        // queried) fails the gate with both named.
+        let floor_only = evaluate_psb_gate(&DriverFeatures::full_floor());
+        assert_eq!(
+            floor_only.missing,
+            vec![
+                PsbFeature::BufferDeviceAddress,
+                PsbFeature::PhysicalStorageBuffer
+            ]
+        );
+        assert_eq!(
+            floor_only.verdict_line(),
+            "missing:bufferDeviceAddress,physicalStorageBuffer"
+        );
+        assert_eq!(PsbGateVerdict::unsupported(), floor_only);
+    }
+
+    #[test]
+    fn floor_table_places_every_creation_extension() {
+        let drift = check_floor_table();
+        assert!(drift.is_clean(), "floor table drift: {drift:?}");
+        assert_eq!(
+            placed_extensions().collect::<Vec<_>>(),
+            CREATION_EXTENSIONS.to_vec()
+        );
+        for ext in CREATION_EXTENSIONS {
+            assert!(extension_placement(ext).is_some(), "{ext:?} unplaced");
+        }
+        // No current entry gates the floor.
+        for entry in FLOOR_TABLE {
+            assert!(!entry.placement.gates_floor());
+        }
+    }
+
+    #[test]
+    fn floor_table_check_catches_drift() {
+        // Unplaced: a creation extension with no table row.
+        let short_table = &FLOOR_TABLE[..3];
+        let drift = check_floor_table_sets(&CREATION_EXTENSIONS, short_table);
+        assert_eq!(drift.unplaced, vec![CreationExtension::BufferDeviceAddressExt]);
+        assert!(drift.uncreated.is_empty() && drift.duplicates.is_empty());
+
+        // Uncreated: a table row creation cannot enable.
+        let drift = check_floor_table_sets(&CREATION_EXTENSIONS[..3], &FLOOR_TABLE);
+        assert_eq!(drift.uncreated, vec![CreationExtension::BufferDeviceAddressExt]);
+
+        // Duplicates on either side.
+        let mut dup_table = FLOOR_TABLE.to_vec();
+        dup_table.push(FLOOR_TABLE[0]);
+        let drift = check_floor_table_sets(&CREATION_EXTENSIONS, &dup_table);
+        assert_eq!(drift.duplicates, vec![CreationExtension::CalibratedTimestampsExt]);
+        let mut dup_creation = CREATION_EXTENSIONS.to_vec();
+        dup_creation.push(CreationExtension::BufferDeviceAddressKhr);
+        let drift = check_floor_table_sets(&dup_creation, &FLOOR_TABLE);
+        assert_eq!(drift.duplicates, vec![CreationExtension::BufferDeviceAddressKhr]);
+    }
+
+    #[test]
+    fn creation_enablement_derives_from_the_table() {
+        let all = CREATION_EXTENSIONS.to_vec();
+        // Both promotions offered: EXT timing first, KHR
+        // buffer-device-address first, creation order kept.
+        assert_eq!(
+            creation_extensions_to_enable(
+                &DriverFeatures::full_psb(),
+                &all,
+                &CreationConditions::default()
+            ),
+            vec![
+                CreationExtension::CalibratedTimestampsExt,
+                CreationExtension::Robustness2,
+                CreationExtension::BufferDeviceAddressKhr,
+            ]
+        );
+        // No bufferDeviceAddress feature: no BDA extension
+        // enables, timing still does.
+        assert_eq!(
+            creation_extensions_to_enable(
+                &DriverFeatures::full_floor(),
+                &all,
+                &CreationConditions::default()
+            ),
+            vec![
+                CreationExtension::CalibratedTimestampsExt,
+                CreationExtension::Robustness2,
+            ]
+        );
+        // KHR-only offers enable the KHR entries.
+        let khr_only = vec![
+            CreationExtension::CalibratedTimestampsKhr,
+            CreationExtension::BufferDeviceAddressKhr,
+        ];
+        assert_eq!(
+            creation_extensions_to_enable(
+                &DriverFeatures::full_psb(),
+                &khr_only,
+                &CreationConditions::default()
+            ),
+            khr_only
+        );
+        // EXT-only BDA offer enables the EXT entry.
+        assert_eq!(
+            creation_extensions_to_enable(
+                &DriverFeatures::full_psb(),
+                &[CreationExtension::BufferDeviceAddressExt],
+                &CreationConditions::default()
+            ),
+            vec![CreationExtension::BufferDeviceAddressExt]
+        );
+        // Nothing offered enables nothing.
+        assert!(creation_extensions_to_enable(
+            &DriverFeatures::full_psb(),
+            &[],
+            &CreationConditions::default()
+        )
+        .is_empty());
     }
 
     #[test]
