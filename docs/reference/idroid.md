@@ -1303,3 +1303,38 @@ Our haptics (verify/haptics) drive the motor through
 Android primitives/predefined effects only. The tier order
 and the tap/sustain split are the transferable semantics.
 Adoption: verify/haptics-vendor-tier.
+
+## Round 43 update (2026-12-12): registry property bytes
+
+Source: tiann/iDroid commit 2d2919d (#553), GPL-3.0, oracle
+only — semantics below, no code copied.
+
+`io_registry_entry_get_property_bytes` (registry MIG routine
+2812) answers as XNU's `is_io_registry_entry_get_property_bytes`
+does:
+
+- A boolean property returns its bytes, `"Yes"` or `"No"` with
+  the NUL terminator. It is not refused with
+  `kIOReturnBadArgument`.
+- A missing property returns `kIOReturnNoResources`
+  (`0xe00002be`), not `kIOReturnNotFound`.
+- A buffer smaller than the property copies nothing and
+  returns `kIOReturnIPCError` (`0xe00002bf`). The property is
+  never truncated into a success reply, so a caller can size
+  its buffer from the failure instead of parsing a cut value.
+
+Audit of ours: `IOService` properties in darwin-kernel
+`iokit.rs` are `HashMap<String, String>` only. There are no
+typed property values (boolean, data, number), no
+property-bytes accessor, and no `kIOReturnNoResources` /
+`kIOReturnIPCError` constants. A guest reading registry
+properties by bytes — device identity, battery, platform
+flags — has no surface to bind, and a boolean flag cannot be
+represented at all.
+
+Adopted: verify/iokit-property-bytes (typed property values
+including bool and data beside the existing string
+properties, a `get_property_bytes` accessor with the three
+answers above; probe: bool Yes/No with NUL, missing returns
+NoResources, short buffer returns IPCError with the buffer
+untouched, exact fit copies).
