@@ -117,6 +117,8 @@ Audit session propagation: a spawn attribute of type 2 (`PSPA_AU_SESSION`) now c
 
 Written-span tracking for texture-over-buffer coherence (`crates/metal-compat/src/written_spans.rs`): while a texture view over a buffer lives, draws/dispatches record the byte spans they wrote into per-block coalesced span sets (overlapping or meeting spans merge; gapped before/after spans stay apart), so settling the texture knows exactly which ranges need coherence work, and `written_within` clips the set to a view's byte range. Recording is built for the per-write hot path: block keys hash through an address hasher (integer keys mixed so the low bucket bits depend on every bit; sequential block numbers below 2^24 spread across all 1024 test buckets instead of collapsing into one), and a last-eight recent-span cache answers a repeat write with a scan only, no hash, lookup, or allocation. Settling a block drops its recent entries so an identical later write records afresh. Verification: `written_spans_probe` (host tests) — 2,000 two-span writes cost 2 slow records and 1,998 recent hits; 65,536 block numbers below 2^24 occupy all 1024 buckets; meets coalesce and bridge writes merge while before/after gaps hold. Oracle: metal2vulkan round 48 (`docs/reference/metal2vulkan.md`). Limits: tracker only; the draw/dispatch recording call sites and the coherence settle path wire in with the shared-coherence work.
 
+Written-span tracking for Shared buffers uses an address hasher with a recent-8 fast path, so repeated writes to the same spans skip the full range bookkeeping.
+
 
 ## v0.144.0 (2026-12-11)
 
