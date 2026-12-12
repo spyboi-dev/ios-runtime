@@ -19,6 +19,20 @@
 //! nanoseconds, so the probe drives it on a synthetic
 //! clock and the session drives it from the media epoch.
 //!
+//! Display-link fires number grid ticks (oracle:
+//! docs/reference/reims-vgpu.md round 43). A fire asked
+//! late, after the host held the refresh past one or
+//! more grid ticks, is a single fire whose tick count
+//! advances by every tick passed and whose stamp is the
+//! latest grid tick, never the late wall time: a guest
+//! deriving the period as stamp gap over count gap then
+//! measures the mode's period even across a stall. A
+//! commit-vsync early fire passes no new grid tick, so
+//! it advances the count by zero and stamps wall time,
+//! exactly as before; it is not a grid tick and must not
+//! inflate the count the next grid fire is measured
+//! against.
+//!
 //! Legacy mode reproduces the pre-slice pacing for
 //! comparison: commits present FIFO at grid ticks,
 //! stale frames included. It is selected with
@@ -77,6 +91,27 @@ pub enum Decision {
     Idle,
 }
 
+/// One display-link fire, as handed to the guest link
+/// callbacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkFire {
+    /// Grid ticks this fire accounts for: 1 on time, N
+    /// after a stall spanning N ticks, 0 for a
+    /// commit-vsync early fire that passed no new tick.
+    pub tick_advance: u64,
+    /// Timestamp for the guest callback, in pacer-clock
+    /// nanoseconds: the grid tick when `on_grid`, wall
+    /// time for an early (or legacy-mode) fire.
+    pub stamp_ns: u64,
+    /// Index of the latest grid tick at or before the
+    /// fire instant (tick k falls at
+    /// `anchor + k * period`).
+    pub tick_index: u64,
+    /// True when this fire is a grid tick (on-time or
+    /// late); false for an early fire between ticks.
+    pub on_grid: bool,
+}
+
 /// Per-present latency record.
 #[derive(Clone, Copy, Debug)]
 pub struct FrameLatency {
@@ -102,6 +137,12 @@ pub struct FramePacer {
     latencies: VecDeque<FrameLatency>,
     last_link_fire_ns: Option<u64>,
     link_fires_skipped: u64,
+    /// Grid tick index the last on-grid link fire
+    /// accounted for; the next on-grid fire advances by
+    /// the index difference, carrying dropped ticks.
+    last_link_tick_index: Option<u64>,
+    /// Cumulative grid ticks accounted by link fires.
+    link_tick_count: u64,
 }
 
 impl FramePacer {
@@ -121,6 +162,8 @@ impl FramePacer {
             latencies: VecDeque::new(),
             last_link_fire_ns: None,
             link_fires_skipped: 0,
+            last_link_tick_index: None,
+            link_tick_count: 0,
         }
     }
 
@@ -146,12 +189,25 @@ impl FramePacer {
         self.latencies.clear();
         self.last_link_fire_ns = None;
         self.link_fires_skipped = 0;
+        self.last_link_tick_index = None;
+        self.link_tick_count = 0;
     }
 
     pub fn set_period_ns(&mut self, period_ns: u64) {
-        if period_ns > 0 {
+        if period_ns > 0 && period_ns != self.period_ns {
             self.period_ns = period_ns;
+            // A new period redefines the grid, so the
+            // last tick index is in the old grid's
+            // numbering. The count stands (it numbers
+            // ticks already delivered); the next on-grid
+            // fire rebases on the new grid and advances
+            // by one.
+            self.last_link_tick_index = None;
         }
+    }
+
+    pub fn period_ns(&self) -> u64 {
+        self.period_ns
     }
 
     /// Record a guest commit. Returns its sequence number.
@@ -194,6 +250,19 @@ impl FramePacer {
             PacerMode::CommitVsync => self.pending.is_some(),
             PacerMode::LegacyGrid => !self.queue.is_empty(),
         }
+    }
+
+    /// Index of the latest grid tick at or before `t`
+    /// (tick k falls at `anchor + k * period`). Times
+    /// before the anchor report tick 0.
+    pub fn grid_tick_index(&self, t: u64) -> u64 {
+        t.saturating_sub(self.anchor_ns) / self.period_ns
+    }
+
+    /// Grid time of tick `index`.
+    pub fn grid_tick_stamp_ns(&self, index: u64) -> u64 {
+        self.anchor_ns
+            .saturating_add(index.saturating_mul(self.period_ns))
     }
 
     /// Smallest grid time strictly after `t`.
@@ -338,26 +407,105 @@ impl FramePacer {
 
     /// Gate for guest display-link callbacks: links fire
     /// at most once per 8 ms, matching the vsync cap.
-    /// Returns true when the caller should fire links at
-    /// `now_ns`. Skipped fires are counted, not queued:
-    /// the next present fires links with a fresh
-    /// timestamp, as a real display link would.
-    pub fn link_fire_due(&mut self, now_ns: u64) -> bool {
+    /// Returns the fire to deliver at `now_ns`, or `None`
+    /// when spacing suppresses it. Skipped fires are
+    /// counted, not queued: the ticks they would have
+    /// carried stay unaccounted until the next fire,
+    /// whose advance includes them.
+    ///
+    /// The fire numbers grid ticks. When at least one
+    /// new tick has passed since the last on-grid fire,
+    /// this single fire advances by every tick passed
+    /// (one on time, more after a stall) and stamps the
+    /// latest grid tick, so stamp gap over count gap
+    /// stays the mode's period. When no new tick has
+    /// passed, this is a commit-vsync early fire: it
+    /// advances by zero and stamps wall time, preserving
+    /// the pre-existing early-fire behavior without
+    /// inflating the tick count. The first fire of a
+    /// grid (start, mode switch, period change) advances
+    /// by one and stamps its grid tick.
+    pub fn link_fire(&mut self, now_ns: u64) -> Option<LinkFire> {
         if self.mode == PacerMode::LegacyGrid {
-            // Pre-slice behavior: every render ticks links.
+            // Pre-slice behavior: every render ticks
+            // links, stamped at wall time.
             self.last_link_fire_ns = Some(now_ns);
-            return true;
+            self.link_tick_count += 1;
+            return Some(LinkFire {
+                tick_advance: 1,
+                stamp_ns: now_ns,
+                tick_index: self.grid_tick_index(now_ns),
+                on_grid: false,
+            });
         }
         let due = match self.last_link_fire_ns {
             None => true,
             Some(last) => now_ns >= last.saturating_add(MIN_FIRE_SPACING_NS),
         };
-        if due {
-            self.last_link_fire_ns = Some(now_ns);
-        } else {
+        if !due {
             self.link_fires_skipped += 1;
+            return None;
         }
-        due
+        self.last_link_fire_ns = Some(now_ns);
+        let tick_index = self.grid_tick_index(now_ns);
+        if now_ns < self.anchor_ns {
+            // Before the grid starts there is no tick to
+            // stamp; fire early at wall time and leave
+            // the grid unbased.
+            return Some(LinkFire {
+                tick_advance: 0,
+                stamp_ns: now_ns,
+                tick_index,
+                on_grid: false,
+            });
+        }
+        match self.last_link_tick_index {
+            None => {
+                self.last_link_tick_index = Some(tick_index);
+                self.link_tick_count += 1;
+                Some(LinkFire {
+                    tick_advance: 1,
+                    stamp_ns: self.grid_tick_stamp_ns(tick_index),
+                    tick_index,
+                    on_grid: true,
+                })
+            }
+            Some(last) if tick_index > last => {
+                let advance = tick_index - last;
+                self.last_link_tick_index = Some(tick_index);
+                self.link_tick_count += advance;
+                Some(LinkFire {
+                    tick_advance: advance,
+                    stamp_ns: self.grid_tick_stamp_ns(tick_index),
+                    tick_index,
+                    on_grid: true,
+                })
+            }
+            // No new tick passed (early fire), or the
+            // clock stepped back across a tick: stamp
+            // wall time, advance nothing, and keep the
+            // accounted tick where it stands.
+            Some(_) => Some(LinkFire {
+                tick_advance: 0,
+                stamp_ns: now_ns,
+                tick_index,
+                on_grid: false,
+            }),
+        }
+    }
+
+    /// Boolean form of [`FramePacer::link_fire`] for
+    /// callers that only need the spacing gate.
+    pub fn link_fire_due(&mut self, now_ns: u64) -> bool {
+        self.link_fire(now_ns).is_some()
+    }
+
+    /// Cumulative grid ticks accounted by link fires.
+    /// Stands while no fire is asked for (display asleep
+    /// or quiesced); a later fire carries the ticks
+    /// passed in the meantime in its advance.
+    pub fn link_tick_count(&self) -> u64 {
+        self.link_tick_count
     }
 
     pub fn commit_seq(&self) -> u64 {
@@ -527,5 +675,78 @@ mod tests {
         assert!(!pacer.link_fire_due(4 * MS));
         assert!(pacer.link_fire_due(8 * MS));
         assert_eq!(pacer.link_fires_skipped(), 1);
+    }
+
+    #[test]
+    fn link_fire_numbers_grid_ticks() {
+        let mut pacer = FramePacer::new(PacerMode::CommitVsync, 0);
+        // First fire bases the grid: advance one, stamp
+        // the tick at or before the ask.
+        let fire = pacer.link_fire(PERIOD).expect("fire");
+        assert_eq!(fire.tick_advance, 1);
+        assert_eq!(fire.stamp_ns, PERIOD);
+        assert!(fire.on_grid);
+        // On time, one period later: advance one.
+        let fire = pacer.link_fire(2 * PERIOD).expect("fire");
+        assert_eq!(fire.tick_advance, 1);
+        assert_eq!(fire.stamp_ns, 2 * PERIOD);
+        // Asked 3.5 periods after the last stamp: one
+        // fire, count moves by the 3 ticks passed,
+        // stamped on the latest grid tick, not wall time.
+        let asked = 2 * PERIOD + 3 * PERIOD + PERIOD / 2;
+        let fire = pacer.link_fire(asked).expect("fire");
+        assert_eq!(fire.tick_advance, 3);
+        assert_eq!(fire.stamp_ns, 5 * PERIOD);
+        assert!(fire.on_grid);
+        assert_eq!(pacer.link_tick_count(), 5);
+        // Period from stamp gap over count gap is the
+        // mode's, stall included.
+        assert_eq!((5 * PERIOD - 2 * PERIOD) / 3, PERIOD);
+    }
+
+    #[test]
+    fn link_early_fire_advances_zero() {
+        let mut pacer = FramePacer::new(PacerMode::CommitVsync, 0);
+        let fire = pacer.link_fire(PERIOD).expect("fire");
+        assert_eq!(fire.tick_advance, 1);
+        // Commit-vsync early fire 8 ms later, before the
+        // next tick: wall stamp, no tick accounted.
+        let early_at = PERIOD + 8 * MS;
+        let fire = pacer.link_fire(early_at).expect("fire");
+        assert_eq!(fire.tick_advance, 0);
+        assert_eq!(fire.stamp_ns, early_at);
+        assert!(!fire.on_grid);
+        assert_eq!(pacer.link_tick_count(), 1);
+        // The next grid fire still advances by exactly
+        // the one tick passed since the accounted tick.
+        let fire = pacer.link_fire(2 * PERIOD).expect("fire");
+        assert_eq!(fire.tick_advance, 1);
+        assert_eq!(fire.stamp_ns, 2 * PERIOD);
+        assert_eq!(pacer.link_tick_count(), 2);
+    }
+
+    #[test]
+    fn link_fire_legacy_stamps_wall_time() {
+        let mut pacer = FramePacer::new(PacerMode::LegacyGrid, 0);
+        let fire = pacer.link_fire(5 * MS).expect("fire");
+        assert_eq!(fire.tick_advance, 1);
+        assert_eq!(fire.stamp_ns, 5 * MS);
+        assert!(!fire.on_grid);
+        // No spacing gate in legacy mode.
+        assert!(pacer.link_fire(6 * MS).is_some());
+    }
+
+    #[test]
+    fn link_period_change_rebases_grid() {
+        let mut pacer = FramePacer::new(PacerMode::CommitVsync, 0);
+        assert_eq!(pacer.link_fire(PERIOD).expect("fire").tick_advance, 1);
+        pacer.set_period_ns(PERIOD / 2);
+        // First fire on the new grid advances by one and
+        // stamps a new-grid tick; the count stands.
+        let at = PERIOD + PERIOD / 2;
+        let fire = pacer.link_fire(at).expect("fire");
+        assert_eq!(fire.tick_advance, 1);
+        assert_eq!(fire.stamp_ns, 3 * (PERIOD / 2));
+        assert_eq!(pacer.link_tick_count(), 2);
     }
 }
