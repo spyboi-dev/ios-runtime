@@ -1589,3 +1589,57 @@ validation exist, getauid/setauid store a value, but no
 PSPA_AU_SESSION spawn attribute, no session auid propagation
 to spawned helpers, and no audit trailer stamping from a
 session. Adoption: verify/audit-session.
+
+## Round 49 update (2026-12-12)
+
+### ADPF hint sessions and performance-core placement
+
+iDroid e1cd913 (#513, GPL-3.0, oracle only): idle-to-active
+stutter. After more than 50 ms idle, DVFS drops to its floor
+and the first swipe frames pay the ramp, 20-33 ms first-frame
+stalls measured. The fix is ADPF work-duration hint sessions
+(Android 13+, dynamically resolved so the libraries still load
+on Android 10+) on the display-link and GPU
+service/submit/complete threads, explicitly excluding
+shader-compile workers. The target comes from the requested
+rate (120 Hz default), actual durations are reported back,
+and the threads are pinned to performance clusters (inherited
+mask intersected, never widened) at nice -8. Validated on
+Exynos 2400e at 120 Hz; before/after numbers and Adreno
+remain open there.
+
+Rules: hint sessions cover frame-critical threads only,
+compile workers stay out so a compile burst cannot claim the
+frame budget; the API is resolved at runtime and absent API
+falls back clean; placement intersects the inherited mask
+with performance cores rather than overriding it.
+
+Our state at audit (22ce741): no ADPF, no affinity or nice
+placement for display/render threads. Adoption:
+verify/adpf-hints.
+
+### logicOp and dualSrcBlend leave the GPU floor
+
+iDroid 965e64a (#770, GPL-3.0, oracle only): Mali-G720 and
+Immortalis-G925 report neither logicOp nor dualSrcBlend, the
+floor refused the device, and iOS fell back to CPU rendering.
+Both features moved REQUIRED to OPTIONAL, still enabled where
+reported. Without logicOp, Copy and NoOp still translate and
+other logic ops are refused per pipeline; without
+dualSrcBlend, Source1 blend factors are refused per pipeline.
+Device proof on Dimensity 9400: 106-116 fps, 0 dropped, no
+logicOp/dualSrcBlend refusal hit.
+
+Rules: a feature only the rare pipeline needs never gates the
+whole device; absence refuses the pipelines that use it,
+typed, and everything else renders on the GPU.
+
+Our state at audit: validate_blend13 knows the dual-source
+refusal, but nothing classifies device features into floor
+versus optional and vulkan.rs enables no feature set
+explicitly, so a Mali device has no honest floor verdict or
+per-pipeline refusal path. This composes with the floor model
+already in the v0.145.0 merge (floor-table completeness,
+small-floor tiers, device-import-gpu core floor): logicOp and
+dualSrcBlend join as optional entries with per-pipeline typed
+refusals. Adoption: verify/mali-feature-floor.
