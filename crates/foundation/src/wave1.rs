@@ -28457,7 +28457,6 @@ pub(crate) fn components_from_date(
     let whole = local.floor() as i64;
     let days = whole.div_euclid(86_400);
     let secs = whole.rem_euclid(86_400);
-    let kind = crate::calendars::kind_for_identifier(&calendar.identifier);
     let (year, month, day) = crate::calendars::ymd_from_days(kind, days);
     let weekday = weekday_of_day_number(days);
     let first_weekday = if calendar.first_weekday >= 1 && calendar.first_weekday <= 7 {
@@ -29347,7 +29346,7 @@ impl FoundationRuntime {
     fn formatter_zone_and_week(
         &self,
         state: &DateFormatterState,
-    ) -> (String, i64, i64) {
+    ) -> (String, i64, i64, crate::calendars::CalendarKind) {
         let tz_name = match state.time_zone {
             Some(id) => self.time_zone_name_of(id),
             None => match state.calendar {
@@ -29355,14 +29354,18 @@ impl FoundationRuntime {
                 None => "UTC".to_string(),
             },
         };
-        let (first_weekday, minimum_days) = match state.calendar {
+        let (first_weekday, minimum_days, kind) = match state.calendar {
             Some(calendar) => {
                 let calendar_state = self.calendar_state(calendar);
-                (calendar_state.first_weekday, calendar_state.minimum_days_in_first_week)
+                (
+                    calendar_state.first_weekday,
+                    calendar_state.minimum_days_in_first_week,
+                    crate::calendars::kind_for_identifier(&calendar_state.identifier),
+                )
             }
-            None => (1, 1),
+            None => (1, 1, crate::calendars::CalendarKind::Gregorian),
         };
-        (tz_name, first_weekday, minimum_days)
+        (tz_name, first_weekday, minimum_days, kind)
     }
 
     fn symbol_array_value(
@@ -29395,15 +29398,21 @@ impl FoundationRuntime {
         match selector {
             "stringFromDate:" => {
                 let date = self.date_value(a_obj(args, 0, selector)?)?;
-                let (tz_name, first_weekday, minimum_days) =
+                let (tz_name, first_weekday, minimum_days, kind) =
                     self.formatter_zone_and_week(&state);
-                let text =
-                    format_date_with_state(&state, date, &tz_name, first_weekday, minimum_days);
+                let text = format_date_with_state(
+                    &state,
+                    date,
+                    &tz_name,
+                    first_weekday,
+                    minimum_days,
+                    kind,
+                );
                 Ok(FoundationValue::Object(self.alloc(FoundationObject::String(text))))
             }
             "dateFromString:" => {
                 let text = self.string_of(a_obj(args, 0, selector)?, selector)?;
-                let (tz_name, _, _) = self.formatter_zone_and_week(&state);
+                let (tz_name, _, _, _) = self.formatter_zone_and_week(&state);
                 match parse_date_with_state(&state, &text, &tz_name) {
                     Some(date) => Ok(FoundationValue::Object(
                         self.alloc(FoundationObject::Date(date)),
@@ -29413,7 +29422,7 @@ impl FoundationRuntime {
             }
             "getObjectValue:forString:range:error:" => {
                 let text = self.string_of(a_obj(args, 1, selector)?, selector)?;
-                let (tz_name, _, _) = self.formatter_zone_and_week(&state);
+                let (tz_name, _, _, _) = self.formatter_zone_and_week(&state);
                 Ok(FoundationValue::Bool(
                     parse_date_with_state(&state, &text, &tz_name).is_some(),
                 ))
@@ -30328,7 +30337,7 @@ pub(crate) fn format_date_styled(date: f64, date_style: i64, time_style: i64, of
     let mut state = DateFormatterState::default();
     state.date_style = date_style;
     state.time_style = time_style;
-    format_date_with_offset(&state, date, offset, "UTC", 1, 1)
+    format_date_with_offset(&state, date, offset, "UTC", 1, 1, crate::calendars::CalendarKind::Gregorian)
 }
 
 pub(crate) fn format_date_with_state(
@@ -30337,9 +30346,10 @@ pub(crate) fn format_date_with_state(
     time_zone: &str,
     first_weekday: i64,
     minimum_days: i64,
+    kind: crate::calendars::CalendarKind,
 ) -> String {
     let offset = zone_offset_seconds(time_zone, date);
-    format_date_with_offset(state, date, offset, time_zone, first_weekday, minimum_days)
+    format_date_with_offset(state, date, offset, time_zone, first_weekday, minimum_days, kind)
 }
 
 pub(crate) fn format_date_with_offset(
@@ -30349,29 +30359,30 @@ pub(crate) fn format_date_with_offset(
     time_zone: &str,
     first_weekday: i64,
     minimum_days: i64,
+    kind: crate::calendars::CalendarKind,
 ) -> String {
     if !state.format.is_empty() {
-        return format_date_pattern(&state.format, date, offset, state, time_zone, first_weekday, minimum_days);
+        return format_date_pattern(&state.format, date, offset, state, time_zone, first_weekday, minimum_days, kind);
     }
     let date_part = match state.date_style {
-        1 => format_date_pattern("M/d/yy", date, offset, state, time_zone, first_weekday, minimum_days),
-        2 => format_date_pattern("MMM d, yyyy", date, offset, state, time_zone, first_weekday, minimum_days),
-        3 => format_date_pattern("MMMM d, yyyy", date, offset, state, time_zone, first_weekday, minimum_days),
-        4 => format_date_pattern("EEEE, MMMM d, yyyy", date, offset, state, time_zone, first_weekday, minimum_days),
+        1 => format_date_pattern("M/d/yy", date, offset, state, time_zone, first_weekday, minimum_days, kind),
+        2 => format_date_pattern("MMM d, yyyy", date, offset, state, time_zone, first_weekday, minimum_days, kind),
+        3 => format_date_pattern("MMMM d, yyyy", date, offset, state, time_zone, first_weekday, minimum_days, kind),
+        4 => format_date_pattern("EEEE, MMMM d, yyyy", date, offset, state, time_zone, first_weekday, minimum_days, kind),
         _ => String::new(),
     };
     let time_part = match state.time_style {
-        1 => format_date_pattern("h:mm a", date, offset, state, time_zone, first_weekday, minimum_days),
-        2 => format_date_pattern("h:mm:ss a", date, offset, state, time_zone, first_weekday, minimum_days),
-        3 => format_date_pattern("h:mm:ss a z", date, offset, state, time_zone, first_weekday, minimum_days),
-        4 => format_date_pattern("h:mm:ss a zzzz", date, offset, state, time_zone, first_weekday, minimum_days),
+        1 => format_date_pattern("h:mm a", date, offset, state, time_zone, first_weekday, minimum_days, kind),
+        2 => format_date_pattern("h:mm:ss a", date, offset, state, time_zone, first_weekday, minimum_days, kind),
+        3 => format_date_pattern("h:mm:ss a z", date, offset, state, time_zone, first_weekday, minimum_days, kind),
+        4 => format_date_pattern("h:mm:ss a zzzz", date, offset, state, time_zone, first_weekday, minimum_days, kind),
         _ => String::new(),
     };
     match (date_part.is_empty(), time_part.is_empty()) {
         (false, false) => format!("{date_part} at {time_part}"),
         (false, true) => date_part,
         (true, false) => time_part,
-        (true, true) => format_date_pattern("MMM d, yyyy, h:mm:ss a", date, offset, state, time_zone, first_weekday, minimum_days),
+        (true, true) => format_date_pattern("MMM d, yyyy, h:mm:ss a", date, offset, state, time_zone, first_weekday, minimum_days, kind),
     }
 }
 
@@ -30383,12 +30394,12 @@ pub(crate) fn format_date_pattern(
     time_zone: &str,
     first_weekday: i64,
     minimum_days: i64,
+    kind: crate::calendars::CalendarKind,
 ) -> String {
     let local = date + REFERENCE_DATE_EPOCH + offset_seconds as f64;
     let whole = local.floor() as i64;
     let days = whole.div_euclid(86_400);
     let secs = whole.rem_euclid(86_400);
-    let kind = crate::calendars::kind_for_identifier(&calendar.identifier);
     let (year, month, day) = crate::calendars::ymd_from_days(kind, days);
     let weekday = weekday_of_day_number(days);
     let hour = secs / 3600;
@@ -30396,9 +30407,9 @@ pub(crate) fn format_date_pattern(
     let second = secs % 60;
     let fraction = local - local.floor();
     let (week_year, week_of_year, week_of_month) =
-        week_fields(days, first_weekday, minimum_days);
-    let day_of_year = days - days_from_civil(year, 1, 1) + 1;
-    let quarter = (month as i64 - 1) / 3 + 1;
+        week_fields(kind, days, first_weekday, minimum_days);
+    let day_of_year = days - crate::calendars::year_start_day(kind, year) + 1;
+    let quarter = crate::calendars::quarter_of_month(month as i64);
     let chars: Vec<char> = pattern.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -40512,7 +40523,7 @@ impl FoundationRuntime {
     ) -> Option<f64> {
         match self.objects.get(&formatter) {
             Some(FoundationObject::DateFormatter(state)) => {
-                let (tz_name, _, _) = self.formatter_zone_and_week(state);
+                let (tz_name, _, _, _) = self.formatter_zone_and_week(state);
                 parse_date_with_state(state, text, &tz_name)
             }
             Some(FoundationObject::Iso8601Formatter { .. }) => parse_iso8601(text),
