@@ -21,9 +21,11 @@
 //! it, so rendering stays on the CPU rasterizer.
 
 use ash::vk;
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -481,6 +483,27 @@ fn query_driver_features(
 /// A Vulkan device on the platform driver. Picks a real GPU
 /// (discrete, then integrated) when one enumerates, then a CPU
 /// device (llvmpipe on the host), otherwise the first device.
+/// A compiled Vulkan compute pipeline bundle, cached on the
+/// device and reused across dispatches: shader module,
+/// pipeline, pipeline layout, and the descriptor set layout
+/// the pipeline layout was built from. All four handles are
+/// owned by the cache and destroyed only with the device.
+#[derive(Clone, Copy)]
+struct CachedComputePipeline {
+    module: vk::ShaderModule,
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    set_layout: vk::DescriptorSetLayout,
+}
+
+/// Cache key for a compute pipeline bundle: the SPIR-V module
+/// words, the storage-buffer binding count (the descriptor
+/// set layout shape), and the specialization constants as
+/// (spec id, value bits) in dispatch order. The same state
+/// dispatched with a different function-constant set keys a
+/// different bundle; repeat dispatches with the same set hit.
+type ComputePipelineKey = (Vec<u32>, usize, Vec<(u32, u32)>);
+
 pub struct VulkanSoftwareDevice {
     #[allow(dead_code)]
     entry: ash::Entry,
@@ -504,6 +527,14 @@ pub struct VulkanSoftwareDevice {
     /// stop, stale generations pruned (see
     /// `pipeline_cache.rs`).
     persistent_cache: Mutex<PersistentPipelineCache>,
+    /// Compute pipeline bundles compiled on first dispatch
+    /// and reused after, keyed by module + bindings +
+    /// function constants. Dispatch used to recreate the
+    /// shader module and `VkPipeline` on every call.
+    compute_pipelines: Mutex<HashMap<ComputePipelineKey, CachedComputePipeline>>,
+    /// Bundles actually created (cache misses). Repeat
+    /// dispatches of a cached pipeline do not increment it.
+    compute_pipelines_created: AtomicU64,
 }
 
 /// The process-wide Vulkan device, created on first use
@@ -715,6 +746,8 @@ impl VulkanSoftwareDevice {
             submit_lock: Mutex::new(()),
             pipeline_cache,
             persistent_cache: Mutex::new(persistent_cache),
+            compute_pipelines: Mutex::new(HashMap::new()),
+            compute_pipelines_created: AtomicU64::new(0),
         })
     }
 
@@ -1161,6 +1194,141 @@ impl VulkanSoftwareDevice {
 }
 
 impl VulkanSoftwareDevice {
+    /// Compute pipeline bundles actually created on this
+    /// device (cache misses). A repeat dispatch of a cached
+    /// module + constant set does not increment it.
+    pub fn compute_pipelines_created(&self) -> u64 {
+        self.compute_pipelines_created.load(Ordering::Relaxed)
+    }
+
+    /// Compute pipeline bundles currently cached for reuse.
+    pub fn cached_compute_pipelines(&self) -> usize {
+        self.compute_pipelines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// The cached bundle for this module, binding shape, and
+    /// function-constant set, compiling it on first dispatch.
+    /// Creation failure surfaces typed and caches nothing, so
+    /// a later dispatch retries instead of reusing a broken
+    /// bundle.
+    fn cached_compute_pipeline(
+        &self,
+        compute_spv: &[u32],
+        buffer_count: usize,
+        constants: &[(u32, f32)],
+    ) -> Result<CachedComputePipeline, VulkanError> {
+        let key: ComputePipelineKey = (
+            compute_spv.to_vec(),
+            buffer_count,
+            constants
+                .iter()
+                .map(|(id, value)| (*id, value.to_bits()))
+                .collect(),
+        );
+        let mut cache = self
+            .compute_pipelines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(bundle) = cache.get(&key) {
+            return Ok(*bundle);
+        }
+        let device = &self.device;
+        let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..buffer_count)
+            .map(|i| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(i as u32)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            })
+            .collect();
+        let layout_info =
+            vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        let set_layout = unsafe { device.create_descriptor_set_layout(&layout_info, None) }?;
+        // Partial bundles are torn down on any failure below;
+        // nothing half-built enters the cache.
+        let build = |device: &ash::Device| -> Result<CachedComputePipeline, VulkanError> {
+            let module = unsafe {
+                device.create_shader_module(
+                    &vk::ShaderModuleCreateInfo::default().code(compute_spv),
+                    None,
+                )
+            }?;
+            let entry_name = CString::new("main").unwrap();
+            let mut spec_data = Vec::new();
+            let mut spec_entries = Vec::new();
+            for (i, (id, value)) in constants.iter().enumerate() {
+                spec_entries.push(
+                    vk::SpecializationMapEntry::default()
+                        .constant_id(*id)
+                        .offset((i * 4) as u32)
+                        .size(4),
+                );
+                spec_data.extend_from_slice(&value.to_le_bytes());
+            }
+            let spec_info = vk::SpecializationInfo::default()
+                .map_entries(&spec_entries)
+                .data(&spec_data);
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(&entry_name)
+                .specialization_info(&spec_info);
+            let pipeline_layout_info = vk::PipelineLayoutCreateInfo::default()
+                .set_layouts(std::slice::from_ref(&set_layout));
+            let layout =
+                match unsafe { device.create_pipeline_layout(&pipeline_layout_info, None) } {
+                    Ok(layout) => layout,
+                    Err(e) => {
+                        unsafe { device.destroy_shader_module(module, None) };
+                        return Err(VulkanError::Vulkan(e));
+                    }
+                };
+            let pipeline_info = vk::ComputePipelineCreateInfo::default()
+                .stage(stage)
+                .layout(layout);
+            let pipelines = unsafe {
+                device.create_compute_pipelines(
+                    self.pipeline_cache,
+                    std::slice::from_ref(&pipeline_info),
+                    None,
+                )
+            };
+            let pipeline = match pipelines {
+                Ok(p) => p.into_iter().next().unwrap(),
+                Err((_, e)) => {
+                    unsafe {
+                        device.destroy_pipeline_layout(layout, None);
+                        device.destroy_shader_module(module, None);
+                    }
+                    return Err(VulkanError::Vulkan(e));
+                }
+            };
+            Ok(CachedComputePipeline {
+                module,
+                pipeline,
+                layout,
+                set_layout,
+            })
+        };
+        let bundle = match build(device) {
+            Ok(bundle) => bundle,
+            Err(e) => {
+                unsafe { device.destroy_descriptor_set_layout(set_layout, None) };
+                return Err(e);
+            }
+        };
+        cache.insert(key, bundle);
+        self.compute_pipelines_created
+            .fetch_add(1, Ordering::Relaxed);
+        drop(cache);
+        self.note_pipelines_created();
+        Ok(bundle)
+    }
+
     /// Dispatch a SPIR-V compute module on lavapipe and return
     /// the output buffer as floats. `inputs` are the read-only
     /// buffers in binding order; the output is one more buffer
@@ -1332,18 +1500,13 @@ impl VulkanSoftwareDevice {
             }
         }
 
-        let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..buffer_count)
-            .map(|i| {
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(i as u32)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            })
-            .collect();
-        let layout_info =
-            vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
-        let set_layout = unsafe { device.create_descriptor_set_layout(&layout_info, None) }?;
+        // The pipeline bundle (shader module, VkPipeline,
+        // layouts) compiles on first dispatch for this
+        // module + binding shape + function-constant set and
+        // is reused after; only the descriptor pool/set and
+        // buffers are per-dispatch, since the buffers differ.
+        let bundle = self.cached_compute_pipeline(compute_spv, buffer_count, constants)?;
+        let set_layout = bundle.set_layout;
         let pool_size = vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(buffer_count as u32);
@@ -1378,52 +1541,6 @@ impl VulkanSoftwareDevice {
             .collect();
         unsafe { device.update_descriptor_sets(&writes, &[]) };
 
-        let module = unsafe {
-            device.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(compute_spv),
-                None,
-            )
-        }?;
-        let entry_name = CString::new("main").unwrap();
-        let mut spec_data = Vec::new();
-        let mut spec_entries = Vec::new();
-        for (i, (id, value)) in constants.iter().enumerate() {
-            spec_entries.push(
-                vk::SpecializationMapEntry::default()
-                    .constant_id(*id)
-                    .offset((i * 4) as u32)
-                    .size(4),
-            );
-            spec_data.extend_from_slice(&value.to_le_bytes());
-        }
-        let spec_info = vk::SpecializationInfo::default()
-            .map_entries(&spec_entries)
-            .data(&spec_data);
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(module)
-            .name(&entry_name)
-            .specialization_info(&spec_info);
-        let pipeline_layout_info =
-            vk::PipelineLayoutCreateInfo::default().set_layouts(std::slice::from_ref(&set_layout));
-        let pipeline_layout =
-            unsafe { device.create_pipeline_layout(&pipeline_layout_info, None) }?;
-        let pipeline_info = vk::ComputePipelineCreateInfo::default()
-            .stage(stage)
-            .layout(pipeline_layout);
-        let pipelines = unsafe {
-            device.create_compute_pipelines(
-                self.pipeline_cache,
-                std::slice::from_ref(&pipeline_info),
-                None,
-            )
-        };
-        let pipeline = match pipelines {
-            Ok(p) => p.into_iter().next().unwrap(),
-            Err((_, e)) => return Err(VulkanError::Vulkan(e)),
-        };
-        self.note_pipelines_created();
-
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(self.queue_family)
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
@@ -1436,11 +1553,11 @@ impl VulkanSoftwareDevice {
         let begin_info = vk::CommandBufferBeginInfo::default();
         unsafe {
             device.begin_command_buffer(cmd, &begin_info)?;
-            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, bundle.pipeline);
             device.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
-                pipeline_layout,
+                bundle.layout,
                 0,
                 &[set],
                 &[],
@@ -1476,11 +1593,10 @@ impl VulkanSoftwareDevice {
             device.destroy_fence(fence, None);
             device.free_command_buffers(cmd_pool, &[cmd]);
             device.destroy_command_pool(cmd_pool, None);
-            device.destroy_pipeline(pipeline, None);
-            device.destroy_pipeline_layout(pipeline_layout, None);
-            device.destroy_shader_module(module, None);
+            // The pipeline bundle stays in the device cache
+            // for the next dispatch; only per-dispatch
+            // objects are destroyed here.
             device.destroy_descriptor_pool(pool, None);
-            device.destroy_descriptor_set_layout(set_layout, None);
             for (buffer, memory) in buffers.iter().zip(memories.iter()) {
                 device.destroy_buffer(*buffer, None);
                 device.free_memory(*memory, None);
@@ -2440,6 +2556,19 @@ impl Drop for VulkanSoftwareDevice {
         // away; the growth-triggered writes during the run
         // already cover the SIGKILL case.
         self.quiesce_pipeline_cache_default();
+        // Cached compute bundles die with the device; the
+        // wait-idle above means no dispatch still uses them.
+        if let Ok(mut cache) = self.compute_pipelines.lock() {
+            for bundle in cache.drain().map(|(_, bundle)| bundle) {
+                unsafe {
+                    self.device.destroy_pipeline(bundle.pipeline, None);
+                    self.device.destroy_pipeline_layout(bundle.layout, None);
+                    self.device.destroy_shader_module(bundle.module, None);
+                    self.device
+                        .destroy_descriptor_set_layout(bundle.set_layout, None);
+                }
+            }
+        }
         unsafe {
             if self.pipeline_cache != vk::PipelineCache::null() {
                 self.device
@@ -2630,6 +2759,50 @@ mod tests {
             .dispatch_compute(&spv, &[&a], 4)
             .expect("lavapipe dispatches with the default constant");
         assert_eq!(out, vec![2.0, 4.0, 6.0, 8.0]);
+    }
+
+    #[test]
+    fn compute_dispatch_reuses_cached_pipeline_bundle() {
+        use crate::advanced::FunctionConstantValues;
+        use crate::compute::compile_kernel_to_spirv_with_constants;
+        use crate::msl::MslKernel;
+        let source = r#"
+            kernel void scale(device const float *a [[buffer(0)]], device float *out [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+                out[gid] = a[gid] * kScale;
+            }
+        "#;
+        let kernel = MslKernel::parse(source).unwrap();
+        let mut constants = FunctionConstantValues::new();
+        constants.set_float("kScale", 0, 2.0);
+        let spv = compile_kernel_to_spirv_with_constants(&kernel, &constants).unwrap();
+        let dev = VulkanSoftwareDevice::new().expect("lavapipe device enumerates");
+        let a = [1.0f32, 2.0, 3.0, 4.0];
+
+        // First dispatch compiles the bundle once.
+        let before = dev.compute_pipelines_created();
+        let out = dev.dispatch_compute(&spv, &[&a], 4).unwrap();
+        assert_eq!(out, vec![2.0, 4.0, 6.0, 8.0]);
+        assert_eq!(dev.compute_pipelines_created(), before + 1);
+        assert_eq!(dev.cached_compute_pipelines(), 1);
+
+        // Repeat dispatch reuses it: zero new pipelines.
+        let out = dev.dispatch_compute(&spv, &[&a], 4).unwrap();
+        assert_eq!(out, vec![2.0, 4.0, 6.0, 8.0]);
+        assert_eq!(dev.compute_pipelines_created(), before + 1);
+
+        // A different function-constant set compiles its own
+        // bundle, then reuses that one too.
+        let out = dev
+            .dispatch_compute_with_constants(&spv, &[&a], 4, &[(0, 3.0)])
+            .unwrap();
+        assert_eq!(out, vec![3.0, 6.0, 9.0, 12.0]);
+        assert_eq!(dev.compute_pipelines_created(), before + 2);
+        assert_eq!(dev.cached_compute_pipelines(), 2);
+        let out = dev
+            .dispatch_compute_with_constants(&spv, &[&a], 4, &[(0, 3.0)])
+            .unwrap();
+        assert_eq!(out, vec![3.0, 6.0, 9.0, 12.0]);
+        assert_eq!(dev.compute_pipelines_created(), before + 2);
     }
 
     #[test]
