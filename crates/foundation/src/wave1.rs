@@ -28400,8 +28400,13 @@ fn week_start_day(days: i64, first_weekday: i64) -> i64 {
     days - delta
 }
 
-fn first_week_start_of_year(year: i64, first_weekday: i64, minimum_days: i64) -> i64 {
-    let jan1 = days_from_civil(year, 1, 1);
+fn first_week_start_of_year(
+    kind: crate::calendars::CalendarKind,
+    year: i64,
+    first_weekday: i64,
+    minimum_days: i64,
+) -> i64 {
+    let jan1 = crate::calendars::year_start_day(kind, year);
     let ws = week_start_day(jan1, first_weekday);
     let days_before = jan1 - ws;
     if 7 - days_before >= minimum_days {
@@ -28412,24 +28417,25 @@ fn first_week_start_of_year(year: i64, first_weekday: i64, minimum_days: i64) ->
 }
 
 fn week_fields(
+    kind: crate::calendars::CalendarKind,
     days: i64,
     first_weekday: i64,
     minimum_days: i64,
 ) -> (i64, i64, i64) {
     // (yearForWeekOfYear, weekOfYear, weekOfMonth)
-    let (year, month, _) = civil_from_days(days);
+    let (year, month, _) = crate::calendars::ymd_from_days(kind, days);
     let ws = week_start_day(days, first_weekday);
     let mut week_year = year;
-    if ws < first_week_start_of_year(year, first_weekday, minimum_days) {
+    if ws < first_week_start_of_year(kind, year, first_weekday, minimum_days) {
         week_year = year - 1;
-    } else if ws >= first_week_start_of_year(year + 1, first_weekday, minimum_days) {
+    } else if ws >= first_week_start_of_year(kind, year + 1, first_weekday, minimum_days) {
         week_year = year + 1;
     }
     let week_of_year =
-        (ws - first_week_start_of_year(week_year, first_weekday, minimum_days)) / 7 + 1;
+        (ws - first_week_start_of_year(kind, week_year, first_weekday, minimum_days)) / 7 + 1;
     // Week of month: first week of the month is the week
     // containing the 1st with at least minimum_days in month.
-    let first_of_month = days_from_civil(year, month, 1);
+    let first_of_month = crate::calendars::month_start_day(kind, year, month as i64);
     let mws = week_start_day(first_of_month, first_weekday);
     let days_before = first_of_month - mws;
     let first_week = if 7 - days_before >= minimum_days { mws } else { mws + 7 };
@@ -28451,7 +28457,8 @@ pub(crate) fn components_from_date(
     let whole = local.floor() as i64;
     let days = whole.div_euclid(86_400);
     let secs = whole.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
+    let kind = crate::calendars::kind_for_identifier(&calendar.identifier);
+    let (year, month, day) = crate::calendars::ymd_from_days(kind, days);
     let weekday = weekday_of_day_number(days);
     let first_weekday = if calendar.first_weekday >= 1 && calendar.first_weekday <= 7 {
         calendar.first_weekday
@@ -28463,14 +28470,16 @@ pub(crate) fn components_from_date(
     } else {
         1
     };
-    let (week_year, week_of_year, week_of_month) = week_fields(days, first_weekday, minimum_days);
+    let (week_year, week_of_year, week_of_month) =
+        week_fields(kind, days, first_weekday, minimum_days);
     let mut out = DateComponentsState::default();
     let want = |unit: i64| units & unit != 0;
+    let (era, display_year) = crate::calendars::era_and_year(kind, year);
     if want(UNIT_ERA) {
-        out.era = Some(if year >= 1 { 1 } else { 0 });
+        out.era = Some(era);
     }
     if want(UNIT_YEAR) {
-        out.year = Some(if year >= 1 { year } else { 1 - year });
+        out.year = Some(display_year);
     }
     if want(UNIT_MONTH) {
         out.month = Some(month as i64);
@@ -28497,7 +28506,7 @@ pub(crate) fn components_from_date(
         out.weekday_ordinal = Some((day as i64 - 1) / 7 + 1);
     }
     if want(UNIT_QUARTER) {
-        out.quarter = Some((month as i64 - 1) / 3 + 1);
+        out.quarter = Some(crate::calendars::quarter_of_month(month as i64));
     }
     if want(UNIT_WEEK_OF_MONTH) {
         out.week_of_month = Some(week_of_month);
@@ -28566,34 +28575,34 @@ pub(crate) fn date_from_components(
     } else {
         1
     };
+    let kind = crate::calendars::kind_for_identifier(&calendar.identifier);
     let days: i64;
     if let (Some(week_year), Some(week_of_year), Some(weekday)) = (
         components.year_for_week_of_year,
         components.week_of_year,
         components.weekday,
     ) {
-        let first = first_week_start_of_year(week_year, first_weekday, minimum_days);
+        let first = first_week_start_of_year(kind, week_year, first_weekday, minimum_days);
         let delta = (weekday - first_weekday).rem_euclid(7);
         days = first + (week_of_year - 1) * 7 + delta;
     } else {
-        let era = components.era.unwrap_or(1);
         let raw_year = components.year.unwrap_or(1);
-        let year = if era == 0 { 1 - raw_year } else { raw_year };
+        let year = crate::calendars::astro_year(kind, components.era, raw_year);
         if let (Some(weekday), Some(ordinal)) = (components.weekday, components.weekday_ordinal) {
             if components.day.is_none() {
-                let month = components.month.unwrap_or(1).clamp(1, 12) as u32;
-                let first = days_from_civil(year, month, 1);
+                let month = components
+                    .month
+                    .unwrap_or(1)
+                    .clamp(1, crate::calendars::months_per_year(kind));
+                let first = crate::calendars::month_start_day(kind, year, month);
                 let first_weekday_of_month = weekday_of_day_number(first);
                 let delta = (weekday - first_weekday_of_month).rem_euclid(7);
                 days = first + delta + (ordinal - 1) * 7;
                 return Some(finish_date(calendar, days, components));
             }
         }
-        let month_total = year * 12 + (components.month.unwrap_or(1) - 1);
-        let norm_year = month_total.div_euclid(12);
-        let norm_month = (month_total.rem_euclid(12) + 1) as u32;
         let day = components.day.unwrap_or(1);
-        days = days_from_civil(norm_year, norm_month, 1) + (day - 1);
+        days = crate::calendars::days_from_ymd(kind, year, components.month.unwrap_or(1), day);
     }
     Some(finish_date(calendar, days, components))
 }
@@ -28644,10 +28653,11 @@ pub(crate) fn date_by_adding_components(
 ) -> f64 {
     let all_units = UNIT_ERA | UNIT_YEAR | UNIT_MONTH | UNIT_DAY | UNIT_HOUR | UNIT_MINUTE
         | UNIT_SECOND | UNIT_NANOSECOND | UNIT_WEEKDAY | UNIT_WEEK_OF_YEAR | UNIT_WEEK_OF_MONTH;
+    let kind = crate::calendars::kind_for_identifier(&calendar.identifier);
     let mut c = components_from_date(calendar, date, all_units);
     let era = c.era.unwrap_or(1);
     let raw_year = c.year.unwrap_or(1);
-    let mut year = if era == 0 { 1 - raw_year } else { raw_year };
+    let mut year = crate::calendars::astro_year(kind, c.era, raw_year);
     let mut month = c.month.unwrap_or(1);
     let mut day = c.day.unwrap_or(1);
     if let Some(v) = add.era {
@@ -28665,15 +28675,17 @@ pub(crate) fn date_by_adding_components(
     if let Some(v) = add.quarter {
         month += v * 3;
     }
-    let month_total = year * 12 + (month - 1);
-    year = month_total.div_euclid(12);
-    month = month_total.rem_euclid(12) + 1;
-    let month_days = days_in_month(year, month as u32) as i64;
+    let per_year = crate::calendars::months_per_year(kind);
+    let month_total = year * per_year + (month - 1);
+    year = month_total.div_euclid(per_year);
+    month = month_total.rem_euclid(per_year) + 1;
+    let month_days = crate::calendars::days_in_month(kind, year, month as u32) as i64;
     if day > month_days {
         day = month_days;
     }
-    c.era = Some(if year >= 1 { 1 } else { 0 });
-    c.year = Some(if year >= 1 { year } else { 1 - year });
+    let (new_era, new_year) = crate::calendars::era_and_year(kind, year);
+    c.era = Some(new_era);
+    c.year = Some(new_year);
     c.month = Some(month);
     c.day = Some(day);
     let mut result = date_from_components(calendar, &c).unwrap_or(date);
@@ -28722,7 +28734,14 @@ pub(crate) fn date_by_setting_unit(
             return date + delta as f64 * 86_400.0;
         }
         UNIT_QUARTER => {
-            let month_in_quarter = ((c.month.unwrap_or(1) - 1) % 3) + 1;
+            let month = c.month.unwrap_or(1);
+            let quarter = crate::calendars::quarter_of_month(month);
+            // Month 13 is the 4th month of quarter 4; moving
+            // it to another quarter keeps its 3rd-month slot.
+            let mut month_in_quarter = month - (quarter - 1) * 3;
+            if month_in_quarter > 3 && value != 4 {
+                month_in_quarter = 3;
+            }
             c.month = Some((value - 1) * 3 + month_in_quarter);
         }
         UNIT_WEEK_OF_YEAR | UNIT_YEAR_FOR_WEEK_OF_YEAR => {
@@ -28808,13 +28827,15 @@ pub(crate) fn ordinality(calendar: &CalendarState, date: f64, smaller: i64, larg
     match (smaller, larger) {
         (UNIT_DAY, UNIT_MONTH) => c.day.unwrap_or(0),
         (UNIT_DAY, UNIT_YEAR) => {
-            let era = c.era.unwrap_or(1);
-            let raw_year = c.year.unwrap_or(1);
-            let year = if era == 0 { 1 - raw_year } else { raw_year };
-            let days = days_from_civil(year, c.month.unwrap_or(1) as u32, c.day.unwrap_or(1) as u32)
-                - days_from_civil(year, 1, 1)
-                + 1;
-            days
+            let kind = crate::calendars::kind_for_identifier(&calendar.identifier);
+            let year = crate::calendars::astro_year(kind, c.era, c.year.unwrap_or(1));
+            crate::calendars::days_from_ymd(
+                kind,
+                year,
+                c.month.unwrap_or(1),
+                c.day.unwrap_or(1),
+            ) - crate::calendars::year_start_day(kind, year)
+                + 1
         }
         (UNIT_DAY, UNIT_WEEK_OF_YEAR) => c.weekday.unwrap_or(0),
         (UNIT_HOUR, UNIT_DAY) => c.hour.unwrap_or(0) + 1,
@@ -28828,7 +28849,7 @@ pub(crate) fn ordinality(calendar: &CalendarState, date: f64, smaller: i64, larg
                 .week_of_month
                 .unwrap_or(0)
         }
-        (UNIT_QUARTER, UNIT_YEAR) => (c.month.unwrap_or(1) - 1) / 3 + 1,
+        (UNIT_QUARTER, UNIT_YEAR) => crate::calendars::quarter_of_month(c.month.unwrap_or(1)),
         _ => component_value(&c, smaller).unwrap_or(0),
     }
 }
@@ -28839,14 +28860,15 @@ pub(crate) fn range_of_unit(
     smaller: i64,
     larger: i64,
 ) -> (u64, u64) {
-    let all = UNIT_YEAR | UNIT_MONTH | UNIT_DAY;
+    let kind = crate::calendars::kind_for_identifier(&calendar.identifier);
+    let all = UNIT_ERA | UNIT_YEAR | UNIT_MONTH | UNIT_DAY;
     let c = components_from_date(calendar, date, all);
-    let year = c.year.unwrap_or(1);
+    let year = crate::calendars::astro_year(kind, c.era, c.year.unwrap_or(1));
     let month = c.month.unwrap_or(1) as u32;
     match (smaller, larger) {
-        (UNIT_DAY, UNIT_MONTH) => (1, days_in_month(year, month) as u64),
-        (UNIT_DAY, UNIT_YEAR) => (1, if is_leap_year(year) { 366 } else { 365 }),
-        (UNIT_MONTH, UNIT_YEAR) => (1, 12),
+        (UNIT_DAY, UNIT_MONTH) => (1, crate::calendars::days_in_month(kind, year, month) as u64),
+        (UNIT_DAY, UNIT_YEAR) => (1, crate::calendars::days_in_year(kind, year) as u64),
+        (UNIT_MONTH, UNIT_YEAR) => (1, crate::calendars::months_per_year(kind) as u64),
         (UNIT_HOUR, UNIT_DAY) => (0, 24),
         (UNIT_MINUTE, UNIT_HOUR) => (0, 60),
         (UNIT_SECOND, UNIT_MINUTE) => (0, 60),
@@ -28862,17 +28884,17 @@ pub(crate) fn range_of_unit(
             } else {
                 1
             };
-            let weeks = (first_week_start_of_year(year + 1, first_weekday, minimum_days)
-                - first_week_start_of_year(year, first_weekday, minimum_days))
+            let weeks = (first_week_start_of_year(kind, year + 1, first_weekday, minimum_days)
+                - first_week_start_of_year(kind, year, first_weekday, minimum_days))
                 / 7;
             (1, weeks as u64)
         }
         (UNIT_WEEKDAY_ORDINAL, UNIT_MONTH) => {
-            let dim = days_in_month(year, month) as u64;
+            let dim = crate::calendars::days_in_month(kind, year, month) as u64;
             (1, (dim + 6) / 7)
         }
         (UNIT_QUARTER, UNIT_YEAR) => (1, 4),
-        (UNIT_ERA, _) => (0, 2),
+        (UNIT_ERA, _) => (0, crate::calendars::era_count(kind)),
         _ => (NS_NOT_FOUND as u64, 0),
     }
 }
@@ -30366,7 +30388,8 @@ pub(crate) fn format_date_pattern(
     let whole = local.floor() as i64;
     let days = whole.div_euclid(86_400);
     let secs = whole.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
+    let kind = crate::calendars::kind_for_identifier(&calendar.identifier);
+    let (year, month, day) = crate::calendars::ymd_from_days(kind, days);
     let weekday = weekday_of_day_number(days);
     let hour = secs / 3600;
     let minute = (secs % 3600) / 60;
@@ -32861,7 +32884,8 @@ pub(crate) fn format_iso8601(date: f64, options: i64) -> String {
     }
     if options & 4 != 0 {
         // Week of year form.
-        let (week_year, week_of_year, _) = week_fields(days, 2, 4);
+        let (week_year, week_of_year, _) =
+            week_fields(crate::calendars::CalendarKind::Gregorian, days, 2, 4);
         let weekday = (weekday_of_day_number(days) + 5) % 7 + 1;
         out = format!("{week_year:04}-W{week_of_year:02}-{weekday}");
     } else {

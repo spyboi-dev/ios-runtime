@@ -16,6 +16,7 @@
 //! scheme, host, and path from the string.
 
 pub mod archiver;
+pub mod calendars;
 pub mod coordinator;
 pub mod expression;
 pub mod filemanager;
