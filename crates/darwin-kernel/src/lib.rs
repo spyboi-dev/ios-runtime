@@ -2602,18 +2602,14 @@ impl DarwinLayer {
             return Err(DarwinError::MachMsg(MACH_SEND_INVALID_DEST));
         }
         let rights = self.port_rights.rights(dest);
-        let (has_send, has_send_once, has_receive) = match &rights {
+        let (has_send, has_send_once) = match &rights {
             Some(r) => (
                 r.contains_key(&mach_ports::MachRight::Send),
                 r.contains_key(&mach_ports::MachRight::SendOnce),
-                r.contains_key(&mach_ports::MachRight::Receive),
             ),
-            None => (false, false, false),
+            None => (false, false),
         };
-        // A send to a port whose receive right this layer
-        // holds is a self-send and passes; anything else
-        // needs a send or send-once right.
-        if !has_send && !has_send_once && !has_receive {
+        if !has_send && !has_send_once {
             return Err(DarwinError::MachMsg(MACH_SEND_INVALID_RIGHT));
         }
         let queue = self
@@ -4710,6 +4706,13 @@ mod tests {
         let set = layer.make_port_set().unwrap();
         layer.mach_port_move_member(a, set).unwrap();
         layer.mach_port_move_member(b, set).unwrap();
+        // The sender holds send rights on both members.
+        layer
+            .mach_port_insert_right(a, mach_ports::MachRight::Send)
+            .unwrap();
+        layer
+            .mach_port_insert_right(b, mach_ports::MachRight::Send)
+            .unwrap();
         let send = |layer: &mut DarwinLayer, to: MachPort, body: &[u8]| {
             let header = MachMsgHeader {
                 bits: 0,
@@ -4792,6 +4795,9 @@ mod tests {
         let set = layer.make_port_set().unwrap();
         layer.mach_port_move_member(a, set).unwrap();
         layer.mach_port_move_member(b, set).unwrap();
+        layer
+            .mach_port_insert_right(b, mach_ports::MachRight::Send)
+            .unwrap();
         let kq = layer.kqueue_create();
         let change = events::Kevent::new(set.0 as u64, events::EVFILT_MACHPORT, events::EV_ADD);
         assert!(layer.kevent(kq, &[change]).unwrap().is_empty());
