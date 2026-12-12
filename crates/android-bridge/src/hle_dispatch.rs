@@ -438,7 +438,7 @@ impl HleState {
         self.media_epoch.elapsed().as_nanos() as u64
     }
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             uikit: UIKitRuntime::new(),
             foundation: FoundationRuntime::new(),

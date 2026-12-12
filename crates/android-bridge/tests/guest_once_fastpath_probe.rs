@@ -382,7 +382,8 @@ mod exec {
         );
         assert!(bridge.core.fatal.is_none(), "{:?}", bridge.core.fatal);
         let runs = bridge.core.read_u64(counter).unwrap();
-        (counts.lock().unwrap().clone(), runs)
+        let snapshot = counts.lock().unwrap().clone();
+        (snapshot, runs)
     }
 }
 
