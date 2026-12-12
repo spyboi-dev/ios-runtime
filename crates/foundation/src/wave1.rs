@@ -28457,6 +28457,7 @@ pub(crate) fn components_from_date(
     let whole = local.floor() as i64;
     let days = whole.div_euclid(86_400);
     let secs = whole.rem_euclid(86_400);
+    let kind = crate::calendars::kind_for_identifier(&calendar.identifier);
     let (year, month, day) = crate::calendars::ymd_from_days(kind, days);
     let weekday = weekday_of_day_number(days);
     let first_weekday = if calendar.first_weekday >= 1 && calendar.first_weekday <= 7 {
