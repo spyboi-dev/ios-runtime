@@ -101,6 +101,8 @@ IOKit registry properties are typed (`IOPropertyValue`: string, boolean, data, n
 
 Display-link fires number VBLANK grid ticks: a late fire advances the pacer's tick count by the ticks it passed and stamps the guest callback with the latest grid tick on the media-epoch clock instead of the late wall time; a commit-vsync early fire stamps wall time.
 
+Compute pipeline compiles run on a bounded shared compile pool with a per-owner fairness cap: first-dispatch compilation (lazy compute pipelines) submits to the pool tagged with the owning guest process, so a bursting owner queues instead of holding every thread.
+
 
 ## v0.144.0 (2026-12-11)
 

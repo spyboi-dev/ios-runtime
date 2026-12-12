@@ -9,6 +9,7 @@ pub mod advanced;
 pub mod argument_encoder;
 pub mod capture;
 pub mod coherence;
+pub mod compile_pool;
 pub mod compute;
 pub mod driver_floor;
 pub mod encoders;
@@ -58,6 +59,10 @@ pub use argument_encoder::{
 pub use capture::{
     CapturedFrame, HeapAllocation, HeapAllocationKind, MTLCaptureManager,
     MTLHeap, HEAP_ALIGNMENT,
+};
+pub use compile_pool::{
+    shared_compile_pool, CompileJobError, CompileJobKind, CompileOwnerId, CompilePool,
+    CompilePoolError, DEFAULT_COMPILE_OWNER, DEFAULT_COMPILE_POOL_THREADS,
 };
 pub use compute::{
     compile_kernel_to_spirv, compile_kernel_to_spirv_with_constants,
@@ -960,15 +965,32 @@ pub struct MTLComputePipelineState {
     pub kernel_name: String,
     kernel: MslKernel,
     constants: FunctionConstantValues,
+    /// Owning guest process for the compile pool's
+    /// per-owner fairness cap at first dispatch.
+    owner: CompileOwnerId,
     cache: Arc<Mutex<ComputePipelineCache>>,
 }
 
 impl MTLComputePipelineState {
-    /// Create a state without compiling. Always succeeds:
-    /// a kernel that cannot compile errors typed at first
-    /// dispatch (`prepare_dispatch`), not here.
+    /// Create a state without compiling, under the default
+    /// compile-pool owner. Always succeeds: a kernel that
+    /// cannot compile errors typed at first dispatch
+    /// (`prepare_dispatch`), not here.
     pub fn new(id: u32, label: &str, kernel: &MslKernel) -> Result<Self, ComputeError> {
+        Self::new_for_owner(DEFAULT_COMPILE_OWNER, id, label, kernel)
+    }
+
+    /// Like [`Self::new`], tagged with the guest process that
+    /// owns the pipeline so the compile pool's fairness cap
+    /// applies per process when the first dispatch compiles.
+    pub fn new_for_owner(
+        owner: CompileOwnerId,
+        id: u32,
+        label: &str,
+        kernel: &MslKernel,
+    ) -> Result<Self, ComputeError> {
         Ok(Self::deferred(
+            owner,
             id,
             label,
             kernel,
@@ -988,11 +1010,30 @@ impl MTLComputePipelineState {
         kernel: &MslKernel,
         constants: &FunctionConstantValues,
     ) -> Result<(Self, Vec<(u32, f32)>), ComputeError> {
-        let pipeline = Self::deferred(id, label, kernel, constants.clone());
+        Self::with_function_constants_for_owner(
+            DEFAULT_COMPILE_OWNER,
+            id,
+            label,
+            kernel,
+            constants,
+        )
+    }
+
+    /// Like [`Self::with_function_constants`], tagged with the
+    /// owning guest process for the compile pool's fairness cap.
+    pub fn with_function_constants_for_owner(
+        owner: CompileOwnerId,
+        id: u32,
+        label: &str,
+        kernel: &MslKernel,
+        constants: &FunctionConstantValues,
+    ) -> Result<(Self, Vec<(u32, f32)>), ComputeError> {
+        let pipeline = Self::deferred(owner, id, label, kernel, constants.clone());
         Ok((pipeline, constants.sorted_pairs()))
     }
 
     fn deferred(
+        owner: CompileOwnerId,
         id: u32,
         label: &str,
         kernel: &MslKernel,
@@ -1004,6 +1045,7 @@ impl MTLComputePipelineState {
             kernel_name: kernel.name.clone(),
             kernel: kernel.clone(),
             constants,
+            owner,
             cache: Arc::new(Mutex::new(ComputePipelineCache::default())),
         }
     }
@@ -1067,9 +1109,18 @@ impl MTLComputePipelineState {
             return Ok(module.clone());
         }
         cache.compiles += 1;
-        let module = Arc::new(compile_kernel_to_spirv_with_constants(
-            &self.kernel,
-            constants,
+        // The compile runs on a shared-pool worker under
+        // the per-owner cap, so a bursting owner queues
+        // instead of holding every thread.
+        let kernel = self.kernel.clone();
+        let constants = constants.clone();
+        let module = Arc::new(shared_compile_pool().submit_blocking(
+            self.owner,
+            CompileJobKind::Pipeline,
+            move || {
+                compile_kernel_to_spirv_with_constants(&kernel, &constants)
+                    .map_err(ComputeError::from)
+            },
         )?);
         cache.modules.insert(key, module.clone());
         Ok(module)

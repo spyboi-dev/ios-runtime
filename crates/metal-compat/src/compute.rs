@@ -34,6 +34,9 @@ pub const COMPUTE_LOCAL_SIZE: u32 = 64;
 pub enum ComputeError {
     Msl(super::msl::MslError),
     Spirv(SpirvError),
+    /// The compile pool never ran the compile (shutdown) or
+    /// the compile panicked on its worker.
+    Pool(super::compile_pool::CompilePoolError),
 }
 
 impl fmt::Display for ComputeError {
@@ -41,6 +44,7 @@ impl fmt::Display for ComputeError {
         match self {
             Self::Msl(e) => write!(f, "compute kernel error: {e}"),
             Self::Spirv(e) => write!(f, "compute kernel error: {e}"),
+            Self::Pool(e) => write!(f, "compute kernel error: {e}"),
         }
     }
 }
@@ -56,6 +60,21 @@ impl From<super::msl::MslError> for ComputeError {
 impl From<SpirvError> for ComputeError {
     fn from(e: SpirvError) -> Self {
         Self::Spirv(e)
+    }
+}
+
+impl From<super::compile_pool::CompilePoolError> for ComputeError {
+    fn from(e: super::compile_pool::CompilePoolError) -> Self {
+        Self::Pool(e)
+    }
+}
+
+impl From<super::compile_pool::CompileJobError<ComputeError>> for ComputeError {
+    fn from(e: super::compile_pool::CompileJobError<ComputeError>) -> Self {
+        match e {
+            super::compile_pool::CompileJobError::Job(e) => e,
+            super::compile_pool::CompileJobError::Pool(e) => Self::Pool(e),
+        }
     }
 }
 
