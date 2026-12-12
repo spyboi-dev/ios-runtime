@@ -214,24 +214,14 @@ pub fn chroma_sample_texels(
     } else {
         (cy + 1).min(chroma_height - 1)
     };
-    [
-        (cx, cy, 9),
-        (hx, cy, 3),
-        (cx, vy, 3),
-        (hx, vy, 1),
-    ]
+    [(cx, cy, 9), (hx, cy, 3), (cx, vy, 3), (hx, vy, 1)]
 }
 
 /// CPU reference Load conversion: planes -> RGBA32F pixels.
 /// G is the luma texel; (B, R) is the 9/3/3/1-weighted
 /// chroma sample; alpha is 1. The weighted byte sum divides
 /// by 16*255 in one step.
-pub fn planes420_to_rgba32f(
-    width: u32,
-    height: u32,
-    luma: &[u8],
-    chroma: &[u8],
-) -> Vec<[f32; 4]> {
+pub fn planes420_to_rgba32f(width: u32, height: u32, luma: &[u8], chroma: &[u8]) -> Vec<[f32; 4]> {
     let chroma_width = width.div_ceil(2);
     let chroma_height = height.div_ceil(2);
     let mut out = Vec::with_capacity((width * height) as usize);
@@ -260,11 +250,7 @@ pub fn planes420_to_rgba32f(
 /// its 2x2 backing texels' (B, R) — at odd edges, the mean
 /// of the one or two texels that exist. Channels clamp to
 /// [0, 1] and round to nearest UNORM byte.
-pub fn rgba32f_to_planes420(
-    width: u32,
-    height: u32,
-    pixels: &[[f32; 4]],
-) -> (Vec<u8>, Vec<u8>) {
+pub fn rgba32f_to_planes420(width: u32, height: u32, pixels: &[[f32; 4]]) -> (Vec<u8>, Vec<u8>) {
     let mut luma = Vec::with_capacity(pixels.len());
     for px in pixels {
         luma.push(f32_to_unorm(px[1]));
@@ -672,20 +658,27 @@ mod tests {
             chroma_sample_texels(3, 3, 8, 5),
             [(1, 1, 9), (2, 1, 3), (1, 2, 3), (2, 2, 1)]
         );
-        // Corners clamp: every tap is the corner texel.
+        // Origin corner clamps: every tap is the corner
+        // texel. The odd far corner (14,8) is a left/top
+        // texel of its block, so it reaches back instead.
         assert_eq!(
             chroma_sample_texels(0, 0, 8, 5),
             [(0, 0, 9), (0, 0, 3), (0, 0, 3), (0, 0, 1)]
         );
         assert_eq!(
             chroma_sample_texels(14, 8, 8, 5),
-            [(7, 4, 9), (7, 4, 3), (7, 4, 3), (7, 4, 1)]
+            [(7, 4, 9), (6, 4, 3), (7, 3, 3), (6, 3, 1)]
         );
-        // Right edge, even row: horizontal clamps, vertical
-        // reaches back.
+        // Right edge, even row: reaches back on both axes.
         assert_eq!(
             chroma_sample_texels(14, 4, 8, 5),
-            [(7, 2, 9), (7, 2, 3), (7, 1, 3), (7, 1, 1)]
+            [(7, 2, 9), (6, 2, 3), (7, 1, 3), (6, 1, 1)]
+        );
+        // Forward reach past the last chroma texel clamps
+        // (even width: x=15 is a right texel of block 7).
+        assert_eq!(
+            chroma_sample_texels(15, 9, 8, 5),
+            [(7, 4, 9), (7, 4, 3), (7, 4, 3), (7, 4, 1)]
         );
     }
 
@@ -693,14 +686,15 @@ mod tests {
     fn load_store_round_trip_exact_bytes_15x9() {
         let (luma, chroma) = pattern_planes();
         // Load: exact backing pixels. (0,0) reads chroma
-        // texel (0,0)=(7,200) at full weight; (14,8) reads
-        // texel (7,4)=(167,180); (2,2) mixes texels
+        // texel (0,0)=(7,200) at full weight; (14,8) mixes
+        // (7,4),(6,4),(7,3),(6,3) at 9/3/3/1 for
+        // B=2676/4080, R=2876/4080; (2,2) mixes texels
         // (1,1),(0,1),(1,0),(0,0) at 9/3/3/1.
         let pixels = planes420_to_rgba32f(15, 9, &luma, &chroma);
         assert_eq!(pixels[0], [200.0 / 255.0, 11.0 / 255.0, 7.0 / 255.0, 1.0]);
         assert_eq!(
             pixels[8 * 15 + 14],
-            [180.0 / 255.0, 105.0 / 255.0, 167.0 / 255.0, 1.0]
+            [2876.0 / 4080.0, 105.0 / 255.0, 2676.0 / 4080.0, 1.0]
         );
         // (2,2): B=(9*58+3*223+3*98+7)/4080=1492/4080,
         // R=(9*165+3*112+3*253+200)/4080=2780/4080, G=171/255.
@@ -720,11 +714,11 @@ mod tests {
         // 2x2 mean of the 9/3/3/1 samples, exact bytes:
         assert_eq!(tex.read_plane(0).unwrap(), &luma[..]);
         let want_chroma: [u8; 80] = [
-            41, 196, 97, 214, 156, 95, 75, 96, 114, 145, 169, 170, 68, 55, 104, 67, 174, 119,
-            86, 161, 145, 166, 184, 71, 103, 96, 138, 121, 57, 146, 77, 182, 166, 63, 74, 105,
-            113, 130, 172, 155, 91, 180, 126, 89, 161, 114, 85, 134, 150, 167, 178, 189, 97, 94,
-            156, 99, 195, 144, 114, 173, 149, 198, 77, 118, 124, 133, 172, 171, 71, 152, 130, 53,
-            189, 82, 88, 135, 139, 180, 167, 180,
+            41, 196, 97, 214, 156, 95, 75, 96, 114, 145, 169, 170, 68, 55, 104, 67, 174, 119, 86,
+            161, 145, 166, 184, 71, 103, 96, 138, 121, 57, 146, 77, 182, 166, 63, 74, 105, 113,
+            130, 172, 155, 91, 180, 126, 89, 161, 114, 85, 134, 150, 167, 178, 189, 97, 94, 156,
+            99, 195, 144, 114, 173, 149, 198, 77, 118, 124, 133, 172, 171, 71, 152, 130, 53, 189,
+            82, 88, 135, 139, 180, 167, 180,
         ];
         assert_eq!(tex.read_plane(1).unwrap(), &want_chroma[..]);
         assert_eq!(tex.stats.conversions.load_conversions, 1);
@@ -783,9 +777,9 @@ mod tests {
         let want_chroma: [u8; 80] = [
             7, 200, 98, 253, 189, 50, 24, 103, 115, 156, 206, 209, 41, 6, 132, 59, 223, 112, 97,
             101, 102, 51, 102, 51, 75, 68, 166, 121, 1, 174, 92, 227, 183, 24, 93, 73, 102, 51,
-            102, 51, 35, 236, 126, 33, 217, 86, 52, 139, 143, 192, 234, 245, 69, 42, 160, 95,
-            251, 148, 86, 201, 177, 254, 12, 51, 103, 104, 194, 157, 29, 210, 120, 7, 211, 60, 46,
-            113, 137, 166, 228, 219,
+            102, 51, 35, 236, 126, 33, 217, 86, 52, 139, 143, 192, 234, 245, 69, 42, 160, 95, 251,
+            148, 86, 201, 177, 254, 12, 51, 103, 104, 194, 157, 29, 210, 120, 7, 211, 60, 46, 113,
+            137, 166, 228, 219,
         ];
         assert_eq!(tex.read_plane(1).unwrap(), &want_chroma[..]);
         assert_ne!(&chroma[..], &want_chroma[..]);
@@ -798,16 +792,16 @@ mod tests {
         // bytes everywhere, odd-edge chroma included (mean
         // of the texels that exist).
         let pass = tex
-            .begin_pass(LoadAction::Clear, [1.2, 0.5, 0.25, 1.0], MTLRegion::full(15, 9))
+            .begin_pass(
+                LoadAction::Clear,
+                [1.2, 0.5, 0.25, 1.0],
+                MTLRegion::full(15, 9),
+            )
             .unwrap();
         pass.end_pass(StoreAction::Store).unwrap();
         assert_eq!(tex.stats.conversions.load_conversions, 0);
         assert!(tex.read_plane(0).unwrap().iter().all(|&v| v == 128));
-        assert!(tex
-            .read_plane(1)
-            .unwrap()
-            .chunks(2)
-            .all(|c| c == [64, 255]));
+        assert!(tex.read_plane(1).unwrap().chunks(2).all(|c| c == [64, 255]));
 
         // Odd corner: chroma texel (7,4) covers only luma
         // texel (14,8); its mean is that texel alone.
@@ -900,13 +894,8 @@ mod tests {
             TwoPlaneError::ShaderWriteOnlyRenderTarget
         );
         assert_eq!(
-            two_plane_backing_plan(
-                15,
-                9,
-                TextureUsage::RENDER_TARGET,
-                Some("RGBA32Float")
-            )
-            .unwrap_err(),
+            two_plane_backing_plan(15, 9, TextureUsage::RENDER_TARGET, Some("RGBA32Float"))
+                .unwrap_err(),
             TwoPlaneError::ConvertedFormatRenderTarget {
                 view_format: "RGBA32Float".to_string()
             }
