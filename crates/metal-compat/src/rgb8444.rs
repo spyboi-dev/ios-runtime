@@ -581,23 +581,27 @@ fn gpu_load(
         chroma_b[i] = texture.chroma[2 * i] as f32;
         chroma_r[i] = texture.chroma[2 * i + 1] as f32;
     }
-    let out = vec![0.0f32; padded * 4];
+    let zeros = vec![0.0f32; padded];
     let spv = &texture
         .resources
         .as_ref()
         .ok_or_else(|| Rgb8444Error::ConversionFailed("resources not allocated".into()))?
         .load_spv;
-    let result = dev
-        .dispatch_compute_buffers(spv, &[&luma_f, &chroma_b, &chroma_r, &out], 3, n)
+    // Planar channel outputs; dispatch returns one buffer
+    // per call, so run the kernel once per channel.
+    let buffers: [&[f32]; 6] = [&luma_f, &chroma_b, &chroma_r, &zeros, &zeros, &zeros];
+    let r = dev
+        .dispatch_compute_buffers(spv, &buffers, 3, n)
+        .map_err(|e| Rgb8444Error::ConversionFailed(e.to_string()))?;
+    let g = dev
+        .dispatch_compute_buffers(spv, &buffers, 4, n)
+        .map_err(|e| Rgb8444Error::ConversionFailed(e.to_string()))?;
+    let b = dev
+        .dispatch_compute_buffers(spv, &buffers, 5, n)
         .map_err(|e| Rgb8444Error::ConversionFailed(e.to_string()))?;
     let mut pixels = Vec::with_capacity(n);
     for i in 0..n {
-        pixels.push([
-            result[4 * i],
-            result[4 * i + 1],
-            result[4 * i + 2],
-            result[4 * i + 3],
-        ]);
+        pixels.push([r[i], g[i], b[i], 1.0]);
     }
     Ok(pixels)
 }
@@ -772,11 +776,11 @@ impl KernelScaffold {
 }
 
 /// Load kernel: bindings 0=luma bytes as f32, 1=chroma B,
-/// 2=chroma R, 3=RGBA32F out (interleaved). One thread per
-/// pixel: R = chromaR/255, G = luma/255, B = chromaB/255,
-/// A = 1.
+/// 2=chroma R, 3=R out, 4=G out, 5=B out (planar; alpha is
+/// the constant 1). One thread per pixel: R = chromaR/255,
+/// G = luma/255, B = chromaB/255.
 fn build_load_kernel() -> Result<Vec<u32>, Rgb8444Error> {
-    let mut k = scaffold(4)?;
+    let mut k = scaffold(6)?;
     let inv255 = k.b.constant_bit32(k.float, 255.0f32.to_bits());
     let gid = k.gid;
     let luma = k.load_at(0, gid)?;
@@ -785,15 +789,9 @@ fn build_load_kernel() -> Result<Vec<u32>, Rgb8444Error> {
     let r = build_err(k.b.f_div(k.float, None, chroma_r, inv255))?;
     let g = build_err(k.b.f_div(k.float, None, luma, inv255))?;
     let bl = build_err(k.b.f_div(k.float, None, chroma_b, inv255))?;
-    let one = k.b.constant_bit32(k.float, 1.0f32.to_bits());
-    let i0 = k.index4(0)?;
-    k.store_at(3, i0, r)?;
-    let i1 = k.index4(1)?;
-    k.store_at(3, i1, g)?;
-    let i2 = k.index4(2)?;
-    k.store_at(3, i2, bl)?;
-    let i3 = k.index4(3)?;
-    k.store_at(3, i3, one)?;
+    k.store_at(3, gid, r)?;
+    k.store_at(4, gid, g)?;
+    k.store_at(5, gid, bl)?;
     k.finish()
 }
 
