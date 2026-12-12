@@ -8,6 +8,7 @@
 pub mod advanced;
 pub mod argument_encoder;
 pub mod capture;
+pub mod coherence;
 pub mod compute;
 pub mod driver_floor;
 pub mod encoders;
@@ -62,7 +63,8 @@ pub use compute::{
     run_kernel_cpu, run_kernel_cpu_with_constants, ComputeError, COMPUTE_LOCAL_SIZE,
 };
 pub use encoders::{
-    MTLBlitCommandEncoder, MTLFunction, MTLLibrary, MTLRenderCommandEncoder,
+    MTLBlitCommandEncoder, MTLComputeCommandEncoder, MTLFunction, MTLLibrary,
+    MTLRenderCommandEncoder,
 };
 pub use framebuffer_fetch::{
     composite_card_pixel, f16_to_f32, f32_to_f16, framebuffer_fetch_capabilities,
@@ -138,6 +140,10 @@ pub use textures::{
     CpuTextureOp, MTLBiplanarSurface, MTLPlaneDescriptor, MTLRegion, MTLStorageMode,
     MTLTextureDescriptor, StagingBuffer, StagingPool, SurfaceForm, TextureCapabilities,
     TextureError, STAGING_QUIET_PERIOD,
+};
+pub use coherence::{
+    align_range, align_ranges, merge_ranges, BlockInfo, ByteRange, CoherenceTracker,
+    SharedBlockId, SharedPlacement, SharedRange, SyncPlan, SyncStats, WHOLE_BLOCK,
 };
 
 use coregraphics::CGColor;
@@ -415,6 +421,8 @@ pub struct MTLBuffer {
     pub id: u32,
     pub length: usize,
     pub usage: u32,
+    pub storage_mode: MTLStorageMode,
+    shared_placement: Option<coherence::SharedPlacement>,
     data: Vec<u8>,
 }
 
@@ -427,6 +435,8 @@ impl MTLBuffer {
             id,
             length,
             usage: VK_BUFFER_USAGE_VERTEX,
+            storage_mode: MTLStorageMode::Shared,
+            shared_placement: None,
             data: vec![0; length],
         })
     }
@@ -434,6 +444,56 @@ impl MTLBuffer {
     pub fn with_usage(mut self, usage: u32) -> Self {
         self.usage = usage;
         self
+    }
+
+    pub fn with_storage_mode(mut self, mode: MTLStorageMode) -> Self {
+        self.storage_mode = mode;
+        self
+    }
+
+    /// Place this buffer inside a Shared heap block at
+    /// `offset`. Coherence tracking then records writes
+    /// against the heap block instead of the buffer's own
+    /// block.
+    pub fn place_in_shared_block(&mut self, block: coherence::SharedBlockId, offset: u64) {
+        self.shared_placement = Some(coherence::SharedPlacement { block, offset });
+    }
+
+    /// The Shared block this buffer's bytes live in: its heap
+    /// block when placed, otherwise its own block (its id).
+    /// `None` for non-Shared storage: Private and Memoryless
+    /// buffers are GPU-only, and Managed buffers reconcile
+    /// through `synchronize`, so none of them take part in
+    /// written-range coherence.
+    pub fn shared_block(&self) -> Option<coherence::SharedBlockId> {
+        if self.storage_mode != MTLStorageMode::Shared {
+            return None;
+        }
+        Some(
+            self.shared_placement
+                .map_or(self.id, |placement| placement.block),
+        )
+    }
+
+    /// The whole buffer as a range in its Shared block.
+    pub fn shared_range(&self) -> Option<coherence::SharedRange> {
+        let block = self.shared_block()?;
+        let offset = self.shared_placement.map_or(0, |p| p.offset);
+        Some(coherence::SharedRange::new(
+            block,
+            offset,
+            self.length as u64,
+        ))
+    }
+
+    /// A subrange of the buffer in its Shared block.
+    pub fn shared_subrange(
+        &self,
+        offset: usize,
+        size: usize,
+    ) -> Option<coherence::SharedRange> {
+        self.shared_range()
+            .map(|range| range.subrange(offset as u64, size as u64))
     }
 
     pub fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), MetalError> {
@@ -488,6 +548,7 @@ pub struct MTLTexture {
     synchronize_count: u64,
     needs_synchronize: bool,
     staging_submissions: u64,
+    shared_placement: Option<coherence::SharedPlacement>,
 }
 
 impl MTLTexture {
@@ -512,6 +573,7 @@ impl MTLTexture {
             synchronize_count: 0,
             needs_synchronize: false,
             staging_submissions: 0,
+            shared_placement: None,
         })
     }
 
@@ -547,11 +609,64 @@ impl MTLTexture {
             synchronize_count: 0,
             needs_synchronize: false,
             staging_submissions: 0,
+            shared_placement: None,
         })
     }
 
     pub fn bytes_per_texel(&self) -> usize {
         self.bytes_per_texel
+    }
+
+    /// Place this texture directly in a Shared heap block at
+    /// `offset`. Coherence tracking then records writes
+    /// against the heap block at that offset instead of the
+    /// texture's own block.
+    pub fn place_in_shared_block(&mut self, block: coherence::SharedBlockId, offset: u64) {
+        self.shared_placement = Some(coherence::SharedPlacement { block, offset });
+    }
+
+    /// The Shared block this texture's bytes live in: its heap
+    /// block when placed, otherwise its own block (its id).
+    /// `None` unless the storage mode is Shared; Managed
+    /// textures reconcile through `synchronize` and Private
+    /// or Memoryless textures have no CPU-visible copy.
+    pub fn shared_block(&self) -> Option<coherence::SharedBlockId> {
+        if self.storage_mode != MTLStorageMode::Shared {
+            return None;
+        }
+        Some(
+            self.shared_placement
+                .map_or(self.id, |placement| placement.block),
+        )
+    }
+
+    /// The whole texture as a range in its Shared block.
+    pub fn shared_range(&self) -> Option<coherence::SharedRange> {
+        let block = self.shared_block()?;
+        let offset = self.shared_placement.map_or(0, |p| p.offset);
+        Some(coherence::SharedRange::new(
+            block,
+            offset,
+            self.pixels.len() as u64,
+        ))
+    }
+
+    /// One region as a range in the Shared block: the
+    /// contiguous span from the region's first byte to its
+    /// last, which covers every byte the region touches.
+    pub fn shared_region_range(
+        &self,
+        region: MTLRegion,
+    ) -> Option<coherence::SharedRange> {
+        let whole = self.shared_range()?;
+        if region.width == 0 || region.height == 0 {
+            return Some(coherence::SharedRange::new(whole.block, whole.offset, 0));
+        }
+        let pitch = self.width as u64 * self.bytes_per_texel as u64;
+        let first = region.y as u64 * pitch + region.x as u64 * self.bytes_per_texel as u64;
+        let last = (region.y as u64 + region.height as u64 - 1) * pitch
+            + (region.x as u64 + region.width as u64) * self.bytes_per_texel as u64;
+        Some(whole.subrange(first, last.saturating_sub(first)))
     }
 
     /// CPU write of one region. Private and Memoryless
@@ -787,6 +902,14 @@ impl MTLComputePipelineState {
 pub struct MTLRenderPassDescriptor {
     pub clear_color: [f32; 4],
     pub load_action: String,
+    /// The color attachment's range in its Shared block, when
+    /// the attachment is a Shared texture.
+    pub color_attachment: Option<coherence::SharedRange>,
+    /// Whether a color attachment is bound at all. A bound
+    /// non-Shared attachment records no Shared write; only a
+    /// pass with no bound attachment records an unbound
+    /// write for coherence purposes.
+    pub attachment_bound: bool,
 }
 
 impl MTLRenderPassDescriptor {
@@ -794,7 +917,20 @@ impl MTLRenderPassDescriptor {
         Self {
             clear_color,
             load_action: "clear".to_string(),
+            color_attachment: None,
+            attachment_bound: false,
         }
+    }
+
+    /// Bind `texture` as the color attachment. A Shared
+    /// attachment records a bound write of its range at pass
+    /// begin (plus a bound read when the load action loads);
+    /// a non-Shared attachment binds the pass without
+    /// entering Shared coherence tracking.
+    pub fn with_color_attachment(mut self, texture: &MTLTexture) -> Self {
+        self.color_attachment = texture.shared_range();
+        self.attachment_bound = true;
+        self
     }
 }
 
@@ -811,20 +947,48 @@ impl MTLCommandQueue {
             backend: RecordingBackend::new(),
             committed: false,
             resident: Vec::new(),
+            coherence: coherence::CoherenceTracker::new(),
+            placements: std::collections::BTreeMap::new(),
         }
     }
 }
 
 /// A command buffer: Metal calls record Vulkan commands.
+///
+/// The buffer also carries the written-range coherence
+/// record (`coherence` module): every explicit write site
+/// (blits, render and compute passes, buffer slots,
+/// `use_resource` with write access) records the Shared
+/// ranges it writes, on coherent and non-coherent devices
+/// alike, so completion sync on non-coherent host-visible
+/// memory flushes and invalidates only the ranges that were
+/// actually touched.
 #[derive(Debug)]
 pub struct MTLCommandBuffer {
     backend: RecordingBackend,
     committed: bool,
     resident: Vec<ResidentResource>,
+    coherence: coherence::CoherenceTracker,
+    /// Declared Shared placements by resource id, for
+    /// resolving `use_resource` and replayed commands to
+    /// heap blocks. Standalone resources resolve to their
+    /// own block (their id) without a declaration.
+    placements: std::collections::BTreeMap<u32, coherence::SharedRange>,
 }
 
 impl MTLCommandBuffer {
     pub fn begin_render_pass(&mut self, descriptor: &MTLRenderPassDescriptor) {
+        self.coherence.encoder_opened();
+        if descriptor.attachment_bound {
+            if let Some(range) = descriptor.color_attachment {
+                if descriptor.load_action == "load" {
+                    self.coherence.record_read(range);
+                }
+                self.coherence.record_write(range);
+            }
+        } else {
+            self.coherence.record_unbound_write();
+        }
         self.backend.record(VulkanCommand::BeginRenderPass {
             clear_color: descriptor.clear_color,
         });
@@ -840,19 +1004,32 @@ impl MTLCommandBuffer {
     }
 
     pub fn set_vertex_buffer(&mut self, buffer: &MTLBuffer) {
+        self.note_buffer_placement(buffer);
+        if let Some(range) = buffer.shared_range() {
+            self.coherence.record_read(range);
+        }
         self.backend.record(VulkanCommand::BindVertexBuffer {
             buffer_id: buffer.id,
         });
     }
 
     pub fn draw_primitives(&mut self, vertex_count: u32) {
+        if self.coherence.open_encoders() == 0 {
+            self.coherence.record_unbound_write();
+        }
         self.backend.record(VulkanCommand::Draw {
             vertex_count,
             first_vertex: 0,
         });
     }
 
+    /// Record a compute dispatch with no bound slots known to
+    /// this buffer: the dispatch reads and writes unbound.
+    /// Bound dispatches go through the compute encoder, which
+    /// records its slots exactly.
     pub fn dispatch_compute(&mut self, x: u32, y: u32, z: u32) {
+        self.coherence.record_unbound_read();
+        self.coherence.record_unbound_write();
         self.backend.record(VulkanCommand::DispatchCompute {
             group_count_x: x,
             group_count_y: y,
@@ -861,20 +1038,295 @@ impl MTLCommandBuffer {
     }
 
     pub fn end_render_pass(&mut self) {
+        self.coherence.encoder_closed();
         self.backend.record(VulkanCommand::EndRenderPass);
     }
 
     pub fn commit(&mut self) {
         self.committed = true;
+        self.coherence.set_committed();
     }
 
     /// Record one raw translated command, as a capture replay
     /// does. Normal Metal calls go through the typed methods
     /// above; this exists so a replay reproduces the exact
     /// command list, including commands the typed methods emit
-    /// in pairs.
+    /// in pairs. Coherence recording follows the command: a
+    /// replayed copy writes its destination block, a replayed
+    /// pass with no attachment on record writes unbound.
     pub fn replay_command(&mut self, cmd: VulkanCommand) {
+        self.record_command_coherence(&cmd);
         self.backend.record(cmd);
+    }
+
+    /// Record a translated command without coherence
+    /// recording. Encoders use this when they record the
+    /// exact Shared ranges themselves (the command forms do
+    /// not carry blit offsets).
+    pub(crate) fn record_translated(&mut self, cmd: VulkanCommand) {
+        self.backend.record(cmd);
+    }
+
+    fn record_command_coherence(&mut self, cmd: &VulkanCommand) {
+        match cmd {
+            VulkanCommand::BeginRenderPass { .. } => {
+                self.coherence.encoder_opened();
+                self.coherence.record_unbound_write();
+            }
+            VulkanCommand::EndRenderPass => self.coherence.encoder_closed(),
+            VulkanCommand::BindVertexBuffer { buffer_id } => {
+                if let Some(range) = self.resolve_shared_range(ArgumentResourceRef::Buffer {
+                    id: *buffer_id,
+                    offset: 0,
+                }) {
+                    self.coherence.record_read(range);
+                }
+            }
+            VulkanCommand::Draw { .. } | VulkanCommand::DrawIndexed { .. } => {
+                if self.coherence.open_encoders() == 0 {
+                    self.coherence.record_unbound_write();
+                }
+            }
+            VulkanCommand::DispatchCompute { .. } => {
+                self.coherence.record_unbound_read();
+                self.coherence.record_unbound_write();
+            }
+            VulkanCommand::CopyBuffer {
+                src_buffer,
+                dst_buffer,
+                size,
+            } => {
+                if let Some(range) = self.resolve_shared_range(ArgumentResourceRef::Buffer {
+                    id: *src_buffer,
+                    offset: 0,
+                }) {
+                    self.coherence
+                        .record_read(range.subrange(0, *size));
+                }
+                if let Some(range) = self.resolve_shared_range(ArgumentResourceRef::Buffer {
+                    id: *dst_buffer,
+                    offset: 0,
+                }) {
+                    self.coherence
+                        .record_write(range.subrange(0, *size));
+                }
+            }
+            VulkanCommand::FillBuffer {
+                buffer_id, length, ..
+            } => {
+                if let Some(range) = self.resolve_shared_range(ArgumentResourceRef::Buffer {
+                    id: *buffer_id,
+                    offset: 0,
+                }) {
+                    self.coherence
+                        .record_write(range.subrange(0, *length as u64));
+                }
+            }
+            VulkanCommand::CopyBufferToImage {
+                buffer_id,
+                image_id,
+            } => {
+                if let Some(range) = self.resolve_shared_range(ArgumentResourceRef::Buffer {
+                    id: *buffer_id,
+                    offset: 0,
+                }) {
+                    self.coherence.record_read(range);
+                }
+                if let Some(range) =
+                    self.resolve_shared_range(ArgumentResourceRef::Texture { id: *image_id })
+                {
+                    self.coherence.record_write(range);
+                }
+            }
+            VulkanCommand::CopyTexture {
+                src_texture,
+                dst_texture,
+            } => {
+                if let Some(range) =
+                    self.resolve_shared_range(ArgumentResourceRef::Texture { id: *src_texture })
+                {
+                    self.coherence.record_read(range);
+                }
+                if let Some(range) =
+                    self.resolve_shared_range(ArgumentResourceRef::Texture { id: *dst_texture })
+                {
+                    self.coherence.record_write(range);
+                }
+            }
+            VulkanCommand::StagingCopy {
+                texture_id,
+                upload,
+                size,
+            } => {
+                if let Some(range) =
+                    self.resolve_shared_range(ArgumentResourceRef::Texture { id: *texture_id })
+                {
+                    let range = range.subrange(0, *size);
+                    if *upload {
+                        self.coherence.record_write(range);
+                    } else {
+                        self.coherence.record_read(range);
+                    }
+                }
+            }
+            VulkanCommand::ClearColor { .. }
+            | VulkanCommand::BindPipeline { .. }
+            | VulkanCommand::SetViewport { .. }
+            | VulkanCommand::SetScissor { .. }
+            | VulkanCommand::SynchronizeTexture { .. } => {}
+        }
+    }
+
+    /// Resolve a resource reference to its Shared range: the
+    /// declared placement when one is on record (heap-placed
+    /// resources), otherwise the resource's own block at the
+    /// reference offset, whole-block sized. Samplers carry no
+    /// memory and resolve to `None`.
+    pub fn resolve_shared_range(
+        &self,
+        resource: ArgumentResourceRef,
+    ) -> Option<coherence::SharedRange> {
+        let (id, offset) = match resource {
+            ArgumentResourceRef::Buffer { id, offset } => (id, offset as u64),
+            ArgumentResourceRef::ArgumentBuffer { id, offset } => (id, offset as u64),
+            ArgumentResourceRef::Texture { id } => (id, 0),
+            ArgumentResourceRef::Sampler { .. } => return None,
+        };
+        match self.placements.get(&id) {
+            Some(range) => Some(range.subrange(offset, coherence::WHOLE_BLOCK)),
+            None => Some(coherence::SharedRange::new(
+                id,
+                offset,
+                coherence::WHOLE_BLOCK,
+            )),
+        }
+    }
+
+    /// Declare where resource `id` sits in a Shared block, so
+    /// `use_resource` and replayed commands resolve to the
+    /// heap block instead of the resource's own block.
+    pub fn declare_shared_placement(&mut self, id: u32, range: coherence::SharedRange) {
+        self.placements.insert(id, range);
+    }
+
+    pub(crate) fn note_buffer_placement(&mut self, buffer: &MTLBuffer) {
+        if let Some(range) = buffer.shared_range() {
+            self.placements.insert(buffer.id, range);
+        }
+    }
+
+    pub(crate) fn note_texture_placement(&mut self, texture: &MTLTexture) {
+        if let Some(range) = texture.shared_range() {
+            self.placements.insert(texture.id, range);
+        }
+    }
+
+    /// Record a Shared read at an explicit read site.
+    pub fn record_shared_read(&mut self, range: coherence::SharedRange) {
+        self.coherence.record_read(range);
+    }
+
+    /// Record a Shared write at an explicit write site.
+    pub fn record_shared_write(&mut self, range: coherence::SharedRange) {
+        self.coherence.record_write(range);
+    }
+
+    /// Record a write whose target block is unknown.
+    pub fn record_unbound_write(&mut self) {
+        self.coherence.record_unbound_write();
+    }
+
+    /// Record a read whose source block is unknown.
+    pub fn record_unbound_read(&mut self) {
+        self.coherence.record_unbound_read();
+    }
+
+    pub fn note_encoder_opened(&mut self) {
+        self.coherence.encoder_opened();
+    }
+
+    pub fn note_encoder_closed(&mut self) {
+        self.coherence.encoder_closed();
+    }
+
+    /// Whether this command buffer may read Shared memory
+    /// outside its recorded read set. Conservative: `true`
+    /// while committed, while an encoder is open, or after
+    /// an unbound read.
+    pub fn reads_unbound(&self) -> bool {
+        self.coherence.reads_unbound()
+    }
+
+    /// Whether this command buffer may write Shared memory
+    /// outside its recorded written set. Conservative:
+    /// `true` while committed, while an encoder is open, or
+    /// after an unbound write.
+    pub fn writes_unbound(&self) -> bool {
+        self.coherence.writes_unbound()
+    }
+
+    /// Whether this command buffer wrote Shared block `id`.
+    /// Conservative while committed, while an encoder is
+    /// open, or after an unbound write; otherwise exact.
+    pub fn wrote_block(&self, id: coherence::SharedBlockId) -> bool {
+        self.coherence.wrote_block(id)
+    }
+
+    /// Declare that this command buffer reads Shared block
+    /// `id`. The block joins the read set for flush planning
+    /// and invalidates nothing unless also written.
+    pub fn declare_read_block(&mut self, id: coherence::SharedBlockId) {
+        self.coherence.declare_read_block(id);
+    }
+
+    /// Recorded written ranges for `id`, merged and sorted.
+    pub fn written_ranges(&self, id: coherence::SharedBlockId) -> &[coherence::ByteRange] {
+        self.coherence.written_ranges(id)
+    }
+
+    /// Recorded read ranges for `id`, merged and sorted.
+    pub fn read_ranges(&self, id: coherence::SharedBlockId) -> &[coherence::ByteRange] {
+        self.coherence.read_ranges(id)
+    }
+
+    /// The coherence record behind the queries and plans.
+    pub fn coherence_tracker(&self) -> &coherence::CoherenceTracker {
+        &self.coherence
+    }
+
+    /// Invalidate ranges for `id` on a non-coherent device:
+    /// only ranges this command buffer wrote (the whole block
+    /// after an unbound write). Empty for coherent blocks and
+    /// for blocks only read.
+    pub fn invalidate_plan_for(
+        &self,
+        id: coherence::SharedBlockId,
+        atom: u64,
+        info: Option<coherence::BlockInfo>,
+    ) -> Vec<coherence::SharedRange> {
+        self.coherence.invalidate_plan_for(id, atom, info)
+    }
+
+    /// Flush ranges for `cpu_written` on a non-coherent
+    /// device: only the parts this command buffer reads.
+    pub fn flush_plan(
+        &self,
+        cpu_written: &[coherence::SharedRange],
+        atom: u64,
+        block_info: impl Fn(coherence::SharedBlockId) -> Option<coherence::BlockInfo>,
+    ) -> Vec<coherence::SharedRange> {
+        self.coherence.flush_plan(cpu_written, atom, block_info)
+    }
+
+    /// The full flush and invalidate plan for this command
+    /// buffer on a non-coherent device.
+    pub fn sync_plan(
+        &self,
+        cpu_written: &[coherence::SharedRange],
+        atom: u64,
+        block_info: impl Fn(coherence::SharedBlockId) -> Option<coherence::BlockInfo>,
+    ) -> coherence::SyncPlan {
+        self.coherence.sync_plan(cpu_written, atom, block_info)
     }
 
     /// A blit encoder borrowing this buffer. It performs the
@@ -893,6 +1345,13 @@ impl MTLCommandBuffer {
         encoders::MTLRenderCommandEncoder::new(self, descriptor)
     }
 
+    /// A compute encoder borrowing this buffer. Buffer and
+    /// texture slots bound writable record Shared writes at
+    /// dispatch; read slots record reads.
+    pub fn compute_command_encoder(&mut self) -> encoders::MTLComputeCommandEncoder<'_> {
+        encoders::MTLComputeCommandEncoder::new(self)
+    }
+
     pub fn is_committed(&self) -> bool {
         self.committed
     }
@@ -900,7 +1359,10 @@ impl MTLCommandBuffer {
     /// Declare a resource resident for this command buffer
     /// (the record behind `useResource:usage:`). Declaring
     /// the same resource twice keeps the wider usage:
-    /// ReadWrite wins over Read or Write.
+    /// ReadWrite wins over Read or Write. The declaration is
+    /// also a coherence site: write access records a Shared
+    /// write of the resource's block range, read access
+    /// records a read and declares the block read.
     pub fn use_resource(&mut self, resource: ArgumentResourceRef, usage: MTLResourceUsage) {
         match self.resident.iter_mut().find(|r| r.resource == resource) {
             Some(existing) => {
@@ -909,6 +1371,19 @@ impl MTLCommandBuffer {
                 }
             }
             None => self.resident.push(ResidentResource { resource, usage }),
+        }
+        if let Some(range) = self.resolve_shared_range(resource) {
+            match usage {
+                MTLResourceUsage::Read => {
+                    self.coherence.record_read(range);
+                    self.coherence.declare_read_block(range.block);
+                }
+                MTLResourceUsage::Write => self.coherence.record_write(range),
+                MTLResourceUsage::ReadWrite => {
+                    self.coherence.record_read(range);
+                    self.coherence.record_write(range);
+                }
+            }
         }
     }
 

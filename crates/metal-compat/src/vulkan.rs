@@ -186,6 +186,28 @@ fn find_memory_type(
     None
 }
 
+/// A host-visible memory type for Shared allocations, with
+/// whether it is host-coherent. Coherent types win; when the
+/// device offers none, allocation falls back to non-coherent
+/// host-visible memory and the caller flushes CPU-written
+/// ranges before GPU reads and invalidates GPU-written ranges
+/// before CPU reads (see `coherence`). `None` only when the
+/// device has no host-visible type for these bits at all.
+fn find_host_visible_memory_type(
+    props: &vk::PhysicalDeviceMemoryProperties,
+    type_bits: u32,
+) -> Option<(u32, bool)> {
+    if let Some(index) = find_memory_type(
+        props,
+        type_bits,
+        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+    ) {
+        return Some((index, true));
+    }
+    find_memory_type(props, type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE)
+        .map(|index| (index, false))
+}
+
 /// Depth attachment formats the scene renderer can use, in
 /// preference order. Real GPUs vary here: Turnip/Adreno parts
 /// in the field have shipped without a usable D32_SFLOAT
@@ -997,6 +1019,15 @@ pub struct VulkanSoftwareDevice {
     /// Serializes queue submissions: a Vulkan queue is
     /// externally synchronized.
     submit_lock: Mutex<()>,
+    /// `nonCoherentAtomSize` for this physical device: the
+    /// alignment unit for flush and invalidate ranges on
+    /// non-coherent host-visible memory.
+    non_coherent_atom_size: u64,
+    /// Cumulative flush and invalidate calls this device has
+    /// issued for non-coherent Shared memory. Coherent
+    /// devices keep this at zero: no flush or invalidate
+    /// call is ever made for coherent allocations.
+    sync_stats: Mutex<crate::coherence::SyncStats>,
     /// Real pipeline cache seeded from the persisted blob;
     /// `vk::PipelineCache::null()` only when the driver
     /// refused to create one.
@@ -1341,6 +1372,8 @@ impl VulkanSoftwareDevice {
             device_name,
             capability,
             submit_lock: Mutex::new(()),
+            non_coherent_atom_size: props.limits.non_coherent_atom_size.max(1),
+            sync_stats: Mutex::new(crate::coherence::SyncStats::default()),
             pipeline_cache,
             persistent_cache: Mutex::new(persistent_cache),
             in_place_gate: Mutex::new(InPlaceAttachmentReadGate::new(
@@ -1351,6 +1384,109 @@ impl VulkanSoftwareDevice {
 
     pub fn device_name(&self) -> &str {
         &self.device_name
+    }
+
+    /// The device's `nonCoherentAtomSize`: flush and
+    /// invalidate ranges align to this unit.
+    pub fn non_coherent_atom_size(&self) -> u64 {
+        self.non_coherent_atom_size
+    }
+
+    /// Cumulative flush and invalidate calls issued for
+    /// non-coherent Shared memory on this device.
+    pub fn sync_stats(&self) -> crate::coherence::SyncStats {
+        *self.sync_stats.lock().unwrap()
+    }
+
+    /// Whether this device offers a host-coherent memory
+    /// type usable for a buffer with `type_bits` requirements
+    /// (any host-visible type when `type_bits` is all ones).
+    /// `None` when no host-visible type exists at all.
+    pub fn host_memory_coherent(&self, type_bits: u32) -> Option<bool> {
+        let mem_props = unsafe {
+            self.instance
+                .get_physical_device_memory_properties(self.physical)
+        };
+        find_host_visible_memory_type(&mem_props, type_bits).map(|(_, coherent)| coherent)
+    }
+
+    /// Flush CPU-written `ranges` of a mapped allocation so
+    /// GPU reads see them. A no-op (no Vulkan call) for
+    /// coherent allocations and empty range sets; the memory
+    /// must be mapped when this runs.
+    fn flush_mapped_ranges(
+        &self,
+        memory: vk::DeviceMemory,
+        alloc_size: u64,
+        coherent: bool,
+        ranges: &[crate::coherence::ByteRange],
+    ) -> Result<(), VulkanError> {
+        if coherent || ranges.is_empty() {
+            return Ok(());
+        }
+        let aligned =
+            crate::coherence::align_ranges(ranges, self.non_coherent_atom_size, alloc_size);
+        if aligned.is_empty() {
+            return Ok(());
+        }
+        let vk_ranges: Vec<vk::MappedMemoryRange> = aligned
+            .iter()
+            .map(|r| {
+                vk::MappedMemoryRange::default()
+                    .memory(memory)
+                    .offset(r.offset)
+                    .size(r.size)
+            })
+            .collect();
+        unsafe { self.device.flush_mapped_memory_ranges(&vk_ranges) }?;
+        let shared: Vec<crate::coherence::SharedRange> = aligned
+            .iter()
+            .map(|r| crate::coherence::SharedRange::new(0, r.offset, r.size))
+            .collect();
+        self.sync_stats.lock().unwrap().record_flush(&shared);
+        Ok(())
+    }
+
+    /// Invalidate GPU-written `ranges` of a mapped
+    /// allocation so CPU reads see them. Only ranges the GPU
+    /// actually wrote belong here: read-only memory (a
+    /// sampled texture's staging, an input buffer) is never
+    /// invalidated. A no-op for coherent allocations and
+    /// empty range sets; the memory must be mapped.
+    fn invalidate_mapped_ranges(
+        &self,
+        memory: vk::DeviceMemory,
+        alloc_size: u64,
+        coherent: bool,
+        ranges: &[crate::coherence::ByteRange],
+    ) -> Result<(), VulkanError> {
+        if coherent || ranges.is_empty() {
+            return Ok(());
+        }
+        let aligned =
+            crate::coherence::align_ranges(ranges, self.non_coherent_atom_size, alloc_size);
+        if aligned.is_empty() {
+            return Ok(());
+        }
+        let vk_ranges: Vec<vk::MappedMemoryRange> = aligned
+            .iter()
+            .map(|r| {
+                vk::MappedMemoryRange::default()
+                    .memory(memory)
+                    .offset(r.offset)
+                    .size(r.size)
+            })
+            .collect();
+        unsafe { self.device.invalidate_mapped_memory_ranges(&vk_ranges) }?;
+        let shared: Vec<crate::coherence::SharedRange> = aligned
+            .iter()
+            .map(|r| crate::coherence::SharedRange::new(0, r.offset, r.size))
+            .collect();
+        self.sync_stats
+            .lock()
+            .unwrap()
+            .record_invalidate(&shared);
+        Ok(())
     }
 
     pub fn capability_report(&self) -> &GpuCapabilityReport {
@@ -1770,12 +1906,9 @@ impl VulkanSoftwareDevice {
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let vertex_buffer = unsafe { device.create_buffer(&buffer_info, None) }?;
         let vb_req = unsafe { device.get_buffer_memory_requirements(vertex_buffer) };
-        let vb_mem_type = find_memory_type(
-            &mem_props,
-            vb_req.memory_type_bits,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        )
-        .ok_or(VulkanError::NoMemoryType)?;
+        let (vb_mem_type, vb_coherent) =
+            find_host_visible_memory_type(&mem_props, vb_req.memory_type_bits)
+                .ok_or(VulkanError::NoMemoryType)?;
         let vb_alloc = vk::MemoryAllocateInfo::default()
             .allocation_size(vb_req.size)
             .memory_type_index(vb_mem_type);
@@ -1785,7 +1918,19 @@ impl VulkanSoftwareDevice {
             let ptr = device.map_memory(vb_mem, 0, vb_req.size, vk::MemoryMapFlags::empty())?
                 as *mut u8;
             std::ptr::copy_nonoverlapping(vertex_bytes.as_ptr(), ptr, vertex_bytes.len());
+            // The GPU reads the vertex bytes: flush exactly
+            // the CPU-written range on non-coherent memory.
+            let flushed = self.flush_mapped_ranges(
+                vb_mem,
+                vb_req.size,
+                vb_coherent,
+                &[crate::coherence::ByteRange::new(
+                    0,
+                    vertex_bytes.len() as u64,
+                )],
+            );
             device.unmap_memory(vb_mem);
+            flushed?;
         }
 
         let staging_size = (width as u64) * (height as u64) * 4;
@@ -1795,12 +1940,9 @@ impl VulkanSoftwareDevice {
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let staging_buffer = unsafe { device.create_buffer(&staging_info, None) }?;
         let st_req = unsafe { device.get_buffer_memory_requirements(staging_buffer) };
-        let st_mem_type = find_memory_type(
-            &mem_props,
-            st_req.memory_type_bits,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        )
-        .ok_or(VulkanError::NoMemoryType)?;
+        let (st_mem_type, st_coherent) =
+            find_host_visible_memory_type(&mem_props, st_req.memory_type_bits)
+                .ok_or(VulkanError::NoMemoryType)?;
         let st_alloc = vk::MemoryAllocateInfo::default()
             .allocation_size(st_req.size)
             .memory_type_index(st_mem_type);
@@ -1866,13 +2008,27 @@ impl VulkanSoftwareDevice {
             let ptr = device.map_memory(
                 staging_mem,
                 0,
-                staging_size,
+                st_req.size,
                 vk::MemoryMapFlags::empty(),
             )? as *const u8;
-            let mut out = vec![0u8; staging_size as usize];
-            std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), staging_size as usize);
+            // The GPU wrote exactly the copied image range:
+            // invalidate only that range before reading it.
+            let invalidated = self.invalidate_mapped_ranges(
+                staging_mem,
+                st_req.size,
+                st_coherent,
+                &[crate::coherence::ByteRange::new(0, staging_size)],
+            );
+            let out = match invalidated {
+                Ok(()) => {
+                    let mut out = vec![0u8; staging_size as usize];
+                    std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), staging_size as usize);
+                    Ok(out)
+                }
+                Err(e) => Err(e),
+            };
             device.unmap_memory(staging_mem);
-            out
+            out?
         };
 
         unsafe {
@@ -1907,7 +2063,9 @@ impl VulkanSoftwareDevice {
     /// The buffers are padded up to a multiple of the kernel
     /// workgroup size (64), so threads past the count write
     /// into padding instead of out of bounds. The output buffer
-    /// is host-visible and coherent, so the values are readable
+    /// is host-visible (coherent when the device offers it,
+    /// otherwise non-coherent with written-range flush and
+    /// invalidate), so the values are readable
     /// once the queue fence signals. lavapipe is a CPU Vulkan
     /// driver: this is a real compute pipeline on software.
     pub fn dispatch_compute(
@@ -2029,6 +2187,8 @@ impl VulkanSoftwareDevice {
         // One host-visible storage buffer per binding, padded.
         let mut buffers = Vec::new();
         let mut memories = Vec::new();
+        let mut alloc_sizes = Vec::new();
+        let mut coherences = Vec::new();
         let capacities: Vec<usize> = inputs
             .iter()
             .map(|input| input.len().max(padded))
@@ -2041,13 +2201,9 @@ impl VulkanSoftwareDevice {
                 .sharing_mode(vk::SharingMode::EXCLUSIVE);
             let buffer = unsafe { device.create_buffer(&buffer_info, None) }?;
             let req = unsafe { device.get_buffer_memory_requirements(buffer) };
-            let mem_type = find_memory_type(
-                &mem_props,
-                req.memory_type_bits,
-                vk::MemoryPropertyFlags::HOST_VISIBLE
-                    | vk::MemoryPropertyFlags::HOST_COHERENT,
-            )
-            .ok_or(VulkanError::NoMemoryType)?;
+            let (mem_type, coherent) =
+                find_host_visible_memory_type(&mem_props, req.memory_type_bits)
+                    .ok_or(VulkanError::NoMemoryType)?;
             let alloc = vk::MemoryAllocateInfo::default()
                 .allocation_size(req.size)
                 .memory_type_index(mem_type);
@@ -2055,6 +2211,8 @@ impl VulkanSoftwareDevice {
             unsafe { device.bind_buffer_memory(buffer, memory, 0) }?;
             buffers.push(buffer);
             memories.push(memory);
+            alloc_sizes.push(req.size);
+            coherences.push(coherent);
         }
         // Fill every buffer; capacity past the input length
         // stays zero for padded threads.
@@ -2068,11 +2226,26 @@ impl VulkanSoftwareDevice {
                 let ptr = device.map_memory(
                     memories[slot],
                     0,
-                    bytes.len() as u64,
+                    alloc_sizes[slot],
                     vk::MemoryMapFlags::empty(),
                 )? as *mut u8;
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                // Flush the CPU-written range the GPU reads.
+                // The output slot is written by the kernel, not
+                // read as input, so its zero fill needs no
+                // flush.
+                let flushed = if slot == output_index {
+                    Ok(())
+                } else {
+                    self.flush_mapped_ranges(
+                        memories[slot],
+                        alloc_sizes[slot],
+                        coherences[slot],
+                        &[crate::coherence::ByteRange::new(0, bytes.len() as u64)],
+                    )
+                };
                 device.unmap_memory(memories[slot]);
+                flushed?;
             }
         }
 
@@ -2204,13 +2377,28 @@ impl VulkanSoftwareDevice {
             let ptr = device.map_memory(
                 memories[out_index],
                 0,
-                out_bytes,
+                alloc_sizes[out_index],
                 vk::MemoryMapFlags::empty(),
             )? as *const u8;
-            let mut bytes = vec![0u8; output_len * 4];
-            std::ptr::copy_nonoverlapping(ptr, bytes.as_mut_ptr(), output_len * 4);
+            // The kernel wrote the output range; invalidate
+            // exactly that range. Input buffers are read-only
+            // for the kernel and are never invalidated.
+            let invalidated = self.invalidate_mapped_ranges(
+                memories[out_index],
+                alloc_sizes[out_index],
+                coherences[out_index],
+                &[crate::coherence::ByteRange::new(0, out_bytes)],
+            );
+            let bytes = match invalidated {
+                Ok(()) => {
+                    let mut bytes = vec![0u8; output_len * 4];
+                    std::ptr::copy_nonoverlapping(ptr, bytes.as_mut_ptr(), output_len * 4);
+                    Ok(bytes)
+                }
+                Err(e) => Err(e),
+            };
             device.unmap_memory(memories[out_index]);
-            bytes
+            bytes?
                 .chunks_exact(4)
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect()
@@ -2301,6 +2489,14 @@ fn vk_compare_op(code: u32) -> vk::CompareOp {
 struct HostBuffer {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
+    /// Allocation size in bytes (the memory requirements
+    /// size, which bounds flush and invalidate ranges).
+    alloc_size: u64,
+    /// Whether the allocation's memory type is
+    /// host-coherent. Non-coherent allocations flush
+    /// CPU-written ranges and invalidate GPU-written ranges;
+    /// coherent ones make no sync calls.
+    coherent: bool,
 }
 
 impl VulkanSoftwareDevice {
@@ -2320,46 +2516,103 @@ impl VulkanSoftwareDevice {
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let buffer = unsafe { device.create_buffer(&info, None) }?;
         let req = unsafe { device.get_buffer_memory_requirements(buffer) };
-        let mem_type = find_memory_type(
-            &mem_props,
-            req.memory_type_bits,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        )
-        .ok_or(VulkanError::NoMemoryType)?;
+        let (mem_type, coherent) =
+            find_host_visible_memory_type(&mem_props, req.memory_type_bits)
+                .ok_or(VulkanError::NoMemoryType)?;
         let alloc = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
             .memory_type_index(mem_type);
         let memory = unsafe { device.allocate_memory(&alloc, None) }?;
         unsafe { device.bind_buffer_memory(buffer, memory, 0) }?;
-        Ok(HostBuffer { buffer, memory })
+        Ok(HostBuffer {
+            buffer,
+            memory,
+            alloc_size: req.size,
+            coherent,
+        })
     }
 
     fn write_host_buffer(&self, hb: &HostBuffer, bytes: &[u8]) -> Result<(), VulkanError> {
+        self.write_host_buffer_at(hb, 0, bytes)
+    }
+
+    /// CPU-write `bytes` at `offset`, flushing exactly that
+    /// range on non-coherent memory so the GPU reads the new
+    /// bytes. Coherent memory flushes nothing.
+    fn write_host_buffer_at(
+        &self,
+        hb: &HostBuffer,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), VulkanError> {
         unsafe {
             let ptr = self.device.map_memory(
                 hb.memory,
                 0,
-                bytes.len() as u64,
+                hb.alloc_size,
                 vk::MemoryMapFlags::empty(),
             )? as *mut u8;
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.add(offset as usize), bytes.len());
+            let flushed = self.flush_mapped_ranges(
+                hb.memory,
+                hb.alloc_size,
+                hb.coherent,
+                &[crate::coherence::ByteRange::new(
+                    offset,
+                    bytes.len() as u64,
+                )],
+            );
             self.device.unmap_memory(hb.memory);
+            flushed?;
         }
         Ok(())
     }
 
+    /// CPU-read `len` bytes of a GPU-written buffer,
+    /// invalidating exactly the read range on non-coherent
+    /// memory first. Callers read only ranges the GPU wrote
+    /// (readback staging), so nothing read-only is ever
+    /// invalidated through here.
     fn read_host_buffer(&self, hb: &HostBuffer, len: usize) -> Result<Vec<u8>, VulkanError> {
+        self.read_host_buffer_range(hb, 0, len)
+    }
+
+    /// CPU-read the GPU-written range at `offset`,
+    /// invalidating only that range. Ranges the GPU did not
+    /// write are never invalidated.
+    fn read_host_buffer_range(
+        &self,
+        hb: &HostBuffer,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, VulkanError> {
         unsafe {
             let ptr = self.device.map_memory(
                 hb.memory,
                 0,
-                len as u64,
+                hb.alloc_size,
                 vk::MemoryMapFlags::empty(),
             )? as *const u8;
-            let mut out = vec![0u8; len];
-            std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), len);
+            let invalidated = self.invalidate_mapped_ranges(
+                hb.memory,
+                hb.alloc_size,
+                hb.coherent,
+                &[crate::coherence::ByteRange::new(offset, len as u64)],
+            );
+            let out = match invalidated {
+                Ok(()) => {
+                    let mut out = vec![0u8; len];
+                    std::ptr::copy_nonoverlapping(
+                        ptr.add(offset as usize),
+                        out.as_mut_ptr(),
+                        len,
+                    );
+                    Ok(out)
+                }
+                Err(e) => Err(e),
+            };
             self.device.unmap_memory(hb.memory);
-            Ok(out)
+            out
         }
     }
 
@@ -4159,6 +4412,214 @@ mod tests {
             pixels[off + 2],
             pixels[off + 3],
         ]
+    }
+
+    fn memory_props(types: &[vk::MemoryPropertyFlags]) -> vk::PhysicalDeviceMemoryProperties {
+        let mut props = vk::PhysicalDeviceMemoryProperties::default();
+        props.memory_type_count = types.len() as u32;
+        for (i, flags) in types.iter().enumerate() {
+            props.memory_types[i].property_flags = *flags;
+        }
+        props
+    }
+
+    #[test]
+    fn host_visible_selection_prefers_coherent_then_falls_back() {
+        use vk::MemoryPropertyFlags as F;
+        let all_bits = 0b1111;
+        // Coherent present: chosen, reported coherent.
+        let props = memory_props(&[F::DEVICE_LOCAL, F::HOST_VISIBLE, F::HOST_VISIBLE | F::HOST_COHERENT]);
+        assert_eq!(
+            find_host_visible_memory_type(&props, all_bits),
+            Some((2, true))
+        );
+        // No coherent type: non-coherent host-visible fallback.
+        let props = memory_props(&[F::DEVICE_LOCAL, F::HOST_VISIBLE]);
+        assert_eq!(
+            find_host_visible_memory_type(&props, all_bits),
+            Some((1, false))
+        );
+        // Type bits exclude the coherent type: fallback applies.
+        let props = memory_props(&[F::HOST_VISIBLE | F::HOST_COHERENT, F::HOST_VISIBLE]);
+        assert_eq!(
+            find_host_visible_memory_type(&props, 0b10),
+            Some((1, false))
+        );
+        // No host-visible type at all: no allocation path.
+        let props = memory_props(&[F::DEVICE_LOCAL]);
+        assert_eq!(find_host_visible_memory_type(&props, all_bits), None);
+    }
+
+    /// Forced non-coherent roundtrip on the real device:
+    /// lavapipe memory is coherent, but flush and invalidate
+    /// calls are legal on it, so treating the allocations as
+    /// non-coherent exercises the exact Vulkan calls a
+    /// non-coherent device would take. Verifies partial-range
+    /// flush and invalidate exactness through the sync
+    /// counters, zero invalidation for a read-only buffer,
+    /// and readback correctness after a partial GPU write.
+    /// Skips (with a printed reason) when no Vulkan device
+    /// enumerates.
+    #[test]
+    fn noncoherent_written_range_roundtrip_on_device() {
+        let dev = match VulkanSoftwareDevice::new() {
+            Ok(dev) => dev,
+            Err(e) => {
+                eprintln!("skipping noncoherent roundtrip: no Vulkan device: {e}");
+                return;
+            }
+        };
+        let atom = dev.non_coherent_atom_size();
+        let size = 4096u64;
+        let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        let mut src = dev.host_buffer(size, usage).expect("src host buffer");
+        let mut dst = dev.host_buffer(size, usage).expect("dst host buffer");
+        // Force the non-coherent path: same memory, but every
+        // sync call now goes through flush/invalidate.
+        src.coherent = false;
+        dst.coherent = false;
+
+        let before = dev.sync_stats();
+        // CPU writes the full src pattern, then rewrites a
+        // partial range; each write flushes only its range.
+        let pattern: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        dev.write_host_buffer(&src, &pattern).expect("write src");
+        let patch = vec![0xABu8; 100];
+        dev.write_host_buffer_at(&src, 1000, &patch)
+            .expect("patch src");
+        // dst starts zeroed by the CPU (flushed), so the
+        // partial GPU copy below is observable.
+        dev.write_host_buffer(&dst, &vec![0u8; size as usize])
+            .expect("zero dst");
+        let after_writes = dev.sync_stats();
+        let partial_flush = crate::coherence::align_range(
+            crate::coherence::ByteRange::new(1000, 100),
+            atom,
+            src.alloc_size,
+        );
+        assert_eq!(after_writes.flush_calls - before.flush_calls, 3);
+        assert_eq!(
+            after_writes.flush_bytes - before.flush_bytes,
+            size + partial_flush.size + size,
+            "flush bytes must cover exactly the written ranges (atom {atom})"
+        );
+        assert_eq!(after_writes.invalidate_calls, before.invalidate_calls);
+
+        // GPU copies only bytes 512..1536 from src to dst.
+        let device = &dev.device;
+        let pool = unsafe {
+            device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(dev.queue_family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
+        }
+        .expect("command pool");
+        let cmd = unsafe {
+            device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+        }
+        .expect("command buffer")[0];
+        unsafe {
+            device
+                .begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
+                .expect("begin");
+            device.cmd_copy_buffer(
+                cmd,
+                src.buffer,
+                dst.buffer,
+                &[vk::BufferCopy::default()
+                    .src_offset(512)
+                    .dst_offset(512)
+                    .size(1024)],
+            );
+            device.end_command_buffer(cmd).expect("end");
+            let fence = device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+                .expect("fence");
+            device
+                .queue_submit(
+                    dev.queue,
+                    &[vk::SubmitInfo::default().command_buffers(&[cmd])],
+                    fence,
+                )
+                .expect("submit");
+            device
+                .wait_for_fences(&[fence], true, u64::MAX)
+                .expect("fence wait");
+            device.destroy_fence(fence, None);
+        }
+
+        // Read back only the GPU-written span: invalidates
+        // exactly that range, once.
+        let span = dev
+            .read_host_buffer_range(&dst, 512, 1024)
+            .expect("read dst span");
+        let after_read = dev.sync_stats();
+        let span_invalidate = crate::coherence::align_range(
+            crate::coherence::ByteRange::new(512, 1024),
+            atom,
+            dst.alloc_size,
+        );
+        assert_eq!(after_read.invalidate_calls - before.invalidate_calls, 1);
+        assert_eq!(
+            after_read.invalidate_bytes - before.invalidate_bytes,
+            span_invalidate.size,
+            "invalidate covers only the GPU-written span (atom {atom})"
+        );
+        // Readback correctness after the partial write: the
+        // copied span matches src, including the CPU patch at
+        // 1000..1100, visible only because its range was
+        // flushed before the copy.
+        for (j, &byte) in span.iter().enumerate() {
+            let i = 512 + j;
+            let expected = if (1000..1100).contains(&i) {
+                0xAB
+            } else {
+                pattern[i]
+            };
+            assert_eq!(byte, expected, "byte {i}");
+        }
+        // Outside the span the GPU wrote nothing: the CPU's
+        // own flushed zeros are still there, and reading them
+        // needs no invalidate. Read them with a raw map to
+        // prove no invalidate call is spent on unwritten
+        // ranges.
+        let outside = unsafe {
+            let ptr = device.map_memory(dst.memory, 0, dst.alloc_size, vk::MemoryMapFlags::empty())
+                .expect("map dst") as *const u8;
+            let mut head = vec![0u8; 512];
+            let mut tail = vec![0u8; (size - 1536) as usize];
+            std::ptr::copy_nonoverlapping(ptr, head.as_mut_ptr(), head.len());
+            std::ptr::copy_nonoverlapping(ptr.add(1536), tail.as_mut_ptr(), tail.len());
+            device.unmap_memory(dst.memory);
+            (head, tail)
+        };
+        assert!(outside.0.iter().all(|&b| b == 0), "head stays zero");
+        assert!(outside.1.iter().all(|&b| b == 0), "tail stays zero");
+        assert_eq!(dev.sync_stats().invalidate_calls, after_read.invalidate_calls);
+
+        unsafe {
+            device.free_command_buffers(pool, &[cmd]);
+            device.destroy_command_pool(pool, None);
+            device.destroy_buffer(src.buffer, None);
+            device.free_memory(src.memory, None);
+            device.destroy_buffer(dst.buffer, None);
+            device.free_memory(dst.memory, None);
+        }
+        eprintln!(
+            "noncoherent roundtrip: atom={atom} flush_calls={} flush_bytes={} invalidate_calls={} invalidate_bytes={} partial_flush_bytes={}",
+            after_read.flush_calls - before.flush_calls,
+            after_read.flush_bytes - before.flush_bytes,
+            after_read.invalidate_calls - before.invalidate_calls,
+            after_read.invalidate_bytes - before.invalidate_bytes,
+            partial_flush.size,
+        );
     }
 
     #[test]

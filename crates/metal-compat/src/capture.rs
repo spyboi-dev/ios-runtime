@@ -41,6 +41,16 @@ pub struct HeapAllocation {
     pub kind: HeapAllocationKind,
 }
 
+impl HeapAllocation {
+    /// This placement as a range in Shared block `block`.
+    pub fn shared_range(
+        &self,
+        block: super::coherence::SharedBlockId,
+    ) -> super::coherence::SharedRange {
+        super::coherence::SharedRange::new(block, self.offset as u64, self.length as u64)
+    }
+}
+
 /// A resource heap: one backing allocation with bump placement.
 /// Offsets only grow, so two allocations can never overlap, and
 /// an allocation that does not fit is an error, not a silent
@@ -50,6 +60,10 @@ pub struct MTLHeap {
     pub size: usize,
     used: usize,
     allocations: Vec<HeapAllocation>,
+    /// The Shared block this heap's backing allocation is,
+    /// when the heap is Shared. Placements in a Shared heap
+    /// resolve coherence to this block.
+    block_id: Option<super::coherence::SharedBlockId>,
 }
 
 impl MTLHeap {
@@ -61,7 +75,39 @@ impl MTLHeap {
             size,
             used: 0,
             allocations: Vec::new(),
+            block_id: None,
         })
+    }
+
+    /// A Shared heap whose backing allocation is Shared block
+    /// `block`. Textures and buffers placed in it record
+    /// coherence writes against that block at their heap
+    /// offsets.
+    pub fn new_shared(
+        block: super::coherence::SharedBlockId,
+        size: usize,
+    ) -> Result<Self, MetalError> {
+        let mut heap = Self::new(size)?;
+        heap.block_id = Some(block);
+        Ok(heap)
+    }
+
+    /// The Shared block backing this heap, when it is Shared.
+    pub fn block_id(&self) -> Option<super::coherence::SharedBlockId> {
+        self.block_id
+    }
+
+    /// The range allocation `id` occupies in the heap's
+    /// Shared block, when the heap is Shared and the
+    /// allocation exists.
+    pub fn shared_range(&self, id: u32) -> Option<super::coherence::SharedRange> {
+        let block = self.block_id?;
+        let allocation = self.allocation(id)?;
+        Some(super::coherence::SharedRange::new(
+            block,
+            allocation.offset as u64,
+            allocation.length as u64,
+        ))
     }
 
     /// Place a buffer of `length` bytes. The offset is the first
