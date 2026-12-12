@@ -2007,9 +2007,9 @@ mod tests {
             iosurface_convert_rgba16f_to_rgba8(&src, 2, 2, 15, &mut dst3),
             Err(IOSurfaceFrontBufferError::RowTooNarrow { .. })
         ));
-        );
     }
 
+    #[test]
     fn probe_typed_properties_beside_string_api() {
         // Probe gate (verify/iokit-property-bytes): the
         // string API keeps working beside typed values,
