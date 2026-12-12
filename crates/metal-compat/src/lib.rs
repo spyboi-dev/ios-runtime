@@ -8,6 +8,7 @@
 pub mod advanced;
 pub mod argument_encoder;
 pub mod capture;
+pub mod compile_pool;
 pub mod compute;
 pub mod driver_floor;
 pub mod encoders;
@@ -52,6 +53,10 @@ pub use argument_encoder::{
 pub use capture::{
     CapturedFrame, HeapAllocation, HeapAllocationKind, MTLCaptureManager,
     MTLHeap, HEAP_ALIGNMENT,
+};
+pub use compile_pool::{
+    shared_compile_pool, CompileJobError, CompileJobKind, CompileOwnerId, CompilePool,
+    CompilePoolError, DEFAULT_COMPILE_OWNER, DEFAULT_COMPILE_POOL_THREADS,
 };
 pub use compute::{
     compile_kernel_to_spirv, compile_kernel_to_spirv_with_constants,
@@ -723,12 +728,35 @@ pub struct MTLComputePipelineState {
 }
 
 impl MTLComputePipelineState {
+    /// Compile a compute pipeline on the shared compile pool
+    /// under the default owner. Synchronous for the caller, as
+    /// before; the compile itself runs on a pool worker under
+    /// the per-owner cap (see `compile_pool`), so a bursting
+    /// owner queues instead of holding every thread.
     pub fn new(id: u32, label: &str, kernel: &MslKernel) -> Result<Self, ComputeError> {
-        let spv = compile_kernel_to_spirv(kernel)?;
+        Self::new_for_owner(DEFAULT_COMPILE_OWNER, id, label, kernel)
+    }
+
+    /// Like [`Self::new`], tagged with the guest process that
+    /// owns the pipeline so the pool's fairness cap applies per
+    /// process.
+    pub fn new_for_owner(
+        owner: CompileOwnerId,
+        id: u32,
+        label: &str,
+        kernel: &MslKernel,
+    ) -> Result<Self, ComputeError> {
+        let kernel = kernel.clone();
+        let kernel_name = kernel.name.clone();
+        let spv = shared_compile_pool().submit_blocking(
+            owner,
+            CompileJobKind::Pipeline,
+            move || compile_kernel_to_spirv(&kernel).map_err(ComputeError::from),
+        )?;
         Ok(Self {
             id,
             label: label.to_string(),
-            kernel_name: kernel.name.clone(),
+            kernel_name,
             compute_spv: spv,
         })
     }
@@ -743,14 +771,43 @@ impl MTLComputePipelineState {
         kernel: &MslKernel,
         constants: &FunctionConstantValues,
     ) -> Result<(Self, Vec<(u32, f32)>), ComputeError> {
-        let spv = compile_kernel_to_spirv_with_constants(kernel, constants)?;
+        Self::with_function_constants_for_owner(
+            DEFAULT_COMPILE_OWNER,
+            id,
+            label,
+            kernel,
+            constants,
+        )
+    }
+
+    /// Like [`Self::with_function_constants`], tagged with the
+    /// owning guest process for the compile pool's fairness cap.
+    pub fn with_function_constants_for_owner(
+        owner: CompileOwnerId,
+        id: u32,
+        label: &str,
+        kernel: &MslKernel,
+        constants: &FunctionConstantValues,
+    ) -> Result<(Self, Vec<(u32, f32)>), ComputeError> {
+        let kernel = kernel.clone();
+        let kernel_name = kernel.name.clone();
+        let constants = constants.clone();
+        let pairs = constants.sorted_pairs();
+        let spv = shared_compile_pool().submit_blocking(
+            owner,
+            CompileJobKind::Pipeline,
+            move || {
+                compile_kernel_to_spirv_with_constants(&kernel, &constants)
+                    .map_err(ComputeError::from)
+            },
+        )?;
         let pipeline = Self {
             id,
             label: label.to_string(),
-            kernel_name: kernel.name.clone(),
+            kernel_name,
             compute_spv: spv,
         };
-        Ok((pipeline, constants.sorted_pairs()))
+        Ok((pipeline, pairs))
     }
 }
 
