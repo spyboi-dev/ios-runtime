@@ -34,6 +34,7 @@ pub mod round17;
 pub mod spirv;
 pub mod states;
 pub mod textures;
+pub mod written_spans;
 #[cfg(any(target_arch = "x86_64", target_os = "android"))]
 pub mod vulkan;
 
