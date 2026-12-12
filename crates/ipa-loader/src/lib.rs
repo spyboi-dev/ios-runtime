@@ -112,10 +112,6 @@ pub enum IpaError {
     /// the same app can.
     EncryptedExecutable { cryptid: u32 },
     ExecutableNotMachO(String),
-    /// The main executable is FairPlay-encrypted (nonzero
-    /// cryptid). Refused typed: this runtime never decrypts.
-    /// A decrypted dump has cryptid 0 and loads normally.
-    EncryptedExecutable { cryptid: u32 },
     FrameworkNotMachO(String),
     InvalidExecutableName(String),
     /// The app's minimum OS is newer than the runtime's.
@@ -152,10 +148,6 @@ impl fmt::Display for IpaError {
                  only a decrypted copy of this app can run"
             ),
             Self::ExecutableNotMachO(m) => write!(f, "executable is not a Mach-O: {m}"),
-            Self::EncryptedExecutable { cryptid } => write!(
-                f,
-                "executable is FairPlay-encrypted (cryptid {cryptid}); encrypted IPAs are refused"
-            ),
             Self::FrameworkNotMachO(m) => write!(f, "framework is not a Mach-O: {m}"),
             Self::InvalidExecutableName(n) => write!(f, "invalid executable name: {n}"),
             Self::MinimumOsTooHigh { required, runtime } => {
