@@ -1763,6 +1763,40 @@ impl PresentCanvas {
     /// in for damage or a fallback landing concurrently.
     /// If the hook bumps the epoch, the present repairs
     /// with a full-frame copy.
+    /// `present_at` with the epoch seam: explicit arrival
+    /// time plus the mid-diff hook, so probes can drive
+    /// motion-bypass timing and epoch repair together.
+    pub fn present_timed(
+        &mut self,
+        fresh: &[u8],
+        frame_w: u32,
+        frame_h: u32,
+        canvas_w: u32,
+        canvas_h: u32,
+        offset_x: u32,
+        offset_y: u32,
+        noted: &[DamageRect],
+        noted_full: bool,
+        now: Instant,
+        mid_diff: &dyn Fn(&DamageEpoch),
+    ) -> Vec<u8> {
+        self.present_inner(
+            fresh,
+            frame_w,
+            frame_h,
+            canvas_w,
+            canvas_h,
+            offset_x,
+            offset_y,
+            noted,
+            noted_full,
+            now,
+            None,
+            &|sink| mid_diff(sink.epoch()),
+        )
+        .1
+    }
+
     pub fn present_with_hook(
         &mut self,
         fresh: &[u8],
