@@ -207,3 +207,32 @@ requirement does not fit.
   area pre-filter, exact count only at >=50% tile area,
   early exit at half; probe counts scanned pixels for
   sparse, broad-motion, and stale-epoch presents).
+
+## Round 45 update (2026-12-12): sparse damage cap
+
+Source: akshaynexus/OneiOS commit 6446443 (#270). MIT;
+semantics below.
+
+Sparse damage no longer expands to full screen. Rects join
+only when the join adds no clean pixels: containment, or
+same x and width (or same y and height) with touching spans.
+A corner touch or an L-shape stays two rects, where a
+touch-merge would copy the clean quadrant too. At the
+8-rect cap, overflow merges only the least-inflating pair:
+added-area score (union area minus the pair's own covered
+area) over the eight saved rects plus the incoming one, at
+most 36 pair scores, instead of folding the whole set into
+one bounding box. Changed tiles emit horizontal runs rather
+than inserting tile by tile.
+
+Audit of ours: crates/android-bridge/src/damage_present.rs
+coalesces touching rects and cap_rects folds more than 8
+into one bounding box, pinned by
+ninth_rect_folds_set_to_bounding_box. A frame changing at a
+clock, a cursor, and a badge in nine places blits most of
+the screen.
+
+Adopted: verify/sparse-damage-cap (exact joins,
+least-inflating pair merge at cap, horizontal tile runs;
+probe: L-shape stays two rects, ninth sparse rect keeps 8
+rects with bounded added area, no full-frame fold).

@@ -1418,3 +1418,42 @@ Our shared-coherence-ranges work is the tracking half of
 this. The import half waits until the on-device GPU run
 reaches Mali; recorded here so the gate conditions are not
 rediscovered from scratch.
+
+## Round 45 update (2026-12-12): copy sync reaches, announced writes
+
+Source: tiann/iDroid commit 6a2ebed (#745). GPL-3.0, oracle
+only; semantics below, no code copied.
+
+A copy of guest memory syncs only the bytes its uses reach.
+A buffer bound to a shader slot, an index, indirect or
+tessellation-factor buffer, a visibility result buffer, a
+synchronize, and a texture over a buffer previously reached
+every byte of their copy, so each commit compared the whole
+copy 4 KiB at a time. They now reach the buffer's own bytes,
+as Metal's bounds have it, and up to 64 ranges per copy stay
+apart (16 before). Commit scan during a Home Screen drag:
+about 4 ms to 1.4 ms. A texture of a two-plane format (YCbCr
+or RGB10A8_2P_XR10) still syncs the whole copy: its image
+reads a plane its own byte range does not name.
+
+A texture over a Shared block copies in once after an
+announced host write, not at every submission that uses it.
+Host writes to a Shared block can be announced
+(announce_host_writes / host_writes_done); the texture
+copies in after a write changed its bytes, as over an
+exported block. Unannounced writes keep the old behavior:
+the device test counts 4 copies in over four reads
+unannounced, and 1, 1, 1, 0 over an announced block after a
+write, another write, a GPU fill, and no write. Each sync of
+a guest-pages copy announces its own writes, and a buffer's
+initial copy-in is announced too.
+
+Audit of ours: metal-compat has no used-range sync tracking
+and no host-write announcement; the round 39
+shared-coherence-ranges tracker is still unmerged, and
+textures are host-model with storage-mode refusals only.
+
+Adopted: verify/buffer-sync-ranges (per-copy used ranges
+capped at 64, two-plane whole-copy rule, texture-over-shared
+copy-in gated on announced writes; probe counts synced bytes
+and copy-ins for announced vs unannounced writes).
