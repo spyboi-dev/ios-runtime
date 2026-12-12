@@ -84,10 +84,46 @@ public final class StartupTrail {
     public static synchronized PreviousLaunch begin(Context context, RuntimeBridge bridge) {
         StartupTrail.bridge = bridge;
         trailFile = file(context);
-        PreviousLaunch previous = parse(readTrail());
+        String oldTrail = readTrail();
+        PreviousLaunch previous = parse(oldTrail);
+        preservePreviousNotes(context, oldTrail, previous);
         writeTrail("", false);
         mark(STAGE_PROCESS_START);
         return previous;
+    }
+
+    /**
+     * A previous launch that ended without reaching "home
+     * shown" and left no signal line was ended by the system
+     * (killed, not crashed): preserve its breadcrumb tail as
+     * {@code Crashes/previous.txt} before the trail resets.
+     * A crashed launch has the native signal record instead.
+     */
+    private static void preservePreviousNotes(
+            Context context, String oldTrail, PreviousLaunch previous) {
+        if (oldTrail == null || oldTrail.trim().isEmpty()) {
+            return;
+        }
+        boolean unclean = previous.crashed;
+        if (!unclean || previous.signalLine != null) {
+            return;
+        }
+        try {
+            File dir = new File(context.getFilesDir(), "Crashes");
+            if (!dir.isDirectory() && !dir.mkdirs()) {
+                return;
+            }
+            String tail = oldTrail.length() > 4096
+                    ? oldTrail.substring(oldTrail.length() - 4096)
+                    : oldTrail;
+            String notes = "Previous launch ended without a clean exit "
+                    + "(system-ended or killed; no fatal signal record).\n"
+                    + "Breadcrumb tail:\n" + tail;
+            Files.write(new File(dir, "previous.txt").toPath(),
+                    notes.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException ignored) {
+            // Diagnostics must never block startup.
+        }
     }
 
     /** Appends a stage marker and mirrors it to the native handler. */
@@ -107,6 +143,13 @@ public final class StartupTrail {
     public static synchronized void markHomeShown() {
         mark(STAGE_HOME_SHOWN);
         writeTrail("clean\n", true);
+        if (bridge != null) {
+            try {
+                bridge.nativeCrashMarkClean();
+            } catch (UnsatisfiedLinkError | RuntimeException ignored) {
+                // The trail's own clean marker still applies.
+            }
+        }
     }
 
     /** Parses trail text into the previous launch's outcome. Pure. */

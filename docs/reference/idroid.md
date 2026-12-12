@@ -1278,3 +1278,28 @@ GPL-3.0, oracle only. Commits 7aedff3 (#281), e86ae74
   synchronizes on the value. Ours has no diagnostic owner
   atomic today; the rule binds future hot-path
   diagnostics: Relaxed, never SeqCst.
+
+### Round 35 update (2026-12-11, #497 eb82e48)
+
+Vendor haptics tier (GPL-3.0, oracle only). Android
+primitives stay first; on motors without click/tick
+primitives, OPPO's linear-motor clicks play when the vendor
+feature is present, then RichTap; the public vibrator
+handles taps when a vendor interface is unavailable or
+rejects a call. RichTap selection checks HE 1 support
+first: the reference interface reports an engine major
+version and accepts HE 1 from 1.6; Xiaomi's MiHaptic player
+reports a string version, verified with HE 1 on 2.0
+(Xiaomi 14 Pro). Vendor adapters serve taps only: sustained
+vibration uses Android's vibrator because the reference
+RichTap player can miss a stop sent before its worker
+starts, and the RichTap tap player is released before
+switching to sustained vibration so the vendor service
+gives the motor back. Measured there: 12 ms full-strength
+RichTap tap vs 15 ms EFFECT_CLICK (Xiaomi 14 Pro); OPPO
+vendor click 2.0 m/s² peak vs 0.5 for EFFECT_CLICK.
+
+Our haptics (verify/haptics) drive the motor through
+Android primitives/predefined effects only. The tier order
+and the tap/sustain split are the transferable semantics.
+Adoption: verify/haptics-vendor-tier.

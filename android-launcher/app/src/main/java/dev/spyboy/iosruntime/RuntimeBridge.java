@@ -12,6 +12,12 @@ public class RuntimeBridge {
     /** Records the current startup stage for the trail's signal handler. */
     public native void nativeTrailStage(String stage);
 
+    /** Marks this launch cleanly finished (home shown) for the crash record. */
+    public native void nativeCrashMarkClean();
+
+    /** Newest persisted crash record text, or "" when none exists. */
+    public native String nativeLatestCrashRecord();
+
     public native int nativeInit();
 
     public native int nativeLaunch();
