@@ -103,6 +103,8 @@ Display-link fires number VBLANK grid ticks: a late fire advances the pacer's ti
 
 Compute pipeline compiles run on a bounded shared compile pool with a per-owner fairness cap: first-dispatch compilation (lazy compute pipelines) submits to the pool tagged with the owning guest process, so a bursting owner queues instead of holding every thread.
 
+Sparse damage rect lists are capped with exact joins and least-inflating pair merges plus horizontal-run coalescing, so pathological damage patterns stay bounded without inflating the repainted area.
+
 
 ## v0.144.0 (2026-12-11)
 
