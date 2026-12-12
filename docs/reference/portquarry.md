@@ -221,3 +221,44 @@ end and dispose/unknown-ID refusals.
 - Removing an app deletes its per-app data folder (0.5.35):
   saves, settings, and caches go with the app. Folded into
   launcher lifecycle expectations.
+
+### Round 36 update (2026-12-12, 85a3bc0)
+
+Always-on crash record (Apache-2.0). Diagnostics/Crashes
+holds what the runtime was doing at the crash: for a fatal
+signal the fault address, registers and return addresses;
+for a runtime panic its message and backtrace; for an
+uncaught exception its stack. The next launch offers to
+share the report, and Export Log includes it. A launch the
+system ended without a signal leaves its notes in
+previous.txt, so a silent kill still leaves evidence.
+
+Our runtime has startup breadcrumbs and a diagnostics card
+naming stage and signal, but no persisted guest crash
+record with fault address/registers/return addresses, no
+previous-launch notes, and no next-launch surfacing.
+Adoption: verify/crash-record.
+
+### Round 37 update (2026-12-12): status reports what guests played
+
+Source: atomsprout/portquarry eb393a5 (Apache-2.0).
+
+Device-check status.json gains audio_played and audio_output.
+audio_played counts, per audio path, the events and how many
+carried sound: system sounds, OpenAL plays, AudioQueue
+buffers, AudioQueue buffers played, RemoteIO slices, offline
+renders. Paths with nothing are omitted. audio_output carries
+the route and volume. Recording turns on at the first summary
+call; the summary drains the event record into running totals.
+Purpose stated there: a phone check can confirm sound without
+anyone listening.
+
+Our adoption: verify/audio-played-summary. Per-path event and
+audible counters in avfoundation, fed by the existing
+system-sound decoders, the AudioQueue paths (offline render
+landed in verify/audioqueue-offline), and the guest PCM output
+path; audible = nonzero samples in the buffer. Surface the
+summary plus output route/volume in the diagnostics card so
+the on-device audio check is evidence, not a listening test.
+Probe: silent buffers count as events but not audible; audible
+buffers count in both; empty paths omitted.
