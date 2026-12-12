@@ -301,12 +301,11 @@ fn heap_placed_texture_tracks_heap_block() {
     blit2.use_heap(&heap, MTLResourceUsage::ReadWrite);
     blit2.end_encoding();
     assert!(cmd2.wrote_block(900));
+    // The two placements touch (1024-byte textures back to
+    // back), so the recorded ranges merge into one span.
     assert_eq!(
         cmd2.written_ranges(900),
-        &[
-            ByteRange::new(first.offset as u64, 16 * 16 * 4),
-            ByteRange::new(second.offset as u64, 16 * 16 * 4),
-        ]
+        &[ByteRange::new(first.offset as u64, 2 * 16 * 16 * 4)]
     );
 
     // Region writes record the region span inside the block.
