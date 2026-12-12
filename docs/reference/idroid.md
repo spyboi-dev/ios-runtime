@@ -1303,3 +1303,343 @@ Our haptics (verify/haptics) drive the motor through
 Android primitives/predefined effects only. The tier order
 and the tap/sustain split are the transferable semantics.
 Adoption: verify/haptics-vendor-tier.
+
+## Round 43 update (2026-12-12): registry property bytes
+
+Source: tiann/iDroid commit 2d2919d (#553), GPL-3.0, oracle
+only — semantics below, no code copied.
+
+`io_registry_entry_get_property_bytes` (registry MIG routine
+2812) answers as XNU's `is_io_registry_entry_get_property_bytes`
+does:
+
+- A boolean property returns its bytes, `"Yes"` or `"No"` with
+  the NUL terminator. It is not refused with
+  `kIOReturnBadArgument`.
+- A missing property returns `kIOReturnNoResources`
+  (`0xe00002be`), not `kIOReturnNotFound`.
+- A buffer smaller than the property copies nothing and
+  returns `kIOReturnIPCError` (`0xe00002bf`). The property is
+  never truncated into a success reply, so a caller can size
+  its buffer from the failure instead of parsing a cut value.
+
+Audit of ours: `IOService` properties in darwin-kernel
+`iokit.rs` are `HashMap<String, String>` only. There are no
+typed property values (boolean, data, number), no
+property-bytes accessor, and no `kIOReturnNoResources` /
+`kIOReturnIPCError` constants. A guest reading registry
+properties by bytes — device identity, battery, platform
+flags — has no surface to bind, and a boolean flag cannot be
+represented at all.
+
+Adopted: verify/iokit-property-bytes (typed property values
+including bool and data beside the existing string
+properties, a `get_property_bytes` accessor with the three
+answers above; probe: bool Yes/No with NUL, missing returns
+NoResources, short buffer returns IPCError with the buffer
+untouched, exact fit copies).
+
+## Round 44 update (2026-12-12): lazy compute pipelines, compile-pool fairness, Mali imports
+
+Source: tiann/iDroid commits `78d374c` (#600), `e8610d0`
+(#554/#617), `946a790` (#549). GPL-3.0, oracle only; semantics
+below, no code copied.
+
+### Defer compute pipeline creation to first dispatch
+
+iOS daemons eagerly create thousands of compute pipeline
+states at boot that they never dispatch. Creating the Vulkan
+pipeline (`vkCreateShaderModule` + `vkCreateComputePipelines`)
+for each one cost, measured on a Galaxy S25 FE, a jump from
+55 MB to 1.42 GB RSS in 10 seconds and an `lmkd` kill of the
+panel process. The fix: compute pipeline `finish()` is a
+no-op on Android; the Vulkan pipeline compiles and caches
+lazily at first dispatch (`prepare_dispatch`). Render
+pipelines keep eager creation so UI draw paths are
+unchanged. Peak RSS fell to 142 MB, settling at 37 MB idle,
+with live camera preview working.
+
+Audit of ours: `MTLComputePipelineState::new` compiles
+MSL to SPIR-V eagerly at creation, so a never-dispatched
+state pays full compile cost; and `dispatch_compute`
+recreates the shader module and `VkPipeline` on every
+dispatch, so a dispatched state pays creation repeatedly
+instead of once. Both halves are the same missing cache:
+compile on first dispatch, keep the result keyed by state
+and function-constant set.
+
+Adopted: verify/lazy-compute-pipeline (defer compile to
+first dispatch, cache per state + constants, probe counts
+compiles: creating states compiles nothing, first dispatch
+compiles once, repeat dispatch compiles zero).
+
+### One process's compiles leave a thread to the others
+
+Pipeline compiles run on a shared pool of four threads. One
+process could hold all four with slow kernels; every other
+process, including the display owner, then waits for a
+thread — measured as a 46-second freeze with the home
+screen shown but still. The rule: one process's pipelines
+and pre-passes hold at most pool-1 threads; the last thread
+is left to the others, display owner included. Library
+makes are exempt: they do not go through the driver
+compiler, and another process's pipeline may be waiting on
+its thread for one. Known limit: two processes with slow
+kernels can still fill the pool between them, and a lone
+process compiles on pool-1 threads, so its burst is slower.
+
+Audit of ours: there is no compile pool. Pipeline compiles
+run synchronously on the calling guest thread, so one slow
+compile stalls that guest outright and concurrent helpers
+have no fairness bound at all.
+
+Adopted: verify/compile-pool-fairness (bounded compile
+pool, per-owner cap of pool-1, library-make exemption;
+probe: one owner saturating the pool still leaves a thread
+that completes another owner's job).
+
+### Mali non-coherent host-pointer imports (deferred)
+
+On Mali, `vkGetMemoryHostPointerPropertiesEXT` offers only a
+non-coherent host-visible type for cross-process memfd
+mappings; requiring `HOST_COHERENT` refused every import
+and forced a CPU-copied fallback (3x RAM, megabyte diffs per
+commit). The fallback rule: prefer coherent; accept
+non-coherent only on aarch64 Android (PIPT caches make
+maintenance to point of coherency cover every alias), ARM
+proprietary driver, coherence tracking already active, and
+`vkMapMemory` returning the exact caller pointer in place —
+otherwise refuse. Escaped imports are declared at commit so
+submission flush and completion invalidate cover them with
+no CPU copy. Measured on Pixel 9a (Mali-G715): rendered
+swaps +34%, peak fps 27.8 to 41.9.
+
+Our shared-coherence-ranges work is the tracking half of
+this. The import half waits until the on-device GPU run
+reaches Mali; recorded here so the gate conditions are not
+rediscovered from scratch.
+
+## Round 45 update (2026-12-12): copy sync reaches, announced writes
+
+Source: tiann/iDroid commit 6a2ebed (#745). GPL-3.0, oracle
+only; semantics below, no code copied.
+
+A copy of guest memory syncs only the bytes its uses reach.
+A buffer bound to a shader slot, an index, indirect or
+tessellation-factor buffer, a visibility result buffer, a
+synchronize, and a texture over a buffer previously reached
+every byte of their copy, so each commit compared the whole
+copy 4 KiB at a time. They now reach the buffer's own bytes,
+as Metal's bounds have it, and up to 64 ranges per copy stay
+apart (16 before). Commit scan during a Home Screen drag:
+about 4 ms to 1.4 ms. A texture of a two-plane format (YCbCr
+or RGB10A8_2P_XR10) still syncs the whole copy: its image
+reads a plane its own byte range does not name.
+
+A texture over a Shared block copies in once after an
+announced host write, not at every submission that uses it.
+Host writes to a Shared block can be announced
+(announce_host_writes / host_writes_done); the texture
+copies in after a write changed its bytes, as over an
+exported block. Unannounced writes keep the old behavior:
+the device test counts 4 copies in over four reads
+unannounced, and 1, 1, 1, 0 over an announced block after a
+write, another write, a GPU fill, and no write. Each sync of
+a guest-pages copy announces its own writes, and a buffer's
+initial copy-in is announced too.
+
+Audit of ours: metal-compat has no used-range sync tracking
+and no host-write announcement; the round 39
+shared-coherence-ranges tracker is still unmerged, and
+textures are host-model with storage-mode refusals only.
+
+Adopted: verify/buffer-sync-ranges (per-copy used ranges
+capped at 64, two-plane whole-copy rule, texture-over-shared
+copy-in gated on announced writes; probe counts synced bytes
+and copy-ins for announced vs unannounced writes).
+
+## Round 46 update (2026-12-12): coherent tile-image framebuffer fetch
+
+`40abc64` (#663): coherent in-place color reads via
+VK_EXT_shader_tile_image. On dynamic-rendering GPUs with
+VK_EXT_attachment_feedback_loop_layout plus coherent tile
+image (PowerVR D-Series, Pixel 10), `[[color(n)]]`
+framebuffer fetches lower to TileImageEXT /
+OpColorAttachmentReadEXT on-chip instead of ending dynamic
+rendering with a per-draw global memory barrier. The tile
+path enables only when both shaderTileImageColorReadAccess
+and shaderTileImageCoherentReadAccelerated report; ordinary
+own-pixel texture reads stay off it; two-plane XR10
+alpha-plane reads are included where attached. Measured:
+metalfetch 62.1 -> 21.3 ms (2.92x), overlapping triangles
+36,864/65,536 -> 0 wrong pixels. GPL-3.0, oracle only.
+
+Audit of ours (dedupe against rounds 23 and 35, verified in
+code on verify/tile-image-fetch `c16db74`): the core is
+already adopted. `plan_fetch` in
+crates/metal-compat/src/framebuffer_fetch.rs picks
+FetchPlan::TileImage only with VK_EXT_shader_tile_image +
+colorReadAccess + coherentReadAccelerated, single-plane,
+`[[color(0)]]`, SPIR-V TileImageEXT +
+OpColorAttachmentReadEXT in-pass with no copy or barrier;
+the shadow attachment path covers the rest. Ordinary
+own-pixel texture reads are excluded exactly as iDroid has
+it: `ordinary_texture_read` returns FetchPlan::NoFetch
+before either lowering, with tests. Two round-46 specifics
+do not transfer yet, for named reasons:
+
+- VK_EXT_attachment_feedback_loop_layout is a
+  dynamic-rendering layout; our Vulkan renderer uses
+  classic render passes throughout (cmd_begin_render_pass,
+  COLOR_ATTACHMENT_OPTIMAL), so the layout has no
+  application point until a dynamic-rendering path exists.
+  Recorded for that migration, not built as dead code.
+- Two-plane XR10 alpha-plane reads: metal-compat has no
+  XR10/RGB10 format, and multi-plane fetch refuses typed
+  (FetchError::MultiPlaneAttachmentUnsupported, probe
+  asserted). Serving the alpha plane rides with XR10 format
+  support if a guest app needs it.
+
+No new slice: covered, with the two deferrals above named.
+
+## Round 47 update (2026-12-12)
+
+Source: tiann/iDroid commits fe1fea6 (#508) and 73fa808
+(#466), read at the primary source. GPL-3.0, oracle only:
+semantics below, our own code.
+
+### Jetsam shedding under host memory pressure
+
+iOS answers pressure by killing low-priority processes
+(memorystatus/jetsam). Without it, guest processes accumulate
+until Android's LMK kills the whole host app with every guest
+process inside it (measured there: 136 guest processes,
+0.7 GB available, panel SIGKILLed).
+
+Semantics worth matching:
+
+- The guest-visible memorystatus level tracks host available
+  memory as an available percentage 0..100, falling as
+  pressure rises (`kern.memorystatus_level`,
+  `memorystatus_get_level`). A constant level lies to guests
+  that cache-trim on it.
+- The level is shared state read live by every guest process,
+  not a value copied at fork.
+- Shedding is tiered: on-demand extension processes
+  (`.appex`) first below 12% available; other non-core system
+  daemons only below 6%. Core daemons are never shed.
+  Foreground apps are never in the severe tier: severe is
+  limited to system-daemon executable paths, no `.app/`.
+- Shed extensions restart on demand, so a per-path respawn
+  cooldown (20 s) prevents churn; cooldown entries are
+  recorded only after a successful kill, storage is sized
+  past the worst burst (512 slots), and the per-tick kill
+  budget doubles under severe pressure.
+- The once-a-second sampling throttle claims its second only
+  when actually taking the look; stamping on every poll lets
+  process churn defer the check indefinitely, exactly when
+  shedding matters.
+- Core-daemon matching uses the full executable basename.
+  `comm` truncates at 16 bytes and long-named core daemons
+  silently miss the exemption.
+
+Our state at audit (a91b997): coalition jetsam ordering and
+diagnostics candidates exist; no memorystatus level, no
+shedding policy. Adoption: verify/jetsam-shed.
+
+### A signal ends a semaphore wait
+
+XNU semaphore waits are abort-safe: a signal ends the wait
+with `KERN_ABORTED`, and `__semwait_signal` reports `EINTR`.
+That path carries `nanosleep` and pthread condition-variable
+waits, which wait on a Mach semaphore. Treating an
+interrupted host wait as a wake and re-sleeping makes
+`nanosleep` uninterruptible and it never returns `EINTR` with
+the remaining time. A destroyed semaphore maps
+`KERN_TERMINATED` to `EINVAL`, distinct from interruption.
+
+Rules: abort/destroy must not consume the semaphore count;
+timeout, normal wake, interruption, and destruction are four
+distinct typed outcomes end to end.
+
+Our state at audit: `DarwinSemaphore` wait has no abort or
+destroy outcome; `__semwait_signal` answers only
+`ETIMEDOUT`/`EAGAIN`; `nanosleep` has no `EINTR`/remainder
+answer. Adoption: verify/semwait-abort.
+
+## Round 48 update (2026-12-12)
+
+### Audit session propagation across posix_spawn
+
+iDroid 7bd38b8 (#431, GPL-3.0, oracle only): the macOS boot
+experiment needed `PSPA_AU_SESSION` (spawn attribute type 2)
+carried across posix_spawn and the real session auid included
+in Mach message audit trailers; without it XPC services reject
+callers (iconservicesagent/Finder icons there). The same change
+raised `executable_path=` buffers to 512 bytes for deep
+.app/.xpc bundle paths.
+
+Rules: a spawn attribute of type 2 sets the child's audit
+session; the session auid stamps the audit token and trailer
+of messages the process sends; an unset session stays
+AU_DEFAUDITID-shaped rather than inventing an identity.
+
+Our state at audit (632640b): audit_token_t and trailer
+validation exist, getauid/setauid store a value, but no
+PSPA_AU_SESSION spawn attribute, no session auid propagation
+to spawned helpers, and no audit trailer stamping from a
+session. Adoption: verify/audit-session.
+
+## Round 49 update (2026-12-12)
+
+### ADPF hint sessions and performance-core placement
+
+iDroid e1cd913 (#513, GPL-3.0, oracle only): idle-to-active
+stutter. After more than 50 ms idle, DVFS drops to its floor
+and the first swipe frames pay the ramp, 20-33 ms first-frame
+stalls measured. The fix is ADPF work-duration hint sessions
+(Android 13+, dynamically resolved so the libraries still load
+on Android 10+) on the display-link and GPU
+service/submit/complete threads, explicitly excluding
+shader-compile workers. The target comes from the requested
+rate (120 Hz default), actual durations are reported back,
+and the threads are pinned to performance clusters (inherited
+mask intersected, never widened) at nice -8. Validated on
+Exynos 2400e at 120 Hz; before/after numbers and Adreno
+remain open there.
+
+Rules: hint sessions cover frame-critical threads only,
+compile workers stay out so a compile burst cannot claim the
+frame budget; the API is resolved at runtime and absent API
+falls back clean; placement intersects the inherited mask
+with performance cores rather than overriding it.
+
+Our state at audit (22ce741): no ADPF, no affinity or nice
+placement for display/render threads. Adoption:
+verify/adpf-hints.
+
+### logicOp and dualSrcBlend leave the GPU floor
+
+iDroid 965e64a (#770, GPL-3.0, oracle only): Mali-G720 and
+Immortalis-G925 report neither logicOp nor dualSrcBlend, the
+floor refused the device, and iOS fell back to CPU rendering.
+Both features moved REQUIRED to OPTIONAL, still enabled where
+reported. Without logicOp, Copy and NoOp still translate and
+other logic ops are refused per pipeline; without
+dualSrcBlend, Source1 blend factors are refused per pipeline.
+Device proof on Dimensity 9400: 106-116 fps, 0 dropped, no
+logicOp/dualSrcBlend refusal hit.
+
+Rules: a feature only the rare pipeline needs never gates the
+whole device; absence refuses the pipelines that use it,
+typed, and everything else renders on the GPU.
+
+Our state at audit: validate_blend13 knows the dual-source
+refusal, but nothing classifies device features into floor
+versus optional and vulkan.rs enables no feature set
+explicitly, so a Mali device has no honest floor verdict or
+per-pipeline refusal path. This composes with the floor model
+already in the v0.145.0 merge (floor-table completeness,
+small-floor tiers, device-import-gpu core floor): logicOp and
+dualSrcBlend join as optional entries with per-pipeline typed
+refusals. Adoption: verify/mali-feature-floor.

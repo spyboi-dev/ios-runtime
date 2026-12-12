@@ -262,3 +262,70 @@ summary plus output route/volume in the diagnostics card so
 the on-device audio check is evidence, not a listening test.
 Probe: silent buffers count as events but not audible; audible
 buffers count in both; empty paths omitted.
+
+### Round 42 update (2026-12-12): crash-note audio-path summary
+
+Source: atomsprout/portquarry e7a3110 (v0.6.0), Apache-2.0.
+Verified at the commit (DiagnosticLog.java, CrashRecord.swift,
+mobile/src/jni.rs, runtime `audio_summary()`).
+
+The crash record's periodic sampled note (phase, fps, memory) ends
+with what guest apps have played, by audio path:
+`sound played: AudioQueue buffers 30 (30 audible), …`, or `none`
+when nothing played. Counters are cumulative since the first call
+and separate buffers rendered from buffers audible, so an exported
+log from a reporter with a silent game shows whether the game asked
+for sound at all and through which path, versus sound produced but
+lost on the way out (#67: Sonic 1 silent, Minecraft PE audible —
+the distinction decided where to look).
+
+Our state after rounds 36-37: verify/crash-record persists fault
+and panic records with previous-launch notes, and
+verify/audio-played-summary counts played/audible events per path
+for the diagnostics card, but the crash record itself carries no
+audio line. Adopted: verify/audio-path-summary (the sampled audio
+note rides in the crash record, panic record, signal record, and
+previous-launch notes, fed by a non-draining peek at the
+audio-played counters).
+
+### Round 50 update (2026-12-12): thread exception ports, loopback listeners
+
+Source: atomsprout/portquarry 6da3e2f, Apache-2.0. Verified at
+the commit (runtime/src/mach/exception.rs, network.rs, bsd.rs).
+Oracle semantics only; no code copied.
+
+Thread Mach exception handlers. A thread registers an
+EXC_BAD_ACCESS port (mask 1<<1, EXCEPTION_DEFAULT behavior,
+flavor recorded); setting port 0 clears it, a non-default
+behavior or a port without a send right / reply queue is
+KERN_INVALID_ARGUMENT. On a fault the kernel-side raises
+exception_raise (MIG 2401) to that port carrying send rights
+for the faulting thread and the task, code 1 (invalid address)
+or 2 (protection failure), and the fault address as subcode.
+If the handler queue is at its limit the raise is refused and
+the fault stays fatal. The handler's reply resumes the
+faulting thread, so a guest that probes a protected page on
+purpose (Adobe AIR in Super Hexagon there) survives its own
+fault. get_exception_ports answers a fixed 32-descriptor array
+with only the masked-in handler present.
+
+Our state: crates/darwin-kernel/src/exceptions.rs is task-level
+only — one handler per exception type, Handled/Forward, guest
+handler on a fresh stack. No thread ports, no mask/behavior/
+flavor validation, no queue limit, no resume disposition.
+Adopted: verify/thread-exception-ports.
+
+Loopback-only real TCP listeners. listen/accept are allowed
+only for stream AF_INET/AF_INET6 sockets already bound to a
+loopback address: an unbound socket would listen on every
+interface, so it is refused EOPNOTSUPP, as are local
+(AF_UNIX) sockets. accept writes the peer sockaddr and the
+accepted socket inherits the listener's status flags.
+Separately, read() larger than 1 MiB copies in bounded chunks
+so one call reaches EOF; a count above i32::MAX is EINVAL.
+
+Our state: SocketTable (darwin-kernel round2) is in-memory
+mock only — accept returns the peer's own fd, nothing reaches
+host TCP, and there is no chunked large-read path. Adopted:
+verify/loopback-listen (real host TCP gated to loopback-bound
+stream sockets, typed refusals otherwise, chunked >1 MiB read).

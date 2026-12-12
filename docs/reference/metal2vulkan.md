@@ -542,3 +542,68 @@ no-copy rule) and verify/shared-coherence-ranges (written-block
 tracking, flush/invalidate only written ranges, read-only
 sampled textures invalidate nothing, non-coherent allocation
 fallback).
+
+## Round 40 update (2026-12-12): range budgets for Shared syncs
+
+reims-vgpu dbad38c scopes copied-page syncs to the resource's
+own span inside a larger backing copy: a buffer syncs its
+offset..offset+length span, a texture its texel byte span
+(two-plane textures take the backing buffer's full span),
+with the whole copy as the fallback only when no live span
+exists. The known-range list is capped (MAX_RANGES 16 -> 64)
+and overflow collapses to whole-copy rather than scanning
+unbounded ranges on every commit and completion; under
+multi-resource frames the uncapped list scanned megabytes of
+unrelated pages per sync.
+
+metal2vulkan 7ebfda3 moves the set of blocks a command
+buffer writes into a recycled set beside the kept lists: one
+lookup per write, allocation only past the high-water mark,
+freed at retirement past the kept bound (27.4 KiB per held
+command buffer at the bound). The previous Vec was searched
+linearly at each write naming a Shared block, so per-write
+cost grew with the distinct blocks already written, and the
+first write of every command buffer allocated. 3ab6367 adds
+the tests the moved rule lacked: a kernel writing a texture
+over a Shared buffer settles that buffer on completion, a
+read-declared block flushes whole and settles nothing, and a
+render target in a Shared heap block cleared with no
+use_heap still settles where unified memory holds.
+
+Our state: verify/shared-coherence-ranges scopes syncs to
+spans (placements, subranges, whole-block fallback), but
+record_write and record_read re-merge the range list on
+every recorded write, no range cap collapses an over-long
+list, and no probe holds the heap-target-without-use_heap
+settle case.
+
+Adopted: verify/coherence-range-budget (append-only
+recording with the merge at plan time, a range cap with
+whole-span collapse past it, a recycled wrote-block set
+freed past its bound, probe cases for the heap target and
+the read-declared block).
+
+## Round 48 update (2026-12-12): written-span tracking cost
+
+metal2vulkan 3b04d84 + 6ee9210/be289d6 (GPL/LGPL, oracle
+only): while a texture over a buffer lives, every draw and
+dispatch records the spans it wrote. That tracking cost
+1,047-1,048 extra user-space instructions per two-write
+command because each write hashed its key with SipHash. The
+fix pairs an address hasher (integer keys mixed so the low
+bucket bits depend on every bit; a byte-wise form put all
+block numbers below 2^24 in one bucket) with a last-eight
+recent-span cache: a repeat write returns after the scan, no
+hash, no lookup, no allocation. Tracked overhead falls to
+about 299 (draw) / 316 (dispatch) instructions, held by a
+budget test.
+
+Our state at audit: buffer-sync-ranges (round 45) tracks
+used/read ranges; no written-span tracker for
+texture-over-buffer coherence, no recent-span cache, std
+SipHash on any span-keyed map.
+
+Adopted: verify/written-spans (per-block written-span sets
+with the address hasher and recent-8 fast path, meets and
+before/after semantics, probe for fast-path repeats, bucket
+spread, and span-set correctness).

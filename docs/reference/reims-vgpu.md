@@ -172,3 +172,73 @@ shape — whether the host retains or discards the other
 work is a documented host choice, not an accident. No
 slice: fabricating times before a real timestamp surface
 exists would prove nothing.
+
+## Round 41 update (2026-12-12): managed-file ownership
+
+Commits f2c720f, 68f9742, 71c6412 (NOASSERTION, oracle only).
+Destructive file operations on managed paths must prove the
+file is the tool's own:
+
+- A merge renaming its copy over the managed image path is
+  refused by name when the settings name a different image: a
+  file at the managed path was then placed by hand and may be
+  the user's.
+- A removal or renewal refuses when either file's identity
+  cannot be read; unknown identity never counts as "different
+  files". same_file is true only where both identities are
+  known and equal.
+- Making a file writable before a rename happens only on the
+  platform that needs it (Windows refuses renaming over a
+  read-only file) and never through a link: a rename replaces
+  the link, not its target, so the target's mode is untouched.
+
+Audit of ours: app-environment Sandbox::new(root) builds the
+sandbox tree under any caller-supplied root and Drop runs
+remove_dir_all(root) unconditionally — a pre-existing directory
+passed as root is destroyed on drop with no ownership proof
+(in-tree only new_temp calls it today, but the public
+constructor is exactly the persistent app-container shape).
+Networking cache clear() remove_file's every entry in its
+directory, not only the 16-hex .cache files it wrote.
+
+Adopted: verify/managed-file-ownership (sandbox removes only a
+root it created or marked as its own — pre-existing roots and
+their foreign files survive drop; cache clear removes only
+owned cache files; probe plants foreign files in both and
+asserts they survive while owned cleanup still works).
+
+## Round 43 update (2026-12-12): VBLANK count numbers grid ticks
+
+Source: steelbrain/reims-vgpu commit b099545, license
+NOASSERTION, oracle only — semantics below, no code copied.
+
+A refresh whose thread the host held past a tick advances the
+VBLANK count by every tick of the grid it passed, not by one,
+and the VBLANK is stamped on the grid tick. The guest derives
+the period as stamp gap over count gap, so advancing by one
+after a stall makes the measured period longer than the
+mode's and every animation clock built on it drifts. The
+count numbers the grid's ticks: a dropped tick's count is
+carried by the next VBLANK, and the count stands while an
+unplugged display's refreshes wait for its wake and while the
+device is quiesced for a save.
+
+The test discipline transfers too: grid math and refresh
+arithmetic tested apart both pass with a step of 1. The probe
+must drive the hand-off itself — asked three and a half
+periods late, one VBLANK whose count moved by 3, stamped on
+the grid tick; asked on time, count moved by 1.
+
+Audit of ours: `frame_pacer::link_fire_due` fires on wall
+`now_ns` with no grid-tick index, `tick_display_links` passes
+media-epoch elapsed as the guest timestamp, and
+`CADisplayLink::tick` always advances frames and timestamp by
+exactly one duration. A late fire therefore reports a late
+timestamp and a frame count that understates elapsed
+refreshes.
+
+Adopted: verify/vblank-grid-ticks (grid tick index from the
+pacer anchor and period; a late link fire advances the count
+by the ticks passed and stamps the grid tick, an on-time fire
+advances by one; probe drives the pacer/display-link hand-off
+3.5 periods late and asserts count +3 with a grid stamp).

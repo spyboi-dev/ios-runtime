@@ -176,3 +176,63 @@ requirement does not fit.
   stacked on verify/damage-tiles.
 - PR #241 also carries gpsd suppression and a FairPlay relay fix —
   device/App Store scope, not adopted.
+
+## Round 40 update (2026-12-12): motion bypass armed by changed-tile area (PR #242)
+
+- The arming signal changed from merged copy-rect area to the
+  clipped area of changed tiles before merging. Nine small
+  separated changes exhaust the 8-rect budget and fold to a
+  full-screen bounding box; the merged area read that box as
+  broad motion and armed up to 24 consecutive full-frame
+  copies. Changed-tile area separates broad motion from
+  sparse scattered damage: the bypass arms only when changed
+  tiles cover at least half the frame during an active burst
+  (frame gap under the motion threshold), holds for a bounded
+  frame count, and re-probes on a pause.
+- A sample whose damage epoch moved while hashing is
+  discarded: the arming decision revalidates the epoch after
+  the diff and ignores stale samples instead of arming on a
+  diff a concurrent fallback already invalidated.
+- Our state: verify/parallel-damage-hash arms on an exact
+  per-pixel changed count inside changed tiles, evaluated
+  after the epoch recheck, so neither failure shape reaches
+  the trigger. The count scans every pixel of every changed
+  tile on each in-motion present, duplicating the refinement
+  scan. Changed-tile area is an upper bound on the exact
+  count at O(tiles) cost: below half the frame the trigger
+  cannot fire and the pixel scan is skippable; at or above
+  half the exact count still decides, with an early exit
+  once it reaches half.
+- Adopted: verify/motion-trigger-prefilter (changed-tile
+  area pre-filter, exact count only at >=50% tile area,
+  early exit at half; probe counts scanned pixels for
+  sparse, broad-motion, and stale-epoch presents).
+
+## Round 45 update (2026-12-12): sparse damage cap
+
+Source: akshaynexus/OneiOS commit 6446443 (#270). MIT;
+semantics below.
+
+Sparse damage no longer expands to full screen. Rects join
+only when the join adds no clean pixels: containment, or
+same x and width (or same y and height) with touching spans.
+A corner touch or an L-shape stays two rects, where a
+touch-merge would copy the clean quadrant too. At the
+8-rect cap, overflow merges only the least-inflating pair:
+added-area score (union area minus the pair's own covered
+area) over the eight saved rects plus the incoming one, at
+most 36 pair scores, instead of folding the whole set into
+one bounding box. Changed tiles emit horizontal runs rather
+than inserting tile by tile.
+
+Audit of ours: crates/android-bridge/src/damage_present.rs
+coalesces touching rects and cap_rects folds more than 8
+into one bounding box, pinned by
+ninth_rect_folds_set_to_bounding_box. A frame changing at a
+clock, a cursor, and a badge in nine places blits most of
+the screen.
+
+Adopted: verify/sparse-damage-cap (exact joins,
+least-inflating pair merge at cap, horizontal tile runs;
+probe: L-shape stays two rects, ninth sparse rect keeps 8
+rects with bounded added area, no full-frame fold).
