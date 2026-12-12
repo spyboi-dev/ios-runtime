@@ -1501,3 +1501,68 @@ do not transfer yet, for named reasons:
   support if a guest app needs it.
 
 No new slice: covered, with the two deferrals above named.
+
+## Round 47 update (2026-12-12)
+
+Source: tiann/iDroid commits fe1fea6 (#508) and 73fa808
+(#466), read at the primary source. GPL-3.0, oracle only:
+semantics below, our own code.
+
+### Jetsam shedding under host memory pressure
+
+iOS answers pressure by killing low-priority processes
+(memorystatus/jetsam). Without it, guest processes accumulate
+until Android's LMK kills the whole host app with every guest
+process inside it (measured there: 136 guest processes,
+0.7 GB available, panel SIGKILLed).
+
+Semantics worth matching:
+
+- The guest-visible memorystatus level tracks host available
+  memory as an available percentage 0..100, falling as
+  pressure rises (`kern.memorystatus_level`,
+  `memorystatus_get_level`). A constant level lies to guests
+  that cache-trim on it.
+- The level is shared state read live by every guest process,
+  not a value copied at fork.
+- Shedding is tiered: on-demand extension processes
+  (`.appex`) first below 12% available; other non-core system
+  daemons only below 6%. Core daemons are never shed.
+  Foreground apps are never in the severe tier: severe is
+  limited to system-daemon executable paths, no `.app/`.
+- Shed extensions restart on demand, so a per-path respawn
+  cooldown (20 s) prevents churn; cooldown entries are
+  recorded only after a successful kill, storage is sized
+  past the worst burst (512 slots), and the per-tick kill
+  budget doubles under severe pressure.
+- The once-a-second sampling throttle claims its second only
+  when actually taking the look; stamping on every poll lets
+  process churn defer the check indefinitely, exactly when
+  shedding matters.
+- Core-daemon matching uses the full executable basename.
+  `comm` truncates at 16 bytes and long-named core daemons
+  silently miss the exemption.
+
+Our state at audit (a91b997): coalition jetsam ordering and
+diagnostics candidates exist; no memorystatus level, no
+shedding policy. Adoption: verify/jetsam-shed.
+
+### A signal ends a semaphore wait
+
+XNU semaphore waits are abort-safe: a signal ends the wait
+with `KERN_ABORTED`, and `__semwait_signal` reports `EINTR`.
+That path carries `nanosleep` and pthread condition-variable
+waits, which wait on a Mach semaphore. Treating an
+interrupted host wait as a wake and re-sleeping makes
+`nanosleep` uninterruptible and it never returns `EINTR` with
+the remaining time. A destroyed semaphore maps
+`KERN_TERMINATED` to `EINVAL`, distinct from interruption.
+
+Rules: abort/destroy must not consume the semaphore count;
+timeout, normal wake, interruption, and destruction are four
+distinct typed outcomes end to end.
+
+Our state at audit: `DarwinSemaphore` wait has no abort or
+destroy outcome; `__semwait_signal` answers only
+`ETIMEDOUT`/`EAGAIN`; `nanosleep` has no `EINTR`/remainder
+answer. Adoption: verify/semwait-abort.
