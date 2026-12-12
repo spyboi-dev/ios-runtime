@@ -164,6 +164,10 @@ pub struct MetalPipeline {
 pub struct MetalComputePipeline {
     pub library: u64,
     pub kernel_name: String,
+    /// Lazy compute state: creation compiles nothing, the
+    /// first dispatch compiles and caches the SPIR-V module
+    /// on the state, repeat dispatches reuse it.
+    pub state: metal_compat::MTLComputePipelineState,
 }
 
 pub struct MetalBuffer {
@@ -728,23 +732,35 @@ pub fn call_metal_fn(
         B_COMPUTE_PIPELINE_CREATE => {
             let name = read_guest_string(core, x[3], x[4]);
             let mut state = cell.borrow_mut();
-            let ok = state.metal.devices.contains_key(&x[1])
-                && state
+            let kernel = if state.metal.devices.contains_key(&x[1]) {
+                state
                     .metal
                     .libraries
                     .get(&x[2])
-                    .map(|lib| lib.kernels.iter().any(|k| k.name == name))
-                    .unwrap_or(false);
-            if !ok {
-                state.metal.fail(ERR_BAD_SHADER, "kernel not in library");
-                return Ok(());
-            }
+                    .and_then(|lib| lib.kernels.iter().find(|k| k.name == name).cloned())
+            } else {
+                None
+            };
+            let kernel = match kernel {
+                Some(kernel) => kernel,
+                None => {
+                    state.metal.fail(ERR_BAD_SHADER, "kernel not in library");
+                    return Ok(());
+                }
+            };
             let id = state.metal.alloc_id();
+            // No compile at creation: a state the guest never
+            // dispatches costs no MSL-to-SPIR-V work. Compile
+            // errors surface at first dispatch instead.
+            let pipeline_state =
+                metal_compat::MTLComputePipelineState::new(id as u32, &name, &kernel)
+                    .expect("lazy compute state creation does not compile");
             state.metal.compute_pipelines.insert(
                 id,
                 MetalComputePipeline {
                     library: x[2],
                     kernel_name: name,
+                    state: pipeline_state,
                 },
             );
             gate.x[0] = id;
@@ -2001,13 +2017,16 @@ fn execute_compute(
     core: &mut BridgeCore,
     job: &ComputeJob,
 ) -> Result<(), (u64, String)> {
-    let (kernel, bindings) = {
+    let (kernel, bindings, pipeline_state) = {
         let state = cell.borrow();
         let metal = &state.metal;
         let cp = metal
             .compute_pipelines
             .get(&job.pipeline)
             .ok_or((ERR_UNKNOWN_OBJECT, "compute pipeline vanished".to_string()))?;
+        // Cloned handle, shared cache: the first dispatch
+        // compiles into it, later dispatches reuse it.
+        let pipeline_state = cp.state.clone();
         let lib = metal
             .libraries
             .get(&cp.library)
@@ -2025,7 +2044,7 @@ fn execute_compute(
             let buf = &metal.buffers[&id];
             bindings.push((kb.name.clone(), kb.writable, buf.guest_ptr, offset, buf.length));
         }
-        (kernel, bindings)
+        (kernel, bindings, pipeline_state)
     };
     let mut inputs: std::collections::HashMap<String, Vec<f32>> = std::collections::HashMap::new();
     for (name, _writable, ptr, offset, length) in &bindings {
@@ -2051,7 +2070,7 @@ fn execute_compute(
     {
         if metal_backend() != MetalBackend::Cpu {
             if let (Ok(spv), Some(device)) = (
-                metal_compat::compute::compile_kernel_to_spirv(&kernel),
+                pipeline_state.prepare_dispatch(),
                 metal_compat::vulkan::shared_device(),
             ) {
                 let ordered: Vec<&[f32]> = bindings
@@ -2072,6 +2091,7 @@ fn execute_compute(
             }
         }
     }
+    let _ = &pipeline_state;
     let out = match vulkan_out {
         Some(out) => out,
         None => kernel

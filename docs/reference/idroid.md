@@ -1338,3 +1338,83 @@ properties, a `get_property_bytes` accessor with the three
 answers above; probe: bool Yes/No with NUL, missing returns
 NoResources, short buffer returns IPCError with the buffer
 untouched, exact fit copies).
+
+## Round 44 update (2026-12-12): lazy compute pipelines, compile-pool fairness, Mali imports
+
+Source: tiann/iDroid commits `78d374c` (#600), `e8610d0`
+(#554/#617), `946a790` (#549). GPL-3.0, oracle only; semantics
+below, no code copied.
+
+### Defer compute pipeline creation to first dispatch
+
+iOS daemons eagerly create thousands of compute pipeline
+states at boot that they never dispatch. Creating the Vulkan
+pipeline (`vkCreateShaderModule` + `vkCreateComputePipelines`)
+for each one cost, measured on a Galaxy S25 FE, a jump from
+55 MB to 1.42 GB RSS in 10 seconds and an `lmkd` kill of the
+panel process. The fix: compute pipeline `finish()` is a
+no-op on Android; the Vulkan pipeline compiles and caches
+lazily at first dispatch (`prepare_dispatch`). Render
+pipelines keep eager creation so UI draw paths are
+unchanged. Peak RSS fell to 142 MB, settling at 37 MB idle,
+with live camera preview working.
+
+Audit of ours: `MTLComputePipelineState::new` compiles
+MSL to SPIR-V eagerly at creation, so a never-dispatched
+state pays full compile cost; and `dispatch_compute`
+recreates the shader module and `VkPipeline` on every
+dispatch, so a dispatched state pays creation repeatedly
+instead of once. Both halves are the same missing cache:
+compile on first dispatch, keep the result keyed by state
+and function-constant set.
+
+Adopted: verify/lazy-compute-pipeline (defer compile to
+first dispatch, cache per state + constants, probe counts
+compiles: creating states compiles nothing, first dispatch
+compiles once, repeat dispatch compiles zero).
+
+### One process's compiles leave a thread to the others
+
+Pipeline compiles run on a shared pool of four threads. One
+process could hold all four with slow kernels; every other
+process, including the display owner, then waits for a
+thread — measured as a 46-second freeze with the home
+screen shown but still. The rule: one process's pipelines
+and pre-passes hold at most pool-1 threads; the last thread
+is left to the others, display owner included. Library
+makes are exempt: they do not go through the driver
+compiler, and another process's pipeline may be waiting on
+its thread for one. Known limit: two processes with slow
+kernels can still fill the pool between them, and a lone
+process compiles on pool-1 threads, so its burst is slower.
+
+Audit of ours: there is no compile pool. Pipeline compiles
+run synchronously on the calling guest thread, so one slow
+compile stalls that guest outright and concurrent helpers
+have no fairness bound at all.
+
+Adopted: verify/compile-pool-fairness (bounded compile
+pool, per-owner cap of pool-1, library-make exemption;
+probe: one owner saturating the pool still leaves a thread
+that completes another owner's job).
+
+### Mali non-coherent host-pointer imports (deferred)
+
+On Mali, `vkGetMemoryHostPointerPropertiesEXT` offers only a
+non-coherent host-visible type for cross-process memfd
+mappings; requiring `HOST_COHERENT` refused every import
+and forced a CPU-copied fallback (3x RAM, megabyte diffs per
+commit). The fallback rule: prefer coherent; accept
+non-coherent only on aarch64 Android (PIPT caches make
+maintenance to point of coherency cover every alias), ARM
+proprietary driver, coherence tracking already active, and
+`vkMapMemory` returning the exact caller pointer in place —
+otherwise refuse. Escaped imports are declared at commit so
+submission flush and completion invalidate cover them with
+no CPU copy. Measured on Pixel 9a (Mali-G715): rendered
+swaps +34%, peak fps 27.8 to 41.9.
+
+Our shared-coherence-ranges work is the tracking half of
+this. The import half waits until the on-device GPU run
+reaches Mali; recorded here so the gate conditions are not
+rediscovered from scratch.

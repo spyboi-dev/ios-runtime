@@ -151,7 +151,9 @@ pub use coherence::{
 };
 
 use coregraphics::CGColor;
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug)]
 pub enum MetalError {
@@ -906,46 +908,171 @@ impl MTLRenderPipelineState {
     }
 }
 
-/// A compute pipeline: an MSL kernel compiled to a real SPIR-V
-/// compute module. On the host it dispatches on lavapipe through
-/// `VulkanSoftwareDevice::dispatch_compute`.
+/// Canonical function-constant set: (name, spec id, value
+/// bits) sorted by name, so two sets with the same entries
+/// key the same cached module regardless of insertion order.
+type FunctionConstantKey = Vec<(String, u32, u32)>;
+
+fn function_constant_key(constants: &FunctionConstantValues) -> FunctionConstantKey {
+    let mut key: FunctionConstantKey = constants
+        .values
+        .iter()
+        .map(|(name, (spec_id, value))| (name.clone(), *spec_id, value.to_bits()))
+        .collect();
+    key.sort();
+    key
+}
+
+/// Compiled modules for one compute pipeline state, keyed by
+/// function-constant set. Shared across clones of the state,
+/// so a cloned handle dispatches against the same cache.
+#[derive(Debug, Default)]
+struct ComputePipelineCache {
+    modules: HashMap<FunctionConstantKey, Arc<Vec<u32>>>,
+    /// Compile attempts (successful or not) this state has
+    /// paid. Creation never increments it; the first dispatch
+    /// for a constant set does, repeats do not.
+    compiles: u64,
+}
+
+/// A compute pipeline state: an MSL kernel plus its function
+/// constants, compiled to a real SPIR-V compute module lazily
+/// at first dispatch (`prepare_dispatch`), not at creation.
+///
+/// Guests eagerly create compute pipeline states they may
+/// never dispatch; compiling each one at creation pays full
+/// MSL-to-SPIR-V (and, downstream, Vulkan pipeline) cost for
+/// dead states. Creation therefore stores the inputs and does
+/// no compile work. The first dispatch for a given
+/// function-constant set compiles once and caches the module
+/// on the state; repeat dispatches reuse it. A kernel that
+/// cannot compile surfaces its typed `ComputeError` at that
+/// first dispatch instead of at creation, and is not cached,
+/// so a later dispatch reports the same error rather than
+/// silently succeeding. Render pipeline states stay eager:
+/// they carry no compile work here and draw paths are
+/// unchanged. On the host the compiled module dispatches on
+/// lavapipe through `VulkanSoftwareDevice::dispatch_compute`.
 #[derive(Debug, Clone)]
 pub struct MTLComputePipelineState {
     pub id: u32,
     pub label: String,
     pub kernel_name: String,
-    pub compute_spv: Vec<u32>,
+    kernel: MslKernel,
+    constants: FunctionConstantValues,
+    cache: Arc<Mutex<ComputePipelineCache>>,
 }
 
 impl MTLComputePipelineState {
+    /// Create a state without compiling. Always succeeds:
+    /// a kernel that cannot compile errors typed at first
+    /// dispatch (`prepare_dispatch`), not here.
     pub fn new(id: u32, label: &str, kernel: &MslKernel) -> Result<Self, ComputeError> {
-        let spv = compile_kernel_to_spirv(kernel)?;
-        Ok(Self {
+        Ok(Self::deferred(
             id,
-            label: label.to_string(),
-            kernel_name: kernel.name.clone(),
-            compute_spv: spv,
-        })
+            label,
+            kernel,
+            FunctionConstantValues::new(),
+        ))
     }
 
-    /// A compute pipeline with function constants: the kernel is
-    /// compiled with specialization constants, and the values
-    /// are applied at dispatch time through
+    /// A compute pipeline with function constants: the kernel
+    /// compiles with specialization constants at first
+    /// dispatch, and the values are applied at dispatch time
+    /// through
     /// `VulkanSoftwareDevice::dispatch_compute_with_constants`.
+    /// Like `new`, creation does no compile work.
     pub fn with_function_constants(
         id: u32,
         label: &str,
         kernel: &MslKernel,
         constants: &FunctionConstantValues,
     ) -> Result<(Self, Vec<(u32, f32)>), ComputeError> {
-        let spv = compile_kernel_to_spirv_with_constants(kernel, constants)?;
-        let pipeline = Self {
+        let pipeline = Self::deferred(id, label, kernel, constants.clone());
+        Ok((pipeline, constants.sorted_pairs()))
+    }
+
+    fn deferred(
+        id: u32,
+        label: &str,
+        kernel: &MslKernel,
+        constants: FunctionConstantValues,
+    ) -> Self {
+        Self {
             id,
             label: label.to_string(),
             kernel_name: kernel.name.clone(),
-            compute_spv: spv,
-        };
-        Ok((pipeline, constants.sorted_pairs()))
+            kernel: kernel.clone(),
+            constants,
+            cache: Arc::new(Mutex::new(ComputePipelineCache::default())),
+        }
+    }
+
+    pub fn kernel(&self) -> &MslKernel {
+        &self.kernel
+    }
+
+    pub fn function_constants(&self) -> &FunctionConstantValues {
+        &self.constants
+    }
+
+    /// Compile attempts this state has paid so far. Zero for
+    /// a state that was created but never dispatched.
+    pub fn compile_count(&self) -> u64 {
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .compiles
+    }
+
+    /// Whether the state's own constant set is already
+    /// compiled. Never triggers a compile.
+    pub fn is_compiled(&self) -> bool {
+        self.compiled_spirv().is_some()
+    }
+
+    /// The compiled module for the state's own constant set,
+    /// if a dispatch already compiled it. Never triggers a
+    /// compile; `None` for a never-dispatched state.
+    pub fn compiled_spirv(&self) -> Option<Arc<Vec<u32>>> {
+        let key = function_constant_key(&self.constants);
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .modules
+            .get(&key)
+            .cloned()
+    }
+
+    /// First-dispatch preparation with the state's own
+    /// function constants: compile once, cache, and return
+    /// the SPIR-V module. Repeat calls return the cached
+    /// module without recompiling. A kernel that cannot
+    /// compile returns its typed `ComputeError` here.
+    pub fn prepare_dispatch(&self) -> Result<Arc<Vec<u32>>, ComputeError> {
+        self.prepare_dispatch_with_constants(&self.constants)
+    }
+
+    /// First-dispatch preparation for an explicit
+    /// function-constant set, cached per set on this state:
+    /// a different set compiles separately, the same set
+    /// reuses its module.
+    pub fn prepare_dispatch_with_constants(
+        &self,
+        constants: &FunctionConstantValues,
+    ) -> Result<Arc<Vec<u32>>, ComputeError> {
+        let key = function_constant_key(constants);
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(module) = cache.modules.get(&key) {
+            return Ok(module.clone());
+        }
+        cache.compiles += 1;
+        let module = Arc::new(compile_kernel_to_spirv_with_constants(
+            &self.kernel,
+            constants,
+        )?);
+        cache.modules.insert(key, module.clone());
+        Ok(module)
     }
 }
 
