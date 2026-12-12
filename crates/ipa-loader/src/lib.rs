@@ -1046,7 +1046,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn parse_ipa_accepts_repacked_dump_layout() {
         // Decrypted-dump re-pack: ./ prefixes, backslash
         // separators, __MACOSX junk, stale duplicate Info.plist
@@ -1165,6 +1164,9 @@ mod tests {
         out.extend_from_slice(&0u16.to_le_bytes());
         let archive = IpaArchive::open(out).expect("zip64 opens");
         assert_eq!(archive.read("a.txt").unwrap().unwrap(), data);
+    }
+
+    #[test]
     fn parse_ipa_rejects_encrypted_executable_typed() {
         // Minimal arm64 Mach-O carrying LC_ENCRYPTION_INFO_64
         // with cryptid 1 (FairPlay active).
