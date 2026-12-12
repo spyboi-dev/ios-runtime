@@ -156,6 +156,9 @@ pub const SIGSTOP: i32 = 19;
 pub const SIGUSR1: i32 = 30;
 pub const SIGUSR2: i32 = 31;
 
+/// Darwin `EINTR`: a signal interrupted a blocking call.
+pub const EINTR: i32 = 4;
+
 /// `clock_gettime` clock ids.
 pub const CLOCK_REALTIME: u32 = 0;
 pub const CLOCK_MONOTONIC: u32 = 1;
@@ -508,6 +511,17 @@ pub enum SignalHandler {
     Host(Arc<dyn Fn(i32) + Send + Sync>),
 }
 
+/// A sleep ended early by a signal: the `EINTR` answer
+/// with the unslept remainder, so the guest can resume the
+/// sleep after its handler runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NanosleepInterrupted {
+    /// Always `EINTR`.
+    pub errno: i32,
+    pub remaining_secs: u64,
+    pub remaining_nsecs: u32,
+}
+
 /// A value returned by `sysctl`: a string or an integer. The
 /// values are fixed test values, not read from the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -530,6 +544,12 @@ pub struct DarwinLayer {
     once_tokens: HashSet<u64>,
     signal_handlers: HashMap<i32, SignalHandler>,
     signal_counts: HashMap<i32, u64>,
+    /// Signals posted but not yet delivered (blocked, or
+    /// awaiting a handler/`sigwait`). A blocking call
+    /// entered with one pending answers `EINTR` instead of
+    /// sleeping through it. Delivery removes the entry;
+    /// the interrupted call does not consume it.
+    pending_signals: VecDeque<i32>,
     exception_ports: exceptions::ExceptionPortRegistry,
     os_log: os_log::OsLog,
     clock_secs: u64,
@@ -594,6 +614,7 @@ impl DarwinLayer {
             once_tokens: HashSet::new(),
             signal_handlers: HashMap::new(),
             signal_counts: HashMap::new(),
+            pending_signals: VecDeque::new(),
             exception_ports: exceptions::ExceptionPortRegistry::new(),
             os_log: os_log::OsLog::new(),
             clock_secs: 0,
@@ -1137,6 +1158,18 @@ impl DarwinLayer {
         self.signal_counts.get(&signum).copied().unwrap_or(0)
     }
 
+    /// Post a signal as pending without delivering it: the
+    /// seam signal delivery uses for a blocked signal, and
+    /// the state a blocking call checks to answer `EINTR`.
+    pub fn queue_pending_signal(&mut self, signum: i32) {
+        self.pending_signals.push_back(signum);
+    }
+
+    /// Signals currently pending delivery, oldest first.
+    pub fn pending_signals(&self) -> &VecDeque<i32> {
+        &self.pending_signals
+    }
+
     /// `raise` / `kill`: deliver `signum` to this process. A
     /// guest handler runs through the trampoline with the signal
     /// number in x0 and its return value is the guest x0; a host
@@ -1486,6 +1519,36 @@ impl DarwinLayer {
     /// so it is emulated by advancing the controlled clock.
     pub fn nanosleep(&mut self, secs: u64, nsecs: u32) {
         self.advance_time(secs, nsecs);
+    }
+
+    /// `nanosleep` with its signal answer. On Darwin the
+    /// sleep rides a Mach semaphore wait, and a signal ends
+    /// that wait with `KERN_ABORTED`: the call returns
+    /// `EINTR` and the unslept remainder, instead of
+    /// re-sleeping through the signal. The controlled clock
+    /// does not block, so the interruption this seam can
+    /// see is a signal already pending at entry: the clock
+    /// does not advance and the remainder is the whole
+    /// request. A signal arriving mid-sleep on a real
+    /// blocking wait is `sync::nanosleep_abortable`, which
+    /// measures the remainder from elapsed time. The signal
+    /// stays pending either way; delivery is separate.
+    pub fn nanosleep_interruptible(
+        &mut self,
+        secs: u64,
+        nsecs: u32,
+    ) -> Result<(), NanosleepInterrupted> {
+        let total_secs = secs + (nsecs / 1_000_000_000) as u64;
+        let total_nsecs = nsecs % 1_000_000_000;
+        if (total_secs > 0 || total_nsecs > 0) && !self.pending_signals.is_empty() {
+            return Err(NanosleepInterrupted {
+                errno: EINTR,
+                remaining_secs: total_secs,
+                remaining_nsecs: total_nsecs,
+            });
+        }
+        self.advance_time(secs, nsecs);
+        Ok(())
     }
 
     /// `usleep`: same emulation as `nanosleep`, in microseconds.
@@ -3492,6 +3555,28 @@ mod tests {
         assert_eq!(layer.gettimeofday(), (11, 500_000));
         layer.usleep(2_000_000);
         assert_eq!(layer.gettimeofday(), (13, 500_000));
+    }
+
+    #[test]
+    fn nanosleep_pending_signal_answers_eintr_with_remainder() {
+        let mut layer = DarwinLayer::new();
+        layer.set_time(10, 0);
+        // No signal pending: the sleep runs in full.
+        layer.nanosleep_interruptible(1, 500_000_000).unwrap();
+        assert_eq!(layer.gettimeofday(), (11, 500_000));
+        // Signal pending at entry: EINTR, clock unmoved,
+        // remainder is the whole (normalized) request, and
+        // the signal stays pending for delivery.
+        layer.queue_pending_signal(SIGINT);
+        let err = layer.nanosleep_interruptible(2, 1_250_000_000).unwrap_err();
+        assert_eq!(err.errno, EINTR);
+        assert_eq!((err.remaining_secs, err.remaining_nsecs), (3, 250_000_000));
+        assert_eq!(layer.gettimeofday(), (11, 500_000));
+        assert_eq!(layer.pending_signals().len(), 1);
+        // A zero sleep completes even with a signal pending:
+        // there is no wait to interrupt.
+        layer.nanosleep_interruptible(0, 0).unwrap();
+        assert_eq!(layer.gettimeofday(), (11, 500_000));
     }
 
     #[test]

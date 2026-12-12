@@ -19,13 +19,14 @@
 //! caller-supplied clock. `getentropy` (500, tabled in
 //! Milestone 73) gains a real ChaCha20 stream here.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::events::{Kevent, Kqueue};
 use crate::files::GuestFdTable;
 use crate::DarwinError;
 
 const EAGAIN: i32 = 35;
+const EINTR: i32 = 4;
 const EINVAL: i32 = 22;
 const ENOENT: i32 = 2;
 const EIO: i32 = 5;
@@ -962,6 +963,10 @@ pub struct ThreadBatch6 {
     sem_counts: HashMap<i32, i32>,
     /// Mutex semaphores released by semwait calls.
     sem_released: Vec<i32>,
+    /// Semaphores destroyed under their waiters: a wait on
+    /// one answers `EINVAL` (`KERN_TERMINATED`), distinct
+    /// from a signal's `EINTR` (`KERN_ABORTED`).
+    sem_destroyed: HashSet<i32>,
     pending_signals: VecDeque<i32>,
     pub trace_log: Vec<TraceRecord6>,
     pub call_log: Vec<(u32, &'static str)>,
@@ -985,6 +990,7 @@ impl ThreadBatch6 {
             inodes: HashMap::new(),
             sem_counts: HashMap::new(),
             sem_released: Vec::new(),
+            sem_destroyed: HashSet::new(),
             pending_signals: VecDeque::new(),
             trace_log: Vec::new(),
             call_log: Vec::new(),
@@ -1007,6 +1013,16 @@ impl ThreadBatch6 {
 
     pub fn sem_released(&self) -> &[i32] {
         &self.sem_released
+    }
+
+    /// Destroy a semaphore: waits on it answer `EINVAL`
+    /// from here on, whatever count it still carries.
+    pub fn destroy_sem(&mut self, sem: i32) {
+        self.sem_destroyed.insert(sem);
+    }
+
+    pub fn sem_destroyed(&self, sem: i32) -> bool {
+        self.sem_destroyed.contains(&sem)
     }
 
     /// Queue a signal for `__sigwait_nocancel`.
@@ -1032,26 +1048,60 @@ impl ThreadBatch6 {
 
     /// `__semwait_signal` (334) and its nocancel twin (423):
     /// wait on the condition semaphore while releasing the
-    /// mutex semaphore. A positive condition count is
-    /// consumed and the mutex stays held; otherwise the
-    /// mutex is released (recorded) and the caller would
-    /// block, or times out when a timeout was given.
+    /// mutex semaphore. The four outcomes stay distinct, as
+    /// in XNU: acquired (positive condition count consumed,
+    /// mutex stays held), timeout (`ETIMEDOUT`), signal
+    /// (`EINTR`, from `KERN_ABORTED`), and destroyed
+    /// semaphore (`EINVAL`, from `KERN_TERMINATED`).
+    ///
+    /// Mutex bookkeeping: entering the wait signals the
+    /// mutex semaphore, and that release is not rolled back
+    /// when the wait then times out or a signal aborts it.
+    /// The release is already visible to other waiters the
+    /// moment the wait is entered; un-releasing on abort
+    /// would steal the mutex back from whoever took it, or
+    /// double-hold it. Re-acquiring the mutex before
+    /// returning to user code is the caller's layer
+    /// (libpthread does it for `pthread_cond_wait`), not
+    /// this call's. So timeout and abort both record
+    /// exactly one mutex release, and neither consumes the
+    /// condition count.
+    ///
+    /// A destroyed semaphore is different: the call is
+    /// invalid before any wait is entered, so nothing is
+    /// released and nothing consumed. That holds even with
+    /// a positive condition count: the object is gone.
+    ///
+    /// A pending signal aborts only a wait that would
+    /// block. With a positive condition count the call
+    /// acquires without entering a wait, so there is
+    /// nothing to interrupt and no `EINTR`. The signal is
+    /// not consumed by the abort: delivery (handler or
+    /// `__sigwait_nocancel`) is a separate step, so it
+    /// stays pending here.
     fn semwait_signal(
         &mut self,
         cond_sem: i32,
         mutex_sem: i32,
         timeout_us: u64,
     ) -> Result<i64, DarwinError> {
+        if self.sem_destroyed(cond_sem) || self.sem_destroyed(mutex_sem) {
+            return Err(errno("__semwait_signal", EINVAL));
+        }
         let count = self.sem_count(cond_sem);
         if count > 0 {
             self.sem_counts.insert(cond_sem, count - 1);
             return Ok(0);
         }
-        // The wait releases the mutex semaphore.
+        // The wait releases the mutex semaphore. Recorded
+        // once, before the outcome is decided, and kept on
+        // every outcome that entered the wait.
         let held = self.sem_count(mutex_sem);
         self.sem_counts.insert(mutex_sem, held + 1);
         self.sem_released.push(mutex_sem);
-        if timeout_us > 0 {
+        if !self.pending_signals.is_empty() {
+            Err(errno("__semwait_signal", EINTR))
+        } else if timeout_us > 0 {
             Err(errno("__semwait_signal", ETIMEDOUT))
         } else {
             Err(errno("__semwait_signal", EAGAIN))
@@ -1655,6 +1705,95 @@ mod tests {
         assert!(batch.dispatch(422, &a, &mut fds).is_err());
         let a = args(&|a| a.mask = 1 << 1); // signal 2
         assert_eq!(batch.dispatch(422, &a, &mut fds).unwrap(), 2);
+    }
+
+    #[test]
+    fn semwait_signal_abort_and_destroy_are_distinct() {
+        // Probe (round 47): signal -> EINTR, destroyed ->
+        // EINVAL, timeout and wake unchanged, and the mutex
+        // release bookkeeping matches XNU on each path.
+        let mut batch = ThreadBatch6::new();
+        let mut fds = GuestFdTable::new();
+        let args = |f: &dyn Fn(&mut ThreadArgs6)| {
+            let mut a = ThreadArgs6::default();
+            f(&mut a);
+            a
+        };
+        let errno_of = |r: Result<i64, DarwinError>| match r {
+            Err(DarwinError::SystemCall { errno, .. }) => errno,
+            other => panic!("expected errno error, got {other:?}"),
+        };
+        let wait = |a: &mut ThreadArgs6| {
+            a.fd = 10; // condition semaphore
+            a.fd2 = 11; // mutex semaphore
+        };
+
+        // Signal pending, condition count 0: EINTR, the
+        // condition count is not consumed, and the mutex
+        // release recorded on entering the wait stands
+        // (exactly one release; abort does not roll it
+        // back, re-acquiring is the caller's layer).
+        batch.set_sem_count(10, 0);
+        batch.set_sem_count(11, 0);
+        batch.post_signal(2);
+        let a = args(&wait);
+        assert_eq!(errno_of(batch.dispatch(334, &a, &mut fds)), EINTR);
+        assert_eq!(batch.sem_count(10), 0);
+        assert_eq!(batch.sem_released(), &[11]);
+        assert_eq!(batch.sem_count(11), 1);
+        // The abort did not consume the signal: sigwait
+        // still delivers it.
+        let a = args(&|a| a.mask = 1 << 1);
+        assert_eq!(batch.dispatch(422, &a, &mut fds).unwrap(), 2);
+
+        // Signal outranks timeout: it arrived during the
+        // wait, before the deadline.
+        batch.post_signal(2);
+        let a = args(&|a| {
+            wait(a);
+            a.timeout_us = 1000;
+        });
+        assert_eq!(errno_of(batch.dispatch(334, &a, &mut fds)), EINTR);
+        let a = args(&|a| a.mask = 1 << 1);
+        assert_eq!(batch.dispatch(422, &a, &mut fds).unwrap(), 2);
+
+        // Positive condition count acquires even with a
+        // signal pending: no wait was entered, so no EINTR,
+        // count consumed, mutex stays held.
+        batch.set_sem_count(10, 1);
+        batch.post_signal(2);
+        let released_before = batch.sem_released().len();
+        let a = args(&wait);
+        assert_eq!(batch.dispatch(334, &a, &mut fds).unwrap(), 0);
+        assert_eq!(batch.sem_count(10), 0);
+        assert_eq!(batch.sem_released().len(), released_before);
+        let a = args(&|a| a.mask = 1 << 1);
+        assert_eq!(batch.dispatch(422, &a, &mut fds).unwrap(), 2);
+
+        // Destroyed condition semaphore: EINVAL, distinct
+        // from EINTR, and because no wait was entered the
+        // mutex is not released and the count not consumed,
+        // even though the count is positive.
+        batch.set_sem_count(10, 3);
+        batch.destroy_sem(10);
+        assert!(batch.sem_destroyed(10));
+        let mutex_before = batch.sem_count(11);
+        let released_before = batch.sem_released().len();
+        let a = args(&wait);
+        assert_eq!(errno_of(batch.dispatch(334, &a, &mut fds)), EINVAL);
+        assert_eq!(batch.sem_count(10), 3);
+        assert_eq!(batch.sem_count(11), mutex_before);
+        assert_eq!(batch.sem_released().len(), released_before);
+
+        // Destroyed mutex semaphore is likewise EINVAL
+        // before anything moves.
+        let mut batch = ThreadBatch6::new();
+        batch.set_sem_count(10, 1);
+        batch.destroy_sem(11);
+        let a = args(&wait);
+        assert_eq!(errno_of(batch.dispatch(423, &a, &mut fds)), EINVAL);
+        assert_eq!(batch.sem_count(10), 1);
+        assert!(batch.sem_released().is_empty());
     }
 
     #[test]
