@@ -5663,8 +5663,8 @@ mod guest_tests {
         };
         // Guard: acquire 1, acquire 0, release, acquire 0,
         // abort, acquire 1, release, then five acquires 0.
-        // Total acquires: 10, of which 2 take the host path
-        // by state (first, post-abort) plus the null call.
+        // Total acquires: 9 on the guard plus the null call;
+        // 2 take the host path by state (first, post-abort).
         load64(&mut w, 0, guard);
         w.push(enc_blr(19));
         check_x0(&mut w, 1);
@@ -5776,11 +5776,11 @@ mod guest_tests {
         assert_eq!(before_runs, 5, "initializers run once each (slow)");
         assert_eq!(after_runs, 5, "initializers run once each (fast)");
         let count = |m: &HashMap<u32, u64>, index: u64| m.get(&(index as u32)).copied().unwrap_or(0);
-        // Before: every call traps. Guard acquires 11
-        // (10 on the guard + 1 null), releases 2, abort 1;
+        // Before: every call traps. Guard acquires 10
+        // (9 on the guard + 1 null), releases 2, abort 1;
         // pthread_once 5 calls from main + 1 recursive inner
         // = 6; dispatch/cxx/swift 3 each.
-        assert_eq!(count(&before, once_fastpath::CXA_GUARD_ACQUIRE), 11);
+        assert_eq!(count(&before, once_fastpath::CXA_GUARD_ACQUIRE), 10);
         assert_eq!(count(&before, 464), 2);
         assert_eq!(count(&before, 465), 1);
         assert_eq!(count(&before, once_fastpath::PTHREAD_ONCE), 6);

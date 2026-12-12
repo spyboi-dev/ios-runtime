@@ -297,7 +297,7 @@ mod exec {
             w.push(enc_cmp_imm(9, want));
             check_eq(w, fail.get());
         };
-        // Guard cycle: 10 acquires on the guard (2 host by
+        // Guard cycle: 9 acquires on the guard (2 host by
         // state) + 1 null acquire (host).
         load64(&mut w, 0, guard);
         w.push(enc_blr(19));
@@ -415,7 +415,7 @@ fn once_fastpath_dispatch_counts() {
     );
     assert_eq!(before_runs, 5, "each initializer runs exactly once (slow)");
     assert_eq!(after_runs, 5, "each initializer runs exactly once (fast)");
-    assert_eq!(count(&before, once_fastpath::CXA_GUARD_ACQUIRE), 11);
+    assert_eq!(count(&before, once_fastpath::CXA_GUARD_ACQUIRE), 10);
     assert_eq!(count(&before, once_fastpath::PTHREAD_ONCE), 6);
     assert_eq!(count(&before, once_fastpath::DISPATCH_ONCE_F), 3);
     assert_eq!(count(&before, once_fastpath::CXX_CALL_ONCE), 3);
